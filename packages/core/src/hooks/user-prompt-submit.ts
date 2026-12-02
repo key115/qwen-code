@@ -9,7 +9,8 @@
 // 呼び出し元: packages/core/src/core/client.ts（admitUserPrompt 系の処理）、
 // packages/cli/src/ui/hooks/use-llm-stream.ts、packages/cli/src/acp-integration/session/Session.ts など。
 // フックは直接実行せず、メッセージバス（confirmation-bus）経由で HOOK_EXECUTION_REQUEST を送り、
-// フックシステム側（hookEventHandler.ts）の HOOK_EXECUTION_RESPONSE を待つ（リクエスト/レスポンス型の非同期通信）。
+// config/config.ts の HOOK_EXECUTION_REQUEST 購読ハンドラー（HookSystem 経由で hookEventHandler.ts が実行）が返す
+// HOOK_EXECUTION_RESPONSE を待つ（リクエスト/レスポンス型の非同期通信）。
 // 返された additionalContext は user-prompt-submit-context.ts でタグに包まれ、LLM へ送るメッセージ末尾に付く。
 
 import type { Config } from '../config/config.js';

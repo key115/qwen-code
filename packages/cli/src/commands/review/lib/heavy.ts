@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: レビュー対象のファイルが「heavy（大規模な書き換え）」かを判定する。
+// heavy と判定されたファイルには、差分の区画（chunk）単位の担当エージェントに加えて、
+// ファイル全体を読んで不変条件（invariant）を確認するエージェントが割り当てられる。
+// - 呼び出し元: packages/cli/src/commands/review/lib/report.ts（各ファイルの preLines を差分から算出して classifyHeavy を呼び、
+//   heavy なら addedRanges と diffRange を計画に含める）
+// - PathKind（'source' | 'test' | 'generated' | 'docs'）は lib/diff-plan.ts で定義。
+// `import type` は型だけを読み込む ESM 構文で、コンパイル後の JS には残らない。
+
 import type { PathKind } from './diff-plan.js';
 
 /**
@@ -51,6 +59,11 @@ export function classifyHeavy(input: {
 }): { rewriteRatio: number; heavy: boolean } {
   const { preLines, fileLines, changedLines, binary, kind } = input;
   const exactRatio = fileLines > 0 ? changedLines / fileLines : 0;
+
+  // 【補足】heavy になる条件（すべて満たす）:
+  //   1. バイナリでない  2. kind が 'source'  3. 変更後のファイルが存在する（fileLines > 0）
+  //   4. 変更前が 300 行以上  5. 書き換え比率 >= 0.4 または 変更行数 >= 800
+  // 例: 1000 行のファイルで 400 行変更 → 比率 0.4 で heavy。5000 行中 800 行変更 → 比率 0.16 だが行数条件で heavy。
   const heavy =
     !binary &&
     kind === 'source' &&

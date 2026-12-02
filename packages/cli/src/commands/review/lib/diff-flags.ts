@@ -17,6 +17,12 @@
 // 後段は同じパーサーで、片方でしか解析できない差分があると plan-diff が少ないチャンク数を返すだけで対象の取りこぼしが見えない。
 // 両者が同じ設定を使えるよう、一覧を一か所に置く。
 
+// 【補足】このファイルの役割: git diff を実行する際に付ける固定オプション（-c 設定と CLI フラグ）、
+// 空の側を表す NULL_DEVICE、pathspec をリテラル扱いにする LITERAL_PATHSPECS を定義する。
+// 利用側: lib/local-diff.ts（作業ツリーの差分取得）、fetch-pr.ts、lib/platform/aone.ts、
+// lib/file-verdicts.ts、lib/local-anchor.ts。ユーザーの ~/.gitconfig 等の設定で差分の形が
+// 変わると lib/diff-plan.ts の parseDiff() が正しく解析できないため、ここで設定を上書きする。
+
 /**
  * Config overrides that have no command-line equivalent.
  *

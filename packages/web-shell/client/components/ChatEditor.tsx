@@ -245,6 +245,8 @@ function collectDroppedFiles(dataTransfer: DataTransfer): File[] {
   return files;
 }
 
+// 【補足】モバイル（タッチ）レイアウト時のコンポーザー幅区分。幅に応じて
+// コンテキスト系チップ（ワークスペース/Git）の配置を切り替えるために使う。
 type MobileComposerLayoutTier = 'narrow' | 'medium' | 'wide';
 
 const MOBILE_CONTEXT_INLINE_MIN_WIDTH = 420;
@@ -256,6 +258,10 @@ function resolveMobileLayoutTier(width: number): MobileComposerLayoutTier {
   return 'narrow';
 }
 
+// 【補足】visibleToolbarActions 未指定時に既定で有効なツールバー操作。
+// `as const` で各要素をリテラル型に固定し、`satisfies` で「ComposerToolbarAction の配列として
+// 正しいか」だけを型検査する（Java のキャストと違い、推論された狭い型はそのまま保たれる）。
+// 'files' と 'addMenu' は含まれないため、ホストが明示しない限り表示されない。
 const ACTIVE_TOOLBAR_ACTIONS = [
   'approvalMode',
   'plan',
@@ -272,6 +278,10 @@ const ACTIVE_TOOLBAR_ACTION_SET = new Set<ComposerToolbarAction>(
   ACTIVE_TOOLBAR_ACTIONS,
 );
 
+// 【補足】ChatEditor コンポーネントのプロパティ（props）。ほぼすべて任意（`?`）で、
+// ホスト（ChatSurface.tsx など）が持つセッション状態・コールバックを受け取る。
+// onSubmit が false を返すと送信は受理されなかった扱いになり、useComposerCore 側で
+// commitAccepted()（入力欄のクリア確定）が呼ばれないため下書きが残る。
 interface ChatEditorProps {
   onSubmit: (
     text: string,
@@ -289,10 +299,10 @@ interface ChatEditorProps {
   onCancel?: () => void;
   isRunning?: boolean;
   isPreparing?: boolean;
-  /** First Esc armed a cancel — the send button shows an "Esc to stop" hint. */
+  /** First Esc armed a cancel — the send button shows an "Esc to stop" hint. （1 回目の Esc でキャンセルが予約された状態。送信ボタンに「Esc で停止」のヒントを出す） */
   cancelArmed?: boolean;
   disabled?: boolean;
-  /** Keep the editor editable but reject every submit path. */
+  /** Keep the editor editable but reject every submit path. （編集は可能なまま、すべての送信経路を拒否する） */
   submitDisabled?: boolean;
   placeholderText?: string;
   commands: CommandInfo[];
@@ -302,7 +312,7 @@ interface ChatEditorProps {
   skillsLoadError?: boolean;
   skillsLoaded?: boolean;
   slashCommandCategoryOrder?: CommandDisplayCategoryOrder;
-  /** Completes arguments the static subcommand trees cannot (`/send`). */
+  /** Completes arguments the static subcommand trees cannot (`/send`). （静的なサブコマンド木では補完できない引数（`/send` など）を補完する関数） */
   slashArgumentCompleter?: SlashArgumentCompleter;
   autoSubmitSlashCommands?: boolean;
   queuedMessages?: string[];
@@ -318,39 +328,43 @@ interface ChatEditorProps {
   currentModel?: string;
   modelControlsDisabled?: boolean;
   gitBranch?: string;
-  /** Service-owned Git control in the workspace row below the composer. */
+  /** Service-owned Git control in the workspace row below the composer. （コンポーザー下のワークスペース行に置く、サービス側所有の Git コントロール） */
   gitContextControl?: ReactNode;
-  /** Whether the session is in a worktree (styles the git chip purple). */
+  /** Whether the session is in a worktree (styles the git chip purple). （セッションが worktree 内か。true なら Git チップを紫にする） */
   gitWorktree?: boolean;
-  /** Git working directory for worktree sessions; targets git operations. */
+  /** Git working directory for worktree sessions; targets git operations. （worktree セッションの Git 作業ディレクトリ。Git 操作の対象になる） */
   gitCwd?: string;
-  /** Git mode intent for the empty-state composer chip (branch/worktree selection). */
+  /** Git mode intent for the empty-state composer chip (branch/worktree selection). （空状態のコンポーザーチップで選ぶ Git モードの意図：ブランチ/worktree の選択） */
   gitModeIntent?: SessionGitIntent;
-  /** Callback when the user changes the git mode intent via the composer chip popover. */
+  /** Callback when the user changes the git mode intent via the composer chip popover. （チップのポップオーバーで Git モード意図を変更したときのコールバック） */
   onGitModeIntentChange?: (intent: SessionGitIntent) => void;
-  /** Effective repository-relative worktree root directory (default `.qwen/worktrees`). */
+  /** Effective repository-relative worktree root directory (default `.qwen/worktrees`). （リポジトリ相対の実効 worktree ルート。既定は `.qwen/worktrees`） */
   gitWorktreeRoot?: string;
-  /** Enriched working-tree summary (dirty / ahead-behind / stash / operation). */
+  /** Enriched working-tree summary (dirty / ahead-behind / stash / operation). （作業ツリーの詳細サマリ：未コミット変更 / ahead-behind / stash / 進行中操作） */
   gitStatus?: DaemonWorkspaceGitStatus;
-  /** Opens the working-tree Changes dialog; makes the git chip clickable. */
+  /** Opens the working-tree Changes dialog; makes the git chip clickable. （作業ツリーの変更ダイアログを開く。指定すると Git チップがクリック可能になる） */
   onOpenGitDiff?: () => void;
-  /** Opens the commit dialog. */
+  /** Opens the commit dialog. （コミットダイアログを開く） */
   onOpenCommit?: () => void;
-  /** Opens the worktree manager. */
+  /** Opens the worktree manager. （worktree 管理画面を開く） */
   onOpenWorktrees?: () => void;
-  /** Opens the commit history graph. */
+  /** Opens the commit history graph. （コミット履歴グラフを開く） */
   onOpenLog?: () => void;
-  /** "Create branch here" for the session's detached managed worktree. */
+  /** "Create branch here" for the session's detached managed worktree. （セッションの detached な管理 worktree 上で「ここにブランチを作成」する） */
   onCreateWorktreeBranch?: (name: string) => Promise<void>;
-  /** "Hand off" between the session's worktree and the local checkout. */
+  /** "Hand off" between the session's worktree and the local checkout. （セッションの worktree とローカルチェックアウトの間で作業を引き継ぐ） */
   onHandoff?: (to: 'local' | 'worktree') => Promise<void>;
-  /** Workspace name shown in the pane composer's `workspace` toolbar chip. */
+  /** Workspace name shown in the pane composer's `workspace` toolbar chip. （ペイン用コンポーザーの `workspace` ツールバーチップに出すワークスペース名） */
   workspaceName?: string;
-  /** Full workspace cwd, used as the chip's tooltip. */
+  /** Full workspace cwd, used as the chip's tooltip. （ワークスペースの完全な cwd。チップのツールチップに使う） */
   workspaceTitle?: string;
   /**
    * Stable per-workspace accent color for the chip, so it stays distinguishable
    * from other panes' chips even when it collapses to an icon on a narrow split.
+   *
+   * 日本語
+   * ワークスペースごとに固定のアクセントカラー。狭い分割表示でチップがアイコンだけに
+   * 縮んでも、他ペインのチップと見分けられるようにする。
    */
   workspaceColor?: DaemonSessionGroupPresetColor;
   chatWidthMode?: '1000' | 'wide';
@@ -363,16 +377,21 @@ interface ChatEditorProps {
    * to the row directly under the composer box. `header` leaves the workspace
    * to the chat header, which shows it as a leading icon, and keeps git in the
    * toolbar.
+   *
+   * 日本語
+   * コンポーザーのコンテキストチップ（ワークスペース選択、Git ブランチ）の配置先。
+   * `toolbar`（既定）は両方をツールバーに置く。`below` は両方をコンポーザー枠の直下の行へ移す。
+   * `header` はワークスペースをチャットヘッダー（先頭アイコンとして表示）に任せ、Git はツールバーに残す。
    */
   contextChipPlacement?: 'toolbar' | 'below' | 'header';
-  /** Current context-window occupancy for the `contextUsage` toolbar ring. */
+  /** Current context-window occupancy for the `contextUsage` toolbar ring. （`contextUsage` リング用の現在のコンテキストウィンドウ使用トークン数） */
   tokenCount?: number;
   contextWindow?: number;
-  /** Keep Context Usage available before a restored session reports usage. */
+  /** Keep Context Usage available before a restored session reports usage. （復元セッションが使用量を報告する前でもコンテキスト使用量を表示しておく） */
   contextUsageAlwaysVisible?: boolean;
-  /** Explicit observation state permits zero; omission keeps legacy inference. */
+  /** Explicit observation state permits zero; omission keeps legacy inference. （明示的に「観測済み」なら 0 も有効値として扱う。省略時は従来の推定ロジックのまま） */
   contextUsageKnown?: boolean;
-  /** Show the context-usage breakdown, exactly like typing /context. */
+  /** Show the context-usage breakdown, exactly like typing /context. （/context と入力したのと同じくコンテキスト使用量の内訳を表示する） */
   onShowContextUsage?: () => void;
   onOpenContextUsage?: () => void;
   contextUsageControls?: ContextCompressionControls;
@@ -401,7 +420,7 @@ interface ChatEditorProps {
   workspaceSelectorAlwaysVisible?: boolean;
   workspaceMenuItems?: ReactNode;
   onSelectWorkspace?: (workspaceCwd: string | undefined) => void;
-  /** Host-aware variant; see WorkspaceSelector. */
+  /** Host-aware variant; see WorkspaceSelector. （ホストを考慮する版。WorkspaceSelector を参照） */
   onSelectHostedWorkspace?: (
     hostOrigin: string,
     workspaceCwd: string | undefined,
@@ -442,12 +461,16 @@ interface ChatEditorProps {
   voiceStatusRevision?: VoiceStatusRevision;
   composerIntegrations?: ComposerIntegrations;
   onImageIngestionNotice?: (tone: 'warning' | 'error', message: string) => void;
-  /** Click a pasted image in the composer to preview it in the right panel. */
+  /** Click a pasted image in the composer to preview it in the right panel. （コンポーザー内の貼り付け画像をクリックすると右パネルでプレビューする） */
   onImagePreview?: (src: string, alt?: string) => void;
   onAttachmentPreview?: (file: AttachmentPreviewRequest) => void;
   compactOverlays?: boolean;
 }
 
+// 【補足】CodeMirror（デスクトップ用エディタ）に渡すテーマ定義。キーは CodeMirror の
+// クラスセレクタ（`&` はエディタのルート要素）。色はすべて CSS 変数経由にして、
+// Web Shell のテーマ（ライト/ダーク）やホスト側のカスタマイズに追従させている。
+// useComposerCore() に editorTheme として渡され、EditorView.theme() で適用される。
 const CHAT_EDITOR_THEME = {
   '&': {
     fontSize: '14px',
@@ -502,12 +525,16 @@ const CHAT_EDITOR_THEME = {
   },
 };
 
+// 【補足】添付ファイルのバイト数を B / KB / MB の表示文字列に整形する。
 function formatAttachmentSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+// 【補足】入力欄の上部に並ぶ「タグ」（@ファイル参照やホスト定義タグなど）1 個分の表示。
+// onActivate があればクリック/Enter/Space で起動でき（プレビュー等）、onRemove があれば × ボタンを出す。
+// tooltip が null/undefined 以外ならツールチップ（Radix Tooltip）で包む。
 function TopComposerTag({
   tag,
   content,
@@ -639,6 +666,12 @@ function LoadingIcon() {
   return <span className={styles.loadingIcon} aria-hidden="true" />;
 }
 
+// 【補足】入力欄のフォーカス・キー入力に応じて枠を光らせる「グロー」演出を DOM に直接取り付ける。
+// React の state を使わず CSS カスタムプロパティ（--dac-glow-on / --dac-glow-pulse）を
+// requestAnimationFrame で毎フレーム書き換えることで、再レンダリングを起こさずにアニメーションする。
+//   - focus: グローを 220ms のイーズアウトで 1 へ、blur: 0 へ
+//   - keydown: パルスを 1 にし、100ms 後から 300ms かけて 0 へ減衰。650ms 入力が無ければ data-dac-typing を外す
+// 戻り値はクリーンアップ関数（リスナー解除・タイマー/rAF キャンセル）で、useEffect の戻り値として使う想定。
 function attachComposerGlow(glowRootEl: HTMLElement, inputEl: HTMLElement) {
   let glowRaf: number | undefined;
   let pulseRaf: number | undefined;
@@ -757,6 +790,9 @@ const CONTEXT_RING_CIRCUMFERENCE = 2 * Math.PI * CONTEXT_RING_RADIUS;
 
 // The arc is visually capped at 100%; the numeric label keeps reporting
 // real overflow.
+// 円弧の見た目は 100% で頭打ちにするが、数値ラベルは実際の超過分をそのまま表示し続ける。
+// 【補足】コンテキスト使用率を SVG の円リングで描画する。strokeDashoffset で塗り長さを調整し、
+// getContextUsageLevel() の結果に応じて警告色/エラー色のクラスを付ける。
 function ContextUsageRing({ pct }: { pct: number }) {
   const capped = Math.min(pct, 100);
   const level = getContextUsageLevel(pct);
@@ -814,6 +850,8 @@ function ModelIcon() {
   );
 }
 
+// 【補足】ツールバーのポップオーバー（モード選択・モデル選択など）に並ぶ 1 行分のデータ。
+// `extends` は Java のインターフェース継承と同様に、id/label 等の基本フィールドへ表示用の任意項目を足す。
 interface DropdownItem extends ToolbarDropdownItem {
   description?: string;
   icon?: ReactNode;
@@ -865,6 +903,8 @@ function LockIcon() {
   );
 }
 
+// 【補足】承認モード ID（plan / default / auto-edit / auto / yolo）を i18n ラベルに変換する。
+// 未知の ID はそのまま返す（`??` は左辺が null/undefined のときだけ右辺を使う演算子）。
 function getModeLabel(modeId: string, t: (key: string) => string): string {
   const labels: Record<string, string> = {
     plan: t('mode.label.plan'),
@@ -887,8 +927,14 @@ function getModeListLabel(modeId: string, t: (key: string) => string): string {
   return labels[modeId] ?? getModeLabel(modeId, t);
 }
 
+// 【補足】Omit<T, K> は T から K のプロパティを除いた型を作るユーティリティ型。
+// overlayContainer は ToolbarPopover 内部で useModelPickerOverlays() により用意するため、呼び出し側からは渡さない。
 type ModelPickerContext = Omit<WebShellModelPickerContext, 'overlayContainer'>;
 
+// 【補足】ToolbarPopover 内の 1 行（ボタン）。通常はラベル・説明・チェック印を描画するが、
+// ホストが modelPicker.displayContentByModelId でモデルごとの独自表示を登録していれば
+// ModelPickerContent でそれを差し込む（customActive=true の間はネイティブ表示の title 等を抑止）。
+// disabled（利用不可モデル）の行はロックアイコンを出し、UnavailableModelTooltip で理由を説明する。
 function ToolbarDropdownRow({
   item,
   activeId,
@@ -1012,6 +1058,11 @@ function ToolbarDropdownRow({
   );
 }
 
+// 【補足】ツールバーのボタンから開く汎用ポップオーバー（承認モード選択、モデル選択など）。
+// 画面幅/ポインタ種別に応じて 2 通りの見た目を持つ:
+//   1. デスクトップ: Radix Popover。submenu 指定時はモデル一覧を右側のサブポップオーバーに出す
+//   2. タッチ/狭い画面（mobileSheet）: 画面下からせり上がる Drawer（ボトムシート）
+// 検索欄（searchable）、ホスト提供のモデルピッカーヘッダー、フォーカス復帰の制御もここで行う。
 function ToolbarPopover({
   open,
   items,
@@ -1064,6 +1115,8 @@ function ToolbarPopover({
   const [submenuOpen, setSubmenuOpen] = useState(false);
   // Touch and narrow viewports have no room beside the popover for the model
   // list, so the whole control becomes a bottom sheet with inline sections.
+  // タッチ端末や狭いビューポートではポップオーバーの横にモデル一覧を出す余地がないため、
+  // コントロール全体をセクションを内包したボトムシートにする（モード選択ポップオーバーは対象外）。
   const mobileSheet = useIsLargeScreen(MODEL_SHEET_QUERY) && !modePopover;
   const [collisionBoundary, setCollisionBoundary] =
     useState<HTMLElement | null>(null);
@@ -1104,6 +1157,9 @@ function ToolbarPopover({
       // Focus non-input containers so touch interaction never opens the
       // software keyboard, while keyboard and screen-reader focus stays in
       // the dialog and enters the expanded list.
+      // 入力欄ではないコンテナにフォーカスを当てることで、タッチ操作でソフトウェアキーボードが
+      // 開かないようにしつつ、キーボード/スクリーンリーダーのフォーカスはダイアログ内に留めて
+      // 展開した一覧へ入れるようにする。
       if (open && submenuOpen) {
         sheetListRef.current?.focus();
       } else if (open && returningFromSubmenuRef.current) {
@@ -1112,6 +1168,8 @@ function ToolbarPopover({
       } else if (open) {
         // The Drawer portal mounts after this effect on the initial opening.
         // If no submenu state changed, focus its body once that mount commits.
+        // 初回オープン時は Drawer のポータルがこの effect より後にマウントされる。
+        // サブメニューの状態が変わっていなければ、マウント確定後（マイクロタスク）に本体へフォーカスする。
         queueMicrotask(() => {
           if (!submenuOpen) sheetBodyRef.current?.focus();
         });
@@ -1162,6 +1220,8 @@ function ToolbarPopover({
             if (mobileSheet) {
               // Keep the sheet open so reasoning controls stay reachable;
               // only the floating model card collapses on selection.
+              // シートは開いたままにして推論（reasoning）設定に引き続き触れられるようにする。
+              // 選択時に閉じるのは浮いているモデル一覧カードだけ。
               returningFromSubmenuRef.current = true;
               setSubmenuOpen(false);
               setSearchQuery('');
@@ -1189,6 +1249,11 @@ function ToolbarPopover({
   // text-sm, so the touch field holds text-base at every breakpoint. The
   // sheet doubles as the popover in narrow desktop windows, where a mouse
   // wants the compact field and its spell-check, so gate on the pointer too.
+  // iOS はフォーカスされた入力欄の文字が 16px 未満だとページをズームしてしまう。シートは横向きの
+  // タブレットでも開き、そこでは Input の md: ブレークポイントで text-sm に縮むので、タッチ用の
+  // 欄はどのブレークポイントでも text-base を保つ。一方シートは狭いデスクトップウィンドウでも
+  // ポップオーバー代わりになり、マウス操作ではコンパクトな欄とスペルチェックが望ましいため、
+  // ポインタ種別（coarse = タッチ）でも判定する。
   const touchSearchField = mobileSheet && isCoarsePointerDevice();
   const searchInput = searchable ? (
     <Input
@@ -1523,6 +1588,9 @@ function ToolbarPopover({
   );
 }
 
+// 【補足】モデル選択ポップオーバーのヘッダーに出す推論（reasoning / thinking）設定 UI。
+// 「思考」スイッチと、モデルが対応していれば推論強度（effort）の選択ボタン群を描画する。
+// busy フラグで非同期の onSelect 実行中の二重操作を防ぐ。
 function ModelReasoningControls({
   reasoning,
   onSelect,
@@ -1544,6 +1612,7 @@ function ModelReasoningControls({
       else await onSelect(value);
     } catch {
       // The owning surface reports action errors.
+      // 操作エラーは呼び出し元（所有する画面）が報告するので、ここでは握りつぶす。
     } finally {
       setBusy(false);
     }
@@ -1610,6 +1679,9 @@ function ModelReasoningControls({
   );
 }
 
+// 【補足】スラッシュメニューの 1 項目について、一覧に出すラベル（menuLabel）と
+// ホバー詳細に出すラベル（detailLabel）、拡張機能名（extensionName）を決める純粋関数。
+// プラグイン由来のスキル/コマンド名 `ext:name` から `ext:` 接頭辞を取り除き、拡張名は別欄に表示する。
 function resolveSlashItemDisplay(
   item: SlashMenuState['items'][number],
   menuKind: SlashMenuState['kind'],
@@ -1667,6 +1739,11 @@ function resolveSlashItemDisplay(
   return { menuLabel, detailLabel, extensionName };
 }
 
+// 【補足】`/` 入力時に入力欄の上に開くスラッシュコマンド/スキル一覧パネル。
+// Radix Popover を入力欄（anchorRef）に仮想アンカーして表示し、デスクトップではホバーした
+// 項目の説明を別ポップオーバー（hoverDetail）で横に出す。モバイルでは visualViewport を見て
+// ソフトキーボードに隠れないよう最大高さを調整する。選択状態（selectedIndex）や確定処理は
+// useComposerCore() 側の SlashMenuState と onSelect/onAccept に委ねる。
 function SlashCommandPanel({
   menu,
   commands,
@@ -1780,6 +1857,8 @@ function SlashCommandPanel({
     // On iOS Safari the virtual keyboard overlays the layout viewport and
     // shifts visualViewport.offsetTop; cap the menu to the visible room
     // above the composer so the top Skills rows stay on screen.
+    // iOS Safari では仮想キーボードがレイアウトビューポートに重なり、visualViewport.offsetTop を
+    // ずらす。メニューの高さをコンポーザー上側の見えている領域に制限し、上端のスキル行が画面内に残るようにする。
     const visibleAbove = rect.top - Math.max(0, vv.offsetTop);
     const next = Math.max(POPOVER_MIN_HEIGHT, Math.floor(visibleAbove - 24));
     setViewportMaxHeight((prev) => (prev === next ? prev : next));
@@ -1816,6 +1895,9 @@ function SlashCommandPanel({
     };
   }, [anchorRef, mobile, updateViewportMaxHeight]);
 
+  // 【補足】IME 変換中（isComposing / keyCode 229）の Escape は変換の取り消しであり、メニューを
+  // 閉じる操作ではない。そこでキャプチャ段階で event.key を一時的に 'Process' に偽装し、
+  // Radix 等の Escape ハンドラーに無視させる。同じイベントの bubble 完了後に once リスナーで元に戻す。
   useEffect(() => {
     const preserveImeEscape = (event: KeyboardEvent) => {
       if (
@@ -2109,6 +2191,15 @@ function SlashCommandPanel({
   );
 }
 
+// 【補足】コンポーザー本体のコンポーネント。
+// memo() は props が変わらない限り再レンダリングを省く（親のチャット画面は頻繁に更新されるため）。
+// forwardRef() で親から ref を受け取り、useImperativeHandle で EditorHandle（focus や挿入などの
+// 命令的 API）を公開する。Java で言えば「外部から呼べるメソッドを持つ UI 部品」に近い。
+// 処理の大まかな流れ:
+//   1. props とホストのカスタマイズ（useWebShellCustomization）を読み、アップロード先を解決
+//   2. useComposerCore() で入力欄・送信・スラッシュ/@ メニュー・履歴などの状態を構築
+//   3. 音声入力、ドラッグ&ドロップ、追加メニュー、モード/モデル/推論/Plan/ワークフローの各コントロールを準備
+//   4. デスクトップ/タッチ/シンプル表示に応じたレイアウトで JSX を返す
 export const ChatEditor = memo(
   forwardRef<EditorHandle, ChatEditorProps>(function ChatEditor(props, ref) {
     const {
@@ -2258,6 +2349,9 @@ export const ChatEditor = memo(
     // ChatPane omits them and falls back to the App-level customization
     // context. (Unlike the providers, file upload control comes ONLY from
     // the customization context — no prop override exists.)
+    // @ メンションのプロバイダーは props が指定されていればそれを優先する（メインのコンポーザー）。
+    // 分割表示の ChatPane は props を省略し、App レベルのカスタマイズコンテキストにフォールバックする。
+    // （プロバイダーと違い、ファイルアップロードの制御はカスタマイズコンテキストからのみ来る。props での上書き手段は無い。）
     const resolvedBuiltinAtProviders =
       builtinAtProviders ?? contextBuiltinAtProviders;
     const resolvedAtProviders = atProviders ?? contextAtProviders;
@@ -2265,6 +2359,10 @@ export const ChatEditor = memo(
     // File-upload picker. The @ panel's "Upload file" item reports the browsed
     // directory; we click a hidden <input type="file"> so the browser treats it
     // as part of the user gesture, then upload into that directory.
+    // ファイルアップロード用ピッカー。@ パネルの「ファイルをアップロード」項目が閲覧中のディレクトリを通知し、
+    // こちらは非表示の <input type="file"> をクリックする（ブラウザにユーザー操作の一部と見なさせるため）。
+    // その後、そのディレクトリへアップロードする。
+    // 【補足】ブラウザはユーザー操作（クリック等）の延長でないとファイル選択ダイアログを開かせない。
     const fileInputRef = useRef<HTMLInputElement | null>(null);
     const uploadPickerTargetRef = useRef('.');
     const uploadPickerTargetKeyRef = useRef('');
@@ -2272,10 +2370,20 @@ export const ChatEditor = memo(
 
     // Resolve the upload target BEFORE useComposerCore so the @ panel's upload
     // item can be capability-gated (hidden on daemons without the feature).
+    // useComposerCore より先にアップロード先を解決しておくことで、@ パネルのアップロード項目を
+    // デーモンの機能（capability）で出し分けられる（機能のないデーモンでは非表示）。
+    // 【補足】解決順序:
+    //   1. ホスト設定で fileUploadEnabled === false なら無効
+    //   2. props の fileUploadTarget.client があればそれを使う（Managed 等の明示ターゲット）
+    //   3. デーモンが workspace_file_upload 機能を持つことが前提
+    //   4. atWorkspaceCwd 指定時はそのワークスペース（一意かつ信頼済み）、無ければ primary ワークスペース
+    // 信頼（trusted）されていないワークスペースへの書き込みを防ぐセキュリティ上のチェックでもある。
     const uploadWorkspace = useOptionalComposerWorkspace();
     const uploadTarget = useMemo(() => {
       // The host switch also applies to an explicitly scoped Managed target;
       // daemon targets require their own capability and trust checks below.
+      // ホスト側のスイッチは明示的にスコープされた Managed ターゲットにも適用される。
+      // デーモンのターゲットは下で独自の機能チェックと信頼チェックを要する。
       if (fileUploadEnabled === false) return undefined;
       if (fileUploadTarget?.client) return fileUploadTarget;
       if (!uploadWorkspace || !workspaceFeaturesEnabled) return undefined;
@@ -2285,6 +2393,7 @@ export const ChatEditor = memo(
         if (!features.includes('workspace_qualified_rest_core'))
           return undefined;
         // The selected workspace must be present exactly once and trusted.
+        // 選択中のワークスペースはちょうど 1 件存在し、かつ信頼済みでなければならない。
         const matches = (uploadWorkspace.capabilities?.workspaces ?? []).filter(
           (w) => w.cwd === atWorkspaceCwd,
         );
@@ -2324,6 +2433,8 @@ export const ChatEditor = memo(
     const [pendingDropFiles, setPendingDropFiles] = useState<File[] | null>(
       null,
     );
+    // 【補足】pendingDropFiles は「添付するかアップロードするか」をユーザーに尋ねる確認ダイアログ用の
+    // 一時保持。前提（無効化、ターゲット、添付可否、ドロップ時の既定動作）が変わったら破棄する。
     useLayoutEffect(() => {
       setPendingDropFiles(null);
     }, [disabled, uploadTargetKey, attachmentsEnabled, fileDropAction]);
@@ -2333,6 +2444,10 @@ export const ChatEditor = memo(
     // shared across sessions (a switch swaps the doc in the same EditorView),
     // so an upload that survives a same-workspace session switch would append
     // its @file reference to the other session's draft.
+    // フックのキャンセル/リセット単位にはセッションも含める。ChatEditor は複数セッションで共有され
+    // （切り替えると同じ EditorView 内でドキュメントだけが差し替わる）、同じワークスペース内の
+    // セッション切り替えを生き延びたアップロードが、別セッションの下書きに @file 参照を追記してしまうため。
+    // 【補足】そのため targetKey は `${sessionId}:${ワークスペース}` の形で作っている（uploadTargetKey）。
     const fileUpload = useFileUpload({
       client: uploadTarget?.client,
       maxBytes: maxUploadBytes,
@@ -2355,12 +2470,20 @@ export const ChatEditor = memo(
     // layout effect runs before the composer's passive session-swap effect
     // saves the outgoing draft. Also covers the picker being torn down while
     // the OS dialog is open — no cancel/change event will ever arrive.
+    // 保留中のピッカー復元処理は「現在の」ターゲットの下書きに属する。ターゲット変更（セッション切替、
+    // 機能フラグの変化）でドキュメントが保存・置換される前に実行しておく。変更後のエディタは別の下書きを
+    // 持っており、かつこのレイアウトエフェクトは、出ていく下書きを保存するコンポーザーの受動的な
+    // セッション切替エフェクト（useEffect）より先に走るため。OS のダイアログが開いたままピッカーが
+    // 破棄された場合（cancel/change イベントが二度と来ない）もこれでカバーする。
+    // 【補足】restore は @ パネルが削除した入力中のクエリ文字列を元に戻す関数。
     useLayoutEffect(() => {
       const restore = uploadPickerRestoreRef.current;
       uploadPickerRestoreRef.current = undefined;
       restore?.();
     }, [uploadTargetKey]);
 
+    // 【補足】タグのクリック処理。プレビュー可能なファイルタグなら右パネルでの添付プレビューを要求し、
+    // その後ホスト定義の onComposerTagClick にも通知する。
     const handleComposerTagClick = useCallback(
       (info: Parameters<NonNullable<typeof onComposerTagClick>>[0]) => {
         if (isPreviewableFileComposerTag(info.tag)) {
@@ -2378,12 +2501,20 @@ export const ChatEditor = memo(
     const voiceButtonRef = useRef<VoiceButtonHandle>(null);
     // Assigned below once insertVoiceText exists; useComposerCore awaits it
     // before a user-initiated submit so dictation lands in the sent message.
+    // insertVoiceText ができた後（下のほう）で代入される。useComposerCore はユーザー操作による送信の前に
+    // これを await し、音声入力（ディクテーション）の内容が送信メッセージに入るようにする。
     const prepareVoiceSubmitRef = useRef<() => Promise<void>>(async () => {});
+    // 【補足】コンポーザーの中核状態を生成する。エディタ（CodeMirror またはモバイル用 textarea）、
+    // 送信、スラッシュ/@ メニュー、入力履歴、画像/ファイル添付、フォローアップ提案などを
+    // まとめて管理し、戻り値 core から状態・ハンドラー・ref を取り出して以降の UI で使う。
+    // 定義は ../hooks/useComposerCore.ts。
     const core = useComposerCore({
       onSubmit,
       // Only install the finalizer while a capture is active (voiceActive
       // stays true through transcribing), so plain typed sends keep the
       // synchronous submit path.
+      // 録音中（文字起こし中も voiceActive は true のまま）だけ確定処理（finalizer）を差し込む。
+      // こうすることで普通にタイプした送信は同期的な送信経路のままになる。
       prepareSubmit: voiceActive
         ? () => prepareVoiceSubmitRef.current()
         : undefined,
@@ -2464,6 +2595,7 @@ export const ChatEditor = memo(
       ],
     );
 
+    // 【補足】親が持つ ref に core.handle（EditorHandle: focus/挿入/テキスト取得など）を公開する。
     useImperativeHandle(ref, () => core.handle, [core.handle]);
 
     const addComposerTags = core.addTags;
@@ -2472,6 +2604,8 @@ export const ChatEditor = memo(
     const getComposerText = core.getText;
     const insertComposerText = core.insertText;
     const ingestFiles = core.ingestFiles;
+    // 【補足】アップロード完了後に、そのファイルへの @ 参照タグを入力欄の末尾に挿入する。
+    // ホストが createReference を用意していればそれでタグを作り、無ければ標準の file タグを作る。
     const insertUploadReference = useCallback(
       (path: string) => {
         const serialized = fileReferenceInsertText(path).trim();
@@ -2489,6 +2623,8 @@ export const ChatEditor = memo(
       },
       [addComposerTags, uploadTarget],
     );
+    // 【補足】アップロード項目の状態（pending/uploading/done/error）を表示用文字列に変換する。
+    // switch がユニオン型の全ケースを網羅しているため、TypeScript は戻り値漏れを指摘しない。
     const uploadStatusText = (upload: FileUploadItem): string => {
       switch (upload.status) {
         case 'pending':
@@ -2521,6 +2657,9 @@ export const ChatEditor = memo(
     };
     const [uploadDragActive, setUploadDragActive] = useState(false);
     const uploadDragDepthRef = useRef(0);
+    // 【補足】ドロップでアップロードするか。添付機能が無効、またはドロップ既定動作が 'attach' 以外のときに有効。
+    // dragenter/dragleave は子要素の出入りでも発火するため、深さカウンタ（uploadDragDepthRef）で
+    // 実際にコンポーザー外へ出たかを判定してハイライト表示を管理する。
     const uploadDropEnabled =
       uploadEnabled && (!attachmentsEnabled || fileDropAction !== 'attach');
     const handleUploadDragEnter = useCallback(
@@ -2561,6 +2700,9 @@ export const ChatEditor = memo(
     // Shell regions outside the drop-handling surface (e.g. the upload
     // strip) must still cancel file drags; an uncancelled drop navigates
     // the tab to the file, tearing down the SPA mid-turn.
+    // ドロップ処理を担う領域の外にあるシェル部分（アップロード状況の帯など）でもファイルのドラッグを
+    // キャンセルしなければならない。キャンセルされないドロップはタブがそのファイルへ遷移してしまい、
+    // 応答の途中で SPA が破棄されてしまう。
     const cancelShellFileDrag = useCallback(
       (event: ReactDragEvent<HTMLDivElement>) => {
         if (event.dataTransfer.types.includes('Files')) event.preventDefault();
@@ -2570,7 +2712,14 @@ export const ChatEditor = memo(
     // `uploadFiles` is a stable callback from the hook; depend on it (not the
     // freshly-created `fileUpload` object) so these handlers are not rebuilt
     // on every render.
+    // `uploadFiles` はフックが返す安定したコールバック。毎回新しく作られる `fileUpload` オブジェクトではなく
+    // こちらに依存させることで、下のハンドラーが毎レンダリングで作り直されないようにする。
     const uploadFiles = fileUpload.uploadFiles;
+    // 【補足】ファイルドロップの振り分け:
+    //   - ファイル以外（テキスト等）や、アップロード不可/0 件 → 既存の画像・添付処理（core 側）に委ねる
+    //   - 確認ダイアログ表示中、または無効化中 → ドロップを握りつぶす（ブラウザ遷移防止）
+    //   - fileDropAction が 'upload' → ワークスペースへアップロード、'attach' → 添付として取り込む
+    //   - それ以外（未指定）→ pendingDropFiles に保持して確認ダイアログを出す
     const handleUploadDrop = useCallback(
       (event: ReactDragEvent<HTMLDivElement>) => {
         if (!event.dataTransfer.types.includes('Files')) {
@@ -2588,6 +2737,8 @@ export const ChatEditor = memo(
         if (disabled) {
           // Cancel the drop itself; otherwise the browser navigates the tab
           // to the dropped file, tearing down the Web Shell SPA mid-turn.
+          // ドロップ自体はキャンセルする。そうしないとブラウザがタブをドロップされたファイルへ遷移させ、
+          // 応答の途中で Web Shell の SPA が破棄されてしまう。
           event.preventDefault();
           return;
         }
@@ -2647,6 +2798,9 @@ export const ChatEditor = memo(
       uploadFiles,
     ]);
     // -- Composer add menu (`+`) ---------------------------------------------
+    // -- コンポーザーの追加メニュー（`+`） --
+    // 【補足】ファイル添付/アップロード、参照挿入、スキルの先頭挿入、/btw 化、Plan やワークフローの切替を
+    // まとめたメニュー（./composer/AddMenu.tsx）。シンプル表示か、ホストが 'addMenu' を列挙したときに出す。
     const showAddMenuAction =
       !hostOwnsAddMenu &&
       (isSimple || visibleToolbarActions?.includes('addMenu'));
@@ -2714,6 +2868,8 @@ export const ChatEditor = memo(
       },
       [core, focusComposer],
     );
+    // 【補足】入力中のテキストを `/btw ...`（メインの会話に影響しない、ちょっとした横道の質問。packages/cli/src/ui/commands/btwCommand.ts 参照）に変換する。
+    // 既に /btw で始まっていれば表記だけ正規化する。シェルモードや添付がある場合などは何もしない。
     const handleAddMenuBtw = () => {
       if (
         !btwEnabled ||
@@ -2745,6 +2901,9 @@ export const ChatEditor = memo(
         // opened; otherwise a stale directory path would land in the newly
         // selected workspace (the hook's generation cancel only clears items
         // already queued, not this fresh call).
+        // ピッカーを開いてからターゲットのワークスペースが変わっていない場合だけアップロードする。
+        // 変わっていると古いディレクトリパスが新しく選ばれたワークスペースに書き込まれてしまう
+        // （フックの世代キャンセルは既にキューにある項目を消すだけで、この新規呼び出しは止めない）。
         if (
           files.length > 0 &&
           capturedKey !== '' &&
@@ -2754,12 +2913,16 @@ export const ChatEditor = memo(
           if (queued === 0) {
             // Every chosen file was rejected locally (e.g. all oversized):
             // the picker closed without any upload, so give the query back.
+            // 選んだファイルがすべてローカルで拒否された（例: 全部サイズ超過）。何もアップロードせずに
+            // ピッカーが閉じた扱いなので、クエリ文字列を戻す。
             restore?.();
           }
         } else {
           // The @ panel deleted the mention query before opening the picker.
           // A blocked or empty selection must give it back, like the native
           // cancel path does, instead of silently eating the typed text.
+          // @ パネルはピッカーを開く前にメンションのクエリを削除している。ブロックされた選択や空の選択では、
+          // ネイティブのキャンセル経路と同じくそれを戻さなければならない（入力した文字を黙って消さないため）。
           restore?.();
         }
       },
@@ -2768,6 +2931,8 @@ export const ChatEditor = memo(
     useEffect(() => {
       // React only wires `cancel` on <dialog>; the file input needs a native
       // listener. `cancel` does not bubble, so delegation cannot see it.
+      // React は `cancel` イベントを <dialog> にしか結び付けないため、ファイル入力にはネイティブの
+      // リスナーが必要。`cancel` はバブリングしないので、React のイベント委譲では捕捉できない。
       const input = fileInputRef.current;
       if (!uploadEnabled || !input) return;
       const onCancel = () => {
@@ -2799,6 +2964,8 @@ export const ChatEditor = memo(
     const planDescriptionId = useId();
     const workflowChipDescriptionId = useId();
     const workflowSwitchDescriptionId = useId();
+    // 【補足】承認モード選択ポップオーバーの行一覧。EXECUTION_APPROVAL_MODES の順序を保ったまま
+    // availableModes に含まれるものだけを残す。yolo（全自動承認）は危険表示（danger）にする。
     const modeItems = useMemo<DropdownItem[]>(
       () =>
         EXECUTION_APPROVAL_MODES.filter((id) =>
@@ -2820,13 +2987,27 @@ export const ChatEditor = memo(
     // as does a popover row whose row unmounts. Any focus inside the control
     // sets this; a blur that lands on another element ends the ownership, one
     // that lands nowhere (the body) does not.
+    // モードコントロールがフォーカスを持っていたことは、後から読み取るのではなく記録しておく。
+    // 一覧が空になる、またはコントロールがロックされた瞬間にトリガーはネイティブに disabled になり、
+    // フォーカス中の要素はその場で body へ blur してしまう（行がアンマウントされたポップオーバー行も同様）。
+    // コントロール内のどこかにフォーカスが入ればこれを立てる。別の要素へ移る blur は所有を終わらせるが、
+    // 行き先の無い blur（body へ落ちる）は終わらせない。
     const modeControlHadFocusRef = useRef(false);
     // The control's last focused element — the trigger or a popover row. A
     // changed row set is not itself a loss: a widening, or a narrowing that
     // kept this element, takes nothing the user had, and handing off there
     // would steal focus back to the composer from wherever it landed.
+    // コントロール内で最後にフォーカスされた要素（トリガーかポップオーバーの行）。行の集合が変わっただけでは
+    // フォーカス喪失とはみなさない。行が増えた場合や、この要素を残したまま減った場合はユーザーから何も
+    // 奪っておらず、そこで引き継ぎを行うと、フォーカスがどこにあろうとコンポーザーへ奪い返してしまうため。
     const modeControlFocusedElementRef = useRef<HTMLElement | null>(null);
     const previousModeItemIdsRef = useRef(modeItemIds);
+    // 【補足】モードコントロールが消えた/無効化された/フォーカス中の行が消えたときのフォーカス引き継ぎ。
+    // フォーカスが body に落ちると次の Tab がページ先頭からやり直しになるため、
+    //   1. 入力欄が有効かつマウス等の精密ポインタなら入力欄へ
+    //   2. そうでなければツールバー内の有効な別コントロールへ
+    //   3. それも無ければ（入力欄が有効なら）入力欄へ
+    // の順で移す。ユーザーが意図的に別の場所へ移したフォーカスは奪わない。
     useEffect(() => {
       const rowsChanged = previousModeItemIdsRef.current !== modeItemIds;
       previousModeItemIdsRef.current = modeItemIds;
@@ -2837,6 +3018,7 @@ export const ChatEditor = memo(
       if (!gone && (!rowsChanged || !focusedElementLost)) return;
       // A narrowing keeps the picker open; only an empty or locked control
       // closes it.
+      // 行が減っただけならピッカーは開いたまま。空になったかロックされたときだけ閉じる。
       if (gone) setModeDropdownOpen(false);
       const hadFocus = modeControlHadFocusRef.current;
       const toolbar = toolbarLeadingRef.current;
@@ -2850,6 +3032,11 @@ export const ChatEditor = memo(
         // control sets it, and another instance's row can never match it —
         // and only once the control is gone: a row that survived a narrowing
         // and an enabled trigger both keep their focus.
+        // 失われていないフォーカスは、ユーザーが置いた場所にある。引き継ぎがフォーカスを取るのは
+        // このインスタンス自身のモードコントロールからだけ。ピッカーの行はポータル描画されるため
+        // ツールバーに含まれるかでは判定できないが、記録した要素なら判定できる（このコントロール内の
+        // フォーカスでしか記録されず、別インスタンスの行とは一致し得ない）。しかもコントロールが
+        // 消えた後に限る。行が減っても生き残った行や、有効なトリガーはフォーカスを保持し続ける。
         if (!(active instanceof HTMLElement)) return;
         const inModeControl = active.closest(
           '[data-web-shell-mode-popover], [data-web-shell-mode-button]',
@@ -2863,6 +3050,7 @@ export const ChatEditor = memo(
           return;
       } else if (!hadFocus) {
         // Nothing ties a body-level focus to this control without the record.
+        // 記録が無ければ、body にあるフォーカスとこのコントロールを結び付けるものは何もない。
         return;
       }
       if (!disabled && !isCoarsePointerDevice()) {
@@ -2874,6 +3062,8 @@ export const ChatEditor = memo(
       // The mode control itself is disabled, so it cannot be the target — and
       // nor can a disabled control beside it. With none focusable, the
       // enabled composer is still a better resting place than the body.
+      // モードコントロール自体は無効化されているので移し先にはなれず、隣の無効なコントロールも同様。
+      // フォーカス可能なものが無ければ、有効なコンポーザーのほうが body よりましな置き場所になる。
       const target = toolbar?.querySelector<HTMLElement>(
         '[data-web-shell-toolbar-popover-trigger]:not(:disabled), [data-web-shell-plan-button]:not(:disabled):not([aria-disabled])',
       );
@@ -2897,6 +3087,8 @@ export const ChatEditor = memo(
     const mobileModelSheet = useIsLargeScreen(MODEL_SHEET_QUERY);
     useEffect(() => {
       // Model changes disable Sheet controls while it stays open for adjustments.
+      // モデル変更中はシートのコントロールが無効になるが、調整のためシート自体は開いたままにする
+      // （ポップオーバー表示のときだけ閉じる）。
       if (modelControlsDisabled && !mobileModelSheet)
         setModelDropdownOpen(false);
     }, [modelControlsDisabled, mobileModelSheet]);
@@ -2916,6 +3108,8 @@ export const ChatEditor = memo(
       },
       [],
     );
+    // 【補足】空状態チップの Git モードポップオーバーで編集中の値（確定前の下書き）。
+    // `as const` でリテラル型 'current' に固定し、ユニオン型の他の値と型が合うようにしている。
     const [gitModeDraft, setGitModeDraft] = useState({
       selectedMode: gitModeIntent?.mode ?? ('current' as const),
       branchName: gitModeIntent?.mode === 'branch' ? gitModeIntent.name : '',
@@ -2933,6 +3127,17 @@ export const ChatEditor = memo(
     // just-sent draft. A finger always emits `touchstart` first — which closes
     // the panel — before the compatibility `mousedown`, so only touch presses
     // suppress the blur.
+    //
+    // 日本語
+    // モバイルの送信ボタンと停止ボタンで共有する、タッチ押下時の blur 防止。タッチ押下からクリックまでの
+    // 間にソフトウェアキーボードを閉じてはならない。閉じるとビューポートがリサイズされ、そのクリックが
+    // 発火する前にボタンが指の下から移動してしまう（#12462）。
+    //
+    // 判定はコンポーザーの実装（CodeMirror/textarea）ではなく、押下を始めたポインタの種類で行う。
+    // 履歴検索パネルは preventDefault されていない window の `mousedown` で閉じる（useComposerCore の
+    // 外側クリック処理は `defaultPrevented` なら何もしない）ため、本物のマウス押下まで握りつぶすと
+    // 送信したばかりの下書きの上にパネルが残ってしまう。指の場合は互換用の `mousedown` より先に必ず
+    // `touchstart` が出て（そこでパネルが閉じる）、タッチ押下だけが blur を抑止する。
     const pressWasTouchRef = useRef(false);
     const touchDownGuard = {
       onTouchStart: () => {
@@ -2987,6 +3192,8 @@ export const ChatEditor = memo(
       sessionId: string | undefined;
       workspaceCwd: string | undefined;
     } | null>(null);
+    // 【補足】音声入力の文字起こし結果を入力欄へ挿入する。既存テキストの末尾が空白でなければ
+    // 区切りの空白を足し、挿入後に末尾へ空白を付けて続けて話せるようにする。
     const insertVoiceText = useCallback(
       (text: string) => {
         const existing = getComposerText();
@@ -2999,6 +3206,9 @@ export const ChatEditor = memo(
     const insertVoiceTextRef = useRef(insertVoiceText);
     // Capture snapshots onInsert; use current state and reveal the editor
     // before insertion triggers focus and textarea sizing.
+    // 音声キャプチャは onInsert を生成時点でスナップショットしてしまうため、ref 経由で常に最新の状態を使う。
+    // シンプル表示で録音中なら、挿入がフォーカスや textarea のサイズ調整を引き起こす前にエディタを
+    // 表示状態へ戻す（挿入は下の useLayoutEffect で、同じセッション/ワークスペースのときだけ行う）。
     insertVoiceTextRef.current = (text) => {
       if (isSimple && voiceActive) {
         pendingVoiceInsertRef.current = {
@@ -3016,6 +3226,9 @@ export const ChatEditor = memo(
     // directly rather than through the deferred simple-mode path — the
     // submit follows in the same continuation, so there is no review step
     // that needs the editor revealed first.
+    // 送信には進行中のディクテーションを含めなければならない。キャプチャを確定し、送信が下書きを読む前に
+    // 文字起こしを挿入する。シンプル表示用の遅延経路ではなく直接挿入する。送信は同じ継続（await の後）で
+    // 続くため、先にエディタを表示して確認させる段階が無いからだ。
     prepareVoiceSubmitRef.current = async () => {
       const text = await voiceButtonRef.current?.flush();
       const trimmed = text?.trim();
@@ -3080,6 +3293,8 @@ export const ChatEditor = memo(
       }
       // iOS Safari can blur the textarea between touchend and synthetic click;
       // keep the menu open across that brief gap so tapping a skill registers.
+      // iOS Safari は touchend と合成 click の間に textarea を blur させることがある。その短い隙間も
+      // メニューを開いたままにして、スキルのタップが確実に届くようにする（400ms の猶予）。
       slashPanelPointerTimerRef.current = window.setTimeout(() => {
         slashPanelPointerTimerRef.current = null;
         slashPanelPointerActiveRef.current = false;
@@ -3092,6 +3307,7 @@ export const ChatEditor = memo(
     }, [clearSlashPanelPointerState, hasSlashMenu]);
     useEffect(() => clearSlashPanelPointerState, [clearSlashPanelPointerState]);
 
+    // 【補足】スラッシュ/@ メニューが開いている間、コンポーザーやパネルの外側を押したら閉じる。
     useEffect(() => {
       if (!hasSlashMenu && !hasAtMenu) return;
       const onPointerOutside = (event: Event) => {
@@ -3125,6 +3341,8 @@ export const ChatEditor = memo(
       return attachComposerGlow(glowRoot, inputEl);
     }, [composerGlowEnabled, editorViewRef]);
 
+    // 【補足】ホストが visibleToolbarActions を指定した場合、そのうち ACTIVE_TOOLBAR_ACTION_SET に
+    // 含まれるものだけの Set を作る。null は「指定なし＝全部表示」を意味する。
     const visibleActionSet = useMemo(() => {
       if (!visibleToolbarActions) return null;
       const activeActions = visibleToolbarActions.filter((action) =>
@@ -3139,6 +3357,9 @@ export const ChatEditor = memo(
     // A host with no details surface — the embedded side-task pane, which
     // already lives inside the right panel — keeps the transcript snapshot as
     // its only way to read the breakdown, and only that case advertises it.
+    // 詳細表示面を持たないホスト（既に右パネル内にある埋め込みのサイドタスク用ペイン）では、
+    // トランスクリプトへのスナップショット出力（/context 相当）が内訳を見る唯一の手段になる。
+    // そのケースだけヒント（contextRingHint）を出す。
     const contextRingAction = onOpenContextUsage ?? onShowContextUsage;
     const contextRingHint = Boolean(onShowContextUsage) && !onOpenContextUsage;
     const knownContextUsage =
@@ -3151,6 +3372,9 @@ export const ChatEditor = memo(
     // carries only a dismissible chip while Plan is on. A composer whose host
     // lists `plan` without `addMenu` has no menu to hold the entry and keeps
     // the toolbar switch.
+    // Plan はめったに選ばれないので、項目は追加メニューに置き、Plan がオンの間だけツールバーに
+    // 解除可能なチップを出す。ホストが `addMenu` を列挙せずに `plan` を列挙した場合は
+    // 項目を置くメニューが無いので、ツールバーのスイッチを使い続ける。
     const showPlanInAddMenu = showPlanAction && Boolean(showAddMenuAction);
     const showPlanChip = showPlanInAddMenu && planMode;
     const showPlanSwitch = showPlanAction && !showPlanInAddMenu;
@@ -3162,10 +3386,16 @@ export const ChatEditor = memo(
     // fall to the body and the next Tab would restart at the top of the page,
     // so it is handed on: to the input, or past a disabled one to a toolbar
     // control beside where the chip was.
+    // チップは Plan がオフになるとアンマウントされる唯一の Plan コントロールであり、キーボードフォーカスを
+    // 持ったままそうなり得る。自分のクリックでは無効化された入力欄へフォーカスを移せないし、ホストが
+    // モード変更を通知してクリック無しで Plan が終わることもある。するとフォーカスは body に落ち、次の Tab が
+    // ページ先頭から始まってしまう。そこでフォーカスを引き継ぐ: 入力欄へ、または入力欄が無効なら
+    // チップがあった場所の隣のツールバーコントロールへ。
     const planChipHadFocusRef = useRef(false);
     const handOffChipFocus = useCallback(() => {
       const toolbar = toolbarLeadingRef.current;
       // Focus that is anywhere but lost is somewhere the user put it.
+      // 失われていないフォーカスは、ユーザーが置いた場所にあるので触らない。
       const doc = toolbar?.ownerDocument;
       const active = getShadowAwareActiveElement(toolbar);
       if (active && active !== doc?.body) return;
@@ -3173,12 +3403,17 @@ export const ChatEditor = memo(
       // the active element there without opening the keyboard, and later taps
       // may then raise no keyboard at all, which is why the Composer gates its
       // own focus restoration the same way. A button has neither problem.
+      // coarse ポインタ（タッチ）では入力欄にしない。ジェスチャー外のフォーカスはキーボードを開かずに
+      // アクティブ要素だけを奪い、その後のタップでもキーボードが出なくなることがある。コンポーザー自身の
+      // フォーカス復元も同じ条件で制限しているのはそのため。ボタンならどちらの問題も無い。
       if (!disabled && !isCoarsePointerDevice()) {
         focusComposer();
         return;
       }
       // The permission control is disabled for as long as a mode change is in
       // flight, which can outlast the chip; the model control never is.
+      // 権限（承認モード）コントロールはモード変更が処理中の間ずっと無効で、それはチップより長く続き得る。
+      // モデルコントロールは無効にならないので、こちらが最終的な受け皿になる。
       toolbar
         ?.querySelector<HTMLElement>(
           '[data-web-shell-mode-button]:not(:disabled), [data-web-shell-model-button]',
@@ -3196,6 +3431,10 @@ export const ChatEditor = memo(
     // A composer whose host takes the add menu away has no menu to hold the
     // entry and keeps a toolbar switch instead, so the saved preference can
     // still be turned both ways.
+    // ワークフローも Plan と同様に追加メニューから切り替えるので、保存済みの設定がオンの間はツールバーに
+    // 解除可能なチップを出す。設定が効果を持てない状態でも出す（そのときこそオフにできることが重要）。
+    // ホストが追加メニューを取り除いた場合は項目を置くメニューが無いので、代わりにツールバーのスイッチを
+    // 残し、保存済み設定をどちら向きにも切り替えられるようにする。
     const showWorkflowAction = showToolbarAction('workflowMode');
     const showWorkflowInAddMenu =
       showWorkflowAction && Boolean(showAddMenuAction);
@@ -3229,6 +3468,8 @@ export const ChatEditor = memo(
     }, [showWorkflowChip, handOffChipFocus]);
     const showModelAction = showToolbarAction('model');
     const showCommandAction = showToolbarAction('commands');
+    // 【補足】モデル選択の行一覧。利用可能モデルの後ろに、利用不可モデル（ロック表示・選択不可）を連結する。
+    // searchText にはラベルと ID の両方を入れ、どちらでも検索できるようにする。
     const modelItems = useMemo<DropdownItem[]>(
       () =>
         appendUnavailableComposerModels(availableModels, unavailableModels).map(
@@ -3256,6 +3497,8 @@ export const ChatEditor = memo(
     // The add menu closes before this runs and leaves focus to the caller. The
     // entry is not selectable while mode controls are busy, and the host
     // rejects a toggle that races a mode transition.
+    // 追加メニューはこれが走る前に閉じており、フォーカスの扱いは呼び出し元に任されている。モード
+    // コントロールが処理中の間は項目を選べず、モード遷移と競合する切り替えはホスト側が拒否する。
     const handlePlanMenuToggle = useCallback(() => {
       if (planControlsDisabled) return;
       onTogglePlan?.();
@@ -3280,14 +3523,20 @@ export const ChatEditor = memo(
     // on touch layouts Send is the only submit path, so the button must send
     // (queue) the dictation, not cancel the turn. The separate stop button
     // below stays reachable during dictation, and desktop keeps Escape.
+    // ディクテーション中は「停止」より「送信」の意図を優先する。タッチレイアウトでは送信ボタンが唯一の
+    // 送信経路なので、このボタンはターンを中断するのではなくディクテーションを送信（キュー投入）しなければ
+    // ならない。別の停止ボタンはディクテーション中も押せ、デスクトップでは Escape も使える。
     const stopAffordance = showCancelButton && !voiceActive;
     // Stopping a running agent is unrelated to submit finalization: a voice
     // flush may hold submitPreparing for up to a minute, and the stop buttons
     // must stay usable throughout (mobile/simple have no other composer exit).
+    // 実行中エージェントの停止は送信の確定処理とは無関係。音声の確定（flush）は submitPreparing を最大 1 分
+    // 保持し得るが、その間も停止ボタンは使えなければならない（モバイル/シンプル表示には他に抜け道が無い）。
     const cancelPreparing = isPreparing || core.pendingImageBatchCount > 0;
     const composerPreparing = cancelPreparing || core.submitPreparing;
     // With an empty draft during a run the submit button doubles as the Stop
     // control; finalization must not take that affordance away.
+    // 実行中に下書きが空なら、送信ボタンが停止ボタンを兼ねる。確定処理中の表示でその役割を奪ってはならない。
     const submitLoading = composerPreparing && !stopAffordance;
 
     const {
@@ -3311,12 +3560,19 @@ export const ChatEditor = memo(
     // written straight to the panel node: they change on every frame the
     // composer moves, and publishing them through state would re-render the
     // whole composer each time.
+    // 入力履歴の検索パネルはコンポーザーから上向きに開く。ソフトキーボードのせいでパネルに必要な高さより
+    // 上の余白が小さくなると、検索欄がヘッダーの下に潜り込んでしまう。余白がパネルより小さいときは、
+    // 代わりにパネルがコンポーザーの上部に重なるようにする。2 つの CSS カスタムプロパティはパネルの DOM に
+    // 直接書き込む。コンポーザーが動くたび毎フレーム変わる値なので、state 経由にするとコンポーザー全体が
+    // その都度再レンダリングされてしまうため。
     useLayoutEffect(() => {
       const container = containerRef.current;
       if (!searchMode || !container) return undefined;
       // The panel is rendered in the same commit, so its ref is already
       // populated; capture the node because the panel never unmounts while
       // searchMode stays true.
+      // パネルは同じコミットで描画されるので ref は既に入っている。searchMode が true の間パネルは
+      // アンマウントされないので、ノードをここで捕まえておく。
       const panel = searchUiRef.current;
       if (!panel) return undefined;
       let frame: number | null = null;
@@ -3326,6 +3582,8 @@ export const ChatEditor = memo(
         // The panel's height is content-driven — with no matches it is just
         // the search bar — so measure it instead of always charging the
         // minimum height. jsdom reports 0, hence the fallback.
+        // パネルの高さは内容次第（一致なしなら検索バーだけ）なので、常に最小高さを見積もるのではなく実測する。
+        // jsdom（テスト環境）は 0 を返すため、フォールバック値を使う。
         const panelHeight = panel.offsetHeight || POPOVER_MIN_HEIGHT;
         panel.style.setProperty(
           '--chat-editor-search-room',
@@ -3348,6 +3606,7 @@ export const ChatEditor = memo(
       resizeObserver.observe(container);
       // The panel is absolutely positioned, so a change in match count does
       // not resize the container; observe it directly to re-fit.
+      // パネルは絶対配置なので、一致件数が変わってもコンテナのサイズは変わらない。パネル自体を監視して再計算する。
       resizeObserver.observe(panel);
       window.addEventListener('resize', scheduleUpdate);
       window.addEventListener('scroll', scheduleUpdate, true);
@@ -3359,6 +3618,8 @@ export const ChatEditor = memo(
       };
     }, [searchMode, searchUiRef]);
 
+    // 【補足】入力欄上部のタグ 1 個の中身を描画する。ホストの renderComposerTag が値を返せばそれを優先し、
+    // 無ければアイコン（安全な URL のみ）＋ラベルの標準表示を組み立てる。
     const renderComposerTagContent = (tag: WebShellComposerTag) => {
       const custom = renderComposerTag?.({
         tag,
@@ -3406,12 +3667,16 @@ export const ChatEditor = memo(
     };
 
     // Mode display label
+    // モードの表示ラベル
     const modeLabel = getModeLabel(currentMode, t);
     const planLabel = t('mode.label.plan');
     const planTooltip = planMode
       ? t('plan.toggle.off', { mode: modeLabel })
       : t('plan.toggle.on');
 
+    // 【補足】ツールバーに出すモデル名。availableModels のラベルを優先し、`qwen-route:`（ルーティング用の
+    // 仮想モデル ID）はラベルが無ければ空文字にする。モデル一覧の再取得中などで一時的にラベルが空になっても
+    // チップがちらつかないよう、resolveToolbarModelLabel() が最後に確定したラベル（lastConfirmedModelLabel）で補う。
     const currentModelLabel = currentModel
       ? (availableModels.find((model) => model.id === currentModel)?.label ??
         (currentModel.startsWith('qwen-route:')
@@ -3464,6 +3729,8 @@ export const ChatEditor = memo(
     );
     // Both chips say where the prompt goes rather than how it runs, so a caller
     // can move them out of the toolbar without touching their availability.
+    // どちらのチップも「プロンプトをどう実行するか」ではなく「どこへ送るか」を示す。そのため呼び出し側は
+    // 利用可否に手を触れずに、これらをツールバーの外へ移せる（contextChipPlacement）。
     const workspaceChipInToolbar =
       workspaceSelectVisible && contextChipPlacement === 'toolbar';
     const gitChipInToolbar =
@@ -3504,6 +3771,8 @@ export const ChatEditor = memo(
     // One renderer per chip so the toolbar, the row under the composer, and the
     // mobile row share them: the toolbar drops a label when its width budget is
     // tight, while the rows have a budget of their own and always keep it.
+    // チップごとに描画関数を 1 つにして、ツールバー・コンポーザー下の行・モバイル用の行で共有する。
+    // ツールバーは幅の予算が厳しいとラベルを落とすが、行のほうは独自の予算を持ち、常にラベルを残す。
     const renderWorkspaceSelector = (compact: boolean) =>
       workspaces && onSelectWorkspace ? (
         <WorkspaceSelector
@@ -3580,6 +3849,9 @@ export const ChatEditor = memo(
           </BranchPickerPopoverComponent>
         ) : null
       ) : null;
+    // 【補足】ツールバー幅計算用に、Git チップと同じ見た目の「計測用レプリカ」を描画する。
+    // 非表示の計測領域（toolbarMeasurementsRef）に collapsed/label/expanded の各状態を並べ、
+    // 実幅を測ってラベルを出せるかを判定するために使う（実物のポップオーバーは含めない）。
     const renderGitBranchMeasure = (
       compact: boolean,
       showDetails: boolean,
@@ -3661,6 +3933,8 @@ export const ChatEditor = memo(
       !(gitModeIntent && onGitModeIntentChange) &&
       Boolean(BranchPickerPopoverComponent);
 
+    // 【補足】ワークスペース/Git/ブランチの各メニューは同時に 1 つしか開かない（activeContextMenu）。
+    // 開いているメニューのチップが表示条件を失ったら閉じ、関連するサブ状態もリセットする。
     useEffect(() => {
       if (activeContextMenu !== 'workspace') setWorkspaceNewSubOpen(false);
       if (activeContextMenu !== 'branch') {
@@ -3679,6 +3953,9 @@ export const ChatEditor = memo(
       gitModeContextAvailable,
       branchPickerContextAvailable,
     ]);
+    // 【補足】モバイル時にコンポーザーの実幅を ResizeObserver で監視し、narrow/medium/wide を更新する。
+    // 初期値は useState に関数を渡す遅延初期化（初回レンダリング時だけ評価される）で、SSR 等 window が
+    // 無い環境では 'narrow' にする。
     const [mobileLayoutTier, setMobileLayoutTier] =
       useState<MobileComposerLayoutTier>(() =>
         typeof window !== 'undefined'
@@ -3734,6 +4011,8 @@ export const ChatEditor = memo(
       mobileHasBelowContext;
     // The workspace/Git row lives inside the capped box on wide/medium touch
     // layouts, so its measured height is added back to the cap.
+    // wide/medium のタッチレイアウトでは、ワークスペース/Git の行は高さ上限付きの枠の内側にあるため、
+    // 実測した行の高さを上限に足し戻す。
     const mobileContextRowRef = useRef<HTMLDivElement>(null);
     const [mobileContextRowHeight, setMobileContextRowHeight] =
       useState<number>();
@@ -3750,6 +4029,10 @@ export const ChatEditor = memo(
       return () => resizeObserver.disconnect();
     }, [mobileContextRowVisible]);
 
+    // 【補足】ツールバーのレスポンシブ制御。各チップの「ラベル付き/アイコンのみ」の幅差を計測用レプリカから
+    // 求め、ツールバーの空き幅（getToolbarExpansionBudget）に収まる範囲でラベルを表示する。
+    // 表示/非表示が境界で振動しないよう、ヒステリシス付き判定（getToolbarItemVisibilityWithHysteresis）を使う。
+    // ResizeObserver でツールバーと計測要素を、MutationObserver でホスト提供のカスタム領域の変化を監視して再計算する。
     useLayoutEffect(() => {
       if (isSimple) return undefined;
       const toolbar = toolbarRef.current;
@@ -3869,9 +4152,12 @@ export const ChatEditor = memo(
           // Aggregate scrollWidth can differ from the sum of individually
           // rounded replicas by one pixel per item. Apply that slack only when
           // expanding so a collapsed/expanded pair cannot form a two-cycle.
+          // 全体の scrollWidth は、個別に丸めたレプリカ幅の合計と項目ごとに 1px ずれることがある。
+          // その余裕は展開時だけに適用し、折りたたみ/展開が交互に繰り返す 2 周期の振動を起こさないようにする。
           expansionMargin: items.length,
         });
         // Give labels first use of the space so the toggle cannot evict them.
+        // 空き幅はまずラベルに使わせ、幅切替トグルがラベルを追い出さないようにする（残り 50px 以上でトグル表示）。
         const nextExpansionWidth = items.reduce(
           (total, item) =>
             total + (itemVisibility[item.id] ? item.expansionWidth : 0),
@@ -3969,6 +4255,9 @@ export const ChatEditor = memo(
     // mobile row share them. `inToolbar` also picks the visibility gate: a
     // placement that takes a chip out of the toolbar must not leave the toolbar
     // rendering it as well.
+    // チップごとに描画関数を 1 つにして、ツールバー・コンポーザー下の行・モバイル用の行で共有する。
+    // `inToolbar` は表示条件の選択にも使う。チップをツールバー外へ移す配置では、ツールバー側でも
+    // 二重に描画してはならないため。
     const workspaceControls = (
       inToolbar: boolean,
       options?: { compactGit?: boolean; includeWorkspace?: boolean },
@@ -4000,6 +4289,9 @@ export const ChatEditor = memo(
       );
     };
 
+    // 【補足】`+` 追加メニュー（./composer/AddMenu.tsx）を描画する。モバイルではコマンド・履歴・シェル切替・
+    // ライブ音声などのクイック操作もここに集約する（commandsOnly はコマンド系だけを出すモード）。
+    // key にセッション/ワークスペース/無効状態を含め、それらが変わったらメニューの内部状態を作り直す。
     const renderAddMenu = () =>
       (showAddMenuAction ||
         (isMobile &&
@@ -4096,6 +4388,12 @@ export const ChatEditor = memo(
         />
       );
 
+    // 【補足】ツールバー左側（先頭側）の要素群: ホスト提供の ToolbarStart、`+` 追加メニュー、
+    // ワークスペース/Git チップ、承認モード選択、Plan チップ/スイッチ、ワークフローチップ/スイッチ、
+    // モデル選択（推論設定付き）、ホスト提供の ToolbarEnd。
+    // 下の JSX 内コメント（Plan チップ内）の訳:
+    // 閉じる印（×）はアイコン枠を共有し、ホバーかキーボードフォーカス時にだけアイコンと入れ替わる。
+    // そのためマウス利用者には平常時 × が見えず、× が現れてもチップの幅は変わらない。
     const toolbarLeading = (
       <div
         ref={toolbarLeadingRef}
@@ -4131,6 +4429,8 @@ export const ChatEditor = memo(
                 // A blur that lands nowhere is the browser dropping a
                 // disabled or unmounted control's focus to the body —
                 // the loss the handoff above exists to catch.
+                // 行き先の無い blur は、無効化またはアンマウントされたコントロールのフォーカスをブラウザが
+                // body へ落としたもの。上のフォーカス引き継ぎが拾うべき喪失なので、記録は消さない。
                 if (event.relatedTarget instanceof HTMLElement) {
                   modeControlHadFocusRef.current = false;
                   modeControlFocusedElementRef.current = null;
@@ -4196,6 +4496,8 @@ export const ChatEditor = memo(
                     // Always true, since the chip renders only while
                     // Plan is on; it is what tells a host reading
                     // these hooks that the control is pressed.
+                    // チップは Plan がオンの間だけ描画されるので常に true。これらのフック（data 属性等）を
+                    // 読むホストに、コントロールが押下状態であることを伝える。
                     aria-pressed={planMode}
                     aria-label={planLabel}
                     aria-describedby={planDescriptionId}
@@ -4203,6 +4505,8 @@ export const ChatEditor = memo(
                     // inside the chip's own click, and a focused button
                     // that becomes disabled loses focus to the body
                     // there and then.
+                    // ネイティブの disabled 属性は使わない。どちらのホストもチップ自身のクリック処理の中で
+                    // 処理中状態になり、フォーカス中のボタンが disabled になるとその場で body へフォーカスを失うため。
                     aria-disabled={planControlsDisabled || undefined}
                     onFocus={() => {
                       planChipHadFocusRef.current = true;
@@ -4214,6 +4518,8 @@ export const ChatEditor = memo(
                       // Inert while busy; the click still reaches the
                       // composer surface, as one on a bare part of the
                       // toolbar would.
+                      // 処理中は何もしない。クリック自体はツールバーの空き部分をクリックしたときと同様に
+                      // コンポーザー面まで届く。
                       if (planControlsDisabled) return;
                       onTogglePlan?.();
                       // The chip unmounts once Plan is off, so it
@@ -4225,6 +4531,10 @@ export const ChatEditor = memo(
                       // permission and model menus and the touch
                       // quick actions, as it did for the switch this
                       // replaces.
+                      // Plan がオフになるとチップはアンマウントされるので、フォーカスを body に落とさず引き継ぐ。
+                      // このクリックが届くコンポーザー面もフォーカスするが、ここで明示的に要求して
+                      // そちら任せにはしない。イベント伝播は止めないので、コンポーザー面は従来のスイッチと
+                      // 同じく権限メニュー・モデルメニュー・タッチ用クイック操作を閉じる。
                       core.focus();
                     }}
                   >
@@ -4269,6 +4579,7 @@ export const ChatEditor = memo(
                     aria-busy={workflowControl.pending || undefined}
                     // Not the native attribute, so focus survives the
                     // pending write the chip's own click starts.
+                    // ネイティブの disabled 属性は使わない。チップ自身のクリックが始める保存処理の間もフォーカスを保つため。
                     aria-disabled={workflowControl.disabled || undefined}
                     onFocus={() => {
                       workflowChipHadFocusRef.current = true;
@@ -4472,6 +4783,8 @@ export const ChatEditor = memo(
       </div>
     );
 
+    // 【補足】ツールバー右側の要素群: ホスト提供の ToolbarRight、チャット幅切替（空き幅があるときだけ）、
+    // コンテキスト使用量リング（クリックで詳細/圧縮操作のポップオーバー）、`/` コマンドメニューボタン。
     const toolbarSecondary = (
       <>
         {ToolbarRight && (
@@ -4598,6 +4911,8 @@ export const ChatEditor = memo(
       </>
     );
 
+    // 【補足】モバイルのシンプル表示 ⇔ 詳細表示（advancedMode）の切替ボタン。
+    // シンプル表示へ戻るときはシェルモードも解除する。
     const modeToggle = isMobile && simpleVariantEnabled && (
       <button
         type="button"
@@ -4631,6 +4946,10 @@ export const ChatEditor = memo(
     // semantics); Send with an empty input still submits the suggestion
     // directly. The chip bar is the single touch accept surface — its
     // content is its label — and it hides once the user starts typing.
+    // タッチでの受け入れは送信せずに textarea へ提案を入れるだけ（デスクトップの Tab と同じ意味）。入力が空の
+    // まま送信すれば提案を直接送信する。チップバーがタッチでの唯一の受け入れ口で（内容＝ラベル）、
+    // ユーザーが入力を始めると隠れる。
+    // 【補足】フォローアップ提案（followup suggestion）は、応答後に「次に送りそうな文」を LLM が予測したもの。
     const mobileFollowupSuggestion =
       !disabled &&
       core.mobileComposer &&
@@ -4641,6 +4960,8 @@ export const ChatEditor = memo(
         : null;
     // The right key accepts on a typed prefix too, so its label follows the
     // same completion the key performs, not the empty-draft chip rule.
+    // 右矢印キーは入力済みの接頭辞があっても提案を受け入れるので、そのラベルは空下書き用チップの規則ではなく、
+    // キーが実際に行う補完と同じものに従う。
     const touchFollowupCompletionRaw =
       core.mobileComposer && core.followupState?.isVisible
         ? getFollowupCompletion(
@@ -4650,6 +4971,8 @@ export const ChatEditor = memo(
         : null;
     // Label only announces an accept when there is an actual remainder; an
     // exact-match draft falls through to the caret move, same as the key.
+    // 実際に補完される残りがあるときだけ「受け入れ」とラベル表示する。提案と完全一致する下書きでは
+    // キーと同様にカーソル移動として扱う。
     const touchFollowupCompletion =
       touchFollowupCompletionRaw &&
       core.mobileComposer &&
@@ -4657,6 +4980,9 @@ export const ChatEditor = memo(
         ? touchFollowupCompletionRaw
         : null;
 
+    // 【補足】入力欄（エディタ領域）とその下のツールバー（左: toolbarLeading、右: toolbarSecondary・
+    // 音声ボタン・停止/送信ボタン）をまとめた JSX。シンプル表示では toolbarLeading を出さない。
+    // 送信ボタンは状態により 3 役を兼ねる: 準備中（ローディング表示）/ 停止（実行中で下書きが空）/ 送信。
     const primaryInput = (
       <>
         <div className={styles.editorArea}>
@@ -4670,6 +4996,9 @@ export const ChatEditor = memo(
             // mobile virtual keyboards and IMEs interact poorly with the
             // contenteditable editor (#5958). Enter inserts a newline
             // natively; submission goes through the Send button.
+            // タッチ端末では CodeMirror ではなく素の textarea を使う。モバイルの仮想キーボードや IME は
+            // contenteditable ベースのエディタと相性が悪いため（#5958）。Enter はネイティブに改行を入れ、
+            // 送信は送信ボタン経由で行う。
             <textarea
               ref={core.mobileComposer.textareaRef}
               className={styles.mobileTextarea}
@@ -4785,6 +5114,7 @@ export const ChatEditor = memo(
                       }
                       style={{
                         // Inline display must not override [hidden] in simple mode.
+                        // シンプル表示ではインラインの display 指定が [hidden] 属性を上書きしてはならない。
                         display: !isSimple ? 'contents' : undefined,
                       }}
                     >
@@ -4885,6 +5215,21 @@ export const ChatEditor = memo(
       </>
     );
 
+    // 【補足】最終的なレイアウト。外側から順に:
+    //   1. アップロード状況の帯（uploadStrip）
+    //   2. コンポーザー本体の枠（container）: 隠しファイル入力、履歴検索パネル、画像サムネイル、タグ/添付ファイル、
+    //      ドロップ中オーバーレイ、スラッシュ/@ パネル、モバイル用編集キー、フォローアップ提案、入力行、幅計測用レプリカ
+    //   3. コンポーザー下のコンテキスト行（ワークスペース/Git）
+    //   4. モバイルの全画面エディタダイアログ、ドロップ時の「参照/アップロード」選択ダイアログ
+    // 下の JSX 内コメントの訳:
+    //   - アップロード帯: スクリーンリーダー向けのライブリージョンは帯ごとに 1 つだけにし、完了/エラーという
+    //     終端の遷移だけを流す。行ごとにすると 2% 以上の進捗のたびに読み上げられてしまうため。
+    //   - 履歴ボタン: 上下の履歴呼び出しキーの隣に置く。追加メニューのドロワーでは全ての添付・参照ページの
+    //     さらに下に埋もれてしまい、過去のプロンプトへの唯一の入口としては深すぎるため。
+    //   - コンテキスト行: モバイルの音声モードではツールバーがマイクと送信だけになるので、この行も一緒に退く。
+    //     wide/medium のタッチレイアウトではワークスペース/Git を編集キーと同じ行に置き、狭いスマートフォンでは
+    //     入力欄からフォーカスが外れている間だけコンテキスト帯をコンポーザーの下に移して、6 キーの編集バーを
+    //     必ず 1 行に収める。
     return (
       <div
         className={`${styles.editorShell} ${
@@ -5016,6 +5361,7 @@ export const ChatEditor = memo(
           onDragLeave={handleUploadDragLeave}
           onDropCapture={handleUploadDrop}
           // Preserve the legacy marker for composers with the glow enabled.
+          // グロー演出が有効なコンポーザーには、従来からのマーカー属性を残しておく。
           data-dac-glow={composerGlowEnabled || undefined}
           onClick={(event) => {
             setModeDropdownOpen(false);
@@ -5231,6 +5577,8 @@ export const ChatEditor = memo(
                       // A folded paste is named after its own title, so the
                       // card renders that title; the name is the fallback for a
                       // paste with nothing to derive one from.
+                      // 折りたたまれた貼り付けテキストは自身のタイトルで命名されるので、カードにはそのタイトルを出す。
+                      // タイトルを導出できない貼り付けの場合はファイル名をフォールバックにする。
                       const title =
                         foldedText === undefined
                           ? file.name
@@ -5299,6 +5647,7 @@ export const ChatEditor = memo(
                       }
                       // The size is omitted rather than derived from the text
                       // length, which would label characters as bytes.
+                      // サイズは文字列長から算出せず省略する。そうすると文字数をバイト数として表示してしまうため。
                       const meta =
                         file.size === undefined
                           ? undefined
@@ -5569,6 +5918,8 @@ export const ChatEditor = memo(
                     // Dismissing must not bubble into the composer surface's
                     // focus handler: that would focus the empty textarea and
                     // pop the keyboard for a user who only ignored a hint.
+                    // 却下操作をコンポーザー面のフォーカス処理へバブリングさせてはならない。そうすると空の textarea に
+                    // フォーカスが当たり、ヒントを無視しただけのユーザーにキーボードが開いてしまう。
                     event.stopPropagation();
                     core.onDismissFollowup();
                   }}

@@ -205,7 +205,8 @@ const SNAPSHOT_MAX_SIZE_BYTES = 100 * 1024 * 1024; // 100 MB （つまり 100 �
  *   3. ディレクトリ → フォルダ構造を出力（読み取り後に同一性を再確認）
  *   4. ファイル → 種類に応じて次のいずれかで読み込む:
  *      - 通常のファイルシステムのテキスト: no-follow で開いたハンドルから直接読む（readValidatedTextFileContent）
- *      - それ以外（バイナリ等）: 一時ディレクトリへスナップショットコピーしてから読む（snapshotValidatedFile）
+ *      - それ以外（バイナリ等）でサイズ上限内: 一時ディレクトリへスナップショットコピーしてから読む（snapshotValidatedFile）
+ *      - 上限超過・非標準ファイルシステム上のテキスト: 元パスを直接読み、読み取り後に同一性を再確認する
  *      - 検証なし: そのまま読む
  *   5. 全体を見出し/終端で囲む。何も無ければ「該当なし」メッセージを返す。
  */
@@ -279,8 +280,10 @@ export async function readManyFiles(
         let shouldUseTextHandle = false;
         let shouldSnapshot = false;
         let validatedFileType: FileType | undefined;
-        // 【補足】読み方の選択: 標準ファイルシステムのテキストはハンドル直読み、それ以外はスナップショット
-        // （サイズ上限内のみ）。スナップショットが必要なのに作れなかった（同一性不一致など）ファイルはスキップする。
+        // 【補足】読み方の選択（検証済み同一性がある場合のみ）: 標準ファイルシステム上のテキストはハンドル直読み。
+        // それ以外は、非標準ファイルシステム上のテキストを除き、サイズ上限内ならスナップショット経由で読む。
+        // どちらにも当たらなければ元パスを直接読む。スナップショットが必要なのに作れなかった
+        // （同一性不一致など）ファイルはスキップする。
         // validateAfterRead はスナップショットもハンドルも使わない場合に、読み取り後の同一性再確認を行う関数。
         if (validatedIdentity) {
           const standardFileSystem =
@@ -445,7 +448,7 @@ function fileStatsMatchValidatedIdentity(
 }
 
 // 【補足】検証済みファイルを no-follow で開き、同一性を確認したうえで、内容を一時ディレクトリ
-// （mkdtemp で作る qwen-validated-read-XXXX、権限 0o600、O_EXCL で新規作成のみ）へ 64KB ずつコピーする。
+// （mkdtemp で作る qwen-validated-read-XXXX）内の新規ファイル（権限 0o600、O_EXCL で新規作成のみ）へ 64KB ずつコピーする。
 // コピー中にファイルが縮んだ（bytesRead=0）・伸びた（末尾の 1 バイト読みで検出）場合は undefined を返す。
 // 成功時はコピー先パス・元の stats・後始末関数（cleanup: 一時ディレクトリ削除）を返す。
 // 失敗時は finally で一時ディレクトリを必ず削除する。

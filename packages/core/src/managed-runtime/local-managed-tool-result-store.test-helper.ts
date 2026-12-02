@@ -20,7 +20,7 @@ import { LocalToolResultSegmentStore } from './local-managed-tool-result-store.j
 //   open: ライターリースを取得してストアを書き込み可能で開く
 //   publish / publishWithoutReply: セグメントを公開（後者は公開後に自プロセスを SIGKILL し応答を返さない）
 //   seal / sealWithoutReply: ストリームを封印（後者は封印後に SIGKILL）
-//   staging: 未公開の中途ファイル（.pending-crashed）を作り、ステージ中のクラッシュ跡を模擬する
+//   staging: 未公開の中途ディレクトリ（.pending-crashed/bytes）を作り、ステージ中のクラッシュ跡を模擬する
 // id は親が応答を対応付けるためのリクエスト番号。
 type Command =
   | {

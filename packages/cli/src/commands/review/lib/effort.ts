@@ -25,6 +25,14 @@
 // 利用者が求めた中規模の編成を超えて 6a/6b/6c も含まれた（6d はローカル実行にない PR 識別情報が必要）。
 // 現在は --effort が省略されれば、parse-args が標準のレポートに保存したレベルを直接読む。
 
+// 【補足】このファイルの役割: `qwen review` サブコマンド群のうち、差分を取り込んで
+// レビュー計画（plan）を書く 3 つのコマンドが共通で使う「作業量（effort）」の決定ロジック。
+// - 呼び出し元: packages/cli/src/commands/review/capture-local.ts、plan-diff.ts、fetch-pr.ts
+//   （いずれも `...planEffortField(args.effort)` で plan オブジェクトへ展開する）
+// - 読み取るファイル: lib/paths.ts の PARSE_ARGS_REPORT（parse-args.ts が `--out` で書く JSON）
+// - 有効なレベルの集合: parse-args.ts の EFFORT_LEVELS
+// LLM（オーケストレーター）にフラグを転記させる代わりに、決定的なコードで値を引き継ぐのが設計意図。
+
 import { readFileSync } from 'node:fs';
 import { writeStderrLine } from '../../../utils/stdioHelpers.js';
 import { PARSE_ARGS_REPORT } from './paths.js';
@@ -46,6 +54,10 @@ export function resolveEffort(
   explicit: string | undefined,
 ): ReviewEffort | undefined {
   if (explicit && EFFORT_LEVELS.has(explicit)) return explicit as ReviewEffort;
+
+  // 【補足】優先順位: (1) 有効な `--effort` 値 → (2) parse-args レポート内の effort → (3) undefined。
+  // 不正な `--effort` 値は無視されて (2) に進む。`as ReviewEffort` は TypeScript の型アサーション
+  // （Java のキャストに近いが実行時チェックはしない）で、直前の EFFORT_LEVELS.has() が実質の検証。
   try {
     const parsed = JSON.parse(readFileSync(PARSE_ARGS_REPORT, 'utf8')) as {
       effort?: unknown;
@@ -74,6 +86,9 @@ export function planEffortField(explicit: string | undefined): {
   effort?: ReviewEffort;
 } {
   const effort = resolveEffort(explicit);
+
+  // 【補足】空オブジェクト `{}` を返すと、呼び出し側のスプレッド構文 `...planEffortField()` は
+  // 何もプロパティを追加しない。つまり plan.effort キー自体が存在しない状態になる。
   if (!effort) return {};
   // The fallback this PR adds is silent by nature — name the resolved level and
   // where it came from so a review that ran at an unexpected effort is one stderr

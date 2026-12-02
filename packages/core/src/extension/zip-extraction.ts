@@ -193,7 +193,7 @@ async function ensureDirectoryWithinRoot(
 //   2. シンボリックリンクは常に拒否。enforceResourceLimits 時はディレクトリ/通常ファイル以外（デバイス等）も拒否。
 //   3. 展開先パスが root 配下か確認し、親ディレクトリを安全に作成する。
 //   4. 通常ファイルなら Transform ストリームで書き込みバイト数を数えつつ書き出す。
-//      宣言サイズ（uncompressedSize）を超えたら中断（ヘッダーを偽装した Zip Bomb 対策）。
+//      enforceResourceLimits 時は、宣言サイズ（uncompressedSize）を超えたら中断（ヘッダーを偽装した Zip Bomb 対策）。
 // パーミッションは ZIP 内のモードの下位 9bit（rwx）のみ使い、無ければ 755/644 を既定にする。
 async function extractEntry(
   zipFile: ZipFile,

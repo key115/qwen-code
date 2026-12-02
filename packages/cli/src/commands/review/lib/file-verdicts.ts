@@ -43,6 +43,16 @@
 // 新しい環境ではコミットの基準点を使い、リベース後の引き継ぎは実際にレビューしたマシンだけが使える。
 // 従来のキャッシュと同じ段階的な代替動作である。
 
+// 【補足】このファイルの役割: PR レビューの「ファイル単位の判定（file verdict）」を、
+// コミット SHA ではなく Git のツリーエントリ（`<mode> <oid>`）の組で記録・比較するための関数群。
+// - 生成側: packages/cli/src/commands/review/fetch-pr.ts が blobPairs() を呼び、結果を
+//   cache-candidate.json の `fileVerdicts` として書き出す（Step 8 の cache-commit でキャッシュへ昇格）。
+// - 読み取り側: readFileVerdicts() / changedPairs() は現時点では本番コードから呼ばれておらず、
+//   テスト（file-verdicts.test.ts）のみが使う（fetch-pr.ts の cacheCandidatePath の JSDoc に
+//   「生成側のみ（PRODUCER SIDE ONLY）」と明記されている）。
+// 基本方針は「迷ったら変更扱い（fail closed）」: 判定を誤って引き継ぐより、再レビューのほうが安い。
+// 用語: oid = Git オブジェクト ID（blob の SHA）、mode = 100644 / 100755 / 120000（シンボリックリンク）など。
+
 import { renderingAttributes, UNHASHABLE } from './local-anchor.js';
 import { gitRaw } from './git.js';
 import { LITERAL_PATHSPECS } from './diff-flags.js';
@@ -87,6 +97,9 @@ export interface BlobPair {
   attrs?: string;
 }
 
+// 【補足】FileVerdicts は「リポジトリ相対パス → BlobPair」の辞書型。
+// Record<K, V> は TypeScript の組み込みユーティリティ型で、Java の Map<String, BlobPair> に近いが、
+// 実体はただの JS オブジェクト（だから下の nullProtoMap が必要になる）。
 export type FileVerdicts = Record<string, BlobPair>;
 
 /** A verdicts map that keys arbitrary file paths safely — `__proto__`
@@ -129,6 +142,9 @@ export function blobsAt(
   ref: string,
   paths: readonly string[],
 ): Record<string, string> | null {
+  // 【補足】手順: (1) 全パスを NO_BLOB で初期化 → (2) 200 件ずつ `git ls-tree -r -z <ref> -- <paths>` を実行
+  // → (3) 出力に現れたパスだけ `<mode> <oid>` で上書き。git の失敗やデコード上の衝突は null（照会全体を無効）。
+  // 200 件ずつに分けるのは、コマンドライン引数の長さ制限を超えないためと考えられる【推測】。
   const out = nullProtoMap<string>();
   for (const p of paths) out[p] = NO_BLOB;
   const BATCH = 200;
@@ -414,6 +430,13 @@ export function changedPairs(
   // どれかが変わればそのラウンドで引き継げる判定を一律に無効化する。
   // 全レビューにはトークンを使うが、未確認の表示を確認済みにするのを避けられる。
   if (attributesMoved(recorded, current)) return [...paths];
+
+  // 【補足】ここからパスごとの判定。true を返したパスが「再レビュー対象」になる:
+  //   - どちらかの記録にない / ベース側が NO_BLOB（追加ファイル・リネーム先）→ 対象
+  //   - attrs が取得失敗・UNHASHABLE・不一致 → 対象
+  //   - base / head の `<mode> <oid>` がどちらか変化 → 対象
+  //   - すべて一致 → 前回の「問題なし」判定を引き継げる（対象外）
+  // Object.hasOwn() はプロトタイプ経由ではなく自身のプロパティかを確認する（Java の Map.containsKey 相当）。
   return paths.filter((p) => {
     const rec = Object.hasOwn(recorded, p) ? recorded[p] : undefined;
     const cur = Object.hasOwn(current, p) ? current[p] : undefined;

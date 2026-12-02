@@ -681,7 +681,7 @@ export class FileManagedActivationStore {
 
   // 【補足】イベントをジャーナルに追記（flush: true で fsync 相当）し、成功したら apply() でメモリに反映する。
   // 「書けてから反映」の順なので、メモリとファイルの内容が食い違わない。
-  // 追記失敗時は末尾を syncedBytes まで切り詰めて修復し、修復できれば一時的な失敗として例外を返すだけ、
+  // 追記失敗時は末尾を syncedBytes まで切り詰めて修復し、修復できれば一時的な失敗として元の例外を投げるだけ（ストアは継続）、
   // 修復できなければ fatalError を設定してストアを停止する。
   private async persist(event: JournalEvent): Promise<void> {
     await this.compactIfNeeded();

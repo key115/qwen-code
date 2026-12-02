@@ -51,6 +51,57 @@
 // opened the file. Not that it read every byte — no check can, and pretending
 // otherwise is how the receipts became theatre. The paging rule is what covers the
 // rest, and it is now in the prompt, in code.
+//
+// 日本語
+// 網羅（coverage）は、呼び出し側の申告を受け入れるのではなく、ハーネス（harness）自身の
+// 記録から計算する。
+//
+// これを `check-coverage`（実行を止める）と `compose-review`（判定に上限をかける）で共有
+// しているのは意図的である。以前の形では `check-coverage` がレポートを書き、`compose-review`
+// は**モデルが書く JSON の** `coverage` フィールドを受け取っていた。だから前者を強化しても、
+// 後者が手書きの `{"ok": true}` を信じ続ける限り、偽造は 1 段下流に移るだけで、しかも安く
+// なっていた（18 個の偽の受領証の代わりにオブジェクト 1 つで済む）。呼び出し側は自分が
+// 供給できないものは偽造できないので、どちらにも答えを渡さない。両者とも自分で導出する。
+//
+// **ここでチャンクが「網羅された」とは何を意味するか、以前は何を意味していたか。** 最初の
+// 版はトランスクリプトに 1 つの問いをしていた: 起動プロンプトに `chunk 3 of 18` と書かれた
+// エージェントが、少なくとも 1 回ツール呼び出しに成功したか。このモデルには穴が 2 つあり、
+// 実運用（dogfooding）で両方にはまった。
+//
+//   - **担当範囲エージェント（territory agent）**しか見えなかった。Step 3B はチャンクごとに
+//     1 体を割り当て、プロンプトにもそう書く。Step 3A — *大半の* PR が受ける構成で、スキルが
+//     受領証なしと明言しているもの — は各観点（dimension）エージェントに差分全体を割り当て、
+//     どのプロンプトもチャンクを名指ししない。15 体がそれぞれ差分を開き、両チャンクを確認し、
+//     指摘を出した実際の Step 3A レビューに対して、このファイルは `0/2 chunk(s) reviewed …
+//     Nobody read those lines` を返した — `16 agent(s) ran; 16 did work` と同時に。
+//     `compose-review` は判定に至る途中で同じ計算をするので、完璧な小規模 PR のレビューが
+//     Approve から引き下げられ、PR に投稿するはずの本文で「誰も読んでいない」と書かれた。
+//     両方の文が同時に正しいことはあり得ない。誤っていたのはこのファイルが書いた方である。
+//
+//   - 成功した**どんな**ツール呼び出しも認めていた。テストファイルを探す `glob` も成功した
+//     ツール呼び出しである。レビューが言えなければならないのは、エージェントが何かをした
+//     ことではなく、これから保証する行を誰かが開いたことである。
+//
+// そこで網羅は、もはやエージェントがチャンクについて行う主張ではない。ハーネスが記録した
+// 2 つのものの共通部分である: エージェントが**指し示された行**（起動プロンプト。モデルが
+// 発言する前、起動時に記録される）と、エージェントが**差分を開いた**という事実（引数に差分
+// ファイルを指定した成功したツール呼び出し）。どちらも構成に依存しない。担当範囲エージェントは
+// 1 チャンクを、Step 3A の観点エージェントは全チャンクを指し示され、逆監査エージェントは
+// どれも指し示されず、実際に読んだことを示せる範囲だけが認められる。
+//
+// これが証明すること、しないこと: エージェントに行が渡され、ファイルを開いたこと。全バイトを
+// 読んだことではない — どんな検査にもそれはできず、できるふりをしたことで受領証は茶番に
+// なった。残りを担うのはページ送りの規則で、それは今やプロンプトの中、コードの中にある。
+
+// 【補足】このファイルの役割: /review の「網羅」と「検証・逆監査の欠落」をトランスクリプト
+// （サブエージェントの実行記録）とプロンプト記録から計算する。
+// - coverageFromTranscripts(): 各チャンクが読まれたか、必須エージェントが起動されたか、
+//   ブリーフ（brief: 指示書ファイル）が読まれたか等を判定し、CoverageFromTranscripts を返す。
+// - verificationGaps(): Step 4（検証）と Step 5（逆監査）の欠落を判定する。
+// 主な呼び出し元: packages/cli/src/commands/review/check-coverage.ts（不足なら実行を止める）、
+// compose-review.ts（判定の上限と開示文）、recover-findings.ts。
+// 関連: lib/transcripts.ts（トランスクリプト読み取り）、lib/prompt-record.ts（起動プロンプトの記録）、
+// lib/roster.ts（必須エージェントの一覧）、lib/deadline.ts（時間予算）。
 
 import { readFileSync, statSync } from 'node:fs';
 import { DOCS_NAV_PROFILE } from './docs-nav-profile.js';
@@ -95,10 +146,12 @@ import { inertPath } from './paths.js';
 import { selectionDrift, type SelectionDrift } from './selection.js';
 import { shellQuotePath } from './shell-quote.js';
 
+// 【補足】coverageFromTranscripts() の結果。check-coverage.ts は ok で実行継続を判断し、
+// compose-review.ts は disclosures などで本文の開示と判定の上限を決める。
 export interface CoverageFromTranscripts {
-  /** True only when every chunk was reviewed by an agent that could and did. */
+  /** True only when every chunk was reviewed by an agent that could and did. （すべてのチャンクを、読める状態にあり実際に読んだエージェントがレビューした場合だけ true。） */
   ok: boolean;
-  /** How many subagent transcripts the harness wrote for this run. */
+  /** How many subagent transcripts the harness wrote for this run. （この実行でハーネスが書いたサブエージェントのトランスクリプト数。） */
   agents: number;
   /**
    * Agents whose certified work came from an EARLIER attempt's session — a
@@ -115,6 +168,20 @@ export interface CoverageFromTranscripts {
    * for. Coverage itself still applies its own rescue-inclusive bars to the
    * same records, so nothing is under-credited where credit decides
    * anything.
+   *
+   * 日本語
+   * 認定された作業が*以前の*試行のセッションに由来するエージェントの数 — 再開した実行が、
+   * 中断した試行の証拠を認めたもの。一度も再開していない実行では 0。以前のディレクトリを
+   * 読むだけでは何も認めない。
+   *
+   * 基準は、現在の実行で認める基準の*厳密な部分集合*にしてある（意図的）: CLI が作った
+   * プロンプトがそのまま届き、さらにブリーフか差分を開いていること。ずれ（drift）を救済する
+   * 規則は一切適用しない。救済規則は、単語 1 つの正規化のためにエージェントを再起動させない
+   * ためのもので、この実行がまだ見られる作業を守る。この数は続行がどれだけ再利用したかを
+   * 報告するだけで何にも上限をかけない（compose-review は上限をかけない注記として表示する）
+   * ので、対応付けが完全に保証できない再利用を宣言するより、少なめに言うべきである。網羅
+   * そのものは同じ記録に救済込みの独自の基準を適用するので、認定が何かを決める場面で少なく
+   * 認められることはない。
    */
   recoveredAgents: number;
   /**
@@ -123,9 +190,16 @@ export interface CoverageFromTranscripts {
    * They cannot have read it. This is not a whiff and must not be reported as
    * one: relaunching an agent whose prompt has no diff in it produces a second
    * agent that also cannot read the diff. The prompt is the defect.
+   *
+   * 日本語
+   * 差分を一度も名指ししないプロンプトで起動されたチャンクエージェント。
+   *
+   * 差分を読めたはずがない。これは空振り（whiff）ではなく、そう報告してもいけない。差分の
+   * 入っていないプロンプトでエージェントを再起動しても、やはり差分を読めない 2 体目が
+   * できるだけである。欠陥はプロンプトにある。
    */
   blindAgents: string[];
-  /** Agents that made no successful tool call: they read nothing. */
+  /** Agents that made no successful tool call: they read nothing. （成功したツール呼び出しが 1 回もないエージェント。何も読んでいない。） */
   idleAgents: string[];
   /**
    * Agents pointed at diff lines that never opened the diff.
@@ -134,6 +208,13 @@ export interface CoverageFromTranscripts {
    * a diff path, which then spends its run grepping the source tree, has reviewed
    * the post-change file and not the change. The old check credited it: any one
    * successful call was enough.
+   *
+   * 日本語
+   * 差分の行を指し示されたのに、差分を一度も開かなかったエージェント。
+   *
+   * 働いてはいた — ただ別のものに対して。チャンク 3 と差分のパスを渡されたのに、実行中ずっと
+   * ソースツリーを grep していたエージェントは、変更ではなく変更後のファイルをレビューした
+   * ことになる。以前の検査はこれを認めていた。成功した呼び出しが 1 回あれば十分だったから。
    */
   unopenedAgents: string[];
   /**
@@ -145,6 +226,15 @@ export interface CoverageFromTranscripts {
    * the delivered prompt had dropped the instruction not to recite a stock
    * sentence, dropped the half-read warning, and replaced the project's review
    * rules with a three-sentence summary of its own.
+   *
+   * 日本語
+   * CLI が作ったものとは別のプロンプトをエージェントが受け取ったチャンク。
+   *
+   * 「出力をそのままエージェントに渡せ」は散文の指示であり、このスキルは散文に頼れない
+   * ことを繰り返し発見している。実運用では、オーケストレーターが 5 チャンクすべてに
+   * `agent-prompt` を呼んだ後、返ってきたものを**言い換えて**いた。届いたプロンプトからは
+   * 定型文を復唱するなという指示と、半分しか読んでいないことへの警告が消え、プロジェクトの
+   * レビュー規則は独自の 3 文の要約に置き換わっていた。
    */
   rewrittenPrompts: string[];
   /**
@@ -159,6 +249,16 @@ export interface CoverageFromTranscripts {
    * verbatim match, and the run relaunched all twelve agents — the most
    * expensive repair in the pipeline, spent redelivering text the agents had
    * already acted on.
+   *
+   * 日本語
+   * プロンプトは作られたブロックからずれたが、内容が届いたことは証明できる起動。トランスクリプト
+   * から、エージェントがブロックの指すブリーフを開いて作業したことが分かる（チャンク
+   * エージェントなら差分も開いた）。手法・重大度の基準・プロジェクトの規則はブリーフにあり、
+   * 起動プロンプトはそれへのポインタにすぎない。だからずれたポインタでもブリーフを読んだと
+   * 証明できれば NOTE（注記）であり、失敗でも再起動の理由でもない。計測: 12 個のブロックの
+   * コピーを頼まれたモデルが各ブロックの末尾で単語を 1 つ正規化し（"you" → "it"）、すべての
+   * 役割が完全一致に失敗して、実行は 12 体すべてを再起動した — パイプラインで最も高価な修復を、
+   * エージェントがすでに実行済みの文面を再配達するのに費やした。
    */
   driftedLaunches: string[];
   /**
@@ -169,12 +269,26 @@ export interface CoverageFromTranscripts {
    * a real PR review shipped having never launched Agent 0 at all, on a review whose
    * job includes asking whether the PR fixes the thing it claims to. The roster is
    * derived from the plan; nothing in it is supplied by the caller.
+   *
+   * 日本語
+   * 計画が必要とするのに、このレビューが起動しなかったエージェント。
+   *
+   * ここの他のフィールドはすべて、実行されたエージェントに問いを投げる。実行されなかった
+   * エージェントは問うべきトランスクリプトを残さないので、その不在は見えない — 実際の PR
+   * レビューが Agent 0 を一度も起動せずに出荷されたのもそのためで、そのレビューの仕事には
+   * 「PR が主張する問題を本当に修正しているか」を問うことも含まれていた。ロスターは計画から
+   * 導出され、呼び出し側が供給するものは何もない。
    */
   missingRoles: string[];
   /**
    * The exact `agent-prompt` selector that rebuilds each missing brief, in the
    * same order as its `missingRoles` entries would list them per-role. For
    * stderr, never for the body: a human-facing label does not name its role id.
+   *
+   * 日本語
+   * 欠けている各ブリーフを作り直す `agent-prompt` のセレクターそのもの。`missingRoles` の
+   * エントリを役割ごとに並べたときと同じ順序。stderr 用で本文には使わない（人向けのラベルは
+   * 役割 ID を含まないため）。
    */
   missingRoleSelectors: string[];
   /**
@@ -185,11 +299,19 @@ export interface CoverageFromTranscripts {
    * was asked to delivered 2 893 characters of it. So the instructions arrive only
    * if the agent reads the file. Whether it did is a tool call, and the harness
    * wrote it down.
+   *
+   * 日本語
+   * 指し示されたブリーフを一度も開かなかった必須エージェント。
+   *
+   * 起動プロンプトはブリーフを含むのではなく名指しする — 4 652 文字のプロンプトはオーケストレーター
+   * が 12 回貼り付けるものではなく、実際に頼まれた実行はそのうち 2 893 文字しか届けなかった。
+   * だから指示はエージェントがファイルを読んだときにだけ届く。読んだかどうかはツール呼び出し
+   * であり、ハーネスがそれを記録している。
    */
   unreadBriefs: string[];
-  /** Chunk ids no working agent covered. */
+  /** Chunk ids no working agent covered. （作業したどのエージェントも網羅しなかったチャンク ID。） */
   missingChunks: number[];
-  /** Chunk ids an agent declared unreachable. */
+  /** Chunk ids an agent declared unreachable. （エージェントが到達不能と宣言したチャンク ID。） */
   uncoverableChunks: number[];
   /**
    * Chunk ids an agent declared unreachable that this plan does NOT carry —
@@ -210,6 +332,23 @@ export interface CoverageFromTranscripts {
    * Ids, not records, like the list beside it: a chunk agent's label IS its
    * chunk id, so two declarers of one id are one entry here as they were
    * one entry there.
+   *
+   * 日本語
+   * エージェントが到達不能と宣言したが、この計画に*存在しない*チャンク ID — 2 チャンクの
+   * 計画に対して `chunk 9 of 12` として起動された記録など。
+   *
+   * 以前 `uncoverableChunks` が持っていたもののもう半分: 両者は同じ置き換え（supersession）
+   * ガードの下で 1 つの検査によって分けられるので、和集合は main が計算していた集合と
+   * ちょうど一致し、`ok` も以前と同じになる。`uncoverableChunks` から外したのは、その ID が
+   * この計画のチャンクではないからである — そこに並べると差分の 1 区画として、要約の分母
+   * にも投稿本文にも数えられていた。レポートと `ok` には残す。宣言はなおこの差分についての
+   * 証拠であり得るからである。記録は、トランスクリプトが計画より後に書かれていれば計画の
+   * mtime による区切りを通過し、計画上のチャンクは、その行を指し示されて差分を少しでも
+   * 開いたエージェントなら誰にでも認められる。それはそのエージェントが、この宣言者が
+   * 到達できなかった行に到達したことを示さない。
+   *
+   * 隣のリストと同じく記録ではなく ID: チャンクエージェントのラベルはチャンク ID そのもの
+   * なので、同じ ID の宣言者 2 体は、あちらで 1 エントリだったのと同様にここでも 1 エントリ。
    */
   unplannedDeclarations: number[];
   /**
@@ -221,9 +360,17 @@ export interface CoverageFromTranscripts {
    * `unreviewedDimensions` and caps Approve, a gap naming optional depth is
    * disclosed in the report. An empty list on a budgeted run means no agent
    * hit its ceiling mid-check.
+   *
+   * 日本語
+   * エージェントの返答から解析した `Budget gap: <検査>` 行 — ツール予算のブリーフが、
+   * エージェントのソフト上限が望んだ検査を止めたときに義務付ける固定の開示形式。検出は
+   * 決定的（この解析）だが、*判定*は空振りの場合と同じくオーケストレーターに任せる:
+   * 未完了の必須トレースを示す欠落は `unreviewedDimensions` に加わって Approve に上限を
+   * かけ、任意の深掘りを示す欠落はレポートで開示する。予算付きの実行で空なら、検査途中で
+   * 上限に達したエージェントはいない。
    */
   budgetGaps: Array<{ agent: string; gaps: string[] }>;
-  /** Chunk ids a working agent actually reviewed. */
+  /** Chunk ids a working agent actually reviewed. （作業したエージェントが実際にレビューしたチャンク ID。） */
   coveredChunks: number[];
   /**
    * The pre-formed disclosure entries (`rewrittenPrompts`, `missingRoles`,
@@ -234,6 +381,14 @@ export interface CoverageFromTranscripts {
    * text (labels carry ` — ` for an invariant's file, error interpolations
    * can carry anything), so a subject/reason boundary recovered from rendered
    * prose garbles exactly the entries it matters for.
+   *
+   * 日本語
+   * あらかじめ組み立てた開示エントリ（`rewrittenPrompts`、`missingRoles`、`unreadBriefs`）を、
+   * 追加順の `{subject, reason}` の組として持つ — `compose-review` 用で、呼び出し側の重複を
+   * subject で除き、同じ reason の subject を 1 文にまとめる。上の散文版は stderr の整形用に
+   * 残す。それを*再解析*したのが不具合だった: reason は自由記述（ラベルには不変条件の
+   * ファイルを示す ` — ` が入り、エラーの埋め込みには何でも入り得る）なので、表示済みの
+   * 散文から subject と reason の境界を復元すると、まさに重要なエントリが壊れる。
    */
   disclosures: Array<{
     subject: string;
@@ -245,11 +400,21 @@ export interface CoverageFromTranscripts {
      * `coverage` and the Step 4/5 subjects are plain English). The internal
      * `subject` stays the dedup and certification key, and the stderr twin
      * keeps it: the codename is the selector an operator acts on.
+     *
+     * 日本語
+     * *投稿*本文の言い回しで表した subject（`Brief.publicLabel`）。内部の subject がすでに
+     * その言い回しなら存在しない（`chunk N` は下流の `describeChunkGap` が訳し、`every
+     * dimension`、`coverage`、Step 4/5 の subject は普通の英語）。内部の `subject` は重複排除と
+     * 認定のキーのままで、stderr 版もそれを使う。コード名は運用者が操作に使うセレクターだから。
      */
     publicSubject?: string;
     /**
      * The reason for the POSTED body, when the internal one carries something
      * only an operator can use — today, the unread brief's filesystem path.
+     *
+     * 日本語
+     * 内部の reason が運用者にしか使えないもの（現状では未読ブリーフのファイルシステム上の
+     * パス）を含む場合の、*投稿*本文用の reason。
      */
     publicReason?: string;
     /**
@@ -258,6 +423,11 @@ export interface CoverageFromTranscripts {
      * chunk subjects — the chunk collapse translates those — and for
      * subjects with no Chinese variant the renderer falls back to the
      * English text rather than dropping the disclosure.
+     *
+     * 日本語
+     * 2 言語の本文（計画の `prDescriptionHasHan`）の中国語部分で表示する subject と reason。
+     * チャンクの subject には `subjectZh` がない（チャンクの集約処理が訳す）。中国語版のない
+     * subject では、表示側は開示を落とさず英語の文面にフォールバックする。
      */
     subjectZh?: string;
     reasonZh?: string;
@@ -271,6 +441,14 @@ export interface CoverageFromTranscripts {
    * the structural entries — the caps, the dedup and the remediation
    * selectors all still key on them. `files` is empty for a plan written
    * before chunks carried them.
+   *
+   * 日本語
+   * 計画上のすべてのチャンクと、それが覆うソースファイル（計画順）— 本文表示側の変換表。
+   * チャンク ID はこの実行自身の管理用で、stderr では再ビルドのコマンドを選ぶのに使うが、PR
+   * のページ上にそれをコードに対応付けるものはない。だから*投稿*本文はファイル（作者の単位）
+   * を名指しするか、このリストの長さに対する件数を示す。ID 自体は構造化エントリに残る —
+   * 上限、重複排除、修復のセレクターはすべて ID をキーにしている。チャンクがファイルを持つ
+   * 前に書かれた計画では `files` は空。
    */
   plannedChunks: Array<{ id: number; files: string[] }>;
   /**
@@ -282,11 +460,19 @@ export interface CoverageFromTranscripts {
    * outcome reads it. The check has never fired on a real run, so its
    * false-positive rate is unknown, and an unmeasured predicate does not get
    * to refuse a review.
+   *
+   * 日本語
+   * 計画に記録された識別情報を、ディスク上の差分と照合したときの結果 — lib/selection.ts を
+   * 参照。一致した場合と、計画がこのフィールドより古く何も持たない場合は `null`。
+   *
+   * *報告するだけ*である: `ok` の条件の 1 つではなく、どのチャンクの結果もこれを読まない。
+   * この検査は実際の実行で一度も発動したことがなく、誤検知率が分からない。計測されていない
+   * 述語にレビューを拒否する資格はない。
    */
   selectionDrift: string | null;
 }
 
-/** The plan, as far as coverage needs it. The roster reads more of it — see RosterPlan. */
+/** The plan, as far as coverage needs it. The roster reads more of it — see RosterPlan. （網羅の計算に必要な範囲での計画。ロスターはさらに多くを読む — RosterPlan を参照。） */
 interface Plan {
   reviewProfile?: unknown;
   diffPathAbsolute: string;
@@ -301,10 +487,17 @@ interface Plan {
    * `SelectionIdentity`: this is parsed JSON, a plan written before the field
    * existed carries none, and `selectionDrift` is what decides whether what
    * is here can be read.
+   *
+   * 日本語
+   * 計画の計算元 — lib/selection.ts を参照。`SelectionIdentity` ではなく `unknown` にしている:
+   * これは解析した JSON であり、このフィールドより前に書かれた計画は何も持たず、ここにあるもの
+   * を読めるかどうかは `selectionDrift` が決めるからである。
    */
   selection?: unknown;
 }
 
+// 【補足】計画 JSON を読み、最低限の形（diffPathAbsolute と chunks[]、正しいチャンク ID）を
+// 検証して、計画と mtime（実行エポックとして使う）を返す。形が不正なら例外を投げる。
 function readPlan(path: string): { plan: Plan; mtimeMs: number } {
   const plan = JSON.parse(readFileSync(path, 'utf8')) as Plan;
   if (typeof plan?.diffPathAbsolute !== 'string' || !plan.diffPathAbsolute) {
@@ -316,6 +509,8 @@ function readPlan(path: string): { plan: Plan; mtimeMs: number } {
   // Chunk ids are matched against what the launch prompts say and rendered into
   // the review body. A non-integer or duplicate id would silently never match,
   // and the chunk it stands for would be reported as unreviewed forever.
+  // チャンク ID は起動プロンプトの記述と照合され、レビュー本文にも表示される。整数でない
+  // ID や重複した ID は黙って一致しなくなり、それが表すチャンクは永久に未レビューと報告される。
   const problem = chunkIdsProblem(plan.chunks.map((c) => c?.id));
   if (problem) {
     throw new Error(`coverage: ${path} has ${problem}`);
@@ -338,6 +533,20 @@ function readPlan(path: string): { plan: Plan; mtimeMs: number } {
  * that cannot be read is not `null` on a plan that carries an identity. An
  * identity-less plan checks nothing and stays `null` — the same absence rule
  * `selectionDrift` itself states.
+ *
+ * 日本語
+ * 計画は、計画時の差分をまだ表しているか。報告するだけで例外は投げない — 計測されていない
+ * 述語にレビューを拒否する資格がない理由は `selectionDrift` 自身の注記を参照。「例外を投げ
+ * ない」は文字どおりで、ここで何が失敗しても文として返す。網羅の走査から例外が飛び出せば
+ * 網羅の失敗となり、上限がかかってしまうからである。
+ *
+ * `readPlan` に含めず独立した関数にしているのは、これを報告するのが網羅の走査だけだから
+ * である。`verificationGaps` も同じ計画を読むが、捨てる結果のために compose のたびに差分全体を
+ * もう一度ハッシュすることになる。
+ *
+ * `null` は識別情報を検査してすべて一致したことを意味する。だから識別情報を持つ計画で差分が
+ * 読めなければ `null` にはならない。識別情報のない計画は何も検査せず `null` のまま —
+ * `selectionDrift` 自身が述べるのと同じ不在の規則である。
  */
 function planSelectionDrift(plan: Plan): SelectionDrift {
   const identity = plan.selection;
@@ -348,6 +557,11 @@ function planSelectionDrift(plan: Plan): SelectionDrift {
   // length a path has any business being, because this string travels to
   // stderr, the composed verdict and the run result; and it is quoted, so
   // prose inside it reads as part of a path and not as the message.
+  // パスは計画のもので、計画は何者でも書けるファイルである。そこで `inertPath` を通し、
+  // 制御文字が stderr に 2 行目を作ったり、エスケープシーケンスとして端末に届いたりしない
+  // ようにする。この文字列は stderr、作成された判定、実行結果へ渡るので、パスとして妥当な
+  // 長さに切り詰める。さらに引用符で囲み、中に含まれる文章がメッセージではなくパスの一部と
+  // して読まれるようにする。
   const shown = inertPath(plan.diffPathAbsolute);
   const at = JSON.stringify(
     shown.length > 300 ? `${shown.slice(0, 300)}…` : shown,
@@ -362,6 +576,11 @@ function planSelectionDrift(plan: Plan): SelectionDrift {
       // makes that one misbehave whenever a script-lint or test-plan report
       // is present. `check-coverage` did not open the diff before; it gains
       // this one read.
+      // `diffHashOf` が同じパスを読むのと同じ方法で読む — 単純な 1 回の読み取りをバイトで行い、
+      // 各取得コマンドがチャンク分割した内容をデコードしたのと同じ方法でデコードする。意図的に
+      // その前例より凝ったことはしない: `compose-review` では、この読み取りを誤動作させ得るもの
+      // は、script-lint やテスト計画のレポートがあるとき、すでにあちらの読み取りも誤動作させて
+      // いる。`check-coverage` は以前は差分を開いていなかったので、この 1 回の読み取りが増える。
       diffText = readFileSync(plan.diffPathAbsolute).toString('utf8');
     } catch (err) {
       // The cause picks the repair. Every capture command writes a regular
@@ -372,6 +591,12 @@ function planSelectionDrift(plan: Plan): SelectionDrift {
       // after the capture, an I/O fault — may never have moved, and sending
       // the operator to re-capture it spends a review round on the wrong
       // cause. Same rule as `fetch-pr`'s previous-report read.
+      // 原因によって修復方法が変わる。取得コマンドはどれも通常ファイルを書くので、パスが今は
+      // *存在しない*か、ファイルとしてまったく読めないものになっているなら、ファイルが削除
+      // または置き換えられた — 識別情報が捕まえるべき変更であり、修復は取り直しである。
+      // ファイルはあるが読めない場合 — 取得後にモードが変わった、I/O 障害 — は移動していない
+      // かもしれず、運用者に取り直しを指示すると、誤った原因にレビューの 1 ラウンドを費やす
+      // ことになる。`fetch-pr` が前回のレポートを読むときと同じ規則。
       const replaced = (how: string): string =>
         `the diff file at ${at} ${how}, so the plan\u2019s chunk ranges ` +
         'could not be verified against it — re-capture the diff and re-plan';
@@ -379,9 +604,13 @@ function planSelectionDrift(plan: Plan): SelectionDrift {
       // Nothing at the path: the name is missing (ENOENT), or a component
       // above it is a regular file — ENOTDIR here, ENOENT on Windows, and the
       // same fact: no file can be there.
+      // パスに何もない: 名前がない（ENOENT）、または上位の要素が通常ファイルである — ここでは
+      // ENOTDIR、Windows では ENOENT だが同じ事実で、そこにファイルは存在し得ない。
       if (code === 'ENOENT' || code === 'ENOTDIR') return replaced('is gone');
       // Something at the path that is not a file to read: a directory, a
       // symlink loop, a socket where the platform reports one this way.
+      // パスに読めるファイルでない何かがある: ディレクトリ、シンボリックリンクのループ、
+      // プラットフォームがこの形で報告するソケットなど。
       if (code === 'EISDIR' || code === 'ENXIO' || code === 'ELOOP') {
         return replaced('is no longer a regular file');
       }
@@ -399,6 +628,9 @@ function planSelectionDrift(plan: Plan): SelectionDrift {
     // gave out. No plan is known to reach this — the boundary validation in
     // `selectionDrift` stops the inputs that used to — and it stays so that
     // one that does is a sentence, not a throw.
+    // 読み取りの失敗ではなく、そう報告してもいけない: 検査そのものが力尽きた。ここに到達する
+    // 計画は知られていない — 以前到達していた入力は `selectionDrift` の境界検証が止めている —
+    // が、到達するものがあっても例外ではなく文になるよう、この処理を残している。
     return (
       'the plan\u2019s selection identity could not be checked against ' +
       `the diff file at ${at} — re-plan`
@@ -413,13 +645,20 @@ function planSelectionDrift(plan: Plan): SelectionDrift {
  * milliseconds; a previous list's records are a round apart at minimum. Wide
  * enough to keep a slow write together, far narrower than the gap it must
  * separate.
+ *
+ * 日本語
+ * *1 つの*指摘ダイジェスト（findings digest）のシャードキーが、どれだけ離れて書かれ得るか。
+ *
+ * ラウンドのビルダーはダイジェストの記録を 1 回で書くので、数ミリ秒以内に収まる。前のリストの
+ * 記録とは最低でも 1 ラウンド離れている。遅い書き込みもひとまとまりにできる程度に広く、
+ * 区別すべき間隔よりはるかに狭い。
  */
 const DIGEST_WINDOW_MS = 5000;
 
-/** `chunk 13 of 25` — written into the prompt by `agent-prompt`, in code. */
+/** `chunk 13 of 25` — written into the prompt by `agent-prompt`, in code. （`chunk 13 of 25` の形。`agent-prompt` がコードでプロンプトに書き込む。） */
 export const CHUNK_RE = /\bchunk\s+(\d+)\s+of\s+\d+\b/i;
 
-/** The chunk this agent owns, when it was launched to own one. */
+/** The chunk this agent owns, when it was launched to own one. （このエージェントが担当するチャンク。担当として起動された場合のみ。） */
 export function assignedChunk(rec: AgentRecord): number | null {
   const m = CHUNK_RE.exec(rec.launchPrompt);
   return m ? Number(m[1]) : null;
@@ -433,6 +672,16 @@ export function assignedChunk(rec: AgentRecord): number | null {
  * one per chunk for a whole-diff agent. So the lines an agent was pointed at are
  * recoverable from the harness's own copy of its launch prompt, in either
  * topology, without the agent having to claim anything afterwards.
+ *
+ * 日本語
+ * この起動プロンプトがエージェントに指し示す差分の行（1 始まり・両端を含む）。
+ *
+ * CLI が作るどのプロンプトも、読み取りを文字どおり書き出す —
+ * `read_file(file_path="…", offset=0, limit=386)` — チャンクエージェントには 1 つ、差分全体の
+ * エージェントにはチャンクごとに 1 つ。だからエージェントが指し示された行は、どちらの構成でも、
+ * エージェントに後から何かを申告させることなく、ハーネス自身が持つ起動プロンプトの写しから
+ * 復元できる。
+ * 【補足】offset は 0 始まりなので、行範囲は [offset + 1, offset + limit] になる。
  */
 export function pointedAt(
   prompt: string,
@@ -451,6 +700,10 @@ export function pointedAt(
   // and its territory is still unambiguous. Resolve it through the plan rather
   // than discard it: reporting a chunk unread because the prompt that assigned it
   // was hand-written would send the reader after the wrong defect.
+  // チャンクを名指しするが読み取りを書き出していないプロンプトは、この CLI が作ったもの
+  // ではない — それでも担当範囲は明確である。捨てずに計画を通して解決する。割り当てた
+  // プロンプトが手書きだったという理由でチャンクを未読と報告すると、読み手に誤った欠陥を
+  // 追わせてしまう。
   const m = CHUNK_RE.exec(prompt);
   if (m) {
     const c = plan.chunks.find((c) => c.id === Number(m[1]));
@@ -467,6 +720,15 @@ export function pointedAt(
  * 201-400 are two ranges, and no single one of them contains a chunk spanning
  * 1-400. The check would have contradicted the instruction the same review had just
  * given, on exactly the oversized chunks where paging is not optional.
+ *
+ * 日本語
+ * ある範囲がチャンクを含むかを問う前に、隣接・重複する範囲をまとめる。
+ *
+ * これがないと、チャンクを**ページ送り**して読んだエージェント — 読み取りが `isTruncated` で
+ * 返ってきたらそうするようプロンプトが指示している — が認められなかった。1-200 と 201-400 の
+ * 読み取りは 2 つの範囲で、どちらも単独では 1-400 にまたがるチャンクを含まない。検査は、
+ * 同じレビューが出したばかりの指示と、まさにページ送りが必須のサイズ超過チャンクで矛盾して
+ * いたことになる。
  */
 function merge(ranges: Array<[number, number]>): Array<[number, number]> {
   if (ranges.length < 2) return ranges;
@@ -476,22 +738,31 @@ function merge(ranges: Array<[number, number]>): Array<[number, number]> {
   // so writing `last[1] = …` below would mutate a tuple the record owns. Harmless
   // today (the record is not read again after this), but a pure function here is
   // one fewer latent foot-gun for the next caller.
+  // 最初のタプルの*コピー*から始め、コピーを追加する。`sorted` は呼び出し側の配列（`rec.diffReads`
+  // を含む）と要素の参照を共有しているので、下で `last[1] = …` と書くと記録が所有するタプルを
+  // 書き換えてしまう。現状は無害（この後その記録は読まれない）だが、ここを純粋関数にして
+  // おけば次の呼び出し側にとっての潜在的な落とし穴が 1 つ減る。
+  // 【補足】JavaScript の配列やタプルは参照型（Java のオブジェクトと同じ）なので、`[...x]` で浅いコピーを作る。
   const out: Array<[number, number]> = [[...sorted[0]]];
   for (const [s, e] of sorted.slice(1)) {
     const last = out[out.length - 1];
     // `s <= last[1] + 1` — abutting counts. Lines 1-200 then 201-400 is one walk of
     // 1-400, not two walks with a hole between them.
+    // `s <= last[1] + 1` — 接しているものも結合する。1-200 の後に 201-400 なら、間に穴のある
+    // 2 回の走査ではなく 1-400 の 1 回の走査である。
     if (s <= last[1] + 1) last[1] = Math.max(last[1], e);
     else out.push([s, e]);
   }
   return out;
 }
 
-/** The exact rebuild flags for one required agent — operator-facing (stderr). */
+/** The exact rebuild flags for one required agent — operator-facing (stderr). （必須エージェント 1 体を作り直すためのフラグそのもの。運用者向け（stderr）。） */
 function selectorOf(req: RequiredAgent): string {
   if (req.role === 'chunk') return `--chunk ${req.chunk}`;
   // The file path is copy-pasted into a shell like the plan path is — a heavy
   // file under a space-bearing directory would split the selector unquoted.
+  // ファイルパスは計画のパスと同様にシェルへコピー＆ペーストされる — 空白を含むディレクトリ
+  // 配下の重いファイルだと、引用しなければセレクターが分割されてしまう。
   return req.file
     ? `--role ${req.role} --file ${shellQuotePath(req.file)}`
     : `--role ${req.role}`;

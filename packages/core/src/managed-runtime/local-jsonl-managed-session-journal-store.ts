@@ -107,7 +107,7 @@ export class LocalJsonlManagedSessionJournalHandle
   ): Promise<ManagedSessionJournalScan> {
     if (this.prepareOnRead) {
       // This handle already owns the writer; static inspection never prepares.
-      // このハンドルは既にライターを所有している。静的な検査（read()）では準備処理を行わない。
+      // このハンドルは既にライターを所有している。静的な検査（LocalJsonlManagedSessionJournalStore.read()）では準備処理を行わない。
       // 【補足】`??=` は未設定のときだけ代入する演算子。準備（スナップショット化）は初回 read で 1 度だけ走り、
       // 以後は同じ Promise を待つ。
       this.preparation ??= prepareLocalManagedSessionWriter(
@@ -161,7 +161,8 @@ export class LocalJsonlManagedSessionJournalHandle
     if ((this.lease.managedJournalFormatVersion ?? 0) >= 2) {
       // Retain the format barrier so an older writer cannot acquire the Session.
       // 形式バリアを保持し、古いライターがこのセッションを取得できないようにする。
-      // 【補足】形式 2 以上ではリースを単純に release() せず、引き継ぎ証明付きで封印して残す。
+      // 【補足】形式 2 以上ではリースを単純に release() せず、引き継ぎ証明付きで封印して残す
+      // （引き継ぎ証明が無ければ何もせずに戻る）。
       const proof = this.lease.takeoverCommitProof;
       if (proof) await this.lease.sealForHandoff(proof);
       return;
@@ -171,7 +172,8 @@ export class LocalJsonlManagedSessionJournalHandle
 
   // 【補足】クラッシュ等で残った「未コミットの末尾」を切り捨てて回復する。手順:
   //   1. ジャーナルを読み、未コミット部分が無ければエラー。
-  //   2. 残すバイト数 = max(コミット済みバイト数, ヘッダーバイト数)。
+  //   2. 残すバイト数 = max(コミット済みバイト数, ヘッダーバイト数)。これが 0、またはファイルが既に
+  //      その長さ以下（読み取り中に変化した）ならエラー。
   //   3. 切り捨てる部分を `<transcript>.uncommitted-tail.pending` に書き出す（診断用、パーミッション 0600）。
   //   4. リース経由でファイルを切り詰め（truncateTo）、失敗したら pending ファイルを消して再送出。
   //   5. pending を `.uncommitted-tail` にリネームして確定させる（rename は原子的なため途中状態が残らない）。

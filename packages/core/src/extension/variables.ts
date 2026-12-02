@@ -47,13 +47,13 @@ export type JsonValue =
   | JsonArray;
 
 // 【補足】マップ型（mapped type）。VARIABLE_SCHEMA のキー（extensionPath, workspacePath, '/' など）を
-// そのままプロパティ名にした「任意の文字列プロパティを持つオブジェクト」型を自動生成している。
+// そのままプロパティ名にし、各プロパティを省略可能（`?`）な string とした型を自動生成している。
 export type VariableContext = {
   [key in keyof typeof VARIABLE_SCHEMA]?: string;
 };
 
 // 【補足】schema で required とされた変数が context に無ければ例外を投げる。
-// 【推測】現状の VARIABLE_SCHEMA には required を持つ定義が無いため、実質的に何もしない。
+// 【補足】現状の VARIABLE_SCHEMA（variableSchema.ts）には required を持つ定義が無いため、実質的に何もしない。
 export function validateVariables(
   variables: VariableContext,
   schema: VariableSchema,
@@ -67,7 +67,7 @@ export function validateVariables(
 }
 
 // 【補足】文字列中の `${key}` を context[key] で置き換える。値が無い（null/undefined）変数は
-// 元の `${key}` のまま残す（未知の変数を消してしまわないため）。正規表現の `.*?` は最短一致。
+// 元の `${key}` のまま残す（【推測】未知の変数を消してしまわないため）。正規表現の `.*?` は最短一致。
 export function hydrateString(str: string, context: VariableContext): string {
   validateVariables(context, VARIABLE_SCHEMA);
   const regex = /\${(.*?)}/g;

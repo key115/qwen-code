@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Managed モード（managed-agent-server 経由でエージェントを動かすモード）用の
+// 「ローカルファイル接続」ボタンとポップオーバー。ブラウザの File System Access API で選んだ手元の
+// ディレクトリを、エージェントがツールで読み書きできるように橋渡し（bridge）する。
+// 接続処理そのものは local-files/useManagedLocalFilesBridge.ts（HTTP 登録 + SSE 下り + POST 応答）が担い、
+// 表示パネルはデーモンモード用 LocalFilesControl.tsx と共通の LocalFilesPanel.tsx を使う。
+// managed/ManagedSessionsPage.tsx から呼ばれる。
 import { useId, useState } from 'react';
 import { FolderOpenIcon } from 'lucide-react';
 import { useI18n } from '../i18n';
@@ -24,7 +30,7 @@ export interface ManagedLocalFilesControlProps {
   provider: ManagedAgentProvider;
   sessionId: string | undefined;
   triggerClassName: string;
-  /** Bound session title, shown while connected when known. */
+  /** Bound session title, shown while connected when known. （接続先セッションのタイトル。分かっていれば接続中に表示する） */
   sessionName?: string;
 }
 
@@ -33,6 +39,11 @@ export interface ManagedLocalFilesControlProps {
  * workspace route or ACP re-warm: the provider supplies an authenticated
  * HTTP/SSE transport, and the entry is withheld entirely when the deployment
  * does not expose client files.
+ *
+ * 日本語
+ * Managed モードのローカルファイル入口。デーモン版のコントロールと違い、ワークスペースのルートや
+ * ACP の再ウォームアップ（re-warm）は無い: 認証済みの HTTP/SSE トランスポートはプロバイダーが提供し、
+ * デプロイがクライアントファイル機能を公開していない場合は入口自体を出さない。
  */
 export function ManagedLocalFilesControl({
   provider,
@@ -45,8 +56,14 @@ export function ManagedLocalFilesControl({
   const stateDescriptionId = useId();
   // Own the toast dispatch scope so the notice lands in this shell even when
   // focus sits elsewhere (or nowhere) in the host document.
+  // トースト通知の送り先スコープを自分で持ち、ホスト文書内のフォーカスが別の場所にある
+  // （あるいはどこにも無い）場合でも、通知がこのシェル内に表示されるようにする。
   const toastScope = useWebShellPortalRoot();
 
+  // 【補足】プロバイダーがクライアントファイル用トランスポートを持たない場合でも、React フックは
+  // 条件分岐の前に毎回同じ順序で呼ぶ必要がある（Rules of Hooks）。そのため常に 503 を返すダミー fetch で
+  // フックを呼んでおき、その後 transport が無ければ何も描画しない（return null）。
+  // `as unknown as ManagedFetch` は型を強制変換する二段キャスト（Java のキャストより緩く、実行時チェックは無い）。
   const transport = provider.clientFiles?.transport();
   const unavailableFetch = (async () =>
     new Response(null, { status: 503 })) as unknown as ManagedFetch;
@@ -58,6 +75,7 @@ export function ManagedLocalFilesControl({
 
   if (!transport) return null;
 
+  // 【補足】トリガーボタン右下の状態ドット（色は接続状態で変わる）と、スクリーンリーダー向けの状態説明。
   const dotClass = getLocalFilesDotClass(status);
   const stateDescription = getLocalFilesTooltip(status, t);
 
@@ -102,6 +120,9 @@ export function ManagedLocalFilesControl({
             void connect({ forcePicker: true }).then((result) => {
               // A failed re-pick keeps the running bridge connected, but the
               // click must not be silent (R1-5).
+              // ディレクトリの選び直しに失敗しても動作中のブリッジは接続されたままだが、
+              // クリックに対して何の反応もないのはいけない（R1-5）。
+              // 【補足】R1-5 はレビュー指摘の番号と思われる【推測】。
               if (result?.kind === 'repick-failed') {
                 requestToast(
                   'error',

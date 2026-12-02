@@ -701,7 +701,6 @@ class NotebookEditInvocation extends BaseToolInvocation<
 
       // 【補足】書き込み直前にもう一度事前読み取りチェックを行い、確認待ちの間に外部で
       // 変更された場合の上書きを防ぐ。
-
       const writeDecision = await checkPriorNotebookRead(
         this.config,
         this.params.notebook_path,

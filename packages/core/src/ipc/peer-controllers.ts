@@ -178,7 +178,9 @@ const REGISTRY_FILE_MODE = 0o600;
 const REGISTRY_DIRECTORY_MODE = 0o700;
 
 // 【補足】proper-lockfile のオプション。stale=5000 は「5 秒更新されないロックは放棄されたとみなす」。
-// realpath: false はロック対象パスの実体解決をしない（呼び出し側で解決済みのパスを渡すため）。
+// realpath: false はロック対象パスの実体解決をしない（呼び出し側 withRegistryLock で解決済みのパスを渡すため）。
+// onCompromised: ロックが奪われた（stale 判定で他者に取られた）ときのコールバック。
+// proper-lockfile の既定動作は例外送出だが、ここではデバッグログのみにして処理を継続させる。
 const LOCK_OPTIONS: lockfile.LockOptions = {
   realpath: false,
   stale: 5000,
@@ -188,9 +190,6 @@ const LOCK_OPTIONS: lockfile.LockOptions = {
     );
   },
 };
-
-// 【補足】onCompromised: ロックが奪われた（stale 判定で他者に取られた）ときのコールバック。
-// 既定動作は例外送出だが、ここではデバッグログのみにして処理を継続させる。
 
 // How long a writer waits while another process holds the lock. It must
 // outlast a lock left by a crashed holder, so the waiter takes it over
@@ -401,7 +400,7 @@ function toValidRecord(value: unknown): PeerControllerRecord | null {
  * 上限があり、読むのは接続ごとに最大 1 回 — その頻度はすでに `MAX_PEER_CONNECTIONS` で制限されている。
  *
  * 空のレジストリに倒すのは安全側である: 権限が無ければ、審査を迂回するメッセージは無い。
- * 【補足】書き込み系（add/remove/list）が使う厳格版 readPeerControllerRegistryStrictSync は
+ * 【補足】管理コマンド系（add/remove/list）が使う厳格版 readPeerControllerRegistryStrictSync は
  * 問題があれば例外を投げる。こちらは受信経路用の寛容版（fail-closed: 失敗時は権限なし）。
  */
 export function readPeerControllerRegistrySync(
@@ -864,7 +863,7 @@ export async function listPeerControllers(
  * これが戻った後、平文が存在するのは呼び出し側だけである: ここでは一切ログに出さず、
  * ファイルにはハッシュだけを書く。
  * 【補足】手順: (1) ラベルを平坦化して長さ検証 (2) ロック下でレジストリを読み (3) 同名（大文字小文字無視）と
- * 上限数をチェック (4) トークンと重複しない `c_xxxxxxxx` の ID を生成 (5) ハッシュ付きレコードを追記して書き込み。
+ * 上限数をチェック (4) トークンを発行し、既存 ID と重複しない `c_xxxxxxxx` の ID を生成 (5) ハッシュ付きレコードを追記して書き込み。
  * 呼び出し元: packages/cli/src/commands/sessions/controllers.ts。
  */
 export async function addPeerController(

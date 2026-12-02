@@ -16,7 +16,28 @@
  * status from the core status registry, quit summary from session stats)
  * receive that state through `ItemProjectionContext` — the command host
  * supplies it when projecting.
+ *
+ * 日本語
+ * ink のコマンド履歴のうち「特殊な」アイテムのテキスト投影（監査 01 G-1/2/3/12/14/17）。ink TUI はそれらを
+ * 専用コンポーネント（AboutBox, ToolsList, ModelStatsDisplay, CompressionMessage など）で描画するが、
+ * OpenTUI のトランスクリプトはプレーンテキストを扱うので、各アイテムをそれらのコンポーネントが出力するのと
+ * 同じ行に畳み込む。コンポーネント自体は再実装しない。
+ *
+ * ink のコンポーネントが実行時の状態を読むアイテム（`uiTelemetryService` のモデル/ツール/スキル統計、
+ * `config.getExtensions()` の拡張機能、コアのステータスレジストリの MCP サーバー状態、セッション統計の終了サマリー）は、
+ * `ItemProjectionContext` 経由でその状態を受け取る — 投影時にコマンドホストが供給する。
  */
+
+// 【補足】このファイルの役割: ink 版 UI の履歴アイテム（HistoryItem、packages/cli/src/ui/types.ts）を、
+// OpenTUI のトランスクリプトが扱うストリームイベント（OpenTuiStreamEvent、./event-adapter.ts）へ変換する。
+// - projectXxx(): 個々の特殊アイテム（/about, /stats, /mcp, /context など）をプレーンテキストに整形する。
+// - projectSpecialItemText(): アイテム種別ごとに上記へ振り分ける。
+// - projectItemToStreamEvent(): コマンドが記録した 1 件の履歴アイテムを 1 件のイベントに変換する
+//   （opentui-host.ts の addItem 相当処理、opentui-app-shell.tsx から呼ばれる）。
+// - projectHistoryToStreamEvents(): 保存済み履歴全体をイベント列として再生（replay）する
+//   （resume-session.ts、session-switch.ts、start-opentui-ui.tsx、commands-context.ts から呼ばれる）。
+// 文字列フォーマットは ink 側コンポーネントと「表示上の同等性（parity）」を保つことが最優先で、
+// 各関数の JSDoc の "Parity of X" は対応する ink コンポーネント名を示す。
 
 import {
   CompressionStatus,
@@ -56,29 +77,32 @@ import { redactProxy } from '../systemInfoFields.js';
 import { formatInlineImageOverflow } from '../utils/inline-image-parts.js';
 import { isSyntheticHistoryItem } from '../utils/historyUtils.js';
 
-/** Runtime state the host supplies for items that read it in ink. */
+/** Runtime state the host supplies for items that read it in ink. （ink では実行時状態を読むアイテムのために、ホストが供給する実行時状態） */
 export interface ItemProjectionContext {
   config?: Config | null;
   stats?: SessionStatsState;
-  /** Merged settings (model pricing, …) — ink reads these via useSettings. */
+  /** Merged settings (model pricing, …) — ink reads these via useSettings. （マージ済み設定（モデル料金など）。ink は useSettings で読む） */
   settings?: LoadedSettings;
-  /** Live extension update states (ExtensionsList's context data). */
+  /** Live extension update states (ExtensionsList's context data). （拡張機能の現在の更新状態（ExtensionsList のコンテキストデータ）） */
   extensionsUpdateState?: Map<string, unknown>;
 }
 
+// 【補足】トークン数を 1.2k / 3.4m のような短縮表記にする。
 function fmtTokensShort(n: number): string {
   // 999,950 rounds to 1000.0k, so it belongs in the next unit.
+  // 999,950 は 1000.0k に丸められるので、次の単位（m）で表示すべきである。
   if (n >= 999_950) return `${(n / 1_000_000).toFixed(1)}m`;
   return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
 }
 
+// 【補足】割合を小数 1 桁の文字列で返す（分母 0 なら '0.0'、100% 超は '>100'）。
 function pct(part: number, whole: number): string {
   if (whole <= 0) return '0.0';
   const p = (part / whole) * 100;
   return p > 100 ? '>100' : p.toFixed(1);
 }
 
-/** Parity of AboutBox (systemInfo fields; empty values skipped). */
+/** Parity of AboutBox (systemInfo fields; empty values skipped). （AboutBox と同等の出力（systemInfo のフィールド。空の値は省略）） */
 export function projectAbout(systemInfo: Record<string, unknown>): string {
   const lines: string[] = ['Status'];
   const addField = (label: string, value: string) => {
@@ -117,6 +141,8 @@ export function projectAbout(systemInfo: Record<string, unknown>): string {
   const selectedAuthType = String(systemInfo['selectedAuthType'] ?? '');
   const baseUrl = systemInfo['baseUrl'] as string | undefined;
   const apiKeyEnvKey = systemInfo['apiKeyEnvKey'] as string | undefined;
+  // 【補足】認証方式の表示名を決める: サブスクリプション → 既知プロバイダー（baseUrl と API キー環境変数名から特定）
+  // → OAuth → それ以外は "API Key - <種別>" の順で判定する。
   let authLabel = '';
   if (selectedAuthType) {
     const matched = findProviderByCredentials(baseUrl, apiKeyEnvKey);
@@ -138,6 +164,7 @@ export function projectAbout(systemInfo: Record<string, unknown>): string {
     authLabel === 'Qwen OAuth' || authLabel.startsWith('Qwen OAuth');
   // ink's formatBaseUrl hides the line unless BOTH the auth type and the
   // base URL are present (systemInfoFields.ts).
+  // ink の formatBaseUrl は、認証種別と base URL の「両方」がある場合以外はこの行を隠す（systemInfoFields.ts）。
   if (!isOAuth && selectedAuthType && baseUrl) {
     addField('Base URL', baseUrl);
   }
@@ -148,6 +175,7 @@ export function projectAbout(systemInfo: Record<string, unknown>): string {
   addField('Session ID', String(systemInfo['sessionId'] ?? ''));
   addField('Sandbox', String(systemInfo['sandboxEnv'] ?? ''));
   const proxy = systemInfo['proxy'] as string | undefined;
+  // 【補足】プロキシ URL に含まれうる認証情報（user:pass@）は redactProxy で伏せ字にしてから表示する。
   if (proxy) {
     addField('Proxy', redactProxy(proxy));
   } else {
@@ -157,7 +185,7 @@ export function projectAbout(systemInfo: Record<string, unknown>): string {
   return lines.join('\n');
 }
 
-/** Parity of views/ToolsList. */
+/** Parity of views/ToolsList. （views/ToolsList と同等の出力） */
 export function projectToolsList(
   tools: ReadonlyArray<{
     name: string;
@@ -179,6 +207,7 @@ export function projectToolsList(
     );
     // ink renders each tool's description under its name when
     // showDescriptions is on (views/ToolsList's MarkdownDisplay row).
+    // showDescriptions が有効なとき、ink は各ツールの説明をその名前の下に描画する（views/ToolsList の MarkdownDisplay 行）。
     if (showDescriptions && tool.description?.trim()) {
       lines.push(`   ${tool.description.trim()}`);
     }
@@ -186,7 +215,7 @@ export function projectToolsList(
   return lines.join('\n');
 }
 
-/** Parity of views/SkillsList. */
+/** Parity of views/SkillsList. （views/SkillsList と同等の出力） */
 export function projectSkillsList(
   skills: ReadonlyArray<{
     name: string;
@@ -201,6 +230,8 @@ export function projectSkillsList(
   }
   // ink's SkillsList truncate keeps the total length at n (slice to n-1
   // plus the ellipsis), not n+1 — the description column must not shift.
+  // ink の SkillsList の truncate は全長を n に保つ（n-1 文字に切って省略記号を足す）。n+1 ではない —
+  // 説明の列がずれてはならないため。
   const truncate = (s: string, n: number) =>
     s.length > n ? `${s.slice(0, Math.max(0, n - 1))}…` : s;
   for (const skill of skills) {
@@ -218,9 +249,11 @@ export function projectSkillsList(
   return lines.join('\n');
 }
 
+// 【補足】モデル（とソース）ごとに平坦化した統計 1 行分。flattenModelsBySource（../utils/modelsBySource.ts）の結果を
+// このファイルで使う形に詰め替えたもの。
 interface FlatModelEntry {
   billableOutputTokens?: number;
-  /** Structured key (raw model name + optional `::source` suffix). */
+  /** Structured key (raw model name + optional `::source` suffix). （構造化キー: 生のモデル名 + 任意の `::source` 接尾辞） */
   key: string;
   label: string;
   metrics: {
@@ -235,7 +268,7 @@ interface FlatModelEntry {
   };
 }
 
-/** Active-model rows; `flattenModelsBySource` already labels + filters. */
+/** Active-model rows; `flattenModelsBySource` already labels + filters. （利用されたモデルの行。ラベル付けと絞り込みは `flattenModelsBySource` が済ませている） */
 function flattenActiveModels(metrics: SessionMetrics): FlatModelEntry[] {
   return flattenModelsBySource(
     metrics.models,
@@ -250,7 +283,10 @@ function flattenActiveModels(metrics: SessionMetrics): FlatModelEntry[] {
 
 /** Per-entry cost: ink looks pricing up under the RAW model name from the
  * structured key (ModelStatsDisplay getModelName); the display label is
- * normalized and may carry a ` (source)` suffix that never matches. */
+ * normalized and may carry a ` (source)` suffix that never matches.
+ * （エントリーごとの費用。ink は構造化キーの「生の」モデル名で料金を引く（ModelStatsDisplay の getModelName）。
+ * 表示ラベルは正規化されており、決して一致しない ` (source)` 接尾辞が付くことがあるため使わない） */
+// 【補足】料金表に該当モデルが無ければ calculateCost は null を返し、表示側で 'N/A' になる。
 function entryCost(
   entry: FlatModelEntry,
   modelPricing?: Record<string, unknown>,
@@ -265,7 +301,7 @@ function entryCost(
   });
 }
 
-/** Parity of ModelStatsDisplay (reads uiTelemetryService, not the item). */
+/** Parity of ModelStatsDisplay (reads uiTelemetryService, not the item). （ModelStatsDisplay と同等の出力（アイテムではなく uiTelemetryService を読む）） */
 export function projectModelStats(
   metrics: SessionMetrics,
   modelPricing?: Record<string, unknown>,
@@ -279,6 +315,11 @@ export function projectModelStats(
   // into one set of session totals describes neither model, dilutes the
   // failing model's error rate, and silently excludes unpriced models from
   // a single Estimated figure.
+  //
+  // 日本語
+  // ink の ModelStatsDisplay は（モデル, ソース）のエントリーごとに 1 列を描画し、値はモデル単位、料金未設定の
+  // モデルは N/A とする。エントリーをセッション合計 1 組にまとめると、どのモデルも正しく表せず、失敗したモデルの
+  // エラー率が薄まり、料金未設定のモデルが 1 つの Estimated 値から黙って除外されてしまう。
   const hasPricing = entries.some(
     (entry) => entryCost(entry, modelPricing) != null,
   );
@@ -316,7 +357,7 @@ export function projectModelStats(
   return lines.join('\n').trimEnd();
 }
 
-/** Parity of ToolStatsDisplay. */
+/** Parity of ToolStatsDisplay. （ToolStatsDisplay と同等の出力） */
 export function projectToolStats(metrics: SessionMetrics): string {
   const byName = metrics.tools?.byName ?? {};
   const active = Object.entries(byName).filter(
@@ -341,6 +382,7 @@ export function projectToolStats(metrics: SessionMetrics): string {
       `${name} ${stats.count} ${((stats.success / stats.count) * 100).toFixed(1)}% ${formatDuration(stats.durationMs / stats.count)}`,
     );
   }
+  // 【補足】ツール実行の確認ダイアログでのユーザー判断（承認/拒否/修正）を全ツール分集計する。
   let accept = 0;
   let reject = 0;
   let modify = 0;
@@ -368,7 +410,7 @@ export function projectToolStats(metrics: SessionMetrics): string {
   return lines.join('\n');
 }
 
-/** Parity of SkillStatsDisplay. */
+/** Parity of SkillStatsDisplay. （SkillStatsDisplay と同等の出力） */
 export function projectSkillStats(metrics: SessionMetrics): string {
   const skills = metrics.skills ?? { byName: {} };
   const byName = (skills as { byName?: Record<string, unknown> }).byName ?? {};
@@ -396,7 +438,7 @@ export function projectSkillStats(metrics: SessionMetrics): string {
   return lines.join('\n');
 }
 
-/** Parity of messages/SummaryMessage. */
+/** Parity of messages/SummaryMessage. （messages/SummaryMessage と同等の出力） */
 export function projectSummary(summary: {
   isPending?: boolean;
   stage?: string;
@@ -417,7 +459,7 @@ export function projectSummary(summary: {
   }`;
 }
 
-/** Parity of messages/InsightProgressMessage. */
+/** Parity of messages/InsightProgressMessage. （messages/InsightProgressMessage と同等の出力） */
 export function projectInsightProgress(progress: {
   stage: string;
   progress: number;
@@ -429,12 +471,13 @@ export function projectInsightProgress(progress: {
     return `✕ ${progress.stage}\n${progress.error}`;
   }
   if (progress.isComplete) return `✓ ${progress.stage}`;
+  // 【補足】幅 30 文字のテキストのプログレスバーを █（済）と ░（未）で描く。
   const filled = Math.round((progress.progress / 100) * 30);
   const bar = '█'.repeat(filled) + '░'.repeat(Math.max(0, 30 - filled));
   return `${bar} ${progress.stage}${progress.detail ? ` (${progress.detail})` : ''}`;
 }
 
-/** Parity of views/ContextUsage. */
+/** Parity of views/ContextUsage. （views/ContextUsage と同等の出力） */
 export function projectContextUsage(item: Record<string, unknown>): string {
   const modelName = String(item['modelName'] ?? '');
   const totalTokens = Number(item['totalTokens'] ?? 0);
@@ -442,9 +485,13 @@ export function projectContextUsage(item: Record<string, unknown>): string {
   const breakdown = (item['breakdown'] ?? {}) as Record<string, unknown>;
   const isEstimated = Boolean(item['isEstimated']);
   const showDetails = Boolean(item['showDetails']);
+  // 【補足】/context コマンドの表示。コンテキストウィンドウ（モデルが一度に扱えるトークン上限）のうち、
+  // システムプロンプト・ツール定義・メモリファイル・会話などが何トークンを占めているかを内訳表示する。
+  // totalTokens はプロバイダー（API）が報告した使用量で、0 以下ならまだ API 応答が無くローカル推定値のみ。
   const lines = ['Context Usage', ''];
   if (totalTokens <= 0) {
     // Parity of views/ContextUsage: an estimated history changes the captions.
+    // views/ContextUsage と同等: 推定値の履歴の場合は見出し文言が変わる。
     if (Number(breakdown['messages'] ?? 0) > 0) {
       lines.push(
         'No provider usage yet. These are local estimates, including the conversation.',
@@ -484,6 +531,7 @@ export function projectContextUsage(item: Record<string, unknown>): string {
   lines.push('');
   // Parity of views/ContextUsage: without a provider total the estimate
   // caption above already heads these rows (#12606).
+  // views/ContextUsage と同等: プロバイダーの合計が無い場合は、上の推定値の見出しがすでにこれらの行の見出しになっている（#12606）。
   if (totalTokens > 0) {
     lines.push('Usage by category');
   }
@@ -491,6 +539,8 @@ export function projectContextUsage(item: Record<string, unknown>): string {
     ['System prompt', 'systemPrompt'],
     ['Built-in tools', 'builtinTools'],
     ['MCP tools', 'mcpTools'],
+    // 【補足】instructionFiles（QWEN.md などの指示ファイル）が内訳にある新形式では、memoryFiles は
+    // 「Auto memory」として別扱いになる。古い形式では memoryFiles を「Memory files」と表示する。
     ...(breakdown['instructionFiles'] === undefined
       ? []
       : ([['Instruction files', 'instructionFiles']] as Array<
@@ -522,6 +572,9 @@ export function projectContextUsage(item: Record<string, unknown>): string {
   }
   // Three-tier compaction ladder — ink renders it whenever thresholds +
   // currentTier are present (even while usage is still estimated).
+  // 3 段階のコンパクション（compaction、会話履歴の圧縮）しきい値 — ink は thresholds と currentTier が
+  // あれば（使用量がまだ推定値でも）これを描画する。
+  // 【補足】warn → auto（自動圧縮）→ hard（強制）の順に厳しくなり、現在の段階に ▶ を付ける。
   const thresholds = breakdown['thresholds'] as
     | { effectiveWindow: number; warn: number; auto: number; hard: number }
     | undefined;
@@ -594,6 +647,7 @@ export function projectContextUsage(item: Record<string, unknown>): string {
         : 'Auto memory',
       // The producer emits ContextMemoryDetail ({ path, tokens }); map to
       // the name field detail() renders.
+      // 生成側は ContextMemoryDetail（{ path, tokens }）を出すので、detail() が描画する name フィールドに写像する。
       [
         ...((item['memoryFiles'] ?? []) as Array<{
           path: string;
@@ -612,6 +666,7 @@ export function projectContextUsage(item: Record<string, unknown>): string {
       }>),
     ];
     // Loaded skills first, then by total (listing + body) token cost.
+    // 読み込み済みのスキルを先に、その後は合計（一覧 + 本文）のトークンコストの降順。
     skills.sort((a, b) => {
       if (!a.loaded !== !b.loaded) return a.loaded ? -1 : 1;
       const aTotal = a.tokens + (a.bodyTokens ?? 0);
@@ -639,7 +694,7 @@ export function projectContextUsage(item: Record<string, unknown>): string {
   return lines.join('\n');
 }
 
-/** Parity of views/DoctorReport. */
+/** Parity of views/DoctorReport. （views/DoctorReport と同等の出力） */
 export function projectDoctor(
   checks: ReadonlyArray<{
     category: string;
@@ -651,6 +706,7 @@ export function projectDoctor(
   summary: { pass: number; warn: number; fail: number },
 ): string {
   const lines = ['Doctor Report', ''];
+  // 【補足】カテゴリーを初出順に集めてから、カテゴリーごとにチェック結果をまとめて出力する。
   const categories: string[] = [];
   for (const check of checks) {
     if (!categories.includes(check.category)) categories.push(check.category);
@@ -671,8 +727,11 @@ export function projectDoctor(
   return lines.join('\n');
 }
 
-/** Parity of views/McpStatus (server status read from the core registry). */
+/** Parity of views/McpStatus (server status read from the core registry). （views/McpStatus と同等の出力（サーバー状態はコアのレジストリから読む）） */
 export function projectMcpStatus(item: Record<string, unknown>): string {
+  // 【補足】/mcp コマンドの表示。MCP（Model Context Protocol）サーバーごとに接続状態・提供ツール・プロンプトを並べる。
+  // アイテムは Record<string, unknown> として受け取り、各フィールドを `as` で型アサーションしている
+  // （`as` は実行時チェックを伴わない型の主張で、Java のキャストと違い ClassCastException は起きない）。
   const servers = (item['servers'] ?? {}) as Record<
     string,
     { description?: string; extensionName?: string }
@@ -736,9 +795,12 @@ export function projectMcpStatus(item: Record<string, unknown>): string {
       // ink upgrades on cached tools OR cached prompts (hasCachedItems):
       // saved transcripts replay these, so reachability must not flip them
       // to Disconnected.
+      // ink はキャッシュ済みツール「または」キャッシュ済みプロンプトがあれば昇格させる（hasCachedItems）。
+      // 保存済みトランスクリプトはこれらを再生するので、到達可能性によって Disconnected に反転させてはならない。
       (serverTools.length > 0 || serverPrompts.length > 0)
     ) {
       // ink renders cached-item servers as connected
+      // ink はキャッシュ済みアイテムを持つサーバーを接続済みとして描画する
       status = MCPServerStatus.CONNECTED;
     }
     if (status === MCPServerStatus.CONNECTING) {
@@ -778,6 +840,7 @@ export function projectMcpStatus(item: Record<string, unknown>): string {
           lines.push(`   ${tool.description.trim()}`);
         }
         // ink's /mcp schema view prints the parameter JSON under each tool.
+        // ink の /mcp schema 表示は、各ツールの下に引数の JSON スキーマを出力する。
         const schemaContent =
           showSchema &&
           tool.schema &&
@@ -820,7 +883,7 @@ export function projectMcpStatus(item: Record<string, unknown>): string {
   return lines.join('\n').trimEnd();
 }
 
-/** Parity of views/ExtensionsList (reads config.getExtensions()). */
+/** Parity of views/ExtensionsList (reads config.getExtensions()). （views/ExtensionsList と同等の出力（config.getExtensions() を読む）） */
 export function projectExtensionsList(
   config: Config | null | undefined,
   extensionsUpdateState: Map<string, unknown> | undefined,
@@ -833,6 +896,7 @@ export function projectExtensionsList(
       extension,
       // getCurrentLanguage is i18n-internal; the list itself is hardcoded
       // English in ink, so the default locale resolution is fine here.
+      // getCurrentLanguage は i18n の内部関数。一覧自体は ink でも英語固定なので、ここでは既定のロケール解決で問題ない。
       'en',
     );
     const stateText =
@@ -853,7 +917,7 @@ export function projectExtensionsList(
   return lines.join('\n');
 }
 
-/** Parity of messages/MemorySavedMessage. */
+/** Parity of messages/MemorySavedMessage. （messages/MemorySavedMessage と同等の出力） */
 export function projectMemorySaved(
   writtenCount: number,
   verb?: string,
@@ -861,7 +925,7 @@ export function projectMemorySaved(
   return `${verb ?? 'Saved'} ${writtenCount} ${writtenCount === 1 ? 'memory' : 'memories'}`;
 }
 
-/** Parity of messages/CompressionMessage. */
+/** Parity of messages/CompressionMessage. （messages/CompressionMessage と同等の出力） */
 export function projectCompression(compression: {
   isPending?: boolean;
   originalTokenCount?: number | null;
@@ -875,6 +939,7 @@ export function projectCompression(compression: {
   }
   // Estimated counts (#9309): a '~' prefix marks which banner numbers are
   // local estimates rather than API-reported counts.
+  // 推定値（#9309）: '~' 接頭辞は、バナーのどの数値が API 報告値ではなくローカル推定値かを示す。
   const formatTokens = (count: number, isEstimated?: boolean) =>
     isEstimated ? `~${count}` : String(count);
   const original = compression.originalTokenCount ?? 0;
@@ -891,6 +956,8 @@ export function projectCompression(compression: {
     case CompressionStatus.COMPRESSION_FAILED_INFLATED_TOKEN_COUNT:
       // For smaller histories (< 50k tokens), compression overhead likely
       // exceeds benefits; larger ones suggest a compression-prompt issue.
+      // 小さな履歴（5 万トークン未満）では圧縮のオーバーヘッドが利点を上回りやすい。大きな履歴でこうなる場合は
+      // 圧縮用プロンプトの問題を示唆する。
       return original < 50000
         ? 'Compression was not beneficial for this history size.'
         : 'Chat history compression did not reduce size. This may indicate issues with the compression prompt.';
@@ -905,7 +972,7 @@ export function projectCompression(compression: {
   }
 }
 
-/** Shared body of the quit summary and the `/stats` StatsDisplay. */
+/** Shared body of the quit summary and the `/stats` StatsDisplay. （終了時サマリーと `/stats` の StatsDisplay で共有する本文） */
 function renderStatsSections(
   duration: string,
   stats: SessionStatsState,
@@ -959,6 +1026,8 @@ function renderStatsSections(
       );
       // ink renders the /stats-model tip only inside this savings block
       // (StatsDisplay ModelUsageTable), so it disappears with the block.
+      // ink は /stats model のヒントをこの節約ブロック内でのみ描画する（StatsDisplay の ModelUsageTable）ので、
+      // ブロックが無ければヒントも出ない。
       lines.push('');
       lines.push('» Tip: For a full token breakdown, run `/stats model`.');
     }
@@ -966,7 +1035,7 @@ function renderStatsSections(
   return lines;
 }
 
-/** Parity of SessionSummaryDisplay (quit): session summary + resume hint. */
+/** Parity of SessionSummaryDisplay (quit): session summary + resume hint. （SessionSummaryDisplay（終了時）と同等の出力: セッションのサマリー + 再開方法のヒント） */
 export function projectQuit(
   duration: string,
   stats: SessionStatsState | undefined,
@@ -978,6 +1047,8 @@ export function projectQuit(
   } else {
     lines.push(`Session duration: ${duration}`);
   }
+  // 【補足】プロンプトを 1 回以上送信し、かつチャット記録サービスが有効（セッションがディスクに保存されている）
+  // 場合だけ `qwen --resume <id>` の案内を出す。`?.()` はメソッドが無い（モック等）場合に呼び出しを省略する。
   if (stats && stats.promptCount > 0 && config?.getChatRecordingService?.()) {
     lines.push('');
     lines.push(
@@ -987,7 +1058,7 @@ export function projectQuit(
   return lines.join('\n');
 }
 
-/** Parity of StatsDisplay (the `/stats` history item). */
+/** Parity of StatsDisplay (the `/stats` history item). （StatsDisplay（`/stats` の履歴アイテム）と同等の出力） */
 export function projectStats(
   duration: string,
   stats: SessionStatsState | undefined,
@@ -1001,7 +1072,7 @@ export function projectStats(
   return lines.join('\n');
 }
 
-/** Parity of messages/BtwMessage. */
+/** Parity of messages/BtwMessage. （messages/BtwMessage と同等の出力） */
 export function projectBtw(btw: {
   question: string;
   answer: string;
@@ -1016,7 +1087,9 @@ export function projectBtw(btw: {
   return lines.join('\n');
 }
 
-/** Extract a plain-text prompt from a confirm_action ReactNode prompt. */
+/** Extract a plain-text prompt from a confirm_action ReactNode prompt. （confirm_action の ReactNode 形式のプロンプトからプレーンテキストを取り出す） */
+// 【補足】React 要素（{ props: { children } }）を再帰的にたどり、文字列・数値の子だけを連結する。
+// unknown 型を typeof や in 演算子で段階的に絞り込む（型ガード、narrowing）典型例。
 export function extractPromptText(prompt: unknown): string {
   if (typeof prompt === 'string') return prompt;
   if (typeof prompt === 'number') return String(prompt);
@@ -1036,7 +1109,14 @@ export function extractPromptText(prompt: unknown): string {
 /**
  * Projects one special history item to text; null when the item kind has no
  * transcript rendering (dialog payloads, tool groups, …).
+ *
+ * 日本語
+ * 特殊な履歴アイテム 1 件をテキストに投影する。アイテムの種類にトランスクリプト上の描画が無い場合
+ * （ダイアログのペイロード、ツールグループなど）は null。
  */
+// 【補足】item.type による switch は、HistoryItem が判別可能なユニオン型（discriminated union）であることを利用している。
+// ただしここでは各アイテム固有のフィールドを読むために一度 Record<string, unknown> に変換し（`as unknown as`）、
+// 個別に型アサーションしている。統計系は ctx.stats が無ければ uiTelemetryService（プロセス全体のシングルトン）から読む。
 export function projectSpecialItemText(
   item: HistoryItemWithoutId,
   ctx: ItemProjectionContext,
@@ -1061,6 +1141,8 @@ export function projectSpecialItemText(
       // ink reads the pricing table from settings.merged.modelPricing
       // (useSettings); the old probe of config.getModelPricing() hit a
       // method that does not exist, so pricing never resolved.
+      // ink は料金表を settings.merged.modelPricing（useSettings）から読む。以前の config.getModelPricing() の
+      // 呼び出しは存在しないメソッドを叩いており、料金が一度も解決されなかった。
       const modelPricing = ctx.settings?.merged?.modelPricing;
       return projectModelStats(metrics, modelPricing);
     }
@@ -1128,6 +1210,8 @@ export function projectSpecialItemText(
       // ink's InfoMessage renders linkUrl/linkText as a footer link (the
       // URL prints when the terminal cannot render links), so headless/SSH
       // users can still recover it (/bug).
+      // ink の InfoMessage は linkUrl/linkText をフッターのリンクとして描画する（端末がリンクを描画できない場合は
+      // URL を出力する）ので、ヘッドレスや SSH のユーザーでも取り出せる（/bug）。
       const text = typeof record['text'] === 'string' ? record['text'] : null;
       const linkUrl =
         typeof record['linkUrl'] === 'string' ? record['linkUrl'] : null;
@@ -1144,6 +1228,7 @@ export function projectSpecialItemText(
       return typeof record['text'] === 'string' ? record['text'] : null;
     case 'error': {
       // ErrorMessage renders text + an optional secondary-color hint.
+      // ErrorMessage はテキスト + 任意のセカンダリ色のヒントを描画する。
       const hint =
         typeof record['hint'] === 'string' && record['hint']
           ? `\n${record['hint']}`
@@ -1155,11 +1240,14 @@ export function projectSpecialItemText(
   }
 }
 
-/** Decides every history kind a command can record: an event, or null. */
+/** Decides every history kind a command can record: an event, or null. （コマンドが記録しうるすべての履歴種別について、イベントにするか null にするかを決める） */
 export function projectItemToStreamEvent(
   item: HistoryItemWithoutId,
   ctx: ItemProjectionContext,
 ): OpenTuiStreamEvent | null {
+  // 【補足】呼び出し元: opentui-host.ts（コマンドが addItem した履歴アイテムをトランスクリプトへ追加する箇所）、
+  // opentui-app-shell.tsx。historyIsSynthetic: false は「実際の履歴アイテム由来」を示す印で、合成（synthetic）アイテム
+  // の場合はキー自体を付けない。
   const viaSpecialText = (): OpenTuiStreamEvent | null => {
     const text = projectSpecialItemText(item, ctx);
     return text === null
@@ -1195,12 +1283,15 @@ export function projectItemToStreamEvent(
     }
     // ink draws a notice (a Mod's own prompt, a background agent that
     // finished, a cron that fired) as an info row.
+    // ink は通知（Mod 自身のプロンプト、完了したバックグラウンドエージェント、発火した cron）を info 行として描く。
     case 'notification':
       return { type: 'info', text: item.text };
     case 'warning':
       return { type: 'warning', text: item.text };
     // No success row in the live model yet; ink's green SuccessMessage
     // renders as the info row. Reachable here only through /arena.
+    // ライブモデルにはまだ success 行が無いので、ink の緑色の SuccessMessage は info 行として描画する。
+    // ここに到達するのは /arena 経由のみ。
     case 'success':
       return { type: 'info', text: item.text };
     case 'error':
@@ -1278,6 +1369,18 @@ export function projectItemToStreamEvent(
     //    OpenTUI writer produces them (tool_use_summary is written by ink's
     //    use-llm-stream only; diff_stats comes from the file-history rewind
     //    flow, which has no OpenTUI seam).
+    //
+    // 日本語
+    // 明示的に何もしない種別。いずれも偶然ではなく判断の結果である:
+    //  - `tool_group`: ツールカードはライブストリーム自身のイベントから作られる。ディスパッチャーが書いた
+    //    グループを投影すると重複してしまう。
+    //  - `retry_countdown`, `vision_notice`, `gemini*`: ライブストリームがすでにイベントから畳み込んでいる。
+    //    履歴のコピーを描くと行が 2 回表示される。
+    //  - `help`: `/help` はダイアログになり、オーバーレイは help-content.ts から描画される。HELP メッセージを
+    //    返すコマンドは無いので、どちらのレンダラーでもこのアイテムは書かれない。
+    //  - 残り: ink は専用コンポーネントで描画し、OpenTUI でこれらを生成する書き手は無い（tool_use_summary は
+    //    ink の use-llm-stream だけが書き、diff_stats はファイル履歴の巻き戻しフローから来るが、そのフローには
+    //    OpenTUI 側の接続点が無い）。
     case 'tool_group':
     case 'retry_countdown':
     case 'vision_notice':
@@ -1290,17 +1393,28 @@ export function projectItemToStreamEvent(
     case 'diff_stats':
       return null;
     default: {
+      // 【補足】網羅性チェック（exhaustiveness check）。全種別を case で扱っていれば item はここで never 型になる。
+      // HistoryItem に新しい種別が追加されて case が無いとコンパイルエラーになり、対応漏れに気付ける。
       const exhaustive: never = item;
       return exhaustive;
     }
   }
 }
 
-/** Replays canonical history; live command projection must not duplicate tools. */
+/** Replays canonical history; live command projection must not duplicate tools. （正規の（canonical）履歴を再生する。ライブのコマンド投影ではツールを重複させてはならない） */
 export function projectHistoryToStreamEvents(
   history: readonly HistoryItem[],
   ctx: ItemProjectionContext,
 ): OpenTuiStreamEvent[] {
+  // 【補足】セッション再開（resume-session.ts）やセッション切り替え（session-switch.ts）、起動時の履歴表示
+  // （start-opentui-ui.tsx）で、保存済みの履歴をライブのストリームと同じイベント列に変換して再生する。
+  // 手順:
+  // 1. 各アイテムを種類に応じたイベント（user/text/thinking/tool-start〜tool-end など）に展開する。
+  //    'gemini'（アシスタント応答の先頭）の前には 'done' を入れ、直前のターンを区切る。
+  // 2. アイテムが表示用イベントを 1 つも生まなかった場合は 'canonical-history' のプレースホルダーを入れ、
+  //    履歴 ID との対応（巻き戻しなどで使う）を失わないようにする。
+  // 3. そのアイテム由来の全イベント（'done' 以外）に historyId と元のアイテム（canonicalHistoryItem）を付与する。
+  // 4. 最後に 'done' を追加してストリームを閉じる。
   const events: OpenTuiStreamEvent[] = [];
   for (const item of history) {
     const start = events.length;
@@ -1369,6 +1483,8 @@ export function projectHistoryToStreamEvents(
             tool.resultDisplay,
             tool.visionBridgeNotice,
           );
+          // 【補足】結果表示が無くても詳細表示（detailedDisplay）があれば空の tool-result を作り、
+          // 折りたたみ可能なツールに限って詳細表示を添付する。
           if (result || tool.detailedDisplay)
             events.push({
               ...(result ?? {

@@ -68,6 +68,8 @@ export interface SessionHookEntry {
    * そのためフォルダーが信頼されている間だけ実行される。イベントハンドラーは発火時に
    * `Config.isTrustedFolder()` を読み直すので、セッション途中で信頼が取り消されれば再起動なしで
    * フックは沈黙し、再び信頼されれば発火するようになる。
+   * 【注意: 実装との差異】hookEventHandler.ts の発火時チェックが実際に読むのは
+   * `Config.isExplicitlyTrustedFolder()`（明示的な信頼）であり、`isTrustedFolder()` ではない。
    */
   trustGated?: boolean;
 }
@@ -364,7 +366,8 @@ export class SessionHooksManager {
    * 戻り値: 一致したフックエントリの配列。
    * 【補足】ツール名系イベントでは getToolMatcherTargets() でツール名の別名一覧を得て、
    * マッチャーがどれかの別名に一致すれば対象とする（旧名で書かれた設定も効くようにするため【推測】）。
-   * hookEventHandler.ts から呼ばれる。
+   * hookEventHandler.ts のほか、hookSystem.ts の hasHooksMatchingTool() や
+   * core/coreToolScheduler.ts（PreToolUse の判定）からも呼ばれる。
    */
   getMatchingHooks(
     sessionId: string,

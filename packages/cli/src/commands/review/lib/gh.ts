@@ -10,6 +10,15 @@
 // qwen review のサブコマンドが使う GitHub CLI（gh）の薄いラッパー。
 // 全呼び出しがシェルを使わず execFileSync を通るため、macOS、Linux、Windows で引用符やエスケープの扱いが揃う。
 
+// 【補足】このファイルの役割: `gh` コマンドを子プロセスとして同期実行し、GitHub API の読み書きを行う共通ラッパー。
+// - 主な呼び出し元: packages/cli/src/commands/review/submit.ts（レビュー投稿）、fetch-diff.ts（PR 差分取得）、
+//   presubmit.ts、match-remote.ts、cleanup.ts、watch-repo.ts、meta.ts、agent-prompt.ts など。
+// - 提供機能: 一時エラーの再試行（gh / ghRaw / ghWithInputRetried）、非冪等な書き込み（ghWithInput）、
+//   JSON / ページング / NDJSON の解析（ghApi / ghApiAll / ghApiAllNested / parseNdjson）、
+//   GitHub Enterprise 向けのホスト切り替え（setGhHost / resolveGhHost / ghEnv）、認証確認（ensureAuthenticated）。
+// 【補足】execFileSync は Node.js の同期 API で、終了するまでイベントループをブロックする（Java の
+// ProcessBuilder#start + waitFor に近い）。シェルを経由しないので引数のインジェクションが起きにくい。
+
 import { execFileSync } from 'node:child_process';
 
 // ---------------------------------------------------------------------------
@@ -17,11 +26,15 @@ import { execFileSync } from 'node:child_process';
 // ---------------------------------------------------------------------------
 // 一時エラー時の再試行。
 
+// 【補足】再試行は最大 2 回、待ち時間は 3 秒 → 6 秒の線形増加（attempt + 1 倍）。
+// `3_000` の `_` は数値リテラルの区切り（Java の 3_000 と同じ）。
 const MAX_RETRIES = 2;
 const BASE_DELAY_MS = 3_000;
 
 /** Block the current thread without burning CPU (no busy-wait). */
 // ビジーループで CPU を消費せずに現在のスレッドを待機させる。
+// 【補足】Atomics.wait は本来ワーカー間同期用の API だが、誰も通知しない共有メモリで待つことで
+// 「指定ミリ秒だけ同期的に眠る」用途に流用している（Node.js には Thread.sleep 相当の同期 API がないため）。
 function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
@@ -29,6 +42,9 @@ function sleepSync(ms: number): void {
 const TRANSIENT_RE =
   /HTTP 5\d{2}|server is currently unavailable|service unavailable|bad gateway|internal server error/i;
 
+// 【補足】一時エラー（5xx 系・サービス利用不可）の判定。execFileSync が投げる例外には子プロセスの
+// stderr が付くので、その文字列とエラーメッセージの両方を TRANSIENT_RE で調べる。
+// `err: unknown` は Java の Object に近く、使う前に型ガード（typeof / instanceof）で絞り込む必要がある。
 export function isTransientGhError(err: unknown): boolean {
   const stderr =
     typeof (err as { stderr?: unknown }).stderr === 'string'
@@ -96,6 +112,9 @@ let ghHost: string | undefined;
 // values like `--help`/`-x`, which are interpolated into CLI invocations
 // downstream and misparsed as options (measured: a tampered plan carrying
 // host "--help" turned the welded issue-context call into a help print).
+// 先頭文字は英数字に限る。
+// そうしないと `--help` や `-x` のようなフラグ形の値まで許してしまい、後段の CLI 呼び出しに埋め込まれたときにオプションとして誤解釈される。
+// 実測では、改ざんされた計画にホスト "--help" が入っていたため、組み込まれた issue-context の呼び出しがヘルプ表示に変わった。
 export const HOSTNAME_RE = /^[A-Za-z0-9][A-Za-z0-9.-]*(?::\d+)?$/;
 
 // A leading dash makes the value flag-shaped on the command line
@@ -274,6 +293,8 @@ export function normalizeGhHostForUrl(host: string): string {
 // 行ごとの復号は例外を投げるかレコードを落とし、差分は制御コードを含むまま保存される。
 // 後からエスケープを外しても行構造は戻らないため、起動時に一律に対処する。
 // CLICOLOR_FORCE=1 は NO_COLOR に優先するので前者を0に固定し、GH_FORCE_TTY は0でも有効とみなされるので削除する。
+// 【補足】`{ ...process.env, CLICOLOR_FORCE: '0' }` はスプレッド構文による浅いコピー＋上書き。
+// 親プロセスの環境変数（process.env）自体は変更せず、子プロセス用の新しいオブジェクトを作る。
 export function ghEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, CLICOLOR_FORCE: '0' };
   delete env['GH_FORCE_TTY'];
@@ -461,6 +482,7 @@ export function parseNdjson(
   out: string,
   opts: { strict?: boolean } = {},
 ): unknown[] {
+  // 【補足】`??` は null/undefined のときだけ右辺を使う演算子。strict を省略すると true（厳密）になる。
   const strict = opts.strict ?? true;
   if (!out) return [];
   const values: unknown[] = [];
@@ -506,6 +528,7 @@ export function ensureAuthenticated(): void {
       execFileSync('gh', ['auth', 'status'], { stdio: 'pipe', env: ghEnv() });
       return;
     } catch (err) {
+      // 【補足】ENOENT は gh コマンド自体が見つからない（未インストール）場合なので再試行しない。
       if (attempt === 0 && (err as NodeJS.ErrnoException).code !== 'ENOENT') {
         sleepSync(2_000);
         continue;

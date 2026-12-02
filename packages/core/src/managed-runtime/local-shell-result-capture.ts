@@ -226,7 +226,9 @@ export class LocalShellResultCapture implements ShellRawCaptureSink {
   }
 
   // 【補足】失敗を記録する。エラーメッセージが 'size_limit' / 'quota_exhausted' ならその理由、
-  // それ以外はすべて 'storage_failed' に分類する（ストアの戻りコードを Error のメッセージとして運んでいる）。
+  // それ以外（ストアの拒否コード managed_tool_result_* を載せた Error を含む）はすべて 'storage_failed' に分類する。
+  // 'size_limit' は本クラス内で投げる Error、'quota_exhausted' はリモート公開側
+  // （packages/cli/src/serve/remote-shell-result-publication.ts）が投げる Error のメッセージ。
   private fail(cause: unknown): void {
     this.failed = true;
     this.failureReason =

@@ -1115,7 +1115,8 @@ export class PoolEntry {
     // （設計: 「最初のアイドルで開始し、決してリセットしない」）。現在 `cancelDrainTimer` は
     // ドレイン猶予のタイマーだけを解除し、maxIdle タイマーはエントリの生存期間中ずっと残り、
     // `forceShutdown`（エントリの終端遷移）でのみクリアされる。
-    // 【補足】例外として doRestartInner() も maxIdleTimer を明示的にクリアする。
+    // 【補足】例外として doRestartInner() と無言切断の経路（statusChangeListener）も
+    // maxIdleTimer を明示的にクリアする。
   }
 
   /**
@@ -1695,7 +1696,7 @@ export class PoolEntry {
     // `this.subscribers` を直接走査して新しいスナップショットを再適用し、各セッションの
     // レジストリが新しいツール/プロンプト/リソースを得るようにする（SessionMcpView.applyTools が
     // 「古いものを外してから新しいものを登録する」契約を内部で処理する）。
-    // 1 つのビューの失敗が他のビューへの反映を止めないよう、ビューごとに try/catch する。
+    // 【補足】1 つのビューの失敗が他のビューへの反映を止めないよう、ビューごとに try/catch する。
     for (const [sid, view] of this.subscribers) {
       try {
         view.applyTools(this.toolsSnapshot);

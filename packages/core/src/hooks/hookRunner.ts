@@ -631,7 +631,8 @@ function probePidLiveness(
 }
 
 // 【補足】スーパーバイザー配下で動く生き残りフック本体（スーパーバイザーから通知された PID）を終了させる。
-// 中断やタイムアウト時に、スーパーバイザー自体の終了とは別に呼ばれる（executeCommandHook の startTermination）。
+// 中断（abort）時に、スーパーバイザー自体の終了とは並行して呼ばれる（executeCommandHook の startTermination）。
+// 生き残りフックのタイムアウトは親ではなくスーパーバイザー側が処理するため、親のタイマーからは呼ばれない。
 async function terminateSurvivingHookProcessGroup(
   pid: number,
   graceMs = HOOK_TERMINATE_GRACE_MS,
@@ -756,8 +757,8 @@ async function terminateSurvivingHookProcessGroup(
  * 日本語
  * function フックは入力を参照で受け取る。PreToolUse フックには専用のコピーを渡すので、
  * ツール入力を変更できるのは返した出力（updatedInput など）を通じてだけになる。
- * 【補足】コピーしないと、function フックが input.tool_input を直接書き換えて、権限チェック済みの
- * ツール引数を検証なしにすり替えられてしまう。structuredClone はディープコピー。
+ * 【補足】structuredClone はディープコピー。【推測】コピーしないと、function フックが input.tool_input を
+ * 直接書き換えて、出力の検証を経ずにツール引数をすり替えられてしまう（並列実行時は他のフックにも波及する）。
  */
 function isolatedHookInput(
   eventName: HookEventName,
@@ -1463,9 +1464,9 @@ export class HookRunner {
       }
       let isolationUnavailable = false;
 
-      // 【補足】親（CLI 本体）の終了後も完了させるべきイベントかどうか。MessageDisplay は投げっぱなしで
-      // 頻繁に発火し、StopFailure / SessionDelete は終了間際に発火するため、親が先に終了しても
-      // フックが途中で殺されないようスーパーバイザー方式を使う。
+      // 【補足】親（CLI 本体）の終了後も完了させるべきイベントかどうか。該当イベントはスーパーバイザー方式で
+      // 起動し、親が先に終了してもフックが途中で殺されないようにする。【推測】MessageDisplay は投げっぱなしで
+      // 頻繁に発火し、StopFailure / SessionDelete は終了間際に発火するため対象になっている。
       const survivesParentExit =
         !options?.waitForProcessTree &&
         (eventName === HookEventName.MessageDisplay ||
@@ -1475,7 +1476,7 @@ export class HookRunner {
       let child: ChildProcess;
       if (survivesParentExit) {
         parentIndependentInputPath = createSurvivingHookInputFile(input);
-        // 【補足】スーパーバイザー自身の起動では NODE_OPTIONS を外し（ユーザー設定の --require 等の影響を
+        // 【補足】スーパーバイザー自身の起動では NODE_OPTIONS を外し（【推測】ユーザー設定の --require 等の影響を
         // 避けるため）、元の値は引数で渡してフック本体の起動時に復元させる。
         // stdio の 4 番目（fd 3）を 'pipe' にして状態通知用のチャネルにしている。
         // unref() により、このプロセスやストリームが親のイベントループの終了を妨げないようにする。
@@ -1928,7 +1929,7 @@ export class HookRunner {
   // 3. JSON オブジェクト（二重エンコードされた JSON 文字列も可）なら構造化出力 HookOutput として採用。
   // 4. `{` で始まるのに JSON として壊れている出力は非ブロッキングエラー（モデルには何も渡さない）。
   // 5. それ以外はプレーンテキストとして convertPlainTextToHookOutput で変換。
-  // 6. Stop / SubagentStop / PreCompact の終了コード 2 は decision を 'deny' に揃える。
+  // 6. Stop / SubagentStop / PreCompact の終了コード 2 は、decision が block/deny でなければ 'deny' にする。
   // exitCode が null（シグナルで殺された）の場合は失敗扱いで exitCode=-1 とする。
   commandResult(
     hookConfig: CommandHookConfig,

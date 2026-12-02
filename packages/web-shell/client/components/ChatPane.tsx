@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 1 つのデーモンセッションに対応する「自己完結型のチャット画面（ペイン）」。
+// トランスクリプト表示、ストリーミング状態、承認（permission）ダイアログ、入力欄（composer）、
+// キュー済みプロンプト、ゴール（/goal）制御、プランモード、モデル/承認モード切替、スラッシュコマンド、
+// 失敗したプロンプトの再送、コンテキスト圧縮などを 1 ペイン分まとめて扱う。
+// 親の DaemonSessionProvider ごとに 1 つ描画され、複数並べると分割表示（split view）になる。
+// 主な呼び出し元: components/SplitView.tsx（分割ビューの各ペイン）、components/artifacts/SessionPanel.tsx、
+// components/artifacts/SideTaskPanel.tsx（サイドタスク/サブセッション表示）。
+// 実際のチャット UI の描画は chat-core/ChatSurface.tsx に委譲し、このファイルはデーモン SDK の
+// フック（useConnection / useActions / useTranscriptStore 等）から状態と操作を組み立てる「接着層」。
 import { randomUUID } from '../utils/random-uuid.js';
 import { useWorkspaceFileChanges } from './artifacts/useWorkspaceFileChanges';
 import { useModelRefresh } from '../hooks/useModelRefresh';
@@ -171,6 +180,8 @@ import accentStyles from './WorkspaceAccent.module.css';
 
 // Split-view panes get the same session-scoped composer controls as the main
 // chat. The width toggle is omitted because panes size themselves.
+// 分割ビューの各ペインにも、メインチャットと同じセッション単位の入力欄コントロールを付ける。
+// 幅の切り替えボタンは、ペインが自分でサイズを決めるので省いている。
 const PANE_TOOLBAR_ACTIONS: readonly ComposerToolbarAction[] = [
   'addMenu',
   'approvalMode',
@@ -182,6 +193,8 @@ const PANE_TOOLBAR_ACTIONS: readonly ComposerToolbarAction[] = [
 ];
 const EMPTY_VOICE_WORKSPACE_REVISIONS: Readonly<Record<string, number>> = {};
 
+// 【補足】モニター詳細機能がサポートされている時だけ MonitorDetailsProvider で包むラッパー。
+// 無効時は children をそのまま返す（コンテキストを提供しない）。
 function OptionalMonitorDetailsProvider({
   enabled,
   onOpen,
@@ -198,10 +211,11 @@ function OptionalMonitorDetailsProvider({
   );
 }
 
+// 【補足】ペインのヘッダーに追加アクションを描画するホスト側コールバックへ渡す情報。
 export interface PaneHeaderActionsInfo {
   sessionId: string;
   workspaceCwd?: string;
-  /** The pane's own session actions; lets an action drive session data. */
+  /** The pane's own session actions; lets an action drive session data. （このペイン自身のセッション操作。アクションからセッションデータを操作できるようにする。） */
   sessionActions?: DaemonSessionActions;
 }
 
@@ -209,6 +223,11 @@ export type PaneHeaderActionsRenderer = (
   info: PaneHeaderActionsInfo,
 ) => ReactNode;
 
+// 【補足】送信に失敗した（またはサーバーが受理したか不明な）プロンプトの記録。
+// 再送（retry）ボタンで同じ内容・同じ冪等キー（idempotencyKey）を使って送り直すために保持する。
+// - owner: 送信時点のセッション所有情報（admissionOwnerRef と同一オブジェクトかで世代判定する）
+// - block / messageId: トランスクリプト上の対応するユーザーメッセージ
+// - reason: 'failed'（確実に拒否された）/ 'uncertain'（通信断などで受理されたか不明）
 interface PaneFailedPrompt {
   owner: { sessionId: string | undefined };
   sessionId: string | undefined;
@@ -223,6 +242,7 @@ interface PaneFailedPrompt {
   reason: 'failed' | 'uncertain';
 }
 
+// 【補足】トランスクリプトの末尾から遡って、最後のユーザーメッセージ（巻き戻し対象になるもの）を探す。
 function getLatestPaneUserBlock(
   blocks: readonly DaemonTranscriptBlock[],
 ): DaemonTranscriptBlock | undefined {
@@ -235,6 +255,9 @@ function getLatestPaneUserBlock(
   return undefined;
 }
 
+// 【補足】2 つのユーザーブロックが同じメッセージを指すか判定する。オブジェクト同一 or ID 一致、
+// あるいは元レコード ID 列（sourceRecordIds）が完全一致すれば同一とみなす。
+// トランスクリプト再読み込みでブロック ID が変わっても同じメッセージを追跡できるようにするため。
 function matchesPaneUserBlock(
   block: DaemonTranscriptBlock | undefined,
   target: DaemonTranscriptBlock,
@@ -253,19 +276,23 @@ function matchesPaneUserBlock(
 }
 
 export interface ChatPaneProps {
-  /** Header label; falls back to the session's own display name / id. */
+  /** Header label; falls back to the session's own display name / id. （ヘッダーの表示名。省略時はセッション自身の表示名または ID を使う。） */
   title?: string;
-  /** Session-list metadata for the shared title details. */
+  /** Session-list metadata for the shared title details. （タイトル詳細ツールチップ用の、セッション一覧のメタデータ。） */
   sessionSummary?: DaemonSessionSummary;
   showSessionDetails?: boolean;
-  /** Last interacted pane, independent of whether its session is running. */
+  /** Last interacted pane, independent of whether its session is running. （最後に操作されたペインか。セッションが実行中かどうかとは無関係。） */
   isActive?: boolean;
-  /** Must be referentially stable; reports pending state and unmount cleanup. */
+  /** Must be referentially stable; reports pending state and unmount cleanup. （参照が安定している必要がある。承認待ち状態と、アンマウント時の解除を通知する。） */
   onApprovalChange?: (sessionId: string, pending: boolean) => void;
   /**
    * The workspace this pane's session lives in. Passed explicitly by the split
    * view (which knows it per session); falls back to the connection's own
    * workspace.
+   *
+   * 日本語
+   * このペインのセッションが属するワークスペース（cwd）。セッションごとにそれを知っている分割ビューが
+   * 明示的に渡す。省略時は接続自身のワークスペースを使う。
    */
   workspaceCwd?: string;
   /**
@@ -284,6 +311,19 @@ export interface ChatPaneProps {
    * itself must render the popover through a portal — one rendered as a
    * descendant of the action (or anchored to its bounding box) would be
    * invisible or mispositioned while collapsed.
+   *
+   * 日本語
+   * ペインのヘッダーで、組み込みの最大化/閉じるボタンの前に描画する追加アクション。
+   * このペインのセッション ID（分かればワークスペースも）を受け取るので、ホストは各コントロールを
+   * 正しいセッションに紐付けられる。タイトルの横に収まらなくなると、`…` のオーバーフローメニューに畳まれる。
+   *
+   * 各子要素は単一の操作可能要素（ボタンまたはリンク）であること。畳まれた時、オーバーフローメニューは
+   * アクションを一覧表示し、クリックをその要素へ転送する。各項目のラベルはアクセシブルネームから取る
+   * （装飾用の `aria-hidden` グリフは無視される）。アクションのインスタンスは、畳まれている間も
+   * ペイン外の非表示スロットにマウントされたままなので状態が保たれる。ただしそのスロットは
+   * `visibility: hidden` なので、自分自身にアンカーしたポップオーバーを開くアクションは、ポップオーバーを
+   * ポータル経由で描画しなければならない。アクションの子孫として描画したり、その外接矩形にアンカーしたり
+   * すると、畳まれている間は見えないか位置がずれてしまう。
    */
   renderHeaderActions?: PaneHeaderActionsRenderer;
   onClose?: () => void;
@@ -291,13 +331,17 @@ export interface ChatPaneProps {
    * Toggle this pane between maximized (solo, filling the whole split) and the
    * tiled layout. Omitted when only one pane is open — there's nothing to
    * maximize against.
+   *
+   * 日本語
+   * このペインを最大化（単独で分割領域全体を占める）とタイル配置の間で切り替える。
+   * ペインが 1 つしか開いていない時は、最大化する意味が無いので省略される。
    */
   onToggleMaximize?: () => void;
-  /** Whether this pane is currently the maximized (solo) one. */
+  /** Whether this pane is currently the maximized (solo) one. （このペインが現在最大化（単独表示）されているか。） */
   isMaximized?: boolean;
   onError?: (error: unknown, fallback: string) => void;
   onImageIngestionNotice?: (tone: 'warning' | 'error', message: string) => void;
-  /** Host slash-command callback shared with the main chat composer. */
+  /** Host slash-command callback shared with the main chat composer. （メインチャットの入力欄と共有する、ホスト側のスラッシュコマンド処理コールバック。） */
   onSlashCommand?: WebShellSlashCommandHandler;
   modelManagement?: WebShellModelManagementOptions;
   unavailableModels?: readonly WebShellUnavailableModel[];
@@ -320,18 +364,18 @@ export interface ChatPaneProps {
     artifacts: readonly DaemonSessionArtifact[],
   ) => void;
   messageTurnOutputs?: readonly TurnOutputKind[];
-  /** Render inside a parent surface that already provides its own frame. */
+  /** Render inside a parent surface that already provides its own frame. （独自の枠をすでに持つ親の表示面の中に埋め込んで描画する。） */
   embedded?: boolean;
-  /** Show the session without a composer; approvals still render. */
+  /** Show the session without a composer; approvals still render. （入力欄なしでセッションを表示する（読み取り専用）。承認ダイアログは表示される。） */
   readOnly?: boolean;
   onFirstPromptAdmitted?: (text: string) => void;
-  /** Whether this pane owns Session Catalog turn-completion reconciliation. */
+  /** Whether this pane owns Session Catalog turn-completion reconciliation. （このペインが、セッションカタログへの「ターン完了」の反映を担当するか。） */
   reportCatalogTurnCompletion?: boolean;
   hidden?: boolean;
   voiceUserRevision?: number;
   voiceWorkspaceRevisions?: Readonly<Record<string, number>>;
   voiceWorkspaces?: readonly DaemonWorkspaceCapability[];
-  /** Enable the app-scoped experimental Session Workflow presentation. */
+  /** Enable the app-scoped experimental Session Workflow presentation. （アプリ単位の実験的な「セッションワークフロー」表示を有効にする。） */
   sessionWorkflowEnabled?: boolean;
   showResponseTokensPerSecond?: boolean;
   planControlVisible?: boolean;
@@ -343,6 +387,12 @@ export interface ChatPaneProps {
  * one window is the split view: every pane has its own transcript, streaming
  * state, approvals, and composer, and the browser scopes keyboard focus to the
  * pane the user clicks into — so there is no cross-pane approval arbitration.
+ *
+ * 日本語
+ * 入れ子になっている `DaemonSessionProvider` のセッションに閉じた、自己完結型の対話チャット。
+ * これを N 個（それぞれ専用のプロバイダーの下で）1 つのウィンドウ内に描画したものが分割ビューになる。
+ * 各ペインは独自のトランスクリプト、ストリーミング状態、承認、入力欄を持ち、キーボードフォーカスは
+ * ユーザーがクリックしたペインにブラウザーが限定する。そのため、ペインをまたいだ承認の調停は不要。
  */
 export function ChatPane({
   title,
@@ -381,6 +431,11 @@ export function ChatPane({
   showResponseTokensPerSecond = false,
   planControlVisible = false,
 }: ChatPaneProps) {
+  // 【補足】ここからはデーモン SDK のフック群で、このペインのセッション状態を取得する:
+  // - useConnection(): セッション ID・接続状態・ワークスペース・機能（capabilities）・ゴール状態など
+  // - useActions(): プロンプト送信・キャンセル・モデル変更などセッション操作
+  // - useWorkspace(): ワークスペース単位の API クライアントと機能
+  // - useWebShellCustomization(): 埋め込み先ホストによるカスタマイズ（フッター、許可する承認モード等）
   const { t, language } = useI18n();
   const parentSurfaceVisible = useContext(McpAppVisibilityContext);
   const {
@@ -394,6 +449,7 @@ export function ChatPane({
   const actions = useActions();
   const sessionOwnerGuard = useDaemonSessionOwnerGuard();
   const workspace = useWorkspace();
+  // 【補足】設定（承認モード等）を読む対象ワークスペース。スタンドアロン（ワークスペース無し）セッションでは undefined。
   const paneSettingsCwd =
     connection.sessionContext?.kind === 'standalone'
       ? undefined
@@ -416,6 +472,8 @@ export function ChatPane({
   );
   // Each pane owns its DaemonSessionProvider, so each publishes the daemon's
   // live prompt state into its own provider (#9487).
+  // 各ペインは自分の DaemonSessionProvider を持つので、デーモン上で実行中のプロンプト状態を
+  // それぞれ自分のプロバイダーへ公開する（#9487）。
   const daemonHasActivePrompt = useDaemonActivePromptBridge(
     workspace.client,
     workspaceCwd ?? connection.workspaceCwd,
@@ -423,8 +481,11 @@ export function ChatPane({
   );
   const sessionHasActivePrompt =
     daemonHasActivePrompt || !!connection.backgroundTurn;
+  // 【補足】非同期コールバック内から最新値を読むために ref にも保持する（以降も同じ「xxxRef.current = xxx」パターンが多数ある）。
   const sessionHasActivePromptRef = useRef(sessionHasActivePrompt);
   sessionHasActivePromptRef.current = sessionHasActivePrompt;
+  // 【補足】トランスクリプトのブロック列（デーモンからのイベントを集約したもの）を、描画フレーム単位で
+  // まとめて取得し、表示用のメッセージ配列へ変換する。
   const { blocks, blockChangeSummary } = useAnimationFrameTranscriptSnapshot();
   const messages = useMessagesFromBlocks(t, blocks, blockChangeSummary);
   const taskActivityKey = useMemo(
@@ -436,6 +497,10 @@ export function ChatPane({
   // The activity fact travels beside the key, derived structurally — the
   // key itself is not parseable back (callId is unconstrained text) — and
   // gated on the endpoint the hook will actually poll.
+  // 「実行中のタスクがあるか」という事実はキーとは別に、メッセージ構造から導いて一緒に渡す。
+  // キー自体からは逆算できない（callId は任意のテキストのため）。また、フックが実際にポーリングする
+  // エンドポイント（ワークフローが有効か）に応じて判定を切り替える。
+  // 【補足】useBackgroundTasks はこのキー/フラグの変化をきっかけにバックグラウンドタスク一覧を再取得する。
   const taskActivityActive = useMemo(
     () => hasActiveTaskActivity(messages, { workflowsEnabled }),
     [messages, workflowsEnabled],
@@ -451,6 +516,11 @@ export function ChatPane({
   const transcriptHistory = useTranscriptHistory();
   const store = useTranscriptStore();
   const streamingState = useStreamingState();
+  // 【補足】ゴール（/goal）制御の状態:
+  // - goalControlBusy: 一時停止/再開/クリア等の操作中ラッチ（二重送信防止）
+  // - goalControlOpSeqRef / goalControlOwnerRef: 操作の通し番号と、ラッチを持つ操作（とそのセッション）
+  // - goalEditOpen / goalEditError: ゴール編集ダイアログの開閉とエラー
+  // liveGoalSnapshot は完了済みゴールを除いた現在のゴール状態（完了したらストリップを消す）。
   const [goalControlBusy, setGoalControlBusy] = useState(false);
   const goalControlOpSeqRef = useRef(0);
   const goalControlOwnerRef = useRef<
@@ -473,6 +543,10 @@ export function ChatPane({
     // in flight — which a server-side goal replacement would otherwise do —
     // re-enables the strip and lets a second control dispatch against the same
     // expected revision, so one of the two loses with a 409.
+    // ビジーラッチを解除するのは、それを保持する制御操作が無い場合か、その操作が既に離れたセッションの
+    // ものである場合（その操作の `finally` ではもうここで解除できない）だけにする。操作がまだ進行中なのに
+    // 解除すると（サーバー側でゴールが置き換わるとそうなりがち）、ストリップが再び有効になり、同じ期待
+    // リビジョンに対して 2 つ目の制御が送られてしまい、どちらかが 409（競合）で失敗する。
     if (!owner || owner.sessionId !== connection.sessionId) {
       goalControlOwnerRef.current = undefined;
       setGoalControlBusy(false);
@@ -485,6 +559,8 @@ export function ChatPane({
     connectionGoalComplete,
   ]);
   const { artifacts, hydrated, refresh } = useSessionArtifacts();
+  // 【補足】サブエージェント（agent ツール）呼び出しの詳細を右パネルで開く。
+  // サブエージェント種別は引数 subagent_type、無ければ rawOutput.subagentName から取得してタイトルに使う。
   const openSubagentDetails = useCallback(
     (tool: ACPToolCall, parentSessionId = connection.sessionId) => {
       if (
@@ -528,6 +604,9 @@ export function ChatPane({
     connection.capabilities?.features.includes(
       SESSION_MONITOR_TOOL_CORRELATION_FEATURE,
     ) === true && onOpenMonitor !== undefined;
+  // 【補足】モニターツール呼び出しに対応するバックグラウンドタスクを探して詳細を開く。
+  // await の間にセッションが切り替わったら（monitorSessionIdRef で検知）結果を捨てる。
+  // 戻り値 true/false は「開けたか」で、呼び出し側（MonitorDetailsProvider）が代替表示を判断する。
   const openMonitorDetails = useCallback(
     async (tool: ACPToolCall): Promise<boolean> => {
       const sessionId = monitorSessionIdRef.current;
@@ -550,6 +629,7 @@ export function ChatPane({
     },
     [actions, onOpenMonitor],
   );
+  // 【補足】このペインの成果物（artifacts）一覧を親へ通知し、アンマウント/セッション切替時は空にする。
   useEffect(() => {
     const sessionId = connection.sessionId;
     if (!sessionId) return;
@@ -560,6 +640,10 @@ export function ChatPane({
   }, [artifacts, connection.sessionId, onPaneArtifactsChange]);
   const streamingStateRef = useRef(streamingState);
   streamingStateRef.current = streamingState;
+  // 【補足】セッションカタログ（サイドバーのセッション一覧）へ「ターン完了」を通知するための追跡。
+  // ストリーミングが idle 以外になった時点のセッション ID とワークスペースを覚えておき、
+  // 同じセッション・同じワークスペースのまま idle に戻った時だけ turnCompleted() を呼ぶ。
+  // 途中でセッションが切り替わった場合に、別セッションの完了として誤報告しないため。
   const catalogOwnerCwd =
     connection.workspaceCwd &&
     workspaceCwd &&
@@ -614,6 +698,8 @@ export function ChatPane({
   const firstPromptAdmittedRef = useRef(false);
   const blocksRef = useRef(blocks);
   blocksRef.current = blocks;
+  // 【補足】ストアの最新スナップショットからブロック列を読む（描画フレーム待ちの blocks より新しい）。
+  // getSnapshot を持たないストア実装ではレンダー時点の blocks にフォールバックする。
   const readCurrentBlocks = useCallback(
     (): readonly DaemonTranscriptBlock[] =>
       (
@@ -631,6 +717,8 @@ export function ChatPane({
     failedPromptRef.current = next;
     setFailedPrompt(next);
   }, []);
+  // 【補足】セッションが変わるたびに新しいオブジェクトへ差し替える「所有者トークン」。
+  // 非同期の送信処理は開始時のトークンを保持し、完了時に同一オブジェクトかで古い処理かを判定する。
   const admissionOwnerRef = useRef({ sessionId: connection.sessionId });
   if (admissionOwnerRef.current.sessionId !== connection.sessionId) {
     admissionOwnerRef.current = { sessionId: connection.sessionId };
@@ -639,6 +727,12 @@ export function ChatPane({
     firstPromptAdmittedRef.current = false;
     updateFailedPrompt(null);
   }, [connection.sessionId, updateFailedPrompt]);
+  // 【補足】失敗プロンプト記録の整合性維持。トランスクリプトが更新されるたびに:
+  // 1. セッションが違えば破棄
+  // 2. ストアの最新ブロックに該当ユーザーメッセージが無くなっていれば（削除/巻き戻し）破棄
+  // 3. 描画済みブロックで該当メッセージに promptId が付いた（サーバーが受理した）なら破棄
+  // 4. その後ろにユーザー/アシスタント/思考/ツールのブロックが続いていれば（会話が進んだ）破棄
+  // 5. ブロックが再生成されて ID/参照が変わっていれば、記録を新しいブロックへ付け替える
   useEffect(() => {
     const failed = failedPromptRef.current;
     if (!failed) return;
@@ -697,12 +791,14 @@ export function ChatPane({
     },
     [actions, connection.sessionId],
   );
+  // 【補足】トランスクリプトのページング機能がある場合だけ、再読み込み（reloadSession）を提供する。
   const transcriptReloadSupported =
     connection.capabilities?.features.includes(
       SESSION_TRANSCRIPT_PAGINATION_FEATURE,
     ) === true;
   const editorRef = useRef<EditorHandle | null>(null);
   const transcriptViewportRef = useRef<MessageListHandle>(null);
+  // 【補足】フォローアップ提案（次に送ると良さそうな入力の候補）。採用すると入力欄へ挿入する。
   const {
     followupState,
     onAcceptFollowup,
@@ -726,6 +822,8 @@ export function ChatPane({
   modelManagementRef.current = modelManagementPolicy;
   const onSlashCommandRef = useRef(onSlashCommand);
   onSlashCommandRef.current = onSlashCommand;
+  // 【補足】サブスクリプションのログアウトコマンド処理。応答中・実行中プロンプトあり・ゴールゲートで
+  // ブロック中は実行させず警告を出す。通知はトランスクリプトへローカルの status ブロックとして追加する。
   const {
     available: subscriptionAvailable,
     handleCommand: handleSubscriptionLogout,
@@ -755,6 +853,9 @@ export function ChatPane({
       ]),
     onError: reportError,
   });
+  // 【補足】トランスクリプトから「承認待ちの権限要求」を抽出し、通常のツール承認と
+  // ask_user（モデルからユーザーへの質問）に振り分ける。プラン終了（exit plan）の承認なら、
+  // ワークフロー表示用に有効な TODO 一覧も求める。
   const pendingApproval = useMemo(
     () => extractPendingPermission(blocks),
     [blocks],
@@ -775,16 +876,21 @@ export function ChatPane({
   // Tracked in a ref so an async approval-mode switch (handleSelectMode) reads
   // the approval current when setApprovalMode *resolves*, not a stale one
   // captured at click time — mirrors App's pendingApprovalRef.
+  // ref で追跡するのは、非同期の承認モード切替（handleSelectMode）が、クリック時に捕まえた古い承認ではなく
+  // setApprovalMode が *完了した時点* の承認を読めるようにするため。App の pendingApprovalRef と同じ方式。
   const pendingToolApprovalRef = useRef(pendingToolApproval);
   pendingToolApprovalRef.current = pendingToolApproval;
   const approvalActive =
     pendingToolApproval !== null || pendingAskUserApproval !== null;
+  // 【補足】承認待ち状態を親（分割ビュー）へ通知する。親はタブやペイン枠に「承認待ち」を表示できる。
   useEffect(() => {
     const sessionId = connection.sessionId;
     if (!sessionId || !onApprovalChange) return;
     onApprovalChange(sessionId, approvalActive);
     return () => onApprovalChange(sessionId, false);
   }, [connection.sessionId, approvalActive, onApprovalChange]);
+  // 【補足】音声入力の対象ワークスペースを決める。ペインのワークスペースと接続のワークスペースが
+  // 一致している場合だけ有効（不一致ならどのワークスペースに音声を送るか曖昧なので無効）。
   const paneVoiceCwd =
     connection.sessionId &&
     connection.workspaceCwd &&
@@ -816,6 +922,8 @@ export function ChatPane({
     [voiceTarget, voiceUserRevision, voiceWorkspaceRevisions],
   );
   const isResponding = streamingState !== 'idle';
+  // 【補足】ターン（ユーザー発話 1 回分）ごとの成果物・ファイル変更・スケジュール済みタスクを集計し、
+  // 各メッセージの下に「このターンの出力」として表示するためのデータを作る。
   const artifactsByTurn = useMemo(
     () =>
       getArtifactsByTurn(messages, artifacts, connection.workspaceCwd || ''),
@@ -842,6 +950,8 @@ export function ChatPane({
     () => new Set<TurnOutputKind>(messageTurnOutputs ?? TURN_OUTPUT_KINDS),
     [messageTurnOutputs],
   );
+  // 【補足】デーモンの機能フラグ（capabilities.features）で、応答中（mid-turn）の追加メッセージ
+  // 操作・問い合わせ・即時送信・添付の注入がサポートされているかを判定する。古いデーモンとの互換のため。
   const canMutateMidTurn =
     connection.capabilities?.features.includes(
       'session_mid_turn_message_mutation',
@@ -855,6 +965,9 @@ export function ChatPane({
     true;
   const canInjectMidTurnMedia =
     connection.capabilities?.features.includes('session_attachments') === true;
+  // 【補足】応答中に入力されたプロンプトのキュー管理（hooks/useQueuedPrompts.ts）。
+  // 応答完了後に順次送信したり、「今すぐ送る」で応答中に差し込んだり、編集・削除したりできる。
+  // writeBlocked: 読み取り専用ペインやランタイム停止中はキューへの書き込みを禁止する。
   const {
     queuedPrompts,
     queuedTexts,
@@ -895,6 +1008,11 @@ export function ChatPane({
   // Anchor the streaming timer to the turn's own start (the last user message's
   // timestamp) rather than letting StreamingStatus fall back to "now" — so a
   // pane opened mid-turn shows the real elapsed time, not a reset-to-zero clock.
+  // ストリーミング中の経過時間タイマーを、StreamingStatus の既定である「現在時刻」ではなく、
+  // そのターン自身の開始時刻（最後のユーザーメッセージのタイムスタンプ）に合わせる。これにより、
+  // ターンの途中で開いたペインでも、ゼロから数え直した時計ではなく実際の経過時間を表示できる。
+  // 【補足】優先順: このセッションのローカル送信開始時刻 → バックグラウンドターンの開始時刻 →
+  // 最後のユーザーメッセージ（他エージェントへの送信は除く）の時刻。
   const activeTurnStartedAt = useMemo(() => {
     if (
       connection.localPrompt &&
@@ -919,6 +1037,12 @@ export function ChatPane({
     connection.sessionId,
   ]);
 
+  // 【補足】ゴール（/goal）の置換・編集・一時停止・再開・クリアをデーモンへ送る共通処理。
+  // 1. セッション所有者ガードを取得し、操作番号を振ってビジーラッチを取る
+  // 2. 最新のゴールを取得し、置換/編集なら開始時と同じゴールか確認（別ゴールに変わっていたらエラー）
+  // 3. buildGoalControlRequest で期待リビジョン付きのリクエストを組み立てて送信
+  // 4. 送信失敗時はゴール状態を取り直してから例外を再送出（表示を最新に保つ）
+  // 5. finally で、自分がまだラッチの所有者なら解除する
   const controlGoal = useCallback(
     async (
       action: 'replace' | 'edit' | 'pause' | 'resume' | 'clear',
@@ -955,6 +1079,8 @@ export function ChatPane({
       } finally {
         // A newer operation (or a session change) owns the latch now; leave it
         // to whoever owns it rather than releasing it under them.
+        // より新しい操作（またはセッション切替）が今はラッチを所有している。その所有者の下で
+        // 勝手に解除せず、所有者に任せる。
         if (goalControlOwnerRef.current?.opId === opId) {
           goalControlOwnerRef.current = undefined;
           if (connectionRef.current.sessionId === busySessionId) {
@@ -966,6 +1092,7 @@ export function ChatPane({
     [actions, sessionOwnerGuard, t],
   );
 
+  // 【補足】ゴールストリップのボタン（一時停止/再開/クリア）から呼ばれる、投げっぱなし版のゴール制御。
   const runGoalControl = useCallback(
     (action: 'pause' | 'resume' | 'clear') => {
       const owner = sessionOwnerGuard.capture();
@@ -973,6 +1100,8 @@ export function ChatPane({
         // A control dropped because the pane moved to another session is not a
         // failure the user needs to see — `handleGoalEditSave` and the main
         // composer swallow the same race.
+        // ペインが別セッションへ移ったために破棄された制御は、ユーザーに見せる必要のある失敗ではない。
+        // `handleGoalEditSave` やメインの入力欄も同じ競合を握りつぶしている。
         if (!owner.isCurrent()) return;
         reportError(error, t(`goals.error.${action}Failed`));
       });
@@ -980,6 +1109,7 @@ export function ChatPane({
     [controlGoal, reportError, sessionOwnerGuard, t],
   );
 
+  // 【補足】ゴール編集ダイアログの保存処理。成功で閉じ、失敗はダイアログ内にエラー表示する。
   const handleGoalEditSave = useCallback(
     (objective: string) => {
       const owner = sessionOwnerGuard.capture();
@@ -999,6 +1129,10 @@ export function ChatPane({
     [controlGoal, reportError, sessionOwnerGuard, t],
   );
 
+  // 【補足】プランモード / 承認モードの状態:
+  // - planPreparationRef: プラン準備中の操作（所有者ガード）。準備中は送信を受け付けない。
+  // - executionMode: プランモード中は「プラン終了後に使う承認モード」、それ以外は現在のモード。
+  // - modeControlsBusy / modeTransitionRef: モード切替の進行中状態。切替中は二重操作を防ぐ。
   const planPreparationRef = useRef<{ isCurrent: () => boolean } | null>(null);
   const planMode = connection.currentMode === 'plan';
   const executionMode = planMode
@@ -1019,6 +1153,9 @@ export function ChatPane({
     },
     [],
   );
+  // 【補足】依存配列なしの useEffect（毎レンダー後に実行）。進行中のモード遷移を解除すべきか確認する:
+  // 所有者が古くなった、またはプラン終了承認に紐付く遷移で「モードが変わった / 別の承認に替わった /
+  // 実行中だったターンが終わった」場合に解除する。ターンが動いていれば hadActiveTurn を記録する。
   useEffect(() => {
     const transition = modeTransitionRef.current;
     if (!transition) return;
@@ -1038,6 +1175,10 @@ export function ChatPane({
     }
   });
 
+  // 【補足】入力欄の承認モード（default / auto-edit / yolo など）とプランモードの ON/OFF を設定する。
+  // 成功後、承認待ちのツール呼び出しがあり、新しいモードなら自動承認される種類（yolo なら全部、
+  // auto-edit なら編集ツール）であれば、その場で「今回だけ許可」を送って承認待ちを解消する。
+  // プラン終了承認やサブセッションの承認は対象外。戻り値は設定できたか。
   const setComposerMode = useCallback(
     async (modeId: string, enabled: boolean): Promise<boolean> => {
       if (modeTransitionRef.current?.owner.isCurrent()) return false;
@@ -1102,6 +1243,13 @@ export function ChatPane({
     ],
   );
 
+  // 【補足】入力欄の送信処理（このファイルの中心）。戻り値 true は「入力を消費した（入力欄をクリアしてよい）」、
+  // false は「入力欄に残す」。主な流れ:
+  // 1. 空入力・プラン準備中・トランスクリプト読み込み中・ランタイム停止中は送信しない
+  // 2. サブスクリプションのログアウト → ホストのスラッシュコマンド → モデル追加コマンドの制限 を順に処理
+  // 3. /plan コマンド: プランモードの切替、または本文付きならプランモードでそのプロンプトを送る
+  // 4. /goal コマンド: ゴール状態を開く / 設定・編集・一時停止などをデーモンへ送る
+  // 5. 通常のプロンプト: アイドルなら即送信（失敗時は再送用に記録）、応答中ならキューへ追加
   const handleSubmit = useCallback(
     (
       text: string,
@@ -1119,12 +1267,16 @@ export function ChatPane({
       // the composer (the pane banner offers Resume); a submit here would
       // only race the dead runtime. The parked state retains sessionId, so
       // shouldBlockComposerSubmit alone cannot catch it.
+      // App の入力欄と同じ防壁: ランタイムが停止している時は下書きを入力欄に残す（ペインのバナーが
+      // 「再開」を提示する）。ここで送信しても停止したランタイムと競合するだけ。停止（parked）状態でも
+      // sessionId は保持されているので、shouldBlockComposerSubmit だけでは検出できない。
       if (connectionRef.current.runtimeStopped) {
         onImageIngestionNotice?.('warning', t('capacityChoice.stopped'));
         return false;
       }
       transcriptViewportRef.current?.scrollToBottom();
       // Account commands must pass login and model checks before host overrides.
+      // アカウント系コマンドは、ホストによる上書き処理より前に、ログインとモデルのチェックを通す必要がある。
       const subscriptionHandled = handleSubscriptionLogout(text);
       if (subscriptionHandled !== undefined) return subscriptionHandled;
       if (
@@ -1136,6 +1288,9 @@ export function ChatPane({
       // Only when the host declines does the policy consume a model-setup
       // command — below the runtimeStopped fence so a stopped runtime keeps
       // the draft instead of toasting, and ahead of any daemon dispatch.
+      // ホストが処理しなかった場合に限り、ポリシーがモデル設定コマンドを消費する。この位置は
+      // runtimeStopped の防壁より後（停止中はトースト通知せず下書きを残すため）で、かつデーモンへの
+      // 送信より前にある。
       if (
         !modelManagementRef.current.allowAdd &&
         isModelSetupCommand(text, connectionRef.current.commands)
@@ -1143,6 +1298,8 @@ export function ChatPane({
         onImageIngestionNotice?.('warning', t('settings.models.addDisabled'));
         return true;
       }
+      // 【補足】/plan [本文] を解析する。本文なしならプランモードの切替だけ、本文ありなら
+      // プランモードを有効にしてその本文をプロンプトとして送る（応答中は受け付けない）。
       const planCommand = trimmed.match(/^\/plan(?:\s+(.*))?$/is);
       const planOperation = planCommand
         ? parsePlanCommand(planCommand[1] ?? '', planMode)
@@ -1186,6 +1343,9 @@ export function ChatPane({
         // that cannot reach the daemon must leave the text in the composer
         // instead of consuming it, appending a transcript entry, and failing
         // later at `requireSessionForAction` with only a toast.
+        // App.tsx がスラッシュコマンド処理の前に掛けるのと同じガード。デーモンに届かない制御は、
+        // 入力を消費してトランスクリプトに項目を追加した挙句、後で `requireSessionForAction` で
+        // トースト通知だけ出して失敗する、ということにならないよう、テキストを入力欄に残さなければならない。
         if (
           shouldBlockComposerSubmit({
             connectionStatus: connection.status,
@@ -1207,6 +1367,8 @@ export function ChatPane({
         if (operation.kind === 'status') {
           // A pane without a Goals surface (the side-task pane passes no
           // handler) would otherwise consume the text and open nothing.
+          // ゴール画面を持たないペイン（サイドタスクのペインはハンドラーを渡さない）では、
+          // こうしないとテキストを消費したのに何も開かない、ということになる。
           if (!onOpenGoals) {
             reportError(
               new Error(t('goals.error.goalsUnavailable')),
@@ -1224,6 +1386,8 @@ export function ChatPane({
           reportError(new Error(message), message);
           return false;
         }
+        // 【補足】/goal 操作はトランスクリプトにローカルのユーザーメッセージとして記録してから、
+        // 非同期でデーモンへ送る（結果を待たずに入力を消費する）。
         const action = operation.kind === 'set' ? 'replace' : operation.kind;
         const objective =
           operation.kind === 'set' || operation.kind === 'edit'
@@ -1256,6 +1420,7 @@ export function ChatPane({
           onFirstPromptAdmitted(trimmed);
         }
       };
+      // 【補足】ゴール実行中（ゴールゲートが閉じている）はスラッシュコマンドを送らせない。
       const commandBlockedByGoal =
         text.trim().startsWith('/') &&
         isGoalGateBlocked({
@@ -1267,6 +1432,9 @@ export function ChatPane({
         streamingStateRef.current === 'idle' &&
         !sessionHasActivePromptRef.current
       ) {
+        // 【補足】アイドル時の即時送信。冪等キー（idempotencyKey）を発行しておき、通信が途切れて
+        // 受理されたか不明な場合も同じキーで再送できるようにする（サーバー側で重複送信を排除する）。
+        // admissionStarted / admitted はサーバーへの受付開始・受理完了のフラグ。
         const admissionOwner = admissionOwnerRef.current;
         const submissionIdempotencyKey = createPromptIdempotencyKey();
         let admissionStarted = false;
@@ -1282,6 +1450,9 @@ export function ChatPane({
             );
             return;
           }
+          // 【補足】送信前の最新ユーザーブロックを覚えておき、送信後に新しく追加された
+          // ユーザーブロック（＝今回のメッセージ）を captureAppendedUserBlock で特定する。
+          // 特定できた最初の時点で入力欄の確定（commitAccepted）とフォローアップ提案の消去を行う。
           const previousUserBlock = getLatestPaneUserBlock(readCurrentBlocks());
           let capturedUserBlock: DaemonTranscriptBlock | undefined;
           let composerCommitted = false;
@@ -1298,6 +1469,14 @@ export function ChatPane({
             }
             return capturedUserBlock;
           };
+          // 【補足】sendPrompt の流れ: 楽観的にユーザーメッセージを追加 → サーバーへ受付開始
+          // （onAdmissionStarted）→ 受理（onAdmitted）。受理時はセッションカタログへ通知し、
+          // 最初のプロンプトならホストへ知らせ（タイトル生成等）、入力欄を確定する。
+          // 失敗時（catch）:
+          // - 受付開始後に受理が確認できず、明確な拒否でもない → 'uncertain'（届いたか不明）として警告
+          // - それ以外 → 'failed' としてエラー報告
+          // どちらも未受理なら、再送できるよう失敗プロンプトとして記録する。
+          // admissionOwnerRef が変わっていたら（セッション切替後）何もしない。
           const result = actions
             .sendPrompt(trimmed, {
               submittedPrompt: text,
@@ -1370,6 +1549,9 @@ export function ChatPane({
           captureAppendedUserBlock();
           return result;
         };
+        // 【補足】/plan 本文付きの場合は、先にプランモードを有効化し、その完了後に状態を再確認
+        // （同じセッション・未停止・アイドル・ゴールゲート非ブロック）してから送信する。
+        // 戻り値 false は「入力欄はまだクリアしない」（受理時に commitAccepted で確定する）。
         if (planOperation) {
           const owner = sessionOwnerGuard.capture();
           planPreparationRef.current = owner;
@@ -1403,6 +1585,7 @@ export function ChatPane({
         }
         return false;
       }
+      // 【補足】応答中ならキューに積む。本文が空（添付のみ）の場合は、受理通知（初回プロンプト通知）を付けない。
       const queued =
         !trimmed && !inputAnnotations
           ? enqueuePrompt(
@@ -1455,6 +1638,9 @@ export function ChatPane({
     ],
   );
 
+  // 【補足】失敗したプロンプトの再送。記録済みの内容と同じ冪等キーで送り直す。
+  // optimisticUserMessage: false / bindBlockId で、新しいユーザーメッセージを追加せず既存のメッセージに
+  // 紐付ける。再び失敗した場合は reason を更新して記録し直す。
   const handleFailedPromptRetry = useCallback(() => {
     if (
       streamingStateRef.current !== 'idle' ||
@@ -1537,6 +1723,7 @@ export function ChatPane({
     updateFailedPrompt,
   ]);
 
+  // 【補足】画面上で「送信失敗」表示を付けるべきユーザーメッセージのブロック。
   const visibleFailedPromptBlock = useMemo(() => {
     if (!failedPrompt || failedPrompt.sessionId !== connection.sessionId) {
       return undefined;
@@ -1549,6 +1736,11 @@ export function ChatPane({
   // Carries host-specific diagnostics across ChatSurface's generic approval
   // and stop failure sinks in FIFO settlement order so concurrent attempts
   // preserve exact 1:1 cause pairing without double-reporting.
+  // ChatSurface の汎用的な「承認失敗」「停止失敗」の報告口を通して、ホスト固有の診断情報を
+  // 確定順（FIFO）に受け渡す。これにより、並行した試行でも原因との 1 対 1 の対応を正確に保ち、
+  // 二重報告もしない。
+  // 【補足】submitPanePermission などがここに詳細なエラーを push し、ChatSurface が汎用メッセージで
+  // onError を呼んだ時に handleSurfaceError が先頭から取り出して、詳細な方を報告する。
   const pendingSurfaceFailuresRef = useRef<{
     permission: Array<{ error: unknown; fallback: string }>;
     cancel: Array<{ error: unknown; fallback: string }>;
@@ -1558,6 +1750,8 @@ export function ChatPane({
     pendingSurfaceFailuresRef.current.cancel = [];
   }, [connection.sessionId]);
 
+  // 【補足】ChatSurface からのエラー通知。承認失敗/停止失敗の汎用メッセージなら、対応するキューから
+  // 詳細なエラーを 1 件取り出して報告し、それ以外はそのまま報告する。
   const handleSurfaceError = useCallback(
     (error: unknown, fallback: string) => {
       const bucket =
@@ -1577,6 +1771,10 @@ export function ChatPane({
     [reportError, t],
   );
 
+  // 【補足】承認ダイアログでの選択をデーモンへ送る。戻り値 Admission は
+  // 'accepted'（受理）/ 'rejected'（拒否・適用されず）/ 'unknown'（通信エラー等で不明）。
+  // プラン終了（exit plan）承認の場合は、承認後にモードが切り替わるまでモード遷移として追跡し、
+  // 現在のプラン後実行モードを期待値として送る（その間に別の操作でモードが変わっていたら競合として扱われる）。
   const submitPanePermission = useCallback(
     async (id: string, selectedOption: string): Promise<Admission> => {
       const request = pendingToolApprovalRef.current;
@@ -1645,6 +1843,7 @@ export function ChatPane({
     ],
   );
 
+  // 【補足】実行中プロンプトの停止（キャンセル）。失敗時は詳細エラーを cancel キューへ積む。
   const cancelPanePrompt = useCallback(async (): Promise<Admission> => {
     const owner = sessionOwnerGuard.capture();
     try {
@@ -1661,6 +1860,9 @@ export function ChatPane({
     }
   }, [actions, sessionOwnerGuard]);
 
+  // 【補足】ChatSurface（chat-core/contract.ts の汎用インターフェース）向けに、承認待ち・質問待ちを
+  // 配列形式へ変換し、useDaemonChatControllerFromState でデーモン固有の状態から汎用コントローラーを作る。
+  // pendingSignature は「どの承認/質問が出ているか」を表す文字列で、変化検知に使われる。
   const pendingApprovals = useMemo<readonly PendingApproval[]>(
     () =>
       pendingToolApproval
@@ -1700,6 +1902,8 @@ export function ChatPane({
     submitPermission: submitPanePermission,
   });
 
+  // 【補足】右パネル（成果物・差分レビュー・画像・添付など）を開く要求に、発生元セッション ID を付ける。
+  // レビュー（review）の場合は、フィルター前の全ファイル変更も添えて渡す。
   const reviewSourceRef = useRef({ messages, artifactsByTurn });
   reviewSourceRef.current = { messages, artifactsByTurn };
   const handleRightPanelOpen = useCallback(
@@ -1761,6 +1965,8 @@ export function ChatPane({
     },
     [connection.sessionId, handleRightPanelOpen, t],
   );
+  // 【補足】添付ファイルのプレビュー。内容（text / data）がまだ無ければデーモンから readAttachment で
+  // 取得し、Base64 を Blob に変換してから右パネルで開く。取得中にセッションが変わったら破棄する。
   const handleAttachmentPreview = useCallback(
     (file: AttachmentPreviewRequest) => {
       const sessionId = connection.sessionId;
@@ -1821,6 +2027,13 @@ export function ChatPane({
   // submitted (via sendPrompt), so e.g. `/clear` clears this pane's session, not
   // the outer one. The approval-mode and model pickers likewise drive this
   // session's own actions; the SDK reflects the change back on `connection`.
+  // 入力欄の配線。すべてこのペイン自身の DaemonSession コンテキストに閉じている。スラッシュメニューには
+  // セッションのデーモンコマンドが並び、送信時に（sendPrompt 経由で）サーバー側で実行される。そのため例えば
+  // `/clear` は外側のセッションではなく、このペインのセッションをクリアする。承認モードやモデルの選択も
+  // 同様にこのセッション自身の操作を呼び、SDK がその変更を `connection` に反映して返す。
+  // 【補足】コマンド一覧の組み立て: デーモンのコマンドとローカルコマンドをマージ → 組み込み説明を翻訳 →
+  // サブスクリプション無効時は logout/upgrade を除外 → モデル追加禁止時はモデル設定コマンドを除外 →
+  // スキル由来のコマンドは「skill」カテゴリとして説明を差し替える。
   const commands = useMemo(() => {
     return localizeBuiltinDescriptions(
       mergeCommands(
@@ -1855,6 +2068,7 @@ export function ChatPane({
     subscriptionAvailable,
     t,
   ]);
+  // 【補足】スキル一覧（名前順）。説明や引数ヒントは同名のコマンドから引く。
   const skills = useMemo(() => {
     const commandsByName = new Map(
       commands.map((command) => [command.name.toLowerCase(), command]),
@@ -1876,6 +2090,8 @@ export function ChatPane({
     connectionStatus: connection.status,
     hasSession: Boolean(connection.sessionId),
   });
+  // 【補足】/context 相当: コンテキスト使用量を取得し、トランスクリプトにローカルコマンドの結果
+  // （status ブロック + 使用量データ）として表示する。アイドル時は「/context」をユーザーメッセージとしても追加する。
   const handleShowContextUsage = useCallback(() => {
     if (!contextUsageAvailable) {
       return;
@@ -1913,6 +2129,7 @@ export function ChatPane({
     store,
     t,
   ]);
+  // 【補足】入力欄のモデル選択に表示するモデル一覧（非表示モデルを除外し、表示名を整える）。
   const availableModels = useMemo(
     () =>
       (connection.models ?? []).filter(isVisibleComposerModel).map((model) => ({
@@ -1921,6 +2138,8 @@ export function ChatPane({
       })),
     [connection.models],
   );
+  // 【補足】承認モード選択。このペインで提供していないモードが指定されたらエラーにする。
+  // プランモードの ON/OFF は維持したまま実行モードだけ切り替える。
   const handleSelectMode = useCallback(
     (modeId: string) => {
       if (
@@ -1938,6 +2157,7 @@ export function ChatPane({
     },
     [availableApprovalModes, setComposerMode, planMode, reportError],
   );
+  // 【補足】承認モードを次のモードへ順番に切り替える（入力欄のモード切替操作から呼ばれる）。
   const handleCycleMode = useCallback(() => {
     const next = nextApprovalMode(availableApprovalModes, executionMode);
     if (next) handleSelectMode(next);
@@ -1955,6 +2175,7 @@ export function ChatPane({
     },
     [actions, reportError],
   );
+  // 【補足】ワークフローモードの ON/OFF。トランスクリプト読み込み中・追いつき中は受け付けない。
   const handleWorkflowModeChange = useCallback(
     (requested: boolean) => {
       if (connection.loadingTranscript || connection.catchingUp) return;
@@ -1973,6 +2194,7 @@ export function ChatPane({
       language,
     ],
   );
+  // 【補足】推論の強さ（reasoning effort）の設定。スタンドアロンセッション以外では設定を永続化する。
   const handleSelectReasoningEffort = useCallback(
     (value: ReasoningSelection) =>
       actions
@@ -1991,6 +2213,8 @@ export function ChatPane({
 
   // Multi-workspace-ness comes from the shared workspace provider (the
   // pane's own session connection may not carry it).
+  // 複数ワークスペースかどうかは、共有のワークスペースプロバイダーから得る（ペイン自身のセッション接続は
+  // その情報を持っていないことがある）。
   const showWorkspaceChip =
     hasMultipleWorkspaces(workspace.capabilities) && !!paneWorkspaceCwd;
   const prepareContextCompression = useCallback(() => {
@@ -2001,6 +2225,9 @@ export function ChatPane({
     if (connection.sessionId)
       onOpenContextUsage?.(connection.sessionId, actions);
   }, [actions, connection.sessionId, onOpenContextUsage]);
+  // 【補足】コンテキスト使用量/圧縮の操作（hooks/useContextUsageControls.ts）。応答中は busy、
+  // 読み込み中・承認待ち・モード切替中は書き込み禁止。作成したコントロールは親へ登録し
+  // （サイドパネルの ContextUsagePanel などから使えるように）、クリーンアップで登録解除する。
   const contextUsageControls = useContextUsageControls({
     connection,
     actions,
@@ -2019,6 +2246,10 @@ export function ChatPane({
 
   // Memoized so the array identity is stable across renders — `ChatEditor` is
   // `React.memo`, and a fresh `[...]` each render would defeat it.
+  // メモ化して、配列の同一性（参照）をレンダー間で安定させる。`ChatEditor` は `React.memo` なので、
+  // 毎回新しい `[...]` を作るとメモ化が効かなくなる。
+  // 【補足】埋め込み表示でワークスペースチップが必要なら 'workspace' を追加し、プラン操作を表示しない
+  // 設定なら 'plan' を除く。
   const paneToolbarActions = useMemo(
     () =>
       (embedded && showWorkspaceChip
@@ -2038,6 +2269,8 @@ export function ChatPane({
 
   // The header identifies each split pane's workspace; only embedded panes
   // without a header need the composer chip. The accent matches sidebar dots.
+  // 分割ペインではヘッダーが各ペインのワークスペースを示すので、入力欄のチップが必要なのは
+  // ヘッダーの無い埋め込みペインだけ。アクセントカラーはサイドバーの丸印と揃えている。
   const workspaceLabel =
     showWorkspaceChip && paneWorkspaceCwd
       ? workspaceLabelForCwd(
@@ -2051,9 +2284,21 @@ export function ChatPane({
   const workspaceAccentClass = workspaceAccent
     ? accentStyles[workspaceAccent]
     : undefined;
+  // 【補足】入力欄上の状態スタック（キュー/ゴール）を出すか。ComposerStatusStack 側はこの判定を持たない。
   const showComposerStatus =
     !readOnly && (queuedPrompts.length > 0 || liveGoalSnapshot?.goal);
 
+  // 【補足】下の JSX 内の既存コメント（Each pane runs under ...）の訳:
+  // 各ペインは独自の DaemonSessionProvider の下で動くので、App 側の登録用マウントはメインセッションしか
+  // カバーしない。そのため、このペインで報告された成果物はここで登録する。
+  // 【補足】描画構成:
+  // 1. ヘッダー（埋め込み時は無し）: ワークスペースバッジ、タイトル（詳細ツールチップ）、追加アクション、
+  //    最大化/閉じるボタン
+  // 2. 接続エラー表示
+  // 3. 各種コンテキストプロバイダー（モニター/サブエージェント詳細、MCP アプリの表示・読み取り専用状態、
+  //    ステータスカード、ワークフロー詳細）で ChatSurface を包む
+  // 4. ChatSurface: トランスクリプト（DaemonTranscriptViewport）、承認/質問、入力欄、その上の状態表示
+  //    （ランタイム停止バナーと再開ボタン、ストリーミング状態、キュー/ゴール、セッション復旧バナー）
   return (
     <section
       className={`${styles.pane} ${embedded ? styles.paneEmbedded : ''}`.trim()}
@@ -2092,6 +2337,9 @@ export function ChatPane({
               // role="img" so the whole dot+name badge is announced as its
               // aria-label ("Workspace: <name>"); aria-label on a bare <span>
               // (generic role) isn't reliably surfaced by screen readers.
+              // role="img" にすることで、丸印と名前のバッジ全体がその aria-label
+              // （「Workspace: <名前>」）として読み上げられる。素の <span>（generic ロール）に付けた
+              // aria-label は、スクリーンリーダーで確実には読み上げられない。
               role="img"
               className={styles.workspaceTag}
               title={paneWorkspaceCwd}
@@ -2246,6 +2494,10 @@ export function ChatPane({
                     // user is in). Keyboard handling is focus-scoped, so each
                     // pane's approval is still fully keyboard-operable once
                     // clicked/tabbed into.
+                    // 複数のペインが同時に承認を表示し得るので、あるペインの承認に自動フォーカスしない
+                    // （ユーザーが操作中のペインからフォーカスを奪ってしまうため）。キーボード処理は
+                    // フォーカス範囲に限定されているので、クリックや Tab で入れば各ペインの承認は
+                    // キーボードで完全に操作できる。
                     approvalKeyboardActive={false}
                     generateContent={
                       connection.capabilities?.features.includes(

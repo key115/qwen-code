@@ -156,7 +156,6 @@ class TeamDeleteInvocation extends BaseToolInvocation<
     disposeInboxLocks(teamName);
 
     // 【補足】ここで Config 上のチーム状態を必ずリセットする。これにより次の team_create が可能になる。
-
     this.config.setTeamManager(null);
     this.config.setTeamContext(null);
     unregisterLeader();

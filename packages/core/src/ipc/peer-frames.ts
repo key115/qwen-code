@@ -423,7 +423,8 @@ export function parsePeerFrame(line: string): PeerFrame | null {
     const toSessionId = optionalString(parsed['toSessionId']);
     const replyToken = optionalString(parsed['replyToken']);
     // 【補足】`...(cond ? { key } : {})` は「条件を満たすときだけプロパティを追加する」
-    // スプレッド構文のイディオム。undefined のキーを作らないため（exactOptionalPropertyTypes 的な配慮）。
+    // スプレッド構文のイディオム。replyToken / fromMode / toSessionId では値が無いときにキー自体を作らない
+    // （from / fromName は optionalString の結果をそのまま入れるので undefined のキーが残りうる）。
     // priority は 'now' 以外なら安全側の 'next' に丸める。
     return {
       msgV,

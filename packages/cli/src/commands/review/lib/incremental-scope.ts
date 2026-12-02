@@ -52,6 +52,13 @@
 // 誤検出ではレビューが 1 回増え、未検出でも拡張前を下回らない。
 // 読み取り関数だけを外部から渡すため、判断全体をリポジトリなしで単体テストできる。
 
+// 【補足】このファイルの役割: 増分レビュー（`fetch-pr --since <sha>`）で、前回からの変更ファイルに加えて
+// 「変更ファイルを直接 import している、前回問題なしだったソースファイル」もレビュー範囲に戻す。
+// - 呼び出し元: packages/cli/src/commands/review/fetch-pr.ts（narrow-diff.ts の selectNarrowing の結果を widenScope に渡す）
+// - 依存先: lib/import-graph.ts の dependentsOfChanged（import 指定子の正規表現走査）と discoverWorkspacePackages
+// - 出力: WidenedScope.paths（公開する差分セクションのパス集合）と scope（計画 JSON の incremental.scope に入る記録）
+// 例: a.ts を修正し、b.ts が a.ts を import していれば、b.ts も interaction として再レビュー対象になる。
+
 import type { NarrowSelection } from './narrow-diff.js';
 import {
   dependentsOfChanged,
@@ -136,6 +143,9 @@ export function widenScope(input: WidenInput): WidenedScope {
     packages,
   );
 
+  // 【補足】interaction は Map<依存側パス, import している変更ファイル[]>。
+  // スプレッド構文 `[...a, ...b]` で配列を連結し Set で重複を除く。出力は決定的（テストや差分比較が安定する）に
+  // なるよう sort / localeCompare で並べ替える。contextFileCount は候補のうち追加されなかったファイル数。
   const paths = new Set([...touched, ...interaction.keys()]);
   return {
     paths,

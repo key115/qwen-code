@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: record_artifact ツール（ToolNames.RECORD_ARTIFACT）の実装。
+// モデルが作成したファイル・URL・拡張機能管理リソースなどを「成果物（artifact）」として登録し、
+// クライアント（Web Shell / IDE 等）の成果物パネルに表示できるようにする。
+// - 登録は ToolResult.artifacts に ToolArtifact を載せて返すだけで、保存自体は呼び出し側
+//   （例: packages/core/src/agents/runtime/agent-core.ts がツール応答の artifacts を受け渡す）が行う。
+// - packages/core/src/config/config.ts の createToolRegistry() が isRecordArtifactEnabled() のとき遅延登録する。
+// - ロケーター（所在）は workspacePath / managedId / url のどれか 1 つ。workspacePath はシンボリックリンクや
+//   Windows の UNC/リダイレクタ経由でワークスペース外へ抜けないよう、厳しく検証する（後半の関数群）。
+// - hasControlCharacter / hasUnsafeDisplayPayload / isRecordableDerivedChild は report-findings.ts や
+//   packages/core/src/tools/artifact/workspace-auto-record.ts など他ファイルからも再利用される。
+// - 参照資料（読んだもの）の登録は record-source.ts（record_source ツール）の担当。
 import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -43,6 +54,8 @@ export interface RecordArtifactParams {
   metadata?: Record<string, string | number | boolean | null>;
 }
 
+// 【補足】モデルに見せるツール説明文（プロンプトの一部）。write_file/edit 等が既に自動記録する
+// ファイルについて二重登録しないこと、ディレクトリは展開されることなどを指示している。
 const DESCRIPTION = `Registers a session artifact so clients can show it in an artifacts panel. Use it after creating a useful file, URL, image, report, notebook, or other intermediate result that the user may want to open later, unless the producing tool already returned artifact metadata. write_file, edit, and notebook_edit already record artifact-like workspace files (csv, html, sql, py, md, json, images, pdf, notebooks, and office documents), so do not call record_artifact again for those paths. Do call it when a shell command created or rewrote such a file, and for other formats such as plain text. When the session creates a remote resource, such as a pull request, issue, or comment submitted via gh, record its URL with kind "link" and the url locator so the user can reopen it later.
 
 Provide exactly one locator: workspacePath, managedId, or url. Do not use the old "path" field.
@@ -70,6 +83,8 @@ type WorkspaceLocatorFailure = {
   type: ToolErrorType;
 };
 
+// 【補足】ok フィールドで成否を判別するユニオン型（判別可能ユニオン）。Java なら Result 型や例外で
+// 表すところを、`if (!locator.ok)` の分岐で型が自動的に絞り込まれる（型の絞り込み / narrowing）。
 type WorkspaceLocatorResult = WorkspaceLocatorSuccess | WorkspaceLocatorFailure;
 
 class RecordArtifactInvocation extends BaseToolInvocation<
@@ -92,6 +107,12 @@ class RecordArtifactInvocation extends BaseToolInvocation<
     return `Recording artifact ${filename || this.params.title}`;
   }
 
+  // 【補足】実行の流れ:
+  // 1. workspacePath がある場合: 実ファイルシステムで解決・検証（resolveWorkspaceArtifactLocator）。
+  //    - 失敗ならエラー結果を返す。
+  //    - ディレクトリなら expandDirectoryLocator() で中の記録可能ファイルを 1 件ずつ成果物にする。
+  //    - 通常ファイルならタイトルをファイル名にし、呼び出し側のタイトルは説明文に回す（下記参照）。
+  // 2. managedId / url の場合: ファイルシステムには触れず、パラメータからそのまま ToolArtifact を作る。
   async execute(_signal: AbortSignal): Promise<ToolResult> {
     const workspacePathInput = trimOptional(this.params.workspacePath);
     if (workspacePathInput) {
@@ -117,6 +138,9 @@ class RecordArtifactInvocation extends BaseToolInvocation<
       const callerTitle = this.params.title.trim();
       const filename = path.posix.basename(locator.workspacePath);
       // A filename can be 255 bytes; a stored title stops at 200 characters.
+      // ファイル名は 255 バイトまであり得るが、保存されるタイトルは 200 文字までである。
+      // 【補足】そのためファイル名がタイトルとして記録可能な場合だけファイル名を使い、そうでなければ
+      // 呼び出し側が指定した title をそのまま使う。
       const title = isRecordableDerivedChild(filename, locator.workspacePath)
         ? filename
         : callerTitle;
@@ -127,6 +151,11 @@ class RecordArtifactInvocation extends BaseToolInvocation<
         !callerDescription && callerTitle !== title ? callerTitle : undefined;
       // The marker is extra JSON. A bag that already fills the store cap
       // cannot carry it, and ingest would drop the record after success.
+      // derivedFromTitle マーカーは追加の JSON になる。既にストアの上限（4096 バイト）まで埋まった
+      // メタデータにはそれを載せられず、載せるとツールは成功したのに取り込み（ingest）時にレコードが破棄されてしまう。
+      // 【補足】呼び出し側の title がファイル名と異なり description が空なら、title を説明文として残し、
+      // 「説明文はタイトル由来」という印（derivedFromTitle: true）をメタデータに付ける。
+      // 呼び出し側が渡した derivedFromTitle は分割代入で取り除き（_callerMarker）、偽装を防いでいる。
       const markDerived =
         derivedDescription !== undefined &&
         !metadataExceedsBudget(callerMetadata, 'derivedFromTitle');
@@ -173,6 +202,10 @@ class RecordArtifactInvocation extends BaseToolInvocation<
     };
   }
 
+  // 【補足】ディレクトリが指定されたときの処理。ディレクトリ自体は成果物にせず、
+  // collectRecordableWorkspaceFiles()（utils/workspace-artifact-directory.ts）で記録可能なファイルを集め、
+  // 1 ファイル 1 成果物に展開する。各成果物には metadata.expandedFromDirectory = true を付ける。
+  // スキップ対象ディレクトリ（node_modules・.git 等）・空ディレクトリ・メタデータ超過はエラーを返す。
   private async expandDirectoryLocator(
     locator: WorkspaceLocatorSuccess,
   ): Promise<ToolResult> {
@@ -376,10 +409,14 @@ export class RecordArtifactTool extends BaseDeclarativeTool<
       false,
       true,
       false,
+      // 【補足】上の 4 つの位置引数は isOutputMarkdown=true, canUpdateOutput=false,
+      // shouldDefer=true（tool_search 経由で遅延発見）, alwaysLoad=false。最後は searchHint。
       'artifact url link file image report notebook dashboard',
     );
   }
 
+  // 【補足】スキーマ検証の前に、旧 "path" フィールドを使った呼び出しを分かりやすいメッセージで拒否する。
+  // エラー時は文字列、問題なければ null を返す（このコードベースのツール検証の約束事）。
   override validateToolParams(params: RecordArtifactParams): string | null {
     if (hasLegacyPathField(params)) {
       return (
@@ -390,6 +427,11 @@ export class RecordArtifactTool extends BaseDeclarativeTool<
     return super.validateToolParams(params);
   }
 
+  // 【補足】値レベルの検証。title/description/mimeType の長さ・制御文字・危険なマークアップ、kind/storage の値、
+  // ロケーターがちょうど 1 つであること、storage とロケーターの整合、workspacePath の範囲、URL のスキーム
+  // （http/https のみ、認証情報入り URL は拒否）、sizeBytes、metadata を順に確認する。
+  // 注意: 冒頭で params.title を trim した値に書き換えている（検証関数だが入力を正規化する副作用がある）。
+  // ここではファイルシステムに触れない軽い検査のみで、実在確認は execute() 側で行う。
   protected override validateToolParamValues(
     params: RecordArtifactParams,
   ): string | null {
@@ -496,6 +538,8 @@ export class RecordArtifactTool extends BaseDeclarativeTool<
   }
 }
 
+// 【補足】指定されたロケーターから storage 種別を推定する（workspacePath → workspace、
+// managedId → managed、それ以外 → external_url）。
 function inferStorage(
   params: Pick<RecordArtifactParams, 'workspacePath' | 'managedId' | 'url'>,
 ): Exclude<ToolArtifactStorage, 'published'> {
@@ -508,11 +552,15 @@ function inferStorage(
   return 'external_url';
 }
 
+// 【補足】前後の空白を除き、空文字なら undefined にする。`value?.trim()` は value が undefined なら
+// 例外にならず undefined を返す（オプショナルチェーン）。
 function trimOptional(value: string | undefined): string | undefined {
   const trimmed = value?.trim();
   return trimmed ? trimmed : undefined;
 }
 
+// 【補足】文字列パラメータの共通検証。必須チェック、最大長、制御文字（description だけは改行・タブを許可）、
+// 表示用フィールドでの HTML/スクリプト混入を順に確認し、問題があればエラーメッセージを返す。
 function validateString(
   value: string | undefined,
   field: string,
@@ -535,6 +583,8 @@ function validateString(
   return null;
 }
 
+// 【補足】managedId は不透明な ID でなければならず、パス区切りや `..`、絶対パスを含むものは拒否する
+// （パストラバーサル対策）。
 function validateManagedId(value: string): string | null {
   const trimmed = value.trim();
   const stringError = validateString(trimmed, 'managedId', 200, true);
@@ -563,6 +613,10 @@ function isDisplayField(field: string): boolean {
   );
 }
 
+// 【補足】制御文字の検出。C0 制御文字・DEL に加え、ゼロ幅文字（U+200B〜200F）、行/段落区切り
+// （U+2028/2029）、双方向テキスト制御（U+202A〜202E, U+2066〜2069 — 表示上の文字順を偽装する
+// 「Trojan Source」系の攻撃に使われる）、BOM（U+FEFF）を不正とみなす。
+// allowLineWhitespace=true ならタブ・LF・CR だけは許可する。
 export function hasControlCharacter(
   value: string,
   allowLineWhitespace = false,
@@ -591,6 +645,9 @@ export function hasControlCharacter(
   return false;
 }
 
+// 【補足】クライアント UI に表示される文字列に、HTML タグ、HTML 文字参照（&#..; / &name;）、
+// javascript: スキーム、危険な data: URL、onclick= のようなイベントハンドラー属性が含まれていないかを
+// 正規表現で検出する（XSS 対策）。
 export function hasUnsafeDisplayPayload(value: string): boolean {
   return (
     /<\s*\/?[a-z!]|&(?:#[0-9]+|#x[0-9a-f]+|[a-z][a-z0-9]+);|javascript\s*:|data\s*:\s*(?:text\/(?:html|javascript)|application\/javascript|image\/svg\+xml)/i.test(
@@ -599,6 +656,10 @@ export function hasUnsafeDisplayPayload(value: string): boolean {
   );
 }
 
+// 【補足】validateToolParamValues から呼ばれる workspacePath の事前検証。
+// - 制御文字・危険マークアップ、UNC/リダイレクタ経由パス、非 Windows 上の Windows 絶対パスを拒否。
+// - 絶対パスなら、symlink を解決した上でバインド済みワークスペースルートの内側にあるかを確認。
+// - 相対パスなら、正規化後に `..` で上に抜けないかを確認。
 function validateWorkspacePath(
   value: string,
   cwd: string,
@@ -644,6 +705,8 @@ function validateWorkspacePath(
   return null;
 }
 
+// 【補足】metadata は「キー → プリミティブ値」の小さなオブジェクトに限定する。キー長 120 文字以下、
+// 値は string/number(有限)/boolean/null のみ、危険な文字列の禁止、JSON 全体で 4096 バイト以下。
 function validateMetadata(
   metadata: Record<string, string | number | boolean | null> | undefined,
 ): string | null {
@@ -691,6 +754,8 @@ function validateMetadata(
   return null;
 }
 
+// 【補足】戻り値型 `kind is ToolArtifactKind` は TypeScript のユーザー定義型ガード。true を返した分岐では
+// kind が ToolArtifactKind 型として扱われる（Java の instanceof によるスマートキャストに近い）。
 function isArtifactKind(kind: string): kind is ToolArtifactKind {
   return (
     kind === 'file' ||
@@ -706,6 +771,8 @@ function isArtifactKind(kind: string): kind is ToolArtifactKind {
   );
 }
 
+// 【補足】旧パラメータ "path" が（空でない値で）渡されたかを判定する。型定義に path は無いので、
+// 交差型（&）で一時的に path?: unknown を足した型として参照している。
 function hasLegacyPathField(params: RecordArtifactParams): boolean {
   const raw = params as RecordArtifactParams & { path?: unknown };
   return (
@@ -715,13 +782,18 @@ function hasLegacyPathField(params: RecordArtifactParams): boolean {
   );
 }
 
+// 【補足】Windows のネットワークリダイレクタ（SMB 等）経由でマシン外に出る可能性のあるパスか判定する。
+// 対象: `\\host\share` の UNC パス、`\\?\UNC\...`、`\Device\Mup\...`、ローカルドライブ以外の `\\?\` 形式。
+// こうしたパスを記録・stat すると外部ホストへの接続（認証情報の漏えい等）が起こり得るため拒否する【推測】。
 function isRedirectorRoutedPath(value: string): boolean {
   // NT junctions often readlink as `\??\UNC\host\share`. Treat that as `\\?\`.
+  // NT のジャンクションは readlink すると `\??\UNC\host\share` の形になることが多い。これを `\\?\` として扱う。
   const slashes = value.replace(/\//g, '\\').replace(/^\\\?\?\\/, '\\\\?\\');
   if (/\\Device\\Mup\\/i.test(slashes)) {
     return true;
   }
   // On POSIX, `//repo/file` is a local absolute path, not SMB.
+  // POSIX では `//repo/file` はローカルの絶対パスであり、SMB ではない。
   const posixDoubleSlash =
     process.platform !== 'win32' &&
     !value.includes('\\') &&
@@ -735,9 +807,12 @@ function isRedirectorRoutedPath(value: string): boolean {
   }
   // `\\?\C:\...` is a local drive; every other `\\?\` form (UNC, Mup,
   // GLOBALROOT, Volume GUID) can leave the machine via the redirector.
+  // `\\?\C:\...` はローカルドライブだが、それ以外の `\\?\` 形式（UNC、Mup、GLOBALROOT、
+  // ボリューム GUID）はリダイレクタ経由でマシンの外に出る可能性がある。
   return /^\\\\\?\\/.test(slashes) && !/^\\\\\?\\[A-Za-z]:\\/.test(slashes);
 }
 
+// 【補足】Windows 以外で `C:...` や `\` 始まりのパスが来たら、このマシンでは意味を持たないので拒否対象にする。
 function isForeignWindowsAbsolute(value: string): boolean {
   if (process.platform === 'win32') {
     return false;
@@ -752,6 +827,8 @@ function isAbsoluteWorkspaceInput(value: string): boolean {
   );
 }
 
+// 【補足】モデル向けの成功メッセージ。status / workspacePath / resolvedPath を行ごとに並べ、
+// モデルが登録結果を確認できるようにする（ツール説明文 DESCRIPTION の記述と対応）。
 function formatWorkspaceSuccess(
   title: string,
   locator: WorkspaceLocatorSuccess,
@@ -801,6 +878,8 @@ function formatDirectoryExpansion(
   return lines.join('\n');
 }
 
+// 【補足】マーカー（expandedFromDirectory / derivedFromTitle）を 1 つ足した場合に、
+// metadata の JSON が上限 4096 バイトを超えるかを判定する。
 function metadataExceedsBudget(
   metadata: Record<string, string | number | boolean | null> | undefined,
   key: 'expandedFromDirectory' | 'derivedFromTitle' = 'expandedFromDirectory',
@@ -809,6 +888,9 @@ function metadataExceedsBudget(
   return Buffer.byteLength(JSON.stringify(withMarker), 'utf8') > 4096;
 }
 
+// 【補足】ファイル名をそのまま成果物タイトルとして記録できるかを判定する（前後に空白が無い、長さ制限内、
+// 制御文字・危険マークアップを含まない）。ディレクトリ展開時のフィルターや、acp-bridge の
+// packages/acp-bridge/src/sessionArtifacts.ts でも使われる。
 export function isRecordableDerivedChild(
   title: string,
   workspacePath: string,
@@ -836,6 +918,7 @@ function locatorFailure(
   return { ok: false, type, message };
 }
 
+// 【補足】ディレクトリを realpath（symlink 解決）する。解決できなければ path.resolve の結果で代用する。
 async function resolveExistingDir(dir: string): Promise<string> {
   const resolved = path.resolve(dir);
   try {
@@ -851,6 +934,14 @@ async function resolveExistingDir(dir: string): Promise<string> {
  * different namespaces and false-rejects files that are inside the workspace.
  * Returns undefined when neither the path nor its parent can be realpath'd, so
  * callers do not mix namespaces and call a missing-but-inside path "outside".
+ *
+ * 日本語
+ * 絶対パスのロケーターを、realpath 済みのワークスペースルートと比較するための変換。`path.resolve`
+ * だけだと macOS の `/var` と `/private/var`（および同様の symlink ルート）が別の名前空間のままになり、
+ * ワークスペース内のファイルを誤って拒否してしまう。パス自身も親ディレクトリも realpath できない場合は
+ * undefined を返す。これにより呼び出し側が名前空間を混同して、存在しないがワークスペース内にあるパスを
+ * 「外側」と判定することを防ぐ。
+ * 【補足】リダイレクタ経由（UNC 等）の経路を含む場合も、実ファイルシステムに触れないよう undefined を返す。
  */
 function tryResolveForContainment(absolutePath: string): string | undefined {
   const resolved = path.resolve(absolutePath);
@@ -872,8 +963,12 @@ function tryResolveForContainment(absolutePath: string): string | undefined {
   }
 }
 
+// 【補足】symlink を何段まで辿るかの上限。循環リンクで無限ループしないための安全策。
 const REDIRECTOR_HOP_LIMIT = 8;
 
+// 【補足】パスのルートから 1 セグメントずつ辿り、途中のどこかがリダイレクタ経由のパスであるか、
+// リダイレクタ経由を指す symlink であれば true を返す。途中のディレクトリが UNC 共有への symlink に
+// なっているケースを検出するため。
 function pathHasRedirectorHop(absolutePath: string): boolean {
   if (isRedirectorRoutedPath(absolutePath)) {
     return true;
@@ -894,6 +989,8 @@ function pathHasRedirectorHop(absolutePath: string): boolean {
   return false;
 }
 
+// 【補足】symlink の連鎖を最大 REDIRECTOR_HOP_LIMIT 段まで辿り、リンク先がリダイレクタ経由になるかを判定する。
+// lstat/readlink は同期 API（*Sync）を使っている。
 function symlinkChainHitsRedirector(absolutePath: string): boolean {
   let current = absolutePath;
   for (let hop = 0; hop < REDIRECTOR_HOP_LIMIT; hop++) {
@@ -926,6 +1023,11 @@ function symlinkChainHitsRedirector(absolutePath: string): boolean {
   return false;
 }
 
+// 【補足】execute() から呼ばれる、workspacePath の本検証。
+// 1. cwd（getTargetDir）とバインド済みワークスペースルートを realpath で求める。
+// 2. 候補パスを作り（workspacePathCandidate）、inspectWorkspaceCandidate で実在・範囲・種別を確認する。
+// 3. POSIX 上でバックスラッシュを含むパスが見つからなかった場合だけ、`\` を `/` に置き換えた候補で再試行する
+//    （POSIX ではバックスラッシュもファイル名に使える文字なので、まずはそのまま試す）。
 async function resolveWorkspaceArtifactLocator(
   rawPath: string,
   config: Config,
@@ -967,6 +1069,8 @@ async function resolveWorkspaceArtifactLocator(
   );
 }
 
+// 【補足】入力文字列から検査対象の絶対パスを作る。絶対パスならワークスペース外を即座に拒否し、
+// 相対パスなら cwd 基準で解決する。preservePosixBackslash=false のときはバックスラッシュを `/` に変換する。
 function workspacePathCandidate(
   locator: string,
   cwd: string,
@@ -998,6 +1102,10 @@ function workspacePathCandidate(
   return { ok: true, path: path.resolve(cwd, relative) };
 }
 
+// 【補足】候補パスを実ファイルシステムで検査し、WorkspaceLocatorResult を作る:
+// リダイレクタ経由の拒否 → lstat で存在確認 → realpath で symlink 解決 → ワークスペース内か確認 →
+// stat で通常ファイル/ディレクトリか確認 → cwd 自身のディレクトリは拒否 →
+// ワークスペースルート相対の正規パス（workspacePath）へ変換し長さ等を再検証。
 async function inspectWorkspaceCandidate(
   candidate: string,
   rawPath: string,
@@ -1109,6 +1217,8 @@ async function inspectWorkspaceCandidate(
   };
 }
 
+// 【補足】Node.js のファイル操作エラーの code を ToolErrorType に変換する
+// （ENOENT/ENOTDIR → FILE_NOT_FOUND、EACCES/EPERM → PERMISSION_DENIED、その他 → EXECUTION_FAILED）。
 function classifyPathError(error: unknown): ToolErrorType {
   if (!isNodeError(error)) {
     return ToolErrorType.EXECUTION_FAILED;
@@ -1122,6 +1232,7 @@ function classifyPathError(error: unknown): ToolErrorType {
   return ToolErrorType.EXECUTION_FAILED;
 }
 
+// 【補足】ファイル検査で発生した例外を、モデル向けの分かりやすいエラーメッセージ付き失敗結果に変換する。
 function pathInspectFailure(
   error: unknown,
   candidate: string,

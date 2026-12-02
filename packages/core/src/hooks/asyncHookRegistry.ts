@@ -69,8 +69,9 @@ export interface AsyncHookRegistryOptions {
  *
  * 日本語
  * 非同期フックレジストリ: 非同期で実行中のフックを、同時実行数の制限と自動タイムアウト確認付きで追跡・管理する。
- * 【補足】hookRunner.ts ではオプション無しで生成されるため自動タイムアウト確認は無効で、
- * タイムアウト判定は hookSystem.ts の checkTimeouts() 経由で明示的に呼ばれる【推測】。
+ * 【補足】hookRunner.ts ではオプション無しで生成されるため自動タイムアウト確認は無効。
+ * 明示的に確認する窓口として hookSystem.ts の checkAsyncHookTimeouts()（→ checkTimeouts()）があるが、
+ * このコミット時点ではテスト以外からの呼び出し箇所は見当たらない。
  */
 export class AsyncHookRegistry {
   // 【補足】pendingHooks: 実行中のフック（hookId → 状態）。completedOutputs / completedContexts:
@@ -280,8 +281,8 @@ export class AsyncHookRegistry {
       hook.process.kill('SIGTERM');
       // Force kill with SIGKILL after 2 seconds if still running
       // 2 秒後もまだ動いていれば SIGKILL で強制終了する。
-      // 【補足】ChildProcess.killed は「kill() でシグナル送信に成功したか」を表すため、SIGTERM 送信後は true になり、
-      // 実際には SIGKILL が送られないケースが多いと考えられる【推測】。
+      // 【注意: 実装との差異】ChildProcess.killed は「kill() でシグナル送信に成功したか」を表すため、
+      // SIGTERM の送信に成功した時点で true になる。そのためプロセスがまだ動いていても、下の SIGKILL は送られない。
       const forceKillTimeout = setTimeout(() => {
         if (hook.process && !hook.process.killed) {
           debugLogger.debug(`Force killing process for hook: ${hookId}`);

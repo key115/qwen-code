@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ヘッダーの QR コードボタンと、そのポップオーバー。スマートフォン等の別端末から
+// LAN 経由でこの Web Shell を操作（ローカルコントロール）するためのペアリング URL と QR コードを表示する。
+// App.tsx のヘッダーから使われる。デーモン（qwen serve）の API を local-control-api.ts の
+// requestLocalControl() で呼ぶ:
+//   1. POST /web-shell/pairing で一時的な（有効期限付き）ペアリング URL の発行を試みる（dynamic）。
+//   2. その API が無い（404）か非アクティブなら GET /workspace/local-control で固定設定の状態を取得する。
+// 有効期限があれば期限の 15 秒前に自動更新し、デーモン接続断（availability）時は更新を一時停止する。
 import { useEffect, useState } from 'react';
 import { CopyIcon, QrCodeIcon } from 'lucide-react';
 import { useWorkspace } from '@qwen-code/web-shell/daemon-react-sdk';
@@ -26,7 +33,7 @@ import { cn } from '@/lib/utils';
 
 interface LocalControlQrButtonProps {
   onOpenSettings: () => void;
-  /** Extra classes for the trigger, e.g. to match a host header's action style. */
+  /** Extra classes for the trigger, e.g. to match a host header's action style. （トリガーボタンに追加する CSS クラス。例: 埋め込み先ヘッダーのボタンの見た目に合わせるため） */
   className?: string;
 }
 
@@ -37,6 +44,12 @@ export function LocalControlQrButton({
   const { t } = useI18n();
   const availability = useDaemonAvailabilityController();
   const { baseUrl, token, client } = useWorkspace();
+  // 【補足】state の役割:
+  // - status: 取得したペアリング状態。expiresAt（期限の絶対時刻）と dynamic（一時ペアリングか）を付け足して保持
+  // - error: 取得エラーの文言、paused: デーモン不通で更新を止めている状態
+  // - address: ユーザーが選んだ LAN インターフェースのアドレス（複数候補があるとき）
+  // - attempt: 「再試行」ボタンで増やし、effect を再実行させるためのカウンタ
+  // - now: 残り秒数表示のための現在時刻（1 秒ごとに更新）
   const [open, setOpen] = useState(false);
   const [status, setStatus] = useState<
     LocalControlStatus & { expiresAt?: number; dynamic?: boolean }
@@ -47,6 +60,9 @@ export function LocalControlQrButton({
   const [attempt, setAttempt] = useState(0);
   const [now, setNow] = useState(Date.now);
 
+  // 【補足】ポップオーバーが開いている間だけ動くポーリング処理。
+  // ignore はクリーンアップ後（閉じた・依存が変わった）に届いた非同期結果を捨てるためのフラグ。
+  // refreshTimer は次回更新の setTimeout、clock は残り時間表示用の 1 秒タイマー。
   useEffect(() => {
     if (!open) return;
     let ignore = false;
@@ -56,6 +72,7 @@ export function LocalControlQrButton({
     setStatus(undefined);
     setError('');
     setPaused(false);
+    // 【補足】デーモンが利用不可になったら、タイマーを全部止めて「接続再試行」表示に切り替える。
     const pause = () => {
       ignore = true;
       clearTimeout(refreshTimer);
@@ -67,6 +84,7 @@ export function LocalControlQrButton({
     const unsubscribe = availability?.subscribe(() => {
       if (availability.getSnapshot() !== 'available') pause();
     });
+    // 【補足】ペアリング状態を 1 回取得し、状況に応じて次回の取得を予約する（自己再スケジュール型のポーリング）。
     const refresh = async () => {
       if (availability && availability.getSnapshot() !== 'available') {
         pause();
@@ -86,6 +104,8 @@ export function LocalControlQrButton({
           );
           dynamic = next.active;
         } catch (failure) {
+          // 【補足】404 は「古いデーモンでペアリング API が無い」とみなして固定設定の取得にフォールバックする。
+          // それ以外のエラーは外側の catch に再送出する。
           if (
             !(failure instanceof LocalControlRequestError) ||
             failure.status !== 404
@@ -112,6 +132,7 @@ export function LocalControlQrButton({
         setStatus({ ...next, expiresAt, dynamic });
         setNow(Date.now());
         setError('');
+        // 【補足】期限付きなら期限の 15 秒前（最短 1 秒後）に再取得して URL を切らさないようにする。
         if (expiresAt) {
           refreshTimer = setTimeout(
             () => void refresh(),
@@ -131,6 +152,16 @@ export function LocalControlQrButton({
           // after the first empty replies: each poll is a mutation-tier POST
           // on a per-IP bucket the operator can tighten, and an idle popover
           // holding this terminal empty state must not drain it.
+          //
+          // 日本語
+          // ワイルドカードでバインドしている場合、しばらく LAN 候補が 1 つも見つからないことがある
+          // （インターフェースが down/up を繰り返すなど）。ポップオーバーを開き直すまで空の選択肢のまま
+          // 固まらないよう、再ポーリングする。候補リストが埋まっている場合は `setAddress` を通じてしか
+          // 先に進まないので、再ポーリングしても変更系（mutation-tier）リクエストを浪費するだけになる。
+          // 最初の数回の空応答の後は間隔を広げる: 各ポーリングは IP ごとのレート制限バケット（運用者が
+          // 厳しくできる）に対する変更系 POST であり、この空状態のまま放置されたポップオーバーが
+          // バケットを使い果たしてはならないため。
+          // 【補足】具体的には 1〜2 回目は 5 秒後、3 回目以降は 30 秒後に再取得する。
           emptyReplies += 1;
           refreshTimer = setTimeout(
             () => void refresh(),
@@ -143,6 +174,7 @@ export function LocalControlQrButton({
           pause();
           return;
         }
+        // 【補足】その他のエラーはメッセージを表示し、5 秒後に自動再試行する。
         setError(failure instanceof Error ? failure.message : String(failure));
         refreshTimer = setTimeout(() => void refresh(), 5000);
       }
@@ -156,11 +188,16 @@ export function LocalControlQrButton({
     };
   }, [open, baseUrl, token, client, address, attempt, availability]);
 
+  // 【補足】有効期限までの残り秒数（期限なしなら undefined）。0 になると「期限切れ」表示に切り替わる。
   const remaining =
     status?.expiresAt === undefined
       ? undefined
       : Math.max(0, Math.ceil((status.expiresAt - now) / 1000));
 
+  // 【補足】ポップオーバーの表示分岐: 読み込み中スピナー / QR コード + URL + コピーボタン /
+  // 期限切れ + 再試行 / LAN インターフェース選択 / URL 秘匿（urlRedacted）の案内 /
+  // ローカルコントロール無効時の設定画面への誘導 / エラー・一時停止 + 再試行。
+  // 閉じたときは状態をクリアして、次に開いたとき古い QR を一瞬表示しないようにする。
   return (
     <Popover
       open={open}
@@ -196,7 +233,7 @@ export function LocalControlQrButton({
             )}
             {status.qrText && (
               <pre
-                // CJK font fallback gives block glyphs a different width than spaces.
+                // CJK font fallback gives block glyphs a different width than spaces. （CJK フォントにフォールバックするとブロック文字の幅が空白と異なってしまうため lang="en" を指定する）
                 lang="en"
                 aria-label={t('settings.localControl.qr')}
                 className="w-fit overflow-hidden rounded-lg bg-white p-3 font-mono text-[7px] leading-[7px] tracking-normal text-black select-none"

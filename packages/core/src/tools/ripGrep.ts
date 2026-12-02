@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Grep ツール（ToolNames.GREP）の ripgrep（rg コマンド）版実装。
+// - packages/core/src/config/config.ts の createToolRegistry() が起動時に ripgrep の利用可否を調べ、
+//   使えるときだけこの RipGrepTool を登録する（使えなければ packages/core/src/tools/grep.ts の実装に退避）。
+// - 実際の rg プロセス起動・再試行は packages/core/src/utils/ripgrepUtils.ts の runRipgrep() が担う。
+// - 処理の流れ: パス決定 → rg を --json で実行 → 出力行をパース → .qwenignore で除外 → 重複除去 →
+//   行数・文字数の上限で切り詰め → モデル向けテキストを組み立て → 結果ファイルを「読み取り済み」として記録。
+// - 検索が途中で失敗した場合（incomplete）は「一致なし」と誤解させないよう明示的なメッセージを返す。
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ToolInvocation, ToolResult } from './tools.js';
@@ -33,10 +40,14 @@ import { logRipgrepRuntimeRecovery } from '../telemetry/loggers.js';
 import { RipgrepRuntimeRecoveryEvent } from '../telemetry/types.js';
 
 const debugLogger = createDebugLogger('RIPGREP');
+// 【補足】RIPGREP_FIELD_SEPARATOR は制御文字 U+001F（Unit Separator）1 文字。
+// --json 以外の形式（`パス<US>行番号<US>内容`）で出力された行を分割するために使う【推測】。
 const RIPGREP_FIELD_SEPARATOR = '';
 const RIPGREP_INCOMPLETE_NOTICE =
   'Search did not complete: the results above may not include all matches.';
 
+// 【補足】rg --json が 1 行ずつ出力する JSON イベントのうち、"match"（一致）イベントの形。
+// ファイル名が UTF-8 として不正な場合、path は text ではなく base64 の bytes で届く。
 interface RipgrepJsonMatch {
   type: 'match';
   data: {
@@ -46,12 +57,16 @@ interface RipgrepJsonMatch {
   };
 }
 
+// 【補足】パース後の 1 一致行。rawLine はモデルに見せる `パス:行番号:内容` 形式、
+// key は重複除去用の `パス:行番号`。
 interface RipgrepMatchLine {
   rawLine: string;
   filePath: string;
   key: string;
 }
 
+// 【補足】JSON.parse の結果（unknown 型）が RipgrepJsonMatch の形をしているかを確認する型ガード。
+// unknown は Java の Object に近いが、型を確認するまでプロパティにアクセスできない点が異なる。
 function isRipgrepJsonMatch(value: unknown): value is RipgrepJsonMatch {
   if (typeof value !== 'object' || value === null) return false;
   const candidate = value as {
@@ -70,6 +85,7 @@ function isRipgrepJsonMatch(value: unknown): value is RipgrepJsonMatch {
   );
 }
 
+// 【補足】一致イベントからファイルパスを取り出す。text が無ければ base64 の bytes を UTF-8 として復号する。
 function getRipgrepJsonPath(match: RipgrepJsonMatch): string | undefined {
   if (match.data.path.text !== undefined) {
     return match.data.path.text;
@@ -90,6 +106,19 @@ function getRipgrepJsonPath(match: RipgrepJsonMatch): string | undefined {
  *
  * **Known staleness window:** an ignore file created mid-session will not be
  * picked up until the entry rotates out of the FIFO (256 entries).
+ *
+ * 日本語
+ * AI 用 ignore ファイルの探索結果を保持する、プロセス単位のキャッシュ。典型的なセッションでは同じ
+ * ディレクトリが多くの Grep 呼び出しで繰り返し現れる — キャッシュが無いと、呼び出しのたびに検索パスごとに
+ * 2〜3 回の同期システムコールが発生する。異常に長いセッションでも無制限に増えないよう、上限を設けている。
+ *
+ * `qwenIgnore`: ディレクトリ → string[]（見つかった、サポート対象の ignore ファイルのパスをキャッシュ）
+ *
+ * **既知の古さ（staleness）の期間:** セッション途中で作られた ignore ファイルは、該当エントリが
+ * FIFO（256 エントリ）から押し出されるまで反映されない。
+ * 【補足】このコメントは直下の interface ではなく、その下の qwenIgnoreCache について説明している。
+ * 実際のキーは「ignore ルート + ignore ファイル名一覧」を NUL 文字で連結した文字列で、値は
+ * { ignoreFileName, ignoreFilePath } の配列（存在するファイルだけ）。
  */
 interface QwenIgnoreFileForRipgrep {
   ignoreFileName: string;
@@ -98,12 +127,17 @@ interface QwenIgnoreFileForRipgrep {
 
 const qwenIgnoreCache = new Map<string, readonly QwenIgnoreFileForRipgrep[]>();
 const RIPGREP_CACHE_MAX = 256;
+// 【補足】Map は挿入順を保持するので、最初のキーが最も古いエントリになる。上限を超えたら 1 件削除する
+// （単純な FIFO。アクセスで順序が変わる LRU ではない）。
 function trimCache<K, V>(m: Map<K, V>): void {
   if (m.size <= RIPGREP_CACHE_MAX) return;
   const oldest = m.keys().next().value;
   if (oldest !== undefined) m.delete(oldest as K);
 }
 
+// 【補足】rg が出力したパス（相対パスのこともある）を絶対パスに変換する。複数の検索パスがあるときは、
+// 実在するファイルが見つかった最初の検索パスを基準にする（見つからなければ先頭の検索パス基準）。
+// 同じパスを何度も解決しないよう、呼び出しごとの cache（Map）にメモ化する。
 function toAbsoluteResultPath(
   filePath: string,
   searchPaths: string[],
@@ -138,6 +172,7 @@ function isQwenIgnoreFileName(ignoreFileName: string): boolean {
 
 /**
  * Test-only: clear ripGrep's module-level discovery caches between cases.
+ * （テスト専用: テストケース間で ripGrep のモジュールレベルの探索キャッシュをクリアする）
  */
 export function _resetRipGrepCachesForTest(): void {
   qwenIgnoreCache.clear();
@@ -145,25 +180,33 @@ export function _resetRipGrepCachesForTest(): void {
 
 /**
  * Parameters for the GrepTool (Simplified)
+ * （GrepTool のパラメータ（簡略版））
  */
 export interface RipGrepToolParams {
   /**
    * The regular expression pattern to search for in file contents
+   * （ファイル内容から検索する正規表現パターン）
    */
   pattern: string;
 
   /**
    * The directory to search in (optional, defaults to current directory relative to root)
+   * （検索するディレクトリ。省略可で、省略時はルート基準の現在ディレクトリ）
+   * 【注意: 実装との差異】実装では省略時はワークスペースの全ディレクトリを検索する。また、
+   * ディレクトリだけでなくファイルも指定できる（allowFiles: true）。
    */
   path?: string;
 
   /**
    * Glob pattern to filter files (e.g. "*.js", "*.{ts,tsx}")
+   * （対象ファイルを絞り込む glob パターン（例: "*.js"、"*.{ts,tsx}"））
    */
   glob?: string;
 
   /**
    * Maximum number of matching lines to return (optional, shows all if not specified)
+   * （返す一致行の最大数。省略可で、省略時はすべて表示する）
+   * 【補足】実際には設定の getTruncateToolOutputLines() と文字数上限によっても切り詰められる。
    */
   limit?: number;
 }
@@ -182,10 +225,14 @@ class GrepToolInvocation extends BaseToolInvocation<
   /**
    * Returns 'ask' for paths outside the workspace, so that external grep
    * searches require user confirmation.
+   *
+   * 日本語
+   * ワークスペース外のパスに対しては 'ask' を返し、外部への grep 検索にはユーザーの確認を必要とする。
+   * 【補足】path 省略時（ワークスペース全体）とワークスペース内のパスは 'allow'（確認なしで実行可）。
    */
   override async getDefaultPermission(): Promise<PermissionDecision> {
     if (!this.params.path) {
-      return 'allow'; // Default workspace directory
+      return 'allow'; // Default workspace directory （既定のワークスペースディレクトリ）
     }
     const workspaceContext = this.config.getWorkspaceContext();
     const resolvedPath = resolvePath(
@@ -198,14 +245,19 @@ class GrepToolInvocation extends BaseToolInvocation<
     return 'ask';
   }
 
+  // 【補足】signal（AbortSignal）は runRipgrep() に渡され、ユーザーがキャンセルすると rg プロセスが中断される。
+  // 例外はすべて catch し、GREP_EXECUTION_ERROR のエラー結果として返す。
   async execute(signal: AbortSignal): Promise<ToolResult> {
     try {
       // Determine which paths to search
+      // 検索対象のパスを決める
       const searchPaths: string[] = [];
       let searchDirDisplay: string;
 
       if (this.params.path) {
         // User specified a path — search only that path
+        // パスが指定された — そのパスだけを検索する
+        // 【補足】allowExternalPaths: true なのでワークスペース外も許可（権限は getDefaultPermission で 'ask'）。
         const searchDirAbs = resolveAndValidatePath(
           this.config,
           this.params.path,
@@ -215,6 +267,7 @@ class GrepToolInvocation extends BaseToolInvocation<
         searchDirDisplay = this.params.path;
       } else {
         // No path specified — search all workspace directories
+        // パスの指定なし — ワークスペースのすべてのディレクトリを検索する
         const workspaceDirs = this.config
           .getWorkspaceContext()
           .getDirectories();
@@ -223,6 +276,7 @@ class GrepToolInvocation extends BaseToolInvocation<
       }
 
       // Get raw ripgrep output
+      // ripgrep の生の出力を取得する
       const searchResult = await this.performRipgrepSearch({
         pattern: this.params.pattern,
         paths: searchPaths,
@@ -232,6 +286,7 @@ class GrepToolInvocation extends BaseToolInvocation<
       const rawOutput = searchResult.stdout;
 
       // Build search description
+      // 検索範囲の説明文を組み立てる
       const searchLocationDescription = this.params.path
         ? `in path "${searchDirDisplay}"`
         : searchPaths.length > 1
@@ -243,6 +298,8 @@ class GrepToolInvocation extends BaseToolInvocation<
         : '';
 
       // Check if we have any matches
+      // 一致があるかを確認する
+      // 【補足】出力が空でも incomplete（rg が途中で失敗）なら「一致なし」とは言わず、未完了メッセージを返す。
       if (!rawOutput.trim()) {
         if (searchResult.incomplete) {
           const incompleteMsg = this.buildIncompleteSearchMessage(
@@ -259,6 +316,10 @@ class GrepToolInvocation extends BaseToolInvocation<
         return { llmContent: noMatchMsg, returnDisplay: `No matches found` };
       }
 
+      // 【補足】rg の出力を 1 行ずつ RipgrepMatchLine に変換する。flatMap で「不要な行は空配列」を返して捨てる。
+      // - `{` で始まる行: --json の出力。"match" イベント以外（begin/end/summary 等）は捨てる。
+      // - 区切り文字を含まない行: `パス:行番号:内容` 形式とみなし、最初の 2 つのコロンで分割する。
+      // - 区切り文字で 3 分割できる行: `パス<US>行番号<US>内容` 形式。
       const resolvedPathCache = new Map<string, string>();
       let allLines = rawOutput
         .split('\n')
@@ -313,6 +374,8 @@ class GrepToolInvocation extends BaseToolInvocation<
           ];
         });
 
+      // 【補足】rg には --ignore-file で .qwenignore 等を渡しているが、ignore ファイルのパターンの基準が
+      // ignore ファイルの場所と一致しない場合があるため、ここで QwenIgnoreParser による後段フィルターも行う【推測】。
       const filteringOptions = this.getFileFilteringOptions();
       if (filteringOptions.respectQwenIgnore) {
         allLines = this.filterQwenIgnoredMatches(
@@ -325,6 +388,8 @@ class GrepToolInvocation extends BaseToolInvocation<
 
       // Deduplicate lines from potentially overlapping workspace directories.
       // ripgrep reports the same file twice when given paths like /a and /a/sub.
+      // 重なり合う可能性のあるワークスペースディレクトリからの重複行を取り除く。
+      // ripgrep は /a と /a/sub のようなパスを渡されると、同じファイルを 2 回報告する。
       if (searchPaths.length > 1) {
         const seen = new Set<string>();
         allLines = allLines.filter((line) => {
@@ -353,6 +418,8 @@ class GrepToolInvocation extends BaseToolInvocation<
       const matchTerm = totalMatches === 1 ? 'match' : 'matches';
 
       // Build header early to calculate available space
+      // 使える文字数を計算するため、先にヘッダーを組み立てる
+      // 【注意: 実装との差異】実際には下の文字数計算にヘッダーの長さは含まれていない。
       const header = `Found ${totalMatches} ${matchTerm} for pattern "${this.params.pattern}" ${searchLocationDescription}${filterDescription}:\n---\n`;
 
       const charLimit = this.config.getTruncateToolOutputThreshold();
@@ -362,6 +429,8 @@ class GrepToolInvocation extends BaseToolInvocation<
       );
 
       // Apply line limit first (if specified)
+      // まず行数の上限を適用する（指定されていれば）
+      // 【補足】lineLimit は設定の行数上限と params.limit の小さい方。
       let truncatedByLineLimit = false;
       let linesToInclude = allLines;
       if (allLines.length > lineLimit) {
@@ -370,6 +439,9 @@ class GrepToolInvocation extends BaseToolInvocation<
       }
 
       // Build output and track how many lines we include, respecting character limit
+      // 文字数の上限を守りながら出力を組み立て、含めた行数を記録する
+      // 【補足】上限を超える行は残り文字数（最低 10 文字）で途中まで切って `...` を付け、そこで打ち切る。
+      // charLimit が無限大（上限なし）なら全行をそのまま連結する。
       let grepOutput = '';
       let truncatedByCharLimit = false;
       let includedLines = 0;
@@ -404,9 +476,11 @@ class GrepToolInvocation extends BaseToolInvocation<
       }
 
       // Build result
+      // 結果を組み立てる
       let llmContent = header + grepOutput;
 
       // Add truncation notice if needed
+      // 必要なら切り詰めの通知を追加する
       if (truncatedByLineLimit || truncatedByCharLimit) {
         const omittedMatches = totalMatches - includedLines;
         llmContent += `\n---\n[${omittedMatches} ${omittedMatches === 1 ? 'line' : 'lines'} truncated] ...`;
@@ -417,6 +491,7 @@ class GrepToolInvocation extends BaseToolInvocation<
       }
 
       // Build display message (show real count, not truncated)
+      // UI 表示用のメッセージを組み立てる（切り詰め後ではなく実際の件数を表示する）
       let displayMessage = `Found ${totalMatches} ${matchTerm}`;
       const displayTags: string[] = [];
       if (truncatedByLineLimit || truncatedByCharLimit) {
@@ -436,6 +511,8 @@ class GrepToolInvocation extends BaseToolInvocation<
           ),
         ),
       );
+      // 【補足】モデルに見せた一致行のファイルを、ファイル読み取りキャッシュに「部分読み取り」として記録する
+      // （packages/core/src/tools/grepReadTracking.ts）。後続の read_file/edit の判定に使われる【推測】。
       await recordGrepResultFileReads(this.config, resultFilePaths);
 
       return {
@@ -447,6 +524,10 @@ class GrepToolInvocation extends BaseToolInvocation<
         // existed only inside the append loop that skipped it, and rebuilding
         // the full render to count it is the allocation the limit avoids;
         // declare it unknown instead (#13652 R2-5).
+        // この出力は既に上限内に収められているので、スケジューラーが自分で本文を測って生のサイズとして
+        // 報告してはならない。削減前のサイズは、それを読み飛ばした追加ループの中にしか存在せず、数えるために
+        // 全体を描画し直すのは、まさに上限が避けようとしている割り当て（メモリ確保）である。
+        // 代わりに「不明」と宣言する（#13652 R2-5）。
         ...(truncatedByLineLimit || truncatedByCharLimit
           ? { rawOutputSize: null, truncatedByProducer: true }
           : {}),
@@ -465,6 +546,9 @@ class GrepToolInvocation extends BaseToolInvocation<
     }
   }
 
+  // 【補足】各一致行のファイルについて、それが属するワークスペースディレクトリを ignore ルートとして
+  // QwenIgnoreParser を作り（ルートごとに 1 回だけ）、無視対象のファイルの行を除外する。
+  // どのワークスペースにも属さない（外部パスの）ファイルは除外しない。
   private filterQwenIgnoredMatches(
     lines: RipgrepMatchLine[],
     searchPaths: string[],
@@ -495,11 +579,13 @@ class GrepToolInvocation extends BaseToolInvocation<
 
   private async performRipgrepSearch(options: {
     pattern: string;
-    paths: string[]; // Can be files or directories
+    paths: string[]; // Can be files or directories （ファイルでもディレクトリでもよい）
     glob?: string;
     signal: AbortSignal;
   }): Promise<RipgrepRunResult> {
     const { pattern, paths, glob } = options;
+    // 【補足】rg の引数: JSON 出力、エラーメッセージ抑制、パス区切りを `/` に統一、大文字小文字を区別しない、
+    // --regexp でパターンを渡す（パターンが `-` で始まってもオプションと誤解されないようにするため）。
 
     const rgArgs: string[] = [
       '--json',
@@ -512,6 +598,8 @@ class GrepToolInvocation extends BaseToolInvocation<
     ];
 
     // Add file exclusions from .gitignore and AI-specific ignore files
+    // .gitignore と AI 用の ignore ファイルによるファイル除外を追加する
+    // 【補足】rg は既定で .gitignore を尊重するので、尊重しない設定のときだけ --no-ignore-vcs を付ける。
     const filteringOptions = this.getFileFilteringOptions();
     if (!filteringOptions.respectGitIgnore) {
       rgArgs.push('--no-ignore-vcs');
@@ -519,8 +607,11 @@ class GrepToolInvocation extends BaseToolInvocation<
 
     if (filteringOptions.respectQwenIgnore) {
       // Load ignore files from each workspace directory, not just the primary one.
+      // 主ディレクトリだけでなく、各ワークスペースディレクトリから ignore ファイルを読み込む。
       const seenIgnoreFiles = new Set<string>();
       // Pass .qwenignore last so custom ignore negations cannot override it.
+      // .qwenignore は最後に渡し、カスタム ignore ファイルの否定パターン（`!pattern`）で上書きされないようにする。
+      // 【補足】rg では後に指定した ignore ファイルのルールが優先されるため。
       const nonQwenIgnorePaths: string[] = [];
       const qwenIgnorePathsForRipgrep: string[] = [];
       const ignoreFileNames = getQwenIgnoreFileNames(
@@ -563,12 +654,14 @@ class GrepToolInvocation extends BaseToolInvocation<
     }
 
     // Add glob pattern if provided
+    // glob パターンが指定されていれば追加する
     if (glob) {
       rgArgs.push('--glob', glob);
     }
 
     rgArgs.push('--threads', '4');
     // Pass all search paths to ripgrep (it supports multiple paths natively)
+    // すべての検索パスを ripgrep に渡す（ripgrep は複数パスをネイティブにサポートしている）
     rgArgs.push(...paths);
 
     const result = await runRipgrep(
@@ -577,6 +670,7 @@ class GrepToolInvocation extends BaseToolInvocation<
       this.config.getUseBuiltinRipgrep(),
     );
     this.logRipgrepRuntimeRecovery(result);
+    // 【補足】エラーがあっても一部の出力が得られていれば例外にせず結果を返す（incomplete として扱われる）。
     if (result.error && !result.stdout.trim()) {
       throw result.error;
     }
@@ -591,10 +685,13 @@ class GrepToolInvocation extends BaseToolInvocation<
   ): string {
     // Keep the instruction explicit: an incomplete scan with zero valid matches
     // is unknown coverage, not negative proof that no matches exist.
+    // 指示は明示的にしておく: 有効な一致が 0 件の未完了の走査は「範囲が不明」なのであって、
+    // 一致が存在しないことの証明ではない。
     const errorDetail = error ? ` Error: ${getErrorMessage(error)}` : '';
     return `Search did not complete for pattern "${this.params.pattern}" ${searchLocationDescription}${filterDescription}. No valid matches were returned; do not treat this as no matches.${errorDetail}`;
   }
 
+  // 【補足】ripgrep 実行時の障害と復旧（再試行）が起きた場合だけ、テレメトリにイベントを送る。
   private logRipgrepRuntimeRecovery(result: RipgrepRunResult): void {
     const { recovery } = result;
     if (recovery === undefined) {
@@ -609,6 +706,9 @@ class GrepToolInvocation extends BaseToolInvocation<
 
     // Only bounded recovery metadata is emitted here; pattern, paths, stdout,
     // stderr, and raw error text stay out of telemetry.
+    // ここで送るのは範囲の限られた復旧メタデータだけで、パターン、パス、stdout、stderr、
+    // 生のエラーテキストはテレメトリに含めない。
+    // 【補足】`ConstructorParameters<typeof X>[0]` はクラス X のコンストラクタ第 1 引数の型を取り出すユーティリティ型。
     const eventParams: ConstructorParameters<
       typeof RipgrepRuntimeRecoveryEvent
     >[0] = {
@@ -626,6 +726,8 @@ class GrepToolInvocation extends BaseToolInvocation<
     );
   }
 
+  // 【補足】searchPath を含むワークスペースディレクトリ（最初に見つかったもの）を返す。
+  // path.relative の結果が `..` で始まらず絶対パスでもなければ「内側」と判定する。どれにも属さなければ undefined。
   private getIgnoreRootForSearchPath(searchPath: string): string | undefined {
     const resolvedSearchPath = path.resolve(searchPath);
     for (const workspaceDir of this.config
@@ -645,6 +747,7 @@ class GrepToolInvocation extends BaseToolInvocation<
     return undefined;
   }
 
+  // 【補足】設定のファイルフィルタリングオプションを取得し、未設定の項目は既定値で補う（`??` は null/undefined のときだけ右辺）。
   private getFileFilteringOptions(): FileFilteringOptions {
     const options = this.config.getFileFilteringOptions?.();
     return {
@@ -662,7 +765,8 @@ class GrepToolInvocation extends BaseToolInvocation<
 
   /**
    * Gets a description of the grep operation
-   * @returns A string describing the grep
+   * （grep 操作の説明文を返す。UI のツール呼び出し表示などに使われる）
+   * @returns A string describing the grep （grep の内容を表す文字列）
    */
   getDescription(): string {
     let description = `'${this.params.pattern}'`;
@@ -683,6 +787,7 @@ class GrepToolInvocation extends BaseToolInvocation<
 
 /**
  * Implementation of the Grep tool logic
+ * （Grep ツールのロジックの実装）
  */
 export class RipGrepTool extends BaseDeclarativeTool<
   RipGrepToolParams,
@@ -690,6 +795,7 @@ export class RipGrepTool extends BaseDeclarativeTool<
 > {
   static readonly Name = ToolNames.GREP;
 
+  // 【補足】このツールの出力の最大文字数（getter のオーバーライド）。スケジューラー側の出力制限に使われる【推測】。
   override get maxOutputChars(): number {
     return 20_000;
   }
@@ -732,8 +838,10 @@ export class RipGrepTool extends BaseDeclarativeTool<
 
   /**
    * Validates the parameters for the tool
-   * @param params Parameters to validate
-   * @returns An error message string if invalid, null otherwise
+   * （ツールのパラメータを検証する）
+   * @param params Parameters to validate （検証するパラメータ）
+   * @returns An error message string if invalid, null otherwise （不正ならエラーメッセージ、正しければ null）
+   * 【補足】注意: params.path をエスケープ解除・trim した値で書き換える副作用がある。
    */
   protected override validateToolParamValues(
     params: RipGrepToolParams,
@@ -754,6 +862,7 @@ export class RipGrepTool extends BaseDeclarativeTool<
     }
 
     // Only validate path if one is provided
+    // パスが指定されたときだけ検証する
     if (params.path) {
       params.path = unescapePath(params.path.trim());
       try {
@@ -766,7 +875,7 @@ export class RipGrepTool extends BaseDeclarativeTool<
       }
     }
 
-    return null; // Parameters are valid
+    return null; // Parameters are valid （パラメータは正しい）
   }
 
   protected createInvocation(

@@ -56,7 +56,7 @@ const CONFIRMATION_DESCRIPTION_LIMIT = 2000;
  * 対話的な確認ダイアログ用にタスク説明文を切り詰める。
  * 説明文は最大 10KB になり得るが、ダイアログには指示内容を判断できるだけの量があれば十分で、
  * ペイロード全体は不要。
- * 【補足】上限を超えた場合は先頭 2000 文字の後に「… (残り N 文字)」を付けて返す。
+ * 【補足】上限を超えた場合は先頭 2000 文字の後に改行と `… (N more characters)`（N = 残りの文字数）を付けて返す。
  */
 export function truncateForConfirmation(text: string): string {
   if (text.length <= CONFIRMATION_DESCRIPTION_LIMIT) return text;

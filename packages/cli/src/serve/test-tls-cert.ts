@@ -6,6 +6,11 @@
 
 // Self-signed localhost cert/key (notAfter 2126) shared by the TLS boot
 // tests and the HTTPS SSE eviction regressions. Not a real secret.
+// localhost 用の自己署名証明書と秘密鍵（有効期限 2126 年）。TLS 起動テストと、HTTPS 上の SSE 退去
+// （eviction）の回帰テストで共有する。本物の秘密情報ではない。
+// 【補足】このファイルの役割: テスト専用の固定 TLS 証明書・鍵。テストのたびに証明書を生成する
+// 手間と時間を省くために定数として置いている。利用元: serve/server.test.ts、serve/run-qwen-serve.test.ts。
+// 本番コードからは参照されない。
 export const TEST_TLS_CERT = `-----BEGIN CERTIFICATE-----
 MIIDJzCCAg+gAwIBAgIUfuVC8Ulq3HIg+1tf36JrjAa6dr4wDQYJKoZIhvcNAQEL
 BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MDYzMDAyMjIxOVoYDzIxMjYw

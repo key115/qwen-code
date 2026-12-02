@@ -1170,7 +1170,8 @@ interface WriterGrant {
 }
 
 // 【補足】復元（GET /restore 等）で得るストア側ジャーナルの「ヘッド」（最新の確定状態の要約）。
-// journalRevision はトランザクション数、committedSequence はコミット済みイベントの通番。
+// journalRevision は最新トランザクションの revision（トランザクションごとに 1 ずつ増える）、
+// committedSequence はコミット済みイベントの通番。
 interface RestoreHead {
   readonly activationLease?: ManagedSessionActivationLease;
   readonly state: string;
@@ -1746,7 +1747,8 @@ class ManagedSessionStoreHttpClient {
   }
 
   // 【補足】/writers:acquire でライターリースを取得し、得た許可（grant）を保存して更新タイマーを開始する。
-  // 呼び出し元: HttpManagedSessionJournalStore.open()。既に開いている・シール済み・停止済みなら拒否する。
+  // 呼び出し元: HttpManagedSessionJournalStore.open()、reacquireWriter()（失効リースの再取得）。
+  // 既に開いている・シール済み・停止済みなら拒否する。
   async acquireWriter(): Promise<void> {
     if (this.ownershipRelease)
       throw corrupt('ownership release has fenced this writer.');
@@ -2981,7 +2983,8 @@ class ManagedSessionStoreHttpClient {
   }
 
   // 【補足】インライン上限を超えるリソースを外部ストレージへアップロードする。
-  // /resources:allocate で領域を確保 → 本体をアップロード → 完了処理、という多段手順で、
+  // /resources:allocate で領域を確保 → /resources/{id}:upload で本体を送信 → /resources/{id}:finalize で
+  // 確定、という 3 段階の手順（各段は withRetry で再試行可能）で、
   // 呼び出し元は HttpManagedSessionResourceStore.publish()。
   async externalizeResource(
     ref: ManagedSessionDurableRef,
@@ -3923,7 +3926,7 @@ class ManagedSessionStoreHttpClient {
   // 【補足】ストアへの HTTP リクエストを 1 回送る最下層の処理。テナント ID・ライタートークン・
   // （あれば）ライフサイクル権限をヘッダーに付け、AbortSignal.timeout() でタイムアウトさせる。
   // fetch 自体の失敗は TransportError、非 2xx は HttpError に変換する。キャッシュ禁止（no-store）
-  // ヘッダーが無い応答は、途中のプロキシ等によるキャッシュの可能性があるため破損扱いにする。
+  // ヘッダーが無い応答は破損扱いにする（【推測】途中のプロキシ等にキャッシュされた古い応答を信用しないため）。
   private async request(
     path: string,
     method: 'GET' | 'POST',

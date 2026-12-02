@@ -383,7 +383,8 @@ export class HookEventHandler {
    * UserPromptSubmit イベントを発火する。
    * handleHookExecutionRequest から呼ばれ、フックを直接実行する。
    * 【注意: 実装との差異】現在のコードベースに handleHookExecutionRequest という関数は存在しない。
-   * 実際には hookSystem.ts の HookSystem.fireUserPromptSubmitEvent() から呼ばれる。
+   * 実際には hookSystem.ts の HookSystem.fireUserPromptSubmitEvent() から呼ばれる（その呼び出し元の 1 つが
+   * config/config.ts の MessageBus HOOK_EXECUTION_REQUEST 購読ハンドラー。【推測】旧名はこれを指す）。
    * 【補足】submittedPrompt（加工前にユーザーが送信した原文）は空白のみでなければ submitted_prompt
    * として、source（入力の出所）は指定時のみ入力 JSON に含める（条件付きスプレッド）。
    */
@@ -485,7 +486,8 @@ export class HookEventHandler {
    * 日本語
    * Stop イベントを発火する（エージェントが応答を終えようとするとき）。
    * handleHookExecutionRequest から呼ばれ、フックを直接実行する。
-   * 【注意: 実装との差異】handleHookExecutionRequest は存在せず、実際は HookSystem.fireStopEvent() 経由。
+   * 【注意: 実装との差異】handleHookExecutionRequest は存在せず、実際は HookSystem.fireStopEvent() 経由
+   * （config/config.ts の HOOK_EXECUTION_REQUEST 購読ハンドラーなどから呼ばれる）。
    * 【補足】stopHookActive は「Stop フックの指示で既に会話を継続中か」を示し、フック側が無限継続を
    * 避ける判断に使う。バックグラウンドタスクと cron の一覧、コンテキスト使用量も入力に含める。
    */
@@ -1104,7 +1106,9 @@ export class HookEventHandler {
    * 特定イベントのフックを実行する（MessageBus を介さない直接実行）。
    * MessageBus が利用できない場合のフォールバックとして使われる。
    * 【注意: 実装との差異】現在はすべての fireXxxEvent() がこのメソッドを常に通る主経路であり、
-   * フォールバック専用ではない。MessageBus は進捗通知（publishHookProgress）にのみ使われる。
+   * フォールバック専用ではない。MessageBus 経由のフック実行要求（config/config.ts の
+   * HOOK_EXECUTION_REQUEST 購読）も HookSystem → fireXxxEvent() を経てここに来る。
+   * このクラス自身が MessageBus を使うのは進捗通知（publishHookProgress）だけ。
    *
    * 【補足】処理手順:
    * 1. managedDispatcher があれば（ホスト実行）そちらへ委譲して終了。
@@ -1455,7 +1459,7 @@ export class HookEventHandler {
    *
    * 【補足】全イベント共通の入力 JSON（session_id, transcript_path, cwd, hook_event_name, timestamp,
    * permission_mode, agent_id, prompt_id 等）を作る。各 fireXxxEvent() はこれをスプレッドして
-   * イベント固有フィールドを足す。フィールド名が snake_case なのは Claude Code のフック入力形式に合わせるため。
+   * イベント固有フィールドを足す。【推測】フィールド名が snake_case なのは Claude Code のフック入力形式に合わせるため。
    * prompt_id は AsyncLocalStorage（promptIdContext）から取り出す、現在処理中のプロンプトの ID。
    */
   private createBaseInput(eventName: HookEventName): HookInput {
@@ -1525,7 +1529,7 @@ export class HookEventHandler {
 
   // 【補足】テレメトリーに送るフック入力から機微情報を除く。TODO 系イベントでは TODO 本文と
   // 全 TODO 一覧を削除し、phase も既知の 2 値（PostWrite / Validation）に正規化する
-  // （ユーザーの作業内容が外部へ送られないようにするプライバシー対策）。
+  // 【推測】ユーザーの作業内容がテレメトリーとして外部へ送られないようにするプライバシー対策。
   private sanitizeHookInputForTelemetry(
     eventName: HookEventName,
     input: HookInput,

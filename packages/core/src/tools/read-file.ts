@@ -299,6 +299,7 @@ class ReadFileToolInvocation extends BaseToolInvocation<
     // 【補足】高速経路（file_unchanged）の判定。条件:
     //   キャッシュが fresh（指紋一致）・前回の読み取りがテキスト・前回の読み取りが最後の書き込みより後、
     //   かつ今回と同じ形の読み取り（全文同士、または同じ offset/limit）で、その結果がまだ履歴に残っていること。
+    //   PDF ページ指定（pages）がある読み取りと、実行開始後にキャッシュが clear された場合は対象外。
     // 一致すれば内容を返さず「前回の内容を参照せよ」というプレースホルダーを返してトークンを節約する。
     if (
       useFastPath &&

@@ -1,3 +1,10 @@
+// 【補足】このファイルの役割: 入力欄のコンテキスト使用量インジケーター（children として渡される要素）を
+// アンカーにして、ホバー/フォーカス/クリックで開くポップオーバーを表示するコンポーネント。
+// 中身は「使用率 %、メーター、使用済み/コンテキストウィンドウ/残りトークン数」と、
+// 「圧縮（compress）」「詳細を見る」ボタン、圧縮結果メッセージ（ContextCompressionFeedback）。
+// Radix UI の Popover（ui/popover）を使い、ホバー時の開閉遅延・キーボード操作・Shadow DOM 内での
+// フォーカス管理を細かく制御している。
+// 呼び出し元: packages/web-shell/client/components/ChatEditor.tsx。
 import {
   useEffect,
   useId,
@@ -31,6 +38,17 @@ export function ContextUsagePopover({
   showSnapshotHint: boolean;
   children: ReactElement;
 }) {
+  // 【補足】主な状態と ref:
+  // - open: ポップオーバーの開閉。
+  // - dismissedResult: 閉じた時点の圧縮結果。同じ結果を開き直すたびに再表示しないために覚えておく。
+  // - id: useId() で生成した一意 ID。aria-controls / aria-describedby の紐付けに使う。
+  // - openTimer / closeTimer: ホバーで開く（300ms）・離れて閉じる（150ms）ための遅延タイマー。
+  // - focusOnOpen: 開いた時に中のボタンへフォーカスを移すか（キーボードで入った場合のみ）。
+  // - restoreFocus: 閉じた時にアンカーへフォーカスを戻すか。
+  // - suppressFocusOpen: フォーカスを戻す際に onFocus で再度開いてしまうのを抑止するフラグ。
+  // - pointerDown: ポインター押下中か（クリック由来のフォーカスでは自動で開かない）。
+  // known: 使用量が判明しているか。明示指定（observedKnown）が無ければトークン数と窓サイズが正かで判断。
+  // ?? は null/undefined の時だけ右辺を使う演算子（false は左辺のまま採用される点が || と異なる）。
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [dismissedResult, setDismissedResult] = useState(controls?.result);
@@ -50,6 +68,7 @@ export function ContextUsagePopover({
   const known = observedKnown ?? (tokenCount > 0 && contextWindow > 0);
   const percentage = known ? (tokenCount / contextWindow) * 100 : 0;
 
+  // 【補足】アンマウント時に遅延タイマーを必ず解除する（() => () => ... はクリーンアップだけを返すエフェクト）。
   useEffect(
     () => () => {
       clearTimeout(openTimer.current);
@@ -62,6 +81,7 @@ export function ContextUsagePopover({
     clearTimeout(openTimer.current);
     openTimer.current = undefined;
   };
+  // 【補足】閉じる時は、現在の圧縮結果を「確認済み」として記録し、次回開いた時に古い結果を出さない。
   const close = () => {
     cancelOpen();
     cancelClose();
@@ -72,6 +92,8 @@ export function ContextUsagePopover({
     target instanceof Node &&
     (anchorRef.current?.contains(target) ||
       contentRef.current?.contains(target));
+  // 【補足】Shadow DOM 内では document.activeElement がシャドウホストを指すため、
+  // shadowRoot.activeElement を辿って本当にフォーカスされている要素を求める。
   const getActiveElement = () => {
     let active = anchorRef.current?.ownerDocument.activeElement ?? null;
     while (active?.shadowRoot?.activeElement) {
@@ -79,6 +101,8 @@ export function ContextUsagePopover({
     }
     return active;
   };
+  // 【補足】少し待ってから、フォーカスがアンカーにもポップオーバーにも無ければ閉じる。
+  // アンカーからポップオーバーへポインターを移動する間に閉じてしまわないための猶予。
   const closeAfterDelay = () => {
     cancelOpen();
     cancelClose();
@@ -86,6 +110,8 @@ export function ContextUsagePopover({
       if (!containsFocus(getActiveElement())) close();
     }, 150);
   };
+  // 【補足】キーボードでポップオーバー内のボタン群へ入る。操作可能なボタンが無ければ false を返し、
+  // 呼び出し側は既定のキー動作を止めない。まだ描画されていない場合は開いた後にフォーカスさせる。
   const enterActions = () => {
     if (!controls?.canCompress && !onOpenDetails) return false;
     cancelOpen();
@@ -103,6 +129,16 @@ export function ContextUsagePopover({
     return true;
   };
 
+  // 【補足】アンカー側のイベント:
+  // - onPointerMove: マウス（タッチ以外）でホバーし続けたら 300ms 後に開く。ボタン押下中は開かない。
+  // - onPointerLeave / onBlur: 遅延付きで閉じる。
+  // - onFocus: キーボードでフォーカスされたら即座に開く（ポインター押下由来なら開かない）。
+  // - onClick: 圧縮操作も詳細もヒントも無い「表示だけ」のモードではクリックで開き、それ以外は閉じる。
+  // - onKeyDown: 下キー（または開いている時の Tab）でボタン群へ入る、Esc で閉じる。
+  // コンテンツ側のイベント:
+  // - onOpenAutoFocus: キーボードで入った時以外は自動フォーカスを止める（ホバーで開いて入力を奪わない）。
+  // - onCloseAutoFocus: Radix の既定の復帰を止め、必要時（restoreFocus）だけアンカーへ戻す。
+  // - onKeyDown: Tab / Enter / 矢印キーを入力欄へ伝播させず、Tab はボタン群内で循環（フォーカストラップ）させる。
   return (
     <Popover
       open={open}
@@ -230,6 +266,8 @@ export function ContextUsagePopover({
             const first = actions[0];
             const last = actions[actions.length - 1];
             // Radix sees the portal host as activeElement in a shadow root.
+            // Shadow root 内では Radix はポータルのホスト要素を activeElement とみなしてしまう
+            // （そのため getActiveElement() で実際のフォーカス要素を求める）。
             const active = getActiveElement();
             if (
               active === (event.shiftKey ? first : last) ||

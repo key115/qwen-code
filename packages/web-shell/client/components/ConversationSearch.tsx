@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 会話（トランスクリプト）内のメッセージ全文検索ダイアログ。
+// - 画面に読み込み済みの「ライブ」メッセージ（transcript.blocks）をその場で検索し、
+// - デーモンに保存済みの過去履歴は history.scanConversation()（daemon/session/turn-navigation-store.ts）で
+//   ページングしながら検索し、両方の結果を重複排除してまとめる（最大 200 件）。
+// - 結果を選ぶと MessageList（messageListRef）の scrollToSearchHit / scrollToMessage で該当位置へスクロールする。
+// - 会話のメッセージ数が threshold（既定 10）を超えた時だけ、検索ボタン（トリガー）を表示する。
+// 呼び出し元: packages/web-shell/client/App.tsx（children に描画関数を渡してボタン配置をホスト側で決める）。
 import {
   useEffect,
   useId,
@@ -29,6 +36,8 @@ import { DialogShell } from './dialogs/DialogShell';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 
+// 【補足】検索結果 1 件。messageId があればライブ（画面上）のメッセージ、hit があれば
+// 保存済み履歴（デーモン側）からのヒット。snippet 内の [matchStart, matchEnd) がハイライト範囲。
 interface SearchResult {
   key: string;
   role: 'user' | 'assistant';
@@ -39,6 +48,14 @@ interface SearchResult {
   hit?: ConversationSearchHit;
 }
 
+// 【補足】props の意味:
+// - children: トリガーボタンを受け取って配置する描画関数（render props パターン）。省略時はボタンをそのまま描画。
+// - active: このペインが有効か。false になると検索ダイアログを閉じて入力をクリアする。
+// - onRestoreFocus: ダイアログを閉じた後にトリガーへフォーカスを戻せなかった時の代替処理。
+// - threshold: 検索ボタンを表示するメッセージ数のしきい値。
+// - messageListRef: 結果へスクロールするための MessageList の命令的ハンドル。
+// - registerInteractionBlocker: ダイアログ表示中に他の操作（ショートカット等）を抑止する登録関数。
+//   戻り値は解除関数。
 interface ConversationSearchProps {
   children?: (trigger: ReactNode) => ReactNode;
   active?: boolean;
@@ -59,6 +76,9 @@ export function ConversationSearch({
   registerInteractionBlocker,
 }: ConversationSearchProps) {
   const t = useConversationSearchI18n();
+  // 【補足】history はデーモン履歴のナビゲーションストア。useSyncExternalStore で React 外部の
+  // ストアを購読し、navigation（モードや総ターン数）と viewportState（接続状態・リビジョン）を得る。
+  // transcript は requestAnimationFrame 単位で間引かれたトランスクリプトのスナップショット。
   const history = useDaemonHistoryNavigationStore();
   const transcript = useAnimationFrameTranscriptSnapshot();
   const navigation = useSyncExternalStore(
@@ -69,6 +89,12 @@ export function ConversationSearch({
     history.subscribe,
     history.getViewportSnapshot,
   );
+  // 【補足】主な状態:
+  // - persisted: 保存済み履歴の検索結果（進捗途中の部分結果も入る）。
+  // - count: 保存済み履歴を含めた会話のメッセージ数（ボタン表示判定用）。
+  // - retry: 再試行ボタンで増やすカウンター。検索エフェクトの依存に入れて再実行させる。
+  // - selectedKey: 選択中の結果。locating / locateError は結果位置へのスクロール中・失敗。
+  // - navigationIntent: 「最新の操作」を表す世代番号。古い非同期処理の結果を無視するために使う。
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [persisted, setPersisted] = useState<ConversationSearchResult>();
@@ -88,6 +114,9 @@ export function ConversationSearch({
     ? Math.max(0, Math.floor(threshold))
     : 10;
   const blocks = transcript.blocks;
+  // 【補足】liveCount: 画面上のユーザー/アシスタントメッセージ数。
+  // liveIdentity: ライブメッセージの ID・元レコード・ストリーミング状態を JSON 文字列化した「指紋」。
+  // 内容が変わった時だけ件数スキャンのエフェクトを再実行させるため、依存配列に入れる。
   const liveCount = useMemo(
     () =>
       blocks.filter(
@@ -114,6 +143,7 @@ export function ConversationSearch({
     [blocks],
   );
 
+  // 【補足】ペインが非アクティブになったら、進行中の位置移動を無効化し、ダイアログを閉じて入力をクリア。
   useEffect(() => {
     if (!active) {
       navigationIntent.current += 1;
@@ -122,6 +152,8 @@ export function ConversationSearch({
     }
   }, [active]);
 
+  // 【補足】ダイアログが「開→閉」に変わった次のフレームで、トリガーボタンへフォーカスを戻す。
+  // ボタンが無い/フォーカスできなかった場合は onRestoreFocus（例: 入力欄へ戻す）を呼ぶ。
   useEffect(() => {
     const restoreFocus = wasOpen.current && !open;
     wasOpen.current = open;
@@ -134,12 +166,17 @@ export function ConversationSearch({
     return () => cancelAnimationFrame(frame);
   }, [active, open, onRestoreFocus]);
 
+  // 【補足】ダイアログ表示中は操作ブロッカーを登録し、閉じたら解除関数がクリーンアップで呼ばれる。
   useEffect(() => {
     if (active && open) return registerInteractionBlocker?.();
   }, [active, open, registerInteractionBlocker]);
 
+  // 【補足】しきい値や履歴リビジョンが変わったら件数を数え直す（下のエフェクトで再計算）。
   useEffect(() => setCount(0), [limit, viewportState.revision]);
 
+  // 【補足】ライブのメッセージ数だけではしきい値以下の場合に、保存済み履歴を空クエリでスキャンして
+  // 総メッセージ数を数える。stopAfterMessages: limit + 1 で「しきい値を超えた」と分かった時点で打ち切る。
+  // current フラグはエフェクトの世代管理（クリーンアップ後に届いた結果を捨てる）。
   useEffect(() => {
     if (
       !active ||
@@ -174,6 +211,12 @@ export function ConversationSearch({
     viewportState.connected,
   ]);
 
+  // 【補足】本体の検索エフェクト。クエリ・開閉・接続状態・リトライなどが変わるたびに:
+  // 1. 前回の選択・結果・エラーをリセット
+  // 2. 検索できない状態（非アクティブ / 閉じている / 空クエリ / 未接続 / 準備未完了）なら終了
+  // 3. 250ms のデバウンス（入力が止まるのを待つ）後に scanConversation を実行し、
+  //    onProgress で部分結果を逐次反映、完了時に件数も更新する
+  // 4. クリーンアップで current=false にしてタイマー解除（古い検索の結果を捨てる）
   useEffect(() => {
     navigationIntent.current += 1;
     setLocating(false);
@@ -229,6 +272,7 @@ export function ConversationSearch({
     viewportState.connected,
   ]);
 
+  // 【補足】アンマウント時に世代を進め、進行中の位置移動（choose）の結果を無効にする。
   useEffect(
     () => () => {
       navigationIntent.current += 1;
@@ -236,6 +280,10 @@ export function ConversationSearch({
     [],
   );
 
+  // 【補足】表示する結果リストの組み立て:
+  // 1. ライブのメッセージ（ローカライズ済みテキスト）を検索し、ヒットしたブロック ID と元レコード ID を記録
+  // 2. 保存済み履歴のヒットのうち、ライブ側と同じレコード/ブロックを指すものは重複として除外
+  // 3. 古い履歴（older）→ ライブ（live）の時系列順に並べ、最大 200 件に切り詰める
   const results = useMemo(() => {
     if (!open || !needle) return [];
     const live: SearchResult[] = [];
@@ -269,6 +317,7 @@ export function ConversationSearch({
     return [...older, ...live].slice(0, 200);
   }, [blocks, needle, open, persisted, t]);
 
+  // 【補足】結果が変わった時、選択中の結果がまだ存在すれば維持し、無ければ先頭を選ぶ。
   useEffect(() => {
     setSelectedKey((current) =>
       results.some((result) => result.key === current)
@@ -280,9 +329,15 @@ export function ConversationSearch({
     0,
     results.findIndex((result) => result.key === selectedKey),
   );
+  // 【補足】検索失敗の判定: 例外が出た、または読み込み完了後に履歴スキャンが未完了（complete === false）のまま。
   const searchFailed =
     error ||
     (!loading && navigation.mode === 'ready' && persisted?.complete === false);
+  // 【補足】結果を選んで該当メッセージへスクロールする非同期処理。
+  // - 履歴ヒット（result.hit）なら scrollToSearchHit（必要なら過去ページを読み込んで位置決め）、
+  //   ライブなら scrollToMessage を使う。
+  // - intent（世代番号）が途中で変わったら、ユーザーが別の操作をしたとみなして結果を無視する。
+  // - 成功（true）でダイアログを閉じ、'cancelled' 以外の失敗は位置特定エラーを表示する。
   const choose = async (result: SearchResult) => {
     const intent = ++navigationIntent.current;
     setLocating(true);
@@ -305,6 +360,8 @@ export function ConversationSearch({
     }
   };
 
+  // 【補足】トリガーボタン。アクティブで、メッセージ数（ライブと履歴の大きい方）がしきい値を超えた時、
+  // またはダイアログが開いている時だけ表示する。
   const button = useMemo(
     () =>
       active && (Math.max(liveCount, count) > limit || open) ? (
@@ -327,6 +384,14 @@ export function ConversationSearch({
     [active, liveCount, count, limit, open, className, t],
   );
 
+  // 【補足】ダイアログ本体:
+  // - 検索入力は WAI-ARIA の combobox + listbox パターン（aria-activedescendant で選択中の結果を示す）。
+  // - onKeyDown: IME 変換中（isComposing / keyCode 229）や修飾キー付きは無視。Enter で選択結果へ移動、
+  //   上下キーで選択を循環移動する。
+  // - 状態表示（role="status"）は 検索中 / ヒント / 「n 件中 m 件目」/ 該当なし を出し分ける。
+  // - 履歴未接続・未準備時は「読み込み済みのみ検索」と注記し、200 件上限・失敗（再試行ボタン）・
+  //   位置特定失敗も表示する。
+  // - 各結果はスニペットのヒット部分を <mark> でハイライトし、選択中の項目を scrollIntoView で見える位置へ。
   return (
     <>
       {children ? children(button) : button}

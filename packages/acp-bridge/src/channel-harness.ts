@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ACP ブリッジが管理する「チャネル」（ACP 子プロセス `qwen --acp` と
+// その通信路 = HarnessChannel）の生成・再利用・アイドル停止・退役（retire）をまとめた
+// ハーネス（harness、制御用の器）を作る。1 つのチャネル上に複数セッションが多重化される。
+// 主な責務:
+// - ensureChannel(): 実行エンジン（'legacy' / 'managed'）ごとにチャネルを取得、無ければ起動（同時要求は 1 つに合流）。
+// - アイドルタイマー: セッションやワークスペース操作が無くなったチャネルを一定時間後に停止する。
+// - preheat(): 事前起動（ウォームアップ）と keep-alive 期間の延長。
+// - 予約カウンタ（runtimeOperationReservations）で、進行中のランタイム操作がある間は停止しない。
+// 呼び出し元: packages/acp-bridge/src/bridge.ts が createSessionControlPlane(opts, createChannelHarness) で
+// 注入し、packages/acp-bridge/src/session-control-plane.ts が createHarness({...}) として呼ぶ。
+// 実際の子プロセス起動は channel-startup.ts、チャネル表の管理は channel-lifecycle.ts、
+// 終了処理は channel-transport.ts の terminateChannel() に委譲している。
 import type { NewSessionRequest } from '@agentclientprotocol/sdk';
 import {
   ShellExecutionService,
@@ -30,11 +42,20 @@ import { WorkspaceDrainingError } from './bridgeErrors.js';
 import { writeStderrLine } from './internal/stderrLine.js';
 import type { BridgeExecutionEngine } from './bridgeOptions.js';
 
+// 【補足】「チャネルにまだ仕事が残っているか」を判定する際に、特定の作業を除外するための指定。
+// - ignoreCurrentSessionSpawn: 現在進行中のセッション生成自身を「仕事」として数えない。
+// - ignoreRestoreId: 指定 ID のセッション復元（restore）を数えない。
+// 【推測】失敗した生成/復元の後始末中に、自分自身が原因でアイドル判定が妨げられないようにするため。
 export interface ChannelWorkExclusions {
   ignoreCurrentSessionSpawn?: boolean;
   ignoreRestoreId?: string;
 }
 
+// 【補足】createChannelHarness() の引数。ChannelStartupOptions から、ハーネス自身が
+// 内部で用意する 3 つ（channelLifecycle / killChannelWithLog / handleChannelExit）を
+// Omit（型から除外するユーティリティ型）で取り除き、ハーネス固有のコールバックを足している。
+// セッション数や作業有無の判定は呼び出し元（session-control-plane.ts）が持つ状態に依存するため、
+// 関数として注入される（依存性注入、DI）。
 interface ChannelHarnessOptions
   extends Omit<
     ChannelStartupOptions,
@@ -53,7 +74,7 @@ interface ChannelHarnessOptions
   hasNoWorkspaceWork(info: HarnessChannel): boolean;
   channelShouldReapWhenIdle(info: HarnessChannel): boolean;
   getChannelIdleTimeoutMs(): number | undefined;
-  /** A kill or a reap has just marked this channel dying. */
+  /** A kill or a reap has just marked this channel dying. （kill または reap によって、このチャネルが「終了処理中（dying）」に印付けられた直後に呼ばれる） */
   onChannelTerminationStart?(info: HarnessChannel): void;
 }
 
@@ -61,6 +82,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+// 【補足】ハーネスを生成するファクトリ関数。クラスではなくクロージャ（関数内のローカル変数を
+// 内部関数が捕捉する仕組み）で状態を隠蔽し、最後に公開メソッドをまとめたオブジェクトを返す。
+// Java でいえば private フィールドを持つクラスのインスタンスを返すのと同等。
+// 内部状態:
+// - channelLifecycle: エンジンごとの現在チャネル・起動中 Promise を持つ表（channel-lifecycle.ts）。
+// - keepAliveUntil: preheat で延長された「この時刻までは停止しない」期限（エポックミリ秒）。
+// - runtimeOperationReservations: エンジンごとの進行中ランタイム操作数。0 でなければ停止しない。
+// - pendingKeepAliveDeadlines: 実行中の preheat が要求している keep-alive 期限（Symbol をキーに一意化）。
+// - idleTimers / pendingIdleTimers: 稼働中のアイドルタイマーと、「仕事が終わったらタイマーを始めたい」チャネル。
 export function createChannelHarness(options: ChannelHarnessOptions) {
   const {
     initTimeoutMs,
@@ -71,6 +101,8 @@ export function createChannelHarness(options: ChannelHarnessOptions) {
     channelShouldReapWhenIdle,
     sessionCount,
   } = options;
+  // 【補足】複数実行エンジン構成（executionEngines 指定あり）なら既定は 'legacy'、
+  // 単一構成なら undefined をキーにする。以降の Map のキーはこの値。
   const defaultEngine = options.executionEngines ? 'legacy' : undefined;
   const channelLifecycle = createChannelLifecycle(defaultEngine);
   let keepAliveUntil = 0;
@@ -82,6 +114,7 @@ export function createChannelHarness(options: ChannelHarnessOptions) {
   const idleTimers = new Map<HarnessChannel, ReturnType<typeof setTimeout>>();
   const pendingIdleTimers = new Set<HarnessChannel>();
 
+  // 【補足】指定エンジンの現在チャネルのうち、終了処理中（isDying）でないものだけを返す。
   function liveHarnessChannel(
     engine: BridgeExecutionEngine | undefined = defaultEngine,
   ): HarnessChannel | undefined {
@@ -89,6 +122,10 @@ export function createChannelHarness(options: ChannelHarnessOptions) {
     return channel && !channel.isDying ? channel : undefined;
   }
 
+  // 【補足】チャネルに残作業が無いか（＝停止してよいか）を判定する。
+  // 1. セッション関連の作業があれば false。
+  // 2. 「セッションが捌けたら退役」指定済みなら、セッションさえ無ければ true（他の作業は待たない）。
+  // 3. それ以外は、ワークスペース制御の実行中件数・ワークスペース作業・ランタイム操作予約がすべて 0 なら true。
   function hasNoChannelWork(
     ci: HarnessChannel,
     exclusions?: ChannelWorkExclusions,
@@ -102,6 +139,8 @@ export function createChannelHarness(options: ChannelHarnessOptions) {
     );
   }
 
+  // 【補足】アイドルタイマーを取り消す。channel 省略時は全チャネルが対象。
+  // 保留中（pendingIdleTimers）の印も同時に消す。
   function cancelIdleTimer(channel?: HarnessChannel): void {
     if (channel) pendingIdleTimers.delete(channel);
     else pendingIdleTimers.clear();
@@ -112,6 +151,9 @@ export function createChannelHarness(options: ChannelHarnessOptions) {
     }
   }
 
+  // 【補足】チャネルを即座に終了させる。dying 印付け → 通知 → タイマー・生存監視停止 →
+  // terminateChannel（子プロセス終了）の順。失敗しても例外は投げずに stderr へ記録するだけ
+  // （呼び出し側の後続処理を止めないため）。context はログ用の理由文字列。
   async function killChannelWithLog(
     ci: HarnessChannel,
     context?: string,
@@ -131,6 +173,9 @@ export function createChannelHarness(options: ChannelHarnessOptions) {
     });
   }
 
+  // 【補足】チャネルを「穏やかに」退役させる。セッション作業が無ければ即 kill、
+  // あれば retireWhenSessionsDrain を立てて、セッションが全て終わるまで退役を先送りする
+  // （実行中の会話を途中で切らないため）。
   async function retireChannelAfterSessionsDrain(
     ci: HarnessChannel,
     context: string,
@@ -146,6 +191,8 @@ export function createChannelHarness(options: ChannelHarnessOptions) {
     );
   }
 
+  // 【補足】エラーがブリッジのタイムアウト（BridgeTimeoutError）だった場合のみ、チャネルを退役させる。
+  // タイムアウトは子プロセスが応答不能になっている兆候なので、そのチャネルは以後使わない。
   async function retireChannelOnTimeout(
     ci: HarnessChannel,
     error: unknown,
@@ -156,6 +203,9 @@ export function createChannelHarness(options: ChannelHarnessOptions) {
     }
   }
 
+  // 【補足】設定上のアイドルタイムアウト（ミリ秒）。不正値・0 以下は 0（＝即停止扱い）。
+  // 2_147_483_647 は setTimeout が扱える最大値（32 ビット符号付き整数の上限、約 24.8 日）で、
+  // これを超えると Node.js は即座に発火してしまうため上限で丸める。
   function configuredChannelIdleTimeoutMs(): number {
     const raw = options.getChannelIdleTimeoutMs();
     return raw !== undefined && Number.isFinite(raw) && raw > 0
@@ -163,6 +213,8 @@ export function createChannelHarness(options: ChannelHarnessOptions) {
       : 0;
   }
 
+  // 【補足】実際に使うアイドルタイムアウト。既定エンジンのチャネルに限り、preheat による
+  // keep-alive 期限（確定済み・実行中の両方）までの残り時間と設定値のうち最大を採用する。
   function resolvedChannelIdleTimeoutMs(engine = defaultEngine): number {
     const configured = configuredChannelIdleTimeoutMs();
     if (engine !== defaultEngine) return configured;
@@ -174,6 +226,13 @@ export function createChannelHarness(options: ChannelHarnessOptions) {
     return Math.max(configured, keepAliveUntil - now, pendingKeepAliveMs);
   }
 
+  // 【補足】アイドルタイマーを開始する。
+  // 1. ランタイム停止中・dying・既に現行チャネルでない場合は何もしない。
+  // 2. まだ仕事があれば pendingIdleTimers に入れて「後で開始」にする。
+  // 3. タイムアウトが 0 以下なら即 kill。
+  // 4. それ以外は setTimeout を張り、発火時にもう一度仕事の有無を確認してから kill する
+  //    （発火までの間に新しい仕事が来ている可能性があるため）。
+  // unref() はこのタイマーだけが残っていても Node.js プロセスの終了を妨げないようにする指定。
   async function startIdleTimer(
     ci: HarnessChannel,
     context?: string,
@@ -210,6 +269,9 @@ export function createChannelHarness(options: ChannelHarnessOptions) {
     idleTimer.unref();
   }
 
+  // 【補足】チャネルを無条件で退役させる（容量回収やユーザー確認済みの停止で使う）。
+  // 既定エンジンなら keep-alive 期限もリセットする。killChannelWithLog と違い、
+  // terminateChannel の Promise（失敗含む）をそのまま呼び出し元に返す。
   function retireChannel(info: HarnessChannel, context: string) {
     info.isDying = true;
     cancelIdleTimer(info);
@@ -218,6 +280,8 @@ export function createChannelHarness(options: ChannelHarnessOptions) {
     return terminateChannel(info.channel, initTimeoutMs, context);
   }
 
+  // 【補足】「空になったら回収（reap）」と印付けされたチャネルが、本当に空になっていれば終了させる。
+  // 終了失敗は無視する（channel.exited のハンドラが後始末を行うため）。
   async function reapPendingEmptyChannel(
     ci: HarnessChannel,
     opts?: { ignoreRestoreId?: string },
@@ -233,9 +297,15 @@ export function createChannelHarness(options: ChannelHarnessOptions) {
       'pending empty channel',
     ).catch(() => {
       /* best-effort — channel.exited handler still runs */
+      // ベストエフォート（失敗しても channel.exited のハンドラは引き続き実行される）
     });
   }
 
+  // 【補足】ワークスペース制御操作 fn をチャネル上で実行するラッパー。
+  // 実行中はアイドルタイマーを止め、workspaceControlInFlight を増やして停止判定から守る。
+  // タイムアウトならチャネルを退役させてから例外を再送出する。
+  // finally で件数を戻し、空チャネルの回収とアイドルタイマー再開を試みる。
+  // recordUse=false なら lastUsedAt（最終使用時刻、容量回収の LRU 判定に使われる【推測】）を更新しない。
   async function withWorkspaceControl<T>(
     ci: HarnessChannel,
     fn: () => Promise<T>,
@@ -264,6 +334,8 @@ export function createChannelHarness(options: ChannelHarnessOptions) {
     }
   }
 
+  // 【補足】何らかの作業が解放された後に呼ぶ「後始末」。全チャネルについて
+  // 1. 空チャネルの回収を試み、2. タイマー待ち（pending）で未開始かつ仕事が無いチャネルのアイドルタイマーを開始する。
   async function settleReleasedRuntimeWork(context: string): Promise<void> {
     const channels = Array.from(channelLifecycle.values());
     for (const ci of channels) {
@@ -281,6 +353,8 @@ export function createChannelHarness(options: ChannelHarnessOptions) {
     }
   }
 
+  // 【補足】ランタイム操作の予約（参照カウント）。reserve → release を必ず対で呼ぶ前提。
+  // 予約中はそのエンジンのチャネルがアイドル停止されない。
   function reserveRuntimeOperation(
     engine: BridgeExecutionEngine | undefined = defaultEngine,
   ): void {

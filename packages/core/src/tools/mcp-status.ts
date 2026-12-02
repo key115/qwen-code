@@ -7,7 +7,8 @@
 // 【補足】このファイルの役割: 各 MCP サーバーの接続状態（CONNECTED / CONNECTING / DISCONNECTED）と
 // 直近の接続失敗メッセージを、プロセス全体で共有するモジュールレベルの Map で管理し、
 // 状態変化をリスナー（オブザーバーパターン）へ通知する。
-// 書き込み側: packages/core/src/tools/mcp-client.ts、mcp-transport-pool.ts、mcp-pool-entry.ts。
+// 書き込み側: packages/core/src/tools/mcp-client.ts、mcp-pool-entry.ts
+// （mcp-transport-pool.ts は mcp-client.ts 経由で MCPServerStatus を参照するだけで書き込まない）。
 // 読み取り/購読側: packages/cli/src/ui/hooks/useMCPHealth.ts（フッターの MCP ヘルス表示）、
 // packages/cli/src/commands/mcp/reconnect.ts（`qwen mcp reconnect` の失敗理由表示）など。
 // 【補足】ES モジュールはプロセス内で 1 回だけ評価されるため、ここの Map は Java の static フィールド

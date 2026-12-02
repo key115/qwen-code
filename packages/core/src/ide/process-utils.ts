@@ -142,8 +142,8 @@ interface RawProcessInfo {
  *
  * 日本語
  * Windows でプロセス表全体を取得する。
- * 【補足】Windows では親を 1 段ずつ問い合わせると PowerShell 起動が遅いため、1 回の呼び出しで全プロセスを取得し、
- * PID → 情報の Map にする。maxBuffer を 10 MiB に広げているのは、プロセス数が多いと出力が大きくなるため。
+ * 【補足】1 回の PowerShell 呼び出しで全プロセスを取得し、PID → 情報の Map にする（親を 1 段ずつ問い合わせると
+ * そのたびに PowerShell を起動することになり遅いため【推測】）。maxBuffer を 10 MiB に広げているのは、プロセス数が多いと出力が大きくなるため。
  * 失敗時は空の Map を返す（呼び出し側がフォールバックする）。
  */
 async function getProcessTableWindows(): Promise<Map<number, ProcessInfo>> {
@@ -229,7 +229,7 @@ async function getIdeProcessInfoForWindows(): Promise<{
   // ヒューリスティック: 曾祖父母（ancestors[length-3]）を返す
   // 【注意: 実装との差異】ancestors は自プロセスから上へ並ぶため、ancestors[length-3] は
   // 「自プロセスの曾祖父母」ではなく「最上位の祖先から数えて 3 番目（最上位の孫）」に当たる。
-  // 自プロセスの曾祖父母と一致するのは祖先がちょうど 6 段のときだけ。
+  // 自プロセスの曾祖父母（ancestors[3]）と一致するのは、ancestors（自プロセスを含む）の長さがちょうど 6 のときだけ。
   if (ancestors.length >= 3) {
     const target = ancestors[ancestors.length - 3];
     return { pid: target.pid, command: target.command };

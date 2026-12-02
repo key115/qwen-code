@@ -13,8 +13,8 @@ import { createDebugLogger } from '../utils/debugLogger.js';
 // 実行し、その結果（JSON）で処理をブロック・許可・追加コンテキスト注入などに使う仕組み。
 // - 設定の型: CommandHookConfig / HttpHookConfig / FunctionHookConfig / PromptHookConfig（hookRegistry.ts が読む）
 // - イベントごとの入力型: PreToolUseInput など（hookEventHandler.ts が組み立ててフックへ渡す）
-// - 出力クラス: DefaultHookOutput とイベント別サブクラス（createHookOutput() で生成。hookAggregator.ts、
-//   user-prompt-submit.ts、core/coreToolScheduler 周辺などが判定メソッドを使う）
+// - 出力クラス: DefaultHookOutput とイベント別サブクラス（主に createHookOutput() で生成。hookSystem.ts、
+//   user-prompt-submit.ts、core/toolHookTriggers.ts などが判定メソッドを使う。hookAggregator.ts は直接 new する）
 // - プロセス実行管理: AsyncHookRegistry 等の非同期フック用の型
 // 入出力の JSON フィールド名が snake_case（session_id 等）なのは、外部スクリプトとの互換（Claude Code の
 // フック仕様に合わせた形式）のため【推測】。
@@ -505,7 +505,8 @@ export function sanitizeUserPromptExpansionAdditionalContext(
  * 日本語
  * イベント名に応じて適切なフック出力クラスを生成するファクトリ関数。
  * 固有メソッドを持つイベントには専用の HookOutput サブクラスを返す。
- * 【補足】呼び出し元の例: user-prompt-submit.ts、hookAggregator.ts、isBlockingHookOutput()。
+ * 【補足】呼び出し元の例: hookSystem.ts の各 fire*Event()、user-prompt-submit.ts、core/toolHookTriggers.ts、
+ * 本ファイルの isBlockingHookOutput()。
  * 戻り値の型は基底クラス DefaultHookOutput なので、サブクラス固有のメソッドを使うには instanceof で絞り込む。
  */
 export function createHookOutput(
@@ -1957,7 +1958,7 @@ export interface HookExecutionPlan {
  * Pending async hook information
  *
  * 日本語
- * 実行中（未完了）の非同期フックの情報。AsyncHookRegistry で管理される。
+ * 追跡中の非同期フックの情報（status で実行中/完了/失敗/タイムアウトを表す）。AsyncHookRegistry で管理される。
  */
 export interface PendingAsyncHook {
   hookId: string;

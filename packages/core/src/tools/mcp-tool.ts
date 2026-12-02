@@ -559,8 +559,10 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
     return confirmationDetails;
   }
 
-  // 【補足】サーバーへの再接続を試みる。ToolRegistry.discoverToolsForServer() でサーバーのツールを
-  // 再ディスカバリー（新しい initialize を含む）し、同じ登録名の新しい DiscoveredMCPTool を取り直して返す。
+  // 【補足】サーバーへの再接続を試みる。ToolRegistry.discoverToolsForServer() で当該サーバーのツールを
+  // 削除・再ディスカバリーし（第 2 引数 reconnect は App 呼び出しのときだけ true で、プールモードでは
+  // McpClientManager がプールエントリを再起動する）、ensureTool() で同じ登録名の新しい DiscoveredMCPTool を
+  // 取り直して返す。
   // 失敗時は例外を投げずに null を返す（呼び出し元が元のエラーを投げ直す）。
   private async attemptReconnect(): Promise<DiscoveredMCPTool | null> {
     if (!this.cliConfig) {
@@ -648,8 +650,10 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
       const newTool = await this.attemptReconnect();
       if (newTool) {
         // 【補足】`newTool['mcpTool']` のようなブラケット記法は private メンバーへのアクセスで、
-        // TypeScript の型チェックを（意図的に）すり抜ける書き方。同じファイル内のクラス同士なので使っている。
-        // 注意: onAppResult は渡していないが、App 呼び出しはそもそもこの関数に来ない（execute 内で別処理）。
+        // TypeScript の private チェックを（意図的に）すり抜ける書き方。【推測】同じファイル内の密結合な
+        // クラス同士なので、getter を増やさずに済ませている。
+        // 注意: onAppResult は渡していないが、App 呼び出しのエラーは executeWithDirectClient の catch 内で
+        // 別処理され、この関数には来ない。
         const newInvocation = new DiscoveredMCPToolInvocation(
           newTool['mcpTool'],
           this.serverName,
@@ -1516,6 +1520,11 @@ export class DiscoveredMCPTool extends BaseDeclarativeTool<
   /**
    * Disabled entries retain ungated spellings: withholding a lossy alias
    * would re-enable a previously disabled tool. Over-matching fails closed.
+   *
+   * 日本語
+   * 無効化（disabled）のエントリでは、境界チェックを通さない綴りもすべて保持する: 情報が欠落した別名を
+   * 除外すると、以前に無効化したツールが再び有効になってしまうため。過剰に一致しても安全側（閉じる側）に倒れる。
+   * 【補足】正規名（this.name）と異なる場合だけ、生の名前 `mcp__<server>__<tool>` と旧形式の短縮名を返す。
    */
   get disabledToolAliases(): readonly string[] {
     const rawName = `mcp__${this.serverName}__${this.serverToolName}`;
@@ -1548,6 +1557,8 @@ export class DiscoveredMCPTool extends BaseDeclarativeTool<
     readonly appResourceLimits?: McpAppResourceLimits,
     readonly appVisibility?: readonly string[],
   ) {
+    // 【補足】BaseDeclarativeTool へ渡す。名前は nameOverride が無ければ `mcp__<サーバー名>__<ツール名>` を
+    // 正規化したもの、表示名は "<ツール名> (<サーバー名> MCP Server)"。readOnlyHint=true なら Kind.Read として扱う。
     super(
       nameOverride ??
         generateValidName(`mcp__${serverName}__${serverToolName}`),
@@ -1555,13 +1566,17 @@ export class DiscoveredMCPTool extends BaseDeclarativeTool<
       description,
       annotations?.readOnlyHint === true ? Kind.Read : Kind.Other,
       parameterSchema,
-      true, // isOutputMarkdown
-      true, // canUpdateOutput — enables streaming progress for MCP tools
+      true, // isOutputMarkdown （出力を Markdown として表示する）
+      true, // canUpdateOutput — enables streaming progress for MCP tools （MCP ツールの進捗ストリーミングを有効にする）
       true, // shouldDefer — MCP tools use ToolSearch + ToolCall to keep the
       //   initial tool-declaration list small when many MCP servers are attached.
+      //   （MCP ツールは ToolSearch + ToolCall を使い、多数の MCP サーバーが接続されていても
+      //   最初に送るツール宣言の一覧を小さく保つ＝遅延ロード）
       alwaysLoad,
       // searchHint: server name boosts fuzzy matching when the user references
       // the server in their query ("send a slack message").
+      // （searchHint: ユーザーが問い合わせでサーバーに言及したとき（"send a slack message"）、
+      // サーバー名があいまい一致（fuzzy matching）の順位を上げる）
       `mcp ${serverName}`,
     );
   }
@@ -1584,6 +1599,20 @@ export class DiscoveredMCPTool extends BaseDeclarativeTool<
    * route the classifier elsewhere can opt out with
    * `permissions.autoMode.mcp.forwardArguments: false`, which restores the
    * name-only projection.
+   *
+   * 日本語
+   * AUTO モードの分類器（classifier）向けの投影（projection）。
+   *
+   * サーバー名、サーバー側のツール名、サーバーが自己申告したアノテーション、そして上限付きの引数のコピー
+   * （上限は `mcp-classifier-input.ts` を参照）を渡す。引数が無いと分類器はツール名しか見られず、
+   * データ持ち出し（data-exfiltration）や外部への書き込みのルールを適用できない。そして「迷ったらブロック側に
+   * 倒せ」と指示されているため、ほとんどの MCP 呼び出しを即座に拒否してしまい、ユーザーを、分類器を完全に
+   * 素通りする包括的な `mcp__server` 許可ルールへと追いやってしまう。
+   *
+   * 引数はエージェント自身の出力（既に関数呼び出しとしてモデルのプロバイダーに送信済み）なので、同じモデル
+   * 設定の分類器に渡しても新たな情報開示にはならない。分類器を別の場所へ送るデプロイ環境では
+   * `permissions.autoMode.mcp.forwardArguments: false` でオプトアウトでき、名前だけの投影に戻る。
+   * 【補足】オプトアウト時は空文字列を返す。
    */
   override toAutoClassifierInput(
     params: ToolParams,
@@ -1658,6 +1687,13 @@ export class DiscoveredMCPTool extends BaseDeclarativeTool<
    * Kept as the trust-only convenience used by non-pool callers. Pooled
    * session views use `withSessionConfig` because eager loading can differ
    * between sessions too.
+   *
+   * 日本語
+   * `trust` の値だけを変え、他のすべてのフィールド（共有している内部の `CallableTool` / MCP トランスポートを
+   * 含む）は同一のまま、このツールの複製を返す。
+   *
+   * プールを使わない呼び出し元向けの、trust だけを変える簡易メソッドとして残している。プールのセッションビューは、
+   * 先行ロード（eager loading）の設定もセッションごとに異なりうるため `withSessionConfig` を使う。
    */
   withTrust(trust: boolean | undefined): DiscoveredMCPTool {
     return this.withSessionConfig(trust, this.alwaysLoad);
@@ -1667,6 +1703,12 @@ export class DiscoveredMCPTool extends BaseDeclarativeTool<
    * Return a per-session projection of metadata that does not belong to the
    * shared MCP transport snapshot. Trust, eager loading, and the runtime
    * Config belong to the session, without changing the canonical tool.
+   *
+   * 日本語
+   * 共有される MCP トランスポートのスナップショットに属さないメタデータを、セッションごとに投影した複製を返す。
+   * trust、先行ロード、実行時の Config はセッションに属するもので、正規のツール自体は変更しない。
+   * 【補足】値がすべて同じなら新しいインスタンスを作らず this を返す（不変オブジェクト的な設計）。
+   * 呼び出し元は packages/core/src/tools/session-mcp-view.ts（セッションビュー）や tool-registry.ts。
    */
   withSessionConfig(
     trust: boolean | undefined,
@@ -1690,6 +1732,8 @@ export class DiscoveredMCPTool extends BaseDeclarativeTool<
       // — equal-by-name is the registry's deduplication key, and a
       // different name would race-register two tools in the same
       // session.
+      // （元の名前を保持する（generateValidName を再度呼ばない）— 名前が等しいことがレジストリの
+      // 重複排除キーであり、名前が異なると同じセッションに 2 つのツールが競合して登録されてしまう）
       this.name,
       cliConfig,
       this.mcpClient,
@@ -1705,6 +1749,8 @@ export class DiscoveredMCPTool extends BaseDeclarativeTool<
     );
   }
 
+  // 【補足】MCP Apps の可視性（appVisibility）。未指定なら App（UI）とモデル（LLM）の両方から見える。
+  // 'model' を含まないツールは tool-registry.ts で LLM 向けの一覧から除外される。
   get isAppVisible(): boolean {
     return (
       this.appVisibility === undefined || this.appVisibility.includes('app')
@@ -1717,6 +1763,8 @@ export class DiscoveredMCPTool extends BaseDeclarativeTool<
     );
   }
 
+  // 【補足】MCP App（UI 側）からのツール呼び出し用に Invocation を作る。引数を検証し、結果は onResult で
+  // UI へ直接返す。呼び出し元: packages/cli/src/acp-integration/session/Session.ts。
   buildForApp(
     params: ToolParams,
     onResult: (result: McpAppToolResult) => void,
@@ -1727,6 +1775,8 @@ export class DiscoveredMCPTool extends BaseDeclarativeTool<
     return this.createInvocation(params, onResult, cliConfig);
   }
 
+  // 【補足】BaseDeclarativeTool.build() から呼ばれ、1 回分の呼び出し（DiscoveredMCPToolInvocation）を作る。
+  // retryCount は 0 から始まる。onAppResult は buildForApp() 経由のときだけ渡される。
   protected createInvocation(
     params: ToolParams,
     onAppResult?: (result: McpAppToolResult) => void,
@@ -1809,6 +1859,12 @@ function readStringArray(
  * Wraps a raw MCP CallToolResult into the Part[] format that the
  * existing transform/display functions expect. This bridges the gap
  * between the raw MCP SDK response and the @google/genai Part format.
+ *
+ * 日本語
+ * 生の MCP CallToolResult を、既存の変換・表示関数が期待する Part[] 形式に包む。生の MCP SDK の応答と
+ * @google/genai の Part 形式との橋渡しをする。
+ * 【補足】isError のときは `{ error: result }` に包む。これは executeWithCallableTool 経路（SDK が失敗時に
+ * error の下にネストする）と同じ形にそろえ、buildMcpToolResult() を共通で使えるようにするため。
  */
 function wrapMcpCallToolResultAsParts(
   toolName: string,
@@ -1828,6 +1884,8 @@ function wrapMcpCallToolResultAsParts(
   ];
 }
 
+// 【補足】以下の transform*Block 関数は、MCP のコンテンツブロック 1 つを Gemini の Part に変換する。
+// 画像/音声は「どのツールが何の MIME のデータを返したか」の説明テキストと inlineData の 2 Part にする。
 function transformTextBlock(block: McpTextBlock): Part {
   return { text: block.text };
 }
@@ -1863,6 +1921,18 @@ function transformImageAudioBlock(
  * else, including formats the renderer cannot output, never reaches it.
  * `subject` names the server and tool in renderer errors, since these bytes
  * have no file path.
+ *
+ * 日本語
+ * Part へ変換する前に、MCP の結果に含まれる大きすぎる画像を `read_file` と同じ見た目の予算まで縮小し、
+ * 各エンベロープ（説明テキスト）がモデルに実際に届く MIME を示すようにする。
+ *
+ * 対象にするかどうかと結果の MIME は、サーバーのラベルではなくバイト列から決める（MCP ではラベルは任意で、
+ * サーバーが間違えることもある）: マジックバイトが JPEG・PNG・WebP を示す画像ブロックやリソースの blob は縮小し、
+ * 既に収まっているものはバイト列をそのままにして判定した MIME を採用する。それ以外（レンダラーが出力できない
+ * 形式を含む）はレンダラーに渡さない。これらのバイト列にはファイルパスが無いので、`subject` がレンダラーの
+ * エラーでサーバーとツールを示す。
+ * 【補足】呼び出し元は DiscoveredMCPToolInvocation.boundImages()（buildMcpToolResult の手順 2）。
+ * 変更が無ければ元の配列をそのまま返す。
  */
 async function boundMcpImageBlocks(
   rawResponseParts: Part[],
@@ -1877,6 +1947,7 @@ async function boundMcpImageBlocks(
   let changed = false;
   const boundedContent: McpContentBlock[] = [];
   // Sequential on purpose: one image in the renderer at a time.
+  // （意図的に逐次処理: レンダラーで同時に扱う画像は 1 枚だけにする）
   for (const block of content as McpContentBlock[]) {
     const media =
       block.type === 'image'
@@ -1885,6 +1956,7 @@ async function boundMcpImageBlocks(
           ? { data: block.resource.blob, mimeType: block.resource.mimeType }
           : undefined;
     // 16 base64 characters decode to the 12 bytes the sniffer needs.
+    // （base64 の 16 文字をデコードすると、判定器（sniffer）が必要とする 12 バイトになる）
     const sniffedMime =
       typeof media?.data === 'string'
         ? sniffBoundableImageMime(
@@ -1912,6 +1984,7 @@ async function boundMcpImageBlocks(
       }
       const message = `Unable to bound MCP image from ${subject} (${media.mimeType}): ${getErrorMessage(error)}`;
       // A missing renderer fails every image of every call, so surface it.
+      // （レンダラーが無いとすべての呼び出しのすべての画像が失敗するので、warn で目立たせる）
       if (error.code === 'renderer_unavailable') {
         debugLogger.warn(message);
       } else {
@@ -1919,6 +1992,7 @@ async function boundMcpImageBlocks(
       }
     }
     // Unconfirmed bytes keep the server's label.
+    // （確認できなかったバイト列はサーバーのラベルのままにする）
     if (
       !bounded ||
       (bounded.data === media.data && bounded.mimeType === media.mimeType)
@@ -1959,6 +2033,12 @@ async function boundMcpImageBlocks(
  * `read_file` likewise refuses above the limit. Under omni delivery image,
  * audio and video parts are left to the funnel, which uploads them by
  * reference or clamps what it keeps inline.
+ *
+ * 日本語
+ * インライン上限を超えるインライン媒体をテキストのプレースホルダーに置き換える: レンダラーが上限未満に
+ * できなかった画像と、音声やその他の blob（`read_file` も上限超過では同様に拒否する）が対象。omni 配信が
+ * 有効な場合、画像・音声・動画の Part は omni の処理経路（funnel）に任せる。そちらが参照としてアップロードするか、
+ * インラインに残すものを自分で制限する。
  */
 function clampMcpInlineMedia(
   parts: Part[],
@@ -2006,6 +2086,7 @@ function transformResourceBlock(
   return null;
 }
 
+// 【補足】resource_link はデータ本体を持たないので、タイトル（無ければ名前）と URI だけをテキストにする。
 function transformResourceLinkBlock(block: McpResourceLinkBlock): Part {
   return {
     text: `Resource Link: ${block.title || block.name} at ${block.uri}`,
@@ -2015,8 +2096,14 @@ function transformResourceLinkBlock(block: McpResourceLinkBlock): Part {
 /**
  * Transforms the raw MCP content blocks from the SDK response into a
  * standard GenAI Part array.
- * @param sdkResponse The raw Part[] array from `mcpTool.callTool()`.
- * @returns A clean Part[] array ready for the scheduler.
+ *
+ * 日本語
+ * SDK の応答に含まれる生の MCP コンテンツブロックを、標準的な GenAI の Part 配列に変換する。
+ * 【補足】structuredContent があれば JSON 文字列の Part として先頭に加える。content が配列でなければ
+ * structuredContent だけ、それも無ければエラー文言の Part を返す。未知の type のブロックは捨てる。
+ *
+ * @param sdkResponse The raw Part[] array from `mcpTool.callTool()`. （`mcpTool.callTool()` から得た生の Part[] 配列）
+ * @returns A clean Part[] array ready for the scheduler. （スケジューラーにそのまま渡せる整った Part[] 配列）
  */
 function transformMcpContentToParts(sdkResponse: Part[]): Part[] {
   const funcResponse = sdkResponse?.[0]?.functionResponse;
@@ -2025,6 +2112,9 @@ function transformMcpContentToParts(sdkResponse: Part[]): Part[] {
   // Structured MCP output can contain required follow-up arguments (for
   // example CUA snapshot IDs and element tokens) absent from the text summary.
   // Preserve it for both ordinary tool turns and nested exec calls.
+  // 日本語
+  // 構造化された MCP 出力には、テキストの要約には無い、後続呼び出しに必須の引数（例: CUA のスナップショット ID や
+  // 要素トークン）が含まれうる。通常のツールターンでも、入れ子の exec 呼び出しでも保持する。
   const structured = funcResponse?.response?.['structuredContent'];
   const structuredParts: Part[] =
     structured !== undefined ? [{ text: JSON.stringify(structured) }] : [];
@@ -2058,6 +2148,8 @@ function transformMcpContentToParts(sdkResponse: Part[]): Part[] {
   );
   // Servers may already provide the compatibility JSON block recommended by
   // MCP. Do not double it when the exact serialized payload is already present.
+  // （サーバーが MCP の推奨する互換用 JSON ブロックを既に含めている場合がある。完全に同じシリアライズ結果が
+  // 既にあるなら二重に入れない）
   return contentParts.some((part) => part.text === structuredParts[0]?.text)
     ? contentParts
     : [...structuredParts, ...contentParts];
@@ -2066,6 +2158,10 @@ function transformMcpContentToParts(sdkResponse: Part[]): Part[] {
 /**
  * Builds a human-readable display string from transformed Part[].
  * Text parts are shown directly; inline data is summarized by mime type.
+ *
+ * 日本語
+ * 変換済みの Part[] から人間が読める表示用文字列を組み立てる。
+ * テキストの Part はそのまま表示し、インラインデータは MIME タイプで要約する（例: "[image/png]"）。
  */
 function getDisplayFromParts(parts: Part[]): string {
   if (parts.length === 0) {
@@ -2084,6 +2180,7 @@ function getDisplayFromParts(parts: Part[]): string {
   return displayParts.join('\n');
 }
 
+// 【補足】表示用文字列の末尾に、切り詰め時に全文を退避したファイルのパス一覧を付け加える。
 function getDisplayFromPartsWithPersistedOutput(
   parts: Part[],
   persistedOutputFiles: string[] | undefined,
@@ -2095,7 +2192,8 @@ function getDisplayFromPartsWithPersistedOutput(
   return `${display}\nOutput too long and was saved to:\n${paths}`;
 }
 
-/** Visible for testing */
+// 【補足】ツール名をプロバイダー（LLM API）が受け付ける形式に正規化する。実体は normalizeToolNameForProvider。
+/** Visible for testing （テストのために公開している） */
 export function generateValidName(name: string) {
   return normalizeToolNameForProvider(name);
 }

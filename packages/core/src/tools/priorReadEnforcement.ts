@@ -14,7 +14,7 @@ import { ToolNames } from './tool-names.js';
 //   読んだ後に変更されていないか」をセッションの FileReadCache（services/fileReadCache.ts）で判定する。
 //   モデルが中身を見ずに上書き（ブラインド書き込み）したり、古い内容を前提に編集したりするのを防ぐ安全装置。
 // - 主な呼び出し元: packages/core/src/tools/edit.ts、packages/core/src/tools/write-file.ts、
-//   packages/core/src/tools/shell.ts の checkPriorRead()。notebook-edit.ts は類似の独自チェックを持ち、
+//   packages/core/src/tools/shell.ts が checkPriorRead() を呼ぶ。notebook-edit.ts は類似の独自チェックを持ち、
 //   ここから StructuredToolError を再 export 経由で使う。
 // - 判定は例外ではなく構造化された結果（PriorReadDecision）で返し、呼び出し側がそれぞれの形に変換する。
 

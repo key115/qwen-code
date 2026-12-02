@@ -88,7 +88,8 @@ function verifyVSCode(
 }
 
 // 【補足】最終的な IDE 判定。
-// 1. ideInfoFromFile（IDE 拡張が書き出した接続情報ファイル内の ideInfo）に名前があればそれを最優先で使う。
+// 1. ideInfoFromFile（IDE 拡張が書き出した接続情報ファイル内の ideInfo）に name と displayName の両方があれば
+//    それを最優先で使う。
 // 2. なければ TERM_PROGRAM が 'vscode' でない場合は未対応として undefined を返す。
 // 3. 環境変数から推定し、VS Code ならプロセス名で検証する。
 // 引数の `ideInfoFromFile?:` の `?` は省略可能な引数（Java のオーバーロード不要で undefined 可）。

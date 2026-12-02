@@ -180,7 +180,8 @@ export class SdkControlClientTransport {
       // responses: the SDK has no response handler for either of them.
       // コントロールプレーンの通知受領確認（ack）と、キャンセル後に遅れて届いた応答は MCP のレスポンスではない:
       // MCP SDK 側にはどちらに対応するレスポンスハンドラーも存在しない。
-      // 【補足】そのため onmessage に渡すと SDK が「未知の id への応答」としてエラー扱いしてしまう。
+      // 【補足】そのため onmessage に渡すのは、元がリクエストでかつキャンセルされていない場合に限る。
+      // 【推測】渡してしまうと MCP SDK の Client が「未知の id への応答」としてエラー扱いする。
       if (request && !request.cancelled) {
         this.onmessage?.(response);
       }

@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: サイドバーの「このコンピューターを使う（Use this computer）」ボタンとポップオーバー。
+// 閲覧者自身のマシン（macOS）で動く「デスクトップリレー」（node-repl-mcp desktop-relay。launchd に登録された
+// ループバック 127.0.0.1:47821 のソケット）に依頼し、そのマシンの node_repl をデーモンの逆方向ツールチャネル
+// （client_mcp_over_ws）経由で現在のセッションに貸し出す。これによりエージェントが Computer Use
+// （画面操作・コード実行）を行えるようになる。接続ごとにローカル側のダイアログでユーザー承認が必要。
+// 通信は desktop-relay/desktop-relay-client.ts（probe/connect/disconnect）が担う。
+// 接続経路と提供可否の判定は LocalFilesControl.tsx の resolveLocalFilesWorkspaceRoute() を共用する。
+// sidebar/WebShellSidebar.tsx から使われる。
+// 【補足】文言は共通 i18n ではなくこのファイル内の COPY 辞書（en / zh-TW / zh-CN / ru）で持っている。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { MonitorIcon } from 'lucide-react';
@@ -26,6 +35,9 @@ import { Popover, PopoverContent, PopoverTrigger } from './ui/popover';
 import { Spinner } from './ui/spinner';
 import { cn } from '@/lib/utils';
 
+// 【補足】画面上の状態（フェーズ）。checking=リレー検出中、permission-required=ブラウザのローカルネットワーク
+// アクセス許可待ち、missing=リレー未インストール、unknown=状態不明（プローブ失敗が続いた）、idle=未接続、
+// awaiting-approval=ローカルの承認ダイアログ待ち、other-session=別セッションに接続中、など。
 export type DesktopRelayPhase =
   | 'unavailable'
   | 'needs-session'
@@ -46,6 +58,7 @@ export type DesktopRelayBlocker =
   | 'workspace-ineligible'
   | 'workspace-resolving';
 
+// 【補足】英語の文言辞書。`as const` によりキーと値がリテラル型として固定され、下の CopyKey 型の元になる。
 const EN_COPY = {
   'desktopRelay.title': 'This computer',
   'desktopRelay.trigger': 'Use this computer',
@@ -227,17 +240,24 @@ const COPY = {
   },
 } as const;
 
+// 【補足】`keyof (typeof COPY)['en']` で英語辞書のキー名のユニオン型を得る。存在しないキーを渡すとコンパイルエラーになる。
 type CopyKey = keyof (typeof COPY)['en'];
 
+// 【補足】現在の UI 言語に応じた文言取得関数を返すフック。useCallback で関数の同一性を保ち、
+// 依存する側（connect など）の再生成を抑える。
 function useDesktopRelayCopy(): (key: CopyKey) => string {
   const { language } = useI18n();
   // The provider is typed to the shipped languages, but the runtime value is
   // not checked: a locale without a dictionary must fall back to English
   // instead of crashing the whole shell on the first lookup.
+  // プロバイダーの型上は同梱言語に限定されているが、実行時の値は検査されていない: 辞書の無いロケールでは、
+  // 最初の参照でシェル全体をクラッシュさせるのではなく英語にフォールバックしなければならない。
   const copy = COPY[language] ?? COPY.en;
   return useCallback((key: CopyKey) => copy[key], [copy]);
 }
 
+// 【補足】deriveDesktopRelayStatus() の結果。canDisconnect は、フェーズ上は切断ボタンを出さない状態でも
+// リレーが接続中（live）なら切断できるようにするためのフラグ。
 export interface DesktopRelayStatus {
   phase: DesktopRelayPhase;
   blocker?: DesktopRelayBlocker;
@@ -267,6 +287,7 @@ const BLOCKER_KEY: Record<DesktopRelayBlocker, CopyKey> = {
   'workspace-resolving': 'desktopRelay.blocker.workspaceResolving',
 };
 
+// 【補足】BUSY=スピナーを出すフェーズ、CAN_CONNECT=接続ボタンを出すフェーズ、CAN_DISCONNECT=切断ボタンを出すフェーズ。
 const BUSY: readonly DesktopRelayPhase[] = [
   'checking',
   'awaiting-approval',
@@ -284,6 +305,7 @@ const CAN_DISCONNECT: readonly DesktopRelayPhase[] = [
   'other-session',
 ];
 
+// 【補足】URL を正規化して比較する（末尾スラッシュや大文字小文字の差を吸収）。解析できなければ文字列比較。
 function sameUrl(a: string, b: string): boolean {
   try {
     return new URL(a).toString() === new URL(b).toString();
@@ -292,8 +314,10 @@ function sameUrl(a: string, b: string): boolean {
   }
 }
 
+// 【補足】画面側で保持する観測結果。プローブ結果に加え、「失敗が続いて状態が分からない」を表す unknown を持つ。
 type DesktopRelayObservation = DesktopRelayProbe | { kind: 'unknown' };
 
+// 【補足】リレーが何らかのセッションに対して接続処理中/接続済み（live）かどうか。
 function isLiveProbe(probe: DesktopRelayObservation | undefined): boolean {
   const phase = probe?.kind === 'ready' ? probe.active?.phase : undefined;
   return (
@@ -305,9 +329,18 @@ function isLiveProbe(probe: DesktopRelayObservation | undefined): boolean {
  * Consecutive inconclusive probes a retained live observation may survive.
  * Retention keeps the revoke control across a transient probe failure, but the
  * observation then becomes unknown, not proof that the relay has stopped.
+ *
+ * 日本語
+ * 保持している live の観測結果が、決定的でないプローブ（失敗）を何回連続まで耐えられるか。
+ * 保持することで一時的なプローブ失敗の間も取り消し（切断）操作を残せるが、その後の観測は
+ * 「リレーが停止した証拠」ではなく unknown（不明）になる。
  */
 const MAX_INCONCLUSIVE_PROBES = 3;
 
+// 【補足】新しいプローブ結果が ready でない（missing / permission-required 等の失敗）とき、直前が live か unknown なら
+// すぐには上書きせず、連続失敗が MAX_INCONCLUSIVE_PROBES 回未満の間は直前の観測を保持する。
+// 上限に達したら unknown にする。これにより一時的な失敗で「切断」ボタンが消え、接続中のリレーを
+// 止められなくなる事態を防ぐ（安全側の設計）。
 export function retainLiveDesktopRelayProbe(
   previous: DesktopRelayObservation | undefined,
   next: DesktopRelayProbe,
@@ -325,7 +358,15 @@ export function retainLiveDesktopRelayProbe(
   return next;
 }
 
-/** Maps what the relay reports onto what this session can do next. */
+/** Maps what the relay reports onto what this session can do next. （リレーの報告内容を、このセッションが次に取れる操作（画面フェーズ）に対応付ける） */
+// 【補足】判定の優先順位:
+//   1. 観測が unknown → unknown（切断可）
+//   2. ブロッカーあり → unavailable（live なら切断可）
+//   3. セッションやデーモン URL が無い → needs-session
+//   4. 承認待ち → awaiting-approval、エラーあり → failed
+//   5. 未プローブ → checking、権限必要 → permission-required、未インストール → missing
+//   6. リレーの接続先が「このセッション + このデーモン」なら connected / connecting / failed
+//   7. 別のセッションで live なら other-session、それ以外は idle
 export function deriveDesktopRelayStatus(input: {
   blocker: DesktopRelayBlocker | undefined;
   sessionId: string | undefined;
@@ -389,7 +430,9 @@ export interface DesktopRelayPanelProps {
   onCopyCommand: () => void;
 }
 
-/** The popover body, prop-driven so every phase is testable without a daemon. */
+/** The popover body, prop-driven so every phase is testable without a daemon. （ポップオーバー本文。props 駆動なのでデーモン無しで全フェーズをテストできる） */
+// 【補足】unknown と missing のときは、ブラウザやネットワーク無しでローカル切断を要求するコマンド
+// （node-repl-mcp desktop-relay disconnect）を表示する。missing ではさらにインストールコマンドとコピーボタンを出す。
 export function DesktopRelayPanel({
   status,
   installCommand,
@@ -541,16 +584,21 @@ export function DesktopRelayPanel({
 }
 
 interface DesktopRelayControlProps {
-  /** Class for the trigger, supplied by the sidebar so it matches its neighbours. */
+  /** Class for the trigger, supplied by the sidebar so it matches its neighbours. （トリガーのクラス。サイドバーが渡し、隣のボタンと見た目を揃える） */
   triggerClassName: string;
   portalContainer?: HTMLElement | null;
   workspaces?: readonly DaemonWorkspaceCapability[];
+  // 【補足】false の場合、接続中（watching）でない限りボタン自体を描画せず、プローブも行わない。
   showWhenIdle?: boolean;
 }
 
 /**
  * "Use this computer": asks the relay on the viewer's computer to lend its
  * node_repl to this session over the daemon's reverse tool channel.
+ *
+ * 日本語
+ * 「このコンピューターを使う」: 閲覧者のコンピューター上のリレーに、そのマシンの node_repl を
+ * デーモンの逆方向ツールチャネル経由でこのセッションに貸し出すよう依頼する。
  */
 export function DesktopRelayControl({
   triggerClassName,
@@ -574,6 +622,7 @@ export function DesktopRelayControl({
 
   // Same routing and withholding rules as the local-files bridge, which uses
   // the same reverse channel.
+  // 同じ逆方向チャネルを使うローカルファイルのブリッジと同じ、経路決定と提供抑止のルールを使う。
   const route = useMemo(
     () =>
       resolveLocalFilesWorkspaceRoute({
@@ -585,6 +634,7 @@ export function DesktopRelayControl({
     [capabilities, workspaces, workspaceCwd, sessionId],
   );
   // Browsers only let a secure page reach a loopback address.
+  // ブラウザはセキュアなページ（https または localhost）からしかループバックアドレスへの通信を許さない。
   const blocker: DesktopRelayBlocker | undefined =
     typeof window !== 'undefined' && !window.isSecureContext
       ? 'insecure-context'
@@ -596,6 +646,7 @@ export function DesktopRelayControl({
           : route.kind === 'pending'
             ? 'workspace-resolving'
             : undefined;
+  // 【補足】baseUrl が相対（同一オリジン）でも、リレーに渡せるようページの URL を基準に絶対 URL 化する。
   const daemonUrl = useMemo(() => {
     try {
       return new URL(baseUrl || '/', window.location.href).toString();
@@ -607,6 +658,9 @@ export function DesktopRelayControl({
   // Connect-flow state belongs to the session and daemon it was raised against;
   // without this, switching either one shows the previous session's pending
   // dialog or its stale error.
+  // 接続フローの状態は、それを開始したセッションとデーモンに属する。これが無いと、どちらかを切り替えたときに
+  // 前のセッションの承認待ちダイアログや古いエラーが表示されてしまう。
+  // 【補足】切り替え時・アンマウント時には進行中の接続要求を AbortController で中断する。
   const pendingConnect = useRef<AbortController | undefined>(undefined);
   useEffect(() => {
     setAwaitingApproval(false);
@@ -625,6 +679,8 @@ export function DesktopRelayControl({
 
   // A ref rather than state: `refresh` is memoized with no dependencies, and
   // counting in state would reset the poll interval on every probe.
+  // state ではなく ref にする: `refresh` は依存なしでメモ化されており、state で数えるとプローブのたびに
+  // ポーリング間隔（setInterval）がリセットされてしまう。
   const inconclusiveProbes = useRef(0);
 
   const refresh = useCallback(async () => {
@@ -641,6 +697,10 @@ export function DesktopRelayControl({
   // unprompted request to a loopback port can raise the browser's
   // local-network permission prompt. Every probe starts a short process on
   // the computer, so a steady connection is checked rarely.
+  // 誰かが見ているとき、または接続が live の間だけプローブする: 求められていないループバックポートへの
+  // リクエストは、ブラウザのローカルネットワーク許可プロンプトを出してしまうことがある。
+  // また各プローブはコンピューター上で短いプロセスを起動するので、安定した接続はたまにしか確認しない。
+  // 【補足】間隔: ポップオーバーを開いている or 接続処理中 → 3 秒、live を見守るだけ → 30 秒、それ以外 → 停止(0)。
   const watching =
     status.canDisconnect || CAN_DISCONNECT.includes(status.phase);
   const interval =
@@ -658,6 +718,9 @@ export function DesktopRelayControl({
     return () => clearInterval(timer);
   }, [interval, refresh]);
 
+  // 【補足】接続処理: リレーに接続を依頼し（ローカルで承認ダイアログが出る）、結果が返るまで awaiting-approval を表示する。
+  // 途中でセッションが切り替わる等で中断された場合（signal.aborted）は結果を捨てる。
+  // 失敗コード denied（拒否）/ unreachable（到達不可）は専用文言に変換し、最後に状態を再プローブする。
   const connect = useCallback(async () => {
     if (!sessionId || !daemonUrl) return;
     setError(undefined);
@@ -695,6 +758,8 @@ export function DesktopRelayControl({
     // Drop the last observation only once the relay confirms the revocation:
     // clearing it on failure would report a revoke that never arrived and leave
     // no way to retry.
+    // リレーが取り消しを確認した場合に限って最後の観測結果を破棄する: 失敗時にも消してしまうと、
+    // 実際には届いていない取り消しを成功したかのように表示し、再試行の手段もなくなってしまう。
     if (revoked) setProbe(undefined);
     else setError(t('desktopRelay.error.unreachable'));
     await refresh();
@@ -707,9 +772,11 @@ export function DesktopRelayControl({
       setTimeout(() => setCopied(false), 1_500);
     } catch {
       // The command stays on screen to copy by hand.
+      // コマンドは画面に残っているので、手でコピーできる（クリップボード失敗は無視する）。
     }
   }, []);
 
+  // 【補足】フックはすべて上で呼び終えているので、ここでの早期 return は Rules of Hooks に違反しない。
   if (!showWhenIdle && !watching) return null;
 
   const control = (

@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: search_memory ツール（ToolNames.SEARCH_MEMORY）の宣言と実行ラッパー。
+// 自動メモリ（auto memory、過去のセッションで蓄積されたメモ）を 3 つのモードで参照する:
+//   - fetch  : メモリツリーからコピーした ref を指定して本文を取得（長い本文は cursor で続きを取得）
+//   - search : キーワードで本文・メタデータを検索
+//   - explore: カテゴリ単位で概要（ツリー）を一覧
+// 検索ロジック本体は packages/core/src/memory/search-memory.ts の executeSearchMemory() にあり、
+// このファイルは「同じターンでの重複リクエスト防止」と「会話履歴に既に入っている本文範囲（coverage）の
+// 並行安全な書き戻し」を担当する。packages/core/src/config/config.ts の createToolRegistry() で登録される。
 import type { Config } from '../config/config.js';
 import { logMemorySearch, MemorySearchEvent } from '../telemetry/index.js';
 import {
@@ -38,6 +46,14 @@ class SearchMemoryToolInvocation extends BaseToolInvocation<
     return `Search memory (${this.params.mode})`;
   }
 
+  // 【補足】実行の流れ:
+  // 1. メモリ想起モードが 'structured' でなければ（旧来のメモリ方式なら）実行を拒否する。
+  // 2. fetch 以外は、同一ターン内で同じ内容（シグネチャ）のリクエストを 1 回に制限する。2 回目は
+  //    duplicateRequest の警告 JSON を返す（モデルが同じ検索を繰り返すループを防ぐ【推測】）。
+  // 3. MemoryManager が持つ共有状態（履歴内の本文の版・範囲・使い切った ref）を複製して executeSearchMemory() に渡す。
+  // 4. 成功したら、この呼び出し自身が書き込んだ差分だけを共有状態へマージする（下記の各 forEach）。
+  //    失敗時は確保したシグネチャを解放して例外を再送出する（ツール基盤がエラー結果に変換する）。
+  // 5. モデルには結果の JSON 全体を、UI には 1 行の要約を返す。
   async execute(signal: AbortSignal): Promise<ToolResult> {
     if (this.config.getMemoryRecallMode() !== 'structured') {
       const message =
@@ -74,6 +90,11 @@ class SearchMemoryToolInvocation extends BaseToolInvocation<
     // before-snapshot into the shared collections on failure would also wipe
     // a concurrent sibling call's already-committed reads (search_memory is
     // Kind.Fetch and runs concurrently).
+    // 呼び出しごとの複製に対して実行し、成功したときだけマージする。失敗時に共有コレクションへ実行前の
+    // スナップショットを書き戻すと、並行して動いている兄弟呼び出しが既に確定させた読み取りまで消してしまう
+    // （search_memory は Kind.Fetch なので並行実行される）。
+    // 【補足】`structuredClone` は Node.js/ブラウザ標準のディープコピー関数。Map の値オブジェクト（ranges 配列等）
+    // まで複製するので、呼び出し中の変更が共有状態に漏れない。`new Map(m)` / `new Set(s)` は浅いコピー。
     const callBodyPresentVersions = new Map(bodyPresentVersions);
     const callBodyCoverage = structuredClone(bodyCoverage);
     const callExhaustedBodyRefs = new Set(exhaustedBodyRefs);
@@ -82,6 +103,9 @@ class SearchMemoryToolInvocation extends BaseToolInvocation<
     // resurrect entries a mid-call eviction (memory-pressure compaction)
     // deliberately cleared, and the next read would claim an evicted body is
     // still available.
+    // 実行前のスナップショットで、この呼び出し自身がどのエントリを書き込んだかを検出し、それだけを
+    // 書き戻す。実行前の状態全体を再適用すると、呼び出し中の追い出し（eviction、メモリ逼迫時の圧縮）が
+    // 意図的に消したエントリが復活し、次の読み取りが「追い出された本文はまだ利用可能だ」と主張してしまう。
     const preCallBodyPresentVersions = new Map(bodyPresentVersions);
     const preCallBodyCoverage = structuredClone(bodyCoverage);
     const preCallExhaustedBodyRefs = new Set(exhaustedBodyRefs);
@@ -115,6 +139,11 @@ class SearchMemoryToolInvocation extends BaseToolInvocation<
       }
       throw error;
     }
+    // 【補足】(a) 本文範囲（coverage）のマージ。ref ごとに:
+    //   - 呼び出し前と同一なら何もしない。
+    //   - 共有側に無い / 共有側の版が古い → この呼び出しが追加した範囲だけで置き換える。
+    //   - 共有側の版が新しい → 古い情報で上書きしない。
+    //   - 同じ版 → この呼び出しが追加した範囲を共有側に和集合として足す。
     callBodyCoverage.forEach((coverage, ref) => {
       const before = preCallBodyCoverage.get(ref);
       if (before !== undefined && sameBodyCoverage(before, coverage)) return;
@@ -127,6 +156,11 @@ class SearchMemoryToolInvocation extends BaseToolInvocation<
       // at the same version, unioning the inherited ranges back would
       // resurrect the evicted windows — later reads would claim an evicted
       // body is still in history.
+      // この呼び出しのエントリは実行前スナップショットから複製されたものなので、この呼び出しが読んでいない
+      // 範囲も持っている。どの分岐でも、確定させてよいのはこの呼び出し自身が追加した範囲だけである:
+      // 呼び出し中に共有側のエントリが消えた場合（メモリ逼迫による追い出し）、引き継いだ範囲は意図的に
+      // 消されたものだし、兄弟呼び出しが同じ版でエントリを確定し直した場合、引き継いだ範囲を和集合で戻すと
+      // 追い出されたウィンドウが復活してしまう — 後の読み取りが、追い出された本文がまだ履歴にあると主張することになる。
       const addedRanges =
         before !== undefined &&
         before.version === coverage.version &&
@@ -145,11 +179,15 @@ class SearchMemoryToolInvocation extends BaseToolInvocation<
       if (live.version > coverage.version) {
         // A concurrent sibling committed coverage for a newer file version;
         // this call's stale snapshot entry must not downgrade it.
+        // 並行する兄弟呼び出しが、より新しいファイル版の範囲を確定させている。
+        // この呼び出しの古いスナップショットのエントリで、それを古い版に戻してはならない。
         return;
       }
       // Same file version: union this call's own windows into the live entry
       // so a concurrent sibling's already-committed windows survive this
       // call's write-back of its stale snapshot.
+      // 同じファイル版: この呼び出し自身のウィンドウを共有側のエントリに和集合で加え、並行する兄弟呼び出しが
+      // 既に確定させたウィンドウが、この呼び出しの古いスナップショットの書き戻しで失われないようにする。
       for (const range of addedRanges) {
         if (
           !live.ranges.some(
@@ -162,14 +200,21 @@ class SearchMemoryToolInvocation extends BaseToolInvocation<
       }
       live.ranges.sort((a, b) => a.start - b.start);
     });
+    // 【補足】(b) 「本文全体が履歴にある」という版情報のマージ。マージ後の coverage が本文全体（0〜total）を
+    // 覆っている場合に限り、共有側の版を進める。
     callBodyPresentVersions.forEach((version, ref) => {
       // Commit only what the call itself wrote: replaying untouched pre-call
       // entries would resurrect state a mid-call eviction cleared on purpose.
+      // この呼び出し自身が書いたものだけを確定する: 触れていない実行前のエントリを再適用すると、
+      // 呼び出し中の追い出しが意図的に消した状態が復活してしまう。
       if (preCallBodyPresentVersions.get(ref) === version) return;
       // The "whole body is present" claim must rest on the coverage that
       // survived the merge above, not on the call's clone: a mid-call
       // eviction strips the inherited ranges, and committing the claim anyway
       // would make every later fetch return alreadyAvailable with no content.
+      // 「本文全体が存在する」という主張は、この呼び出しの複製ではなく、上のマージを生き残った coverage に
+      // 基づかなければならない: 呼び出し中の追い出しは引き継いだ範囲を取り除くので、それでも主張を確定させると、
+      // 以降のすべての fetch が内容なしの alreadyAvailable を返すようになってしまう。
       const merged = bodyCoverage.get(ref);
       if (
         !merged ||
@@ -183,6 +228,8 @@ class SearchMemoryToolInvocation extends BaseToolInvocation<
         bodyPresentVersions.set(ref, version);
       }
     });
+    // 【補足】(c) このターンで読み取り予算を使い切った ref の記録。この呼び出しで新たに使い切り、かつ
+    // その範囲がマージ後の coverage に実際に含まれている場合だけ共有側に追加する。
     callExhaustedBodyRefs.forEach((ref) => {
       const claimedCoverage = callBodyCoverage.get(ref);
       const merged = bodyCoverage.get(ref);
@@ -203,11 +250,13 @@ class SearchMemoryToolInvocation extends BaseToolInvocation<
       llmContent: content,
       // The model gets the full JSON; the transcript shows a one-line
       // summary — a fetch body can be tens of thousands of characters.
+      // モデルには完全な JSON を渡し、トランスクリプトには 1 行の要約を表示する — fetch の本文は数万文字になり得るため。
       returnDisplay: summarizeSearchMemoryResult(result),
     };
   }
 }
 
+// 【補足】2 つの coverage が版・総サイズ・範囲の並びまで完全に同じかを比較する。
 function sameBodyCoverage(
   a: MemoryBodyCoverage,
   b: MemoryBodyCoverage,
@@ -223,6 +272,8 @@ function sameBodyCoverage(
   );
 }
 
+// 【補足】UI（トランスクリプト）向けの 1 行要約を作る。result.mode で分岐すると、TypeScript の
+// 判別可能ユニオンにより各分岐で result の型（fetch/search/explore の結果型）が自動的に絞り込まれる。
 function summarizeSearchMemoryResult(result: SearchMemoryToolResult): string {
   if (result.mode === 'fetch') {
     const fetched = result.results.filter(
@@ -257,6 +308,8 @@ function summarizeSearchMemoryResult(result: SearchMemoryToolResult): string {
   // A bare explore call ({mode:'explore'} with no branches) returns the
   // router — one entry per category — and an empty branches array; count
   // that shape instead of reporting zero categories.
+  // branches を指定しない素の explore 呼び出し（{mode:'explore'}）はルーター（カテゴリごとに 1 エントリ）と
+  // 空の branches 配列を返す。カテゴリ 0 件と報告するのではなく、その形を数える。
   if (result.branches.length === 0) {
     const router = result.router ?? [];
     const entries = router.reduce(
@@ -271,6 +324,8 @@ function summarizeSearchMemoryResult(result: SearchMemoryToolResult): string {
   )} entries)`;
 }
 
+// 【補足】重複リクエスト判定用のシグネチャ。モードごとに結果に影響するパラメータだけを JSON 文字列化する。
+// MemoryManager.claimSearchMemoryRequestForCurrentTurn() のキーとして使われる（fetch は重複判定の対象外）。
 function searchMemoryRequestSignature(params: SearchMemoryToolParams): string {
   if (params.mode === 'fetch') {
     return JSON.stringify({
@@ -299,6 +354,8 @@ function searchMemoryRequestSignature(params: SearchMemoryToolParams): string {
   });
 }
 
+// 【補足】パラメータの JSON Schema。モードごとに使える項目が異なるが、スキーマでは表現しきれないため
+// validateToolParamValues() で組み合わせを検査している。`as const` で各値をリテラル型として固定している。
 const SEARCH_MEMORY_SCHEMA = {
   type: 'object',
   properties: {
@@ -385,6 +442,8 @@ export class SearchMemoryTool extends BaseDeclarativeTool<
   SearchMemoryToolParams,
   ToolResult
 > {
+  // 【補足】出力の文字数上限を無限大にして、スケジューラー側での切り詰めを無効にする。本文の長さは
+  // executeSearchMemory 側の cursor（続き取得）で制御しているため【推測】。
   override get maxOutputChars(): number {
     return Number.POSITIVE_INFINITY;
   }
@@ -400,10 +459,14 @@ export class SearchMemoryTool extends BaseDeclarativeTool<
       false,
       false,
       false,
+      // 【補足】上の 4 つの位置引数は isOutputMarkdown=true, canUpdateOutput=false, shouldDefer=false
+      // （初期のツール一覧に常に含める）, alwaysLoad=false。最後は tool_search 用の searchHint。
       'memory recall fetch search explore overview category',
     );
   }
 
+  // 【補足】モードごとに必須項目と、そのモードでは使えない項目を検査する。`'x' in params` は
+  // プロパティの存在確認（値が undefined でもキーがあれば true）。スキーマに無い query もここで明示的に拒否している。
   protected override validateToolParamValues(
     params: SearchMemoryToolParams,
   ): string | null {

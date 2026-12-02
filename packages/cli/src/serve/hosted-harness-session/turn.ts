@@ -444,6 +444,12 @@ export async function startHostedRecoveredTurn(
       // ManagedSessionWritesStoppedError, so fall back to the stopReason
       // the turn already computed, exactly as the prompt route does
       // (#13800; memory only, never a persisted terminal claim).
+      // 日本語
+      // 自動の素ロード（bare-load）リカバリーは、このヘルパー内だけでターンを駆動する — 名前付きストア障害を
+      // 既に保持している prompt ルートや手動 continue のフォールバックを経由しない。そのため、ここでも元の原因を
+      // 分類する。終端書き込みが作動済みの書き込みラッチで失敗した場合、原因は ManagedSessionWritesStoppedError と
+      // しか読み戻せないので、prompt ルートとまったく同じく、ターンが既に計算した stopReason にフォールバックする
+      // （#13800。メモリー上のみで、永続化された終端の主張には決してしない）。
       const storeFailure = namedStoreFailure(cause);
       const recordedStopReason = (
         turnResult?.systemPayload as { stopReason?: unknown } | undefined
@@ -476,11 +482,32 @@ export async function startHostedRecoveredTurn(
 // output commits, hold the turn so the runner can SIGKILL this generation inside
 // that window. The next generation must reissue the saved request rather than
 // compensate an already-committed terminal. The flag is never set in production.
+// 日本語
+// E2E 障害注入専用（QWEN_E2E_CRASH_BEFORE_ASSISTANT_COMMIT=<sessionId>。パッケージ版の
+// finished-before-commit 分岐が、クラッシュさせるべき世代に設定する）：メインのモデルストリームの
+// Finished マーカーが永続化された後、assistant 出力がコミットされる前にターンを保留し、ランナーが
+// その窓の中でこの世代を SIGKILL できるようにする。次の世代は、既にコミットされた終端を補償するのではなく、
+// 保存されたリクエストを再発行しなければならない。本番環境でこのフラグが設定されることはない。
 const crashBeforeCommitSession =
   process.env['QWEN_E2E_CRASH_BEFORE_ASSISTANT_COMMIT'];
 
 let crashBeforeCommitFired = false;
 
+// 【補足】1 ターンを実行して終端レコード（turn_result の ChatRecord）を返す、このファイルの中核関数。
+// 再開系の引数で動作モードが変わる:
+//   - 通常の新規ターン: resume* がすべて undefined。ユーザー入力レコードを書いてからモデルを呼ぶ。
+//   - resumeFromToolResults: ツール結果がコミット済みの状態から、モデル呼び出しを再開する。
+//   - resumeApproval: 承認待ち（または質問待ち）で駐車していたターンを、待ちの解決後に再開する。
+//   - resumeModel: 保存済みのモデルリクエスト（クラッシュ前に発行済み）を再発行する。
+//   - workflowLaunch: モデルではなくワークフローランナーでターンを実行する。
+// 大まかな流れ:
+//   1. 再開前処理（resumeModel なら放棄された model.attempt を abandoned として記録、
+//      resumeApproval なら承認待ちを再度待機し、期限切れ/キャンセルならエラー応答を書いて cancelled で決着）。
+//   2. ManagedHookActivationController.runTurn() → harness.run() の中で、履歴の投影・入力レコードの書き込み・
+//      ツールターン（HostedWorkspaceToolTurn）の構築を行い、runHostedHarnessTextTurn() でモデルを駆動する。
+//   3. 例外を stopReason に分類（deadline_exceeded / model_unavailable / image_input_unsupported など）。
+//   4. turn_result を書き込み、ツールターンのクリーンアップ・子エージェント結果の消費を行う。
+// onTurnResult は終端レコードを書き込む直前に、onResumeReady は再開準備ができた時点で呼ばれるコールバック。
 export async function executeHostedTurn(
   session: HostedSession,
   sessionId: string,
@@ -502,6 +529,8 @@ export async function executeHostedTurn(
     : await readHostedInput(session.managed, promptId, text);
   const harness = createManagedHarnessHandle(session.managed);
   let questionRecoveryBroker: HostedWorkspaceBroker | undefined;
+  // 【補足】保存済みモデルリクエストの再発行: 前世代がストリームした途中テキストを撤回し、
+  // started のまま残っていた最後のメイン model.attempt を abandoned として追記してから再実行する。
   if (resumeModel) {
     await harness.adoptPreparedContinuation(promptId, true);
     session.workspaceContext = resumeModel.workspaceContext ?? undefined;
@@ -549,6 +578,9 @@ export async function executeHostedTurn(
       );
     }
   }
+  // 【補足】承認/質問待ちからの再開。plan.runtime.provisionerKind がある場合は質問待ち（ユーザーへの質問ツール）で、
+  // 元のワークスペースランタイムに再接続するためのブローカーを用意する。条件を満たさなければ
+  // HostedToolRecoveryRequiredError（＝自動再開できない、手動リカバリーが必要）を投げる。
   if (resumeApproval) {
     const plan = resumeApproval.plan;
     if (plan.runtime?.provisionerKind) {
@@ -577,6 +609,9 @@ export async function executeHostedTurn(
         workspaceGeneration: plan.runtime.workspaceGeneration,
       };
     }
+    // 【補足】承認段階: 駐車登録（registerHostedActionPark）をしてから、回答・期限切れ・中断のいずれかまで待つ。
+    // 待ち終了後、まだ requested なら cancelled/expired で閉じ、判定（許可/拒否）を plan.calls の
+    // 該当呼び出しの refusal に反映して resumeApproval を作り直す。
     if (plan.stage === 'approval') {
       const actionId = plan.actionId!;
       const original = authority.action(actionId)!;
@@ -705,6 +740,8 @@ export async function executeHostedTurn(
       (item) =>
         item.actionId && authority.action(item.actionId)?.state === 'cancelled',
     );
+    // 【補足】中断・期限切れ・キャンセルのいずれかなら、モデルを再開せずに終わらせる:
+    // 未応答の呼び出しにエラー応答を書き、settleCancelledHarnessTurn() で cancelled 終端を書き、その終端を返す。
     if (abort.signal.aborted || expired || cancelled) {
       if (!(await parkNeedsNoRuntimeSettlement(session.managed)))
         throw new HostedToolRecoveryRequiredError(
@@ -773,6 +810,10 @@ export async function executeHostedTurn(
   }
   let turnResult: ChatRecord | undefined;
   let toolTurn: HostedWorkspaceToolTurn | undefined;
+  // 【補足】ここからがターン本体。runTurn() は Hook のアクティベーション（有効化）範囲を、harness.run() は
+  // ハーネスの実行権（チェックポイントの前進）範囲を、それぞれこのターンの間だけ確保する。
+  // history は「モデルに渡す過去の会話」。ツールプロファイル付きセッションでは、決着済みターンのレコード
+  // （と再開中のこのターン自身のレコード）だけに絞り、未応答プロンプトのレコードは除外する。
   const running = new ManagedHookActivationController(session.managed).runTurn(
     promptId,
     async (modelScope) =>
@@ -802,6 +843,9 @@ export async function executeHostedTurn(
               )
             : modelRecords
         ).filter((entry) => !isExcludedHostedRecord(entry, unanswered));
+        // 【補足】parentUuid はチャットレコードの連結リスト（親 uuid）を辿るためのカーソル。書き込むたびに進める。
+        // 新規ターンでは最初に入力レコードを書く（ウェイク継続なら user ではなく system/turn_attempt）。
+        // ストアにキュー済みのユーザーメッセージがあれば、その id:revision を uuid にして重複を防ぐ。
         let parentUuid = projected.at(-1)?.uuid ?? null;
         if (!resumeFromToolResults && !resumeApproval && !resumeModel) {
           const continuation = isHostedWakeContinuationId(promptId);
@@ -842,6 +886,9 @@ export async function executeHostedTurn(
             ...identity,
           });
         const deltas = new HostedTextDeltaStream(session.managed, promptId);
+        // 【補足】commit: assistant / tool_result メッセージをシンクに書き込み parentUuid を進める。
+        // assistant の場合、ストリーミング（テキスト差分配信）で使った messageId を uuid に引き継ぎ、
+        // クライアント側で途中表示と確定メッセージが同一だと分かるようにする。
         const commit = async (
           type: 'assistant' | 'tool_result',
           parts: Part[],
@@ -873,6 +920,11 @@ export async function executeHostedTurn(
         // #13803: a workflow Turn owns no tool turn — its work is the
         // runner's own dispatch, and the Session's broker-backed tool
         // surface belongs to model turns.
+        // 日本語
+        // #13803：ワークフローのターンはツールターンを持たない — その作業はランナー自身のディスパッチであり、
+        // セッションのブローカー連携ツール群はモデルターンのものである。
+        // 【補足】ツールターンはツールプロファイル＋ブローカー設定がある場合か、メモリー機能がある場合に作る。
+        // 第 6 引数のラムダは「そのメッセージがインラインリソース上限に収まるか」の判定関数。
         toolTurn =
           workflowLaunch === undefined &&
           ((session.toolProfile && brokerOptions) || session.memory)
@@ -933,6 +985,9 @@ export async function executeHostedTurn(
             : undefined;
         if (toolTurn && session.skills)
           toolTurn.setToolOutputBudget(hostedToolOutputBudget(session.cwd));
+        // 【補足】再開モードごとの前処理: 承認再開なら保存済みのネイティブツールバッチを承認位置の次から実行し、
+        // その結果を resumeFromToolResults として後続のモデル呼び出しに渡す。コミット済み結果からの再開なら
+        // resumeCommittedResults() で状態を復元する。いずれも準備ができたら onResumeReady を呼ぶ。
         if (resumeApproval) {
           if (!toolTurn)
             throw new HostedToolRecoveryRequiredError(
@@ -967,6 +1022,12 @@ export async function executeHostedTurn(
         if (resumeModel && !resumeModel.pendingToolResults) onResumeReady?.();
         let state: 'completed' | 'cancelled' | 'error' = 'completed';
         let stopReason = 'end_turn';
+        // 【補足】モデル（またはワークフロー）の実行。runHostedHarnessTextTurn()（../hosted-harness-model.ts）が
+        // LLM 呼び出し・ツール呼び出しループ・圧縮（compression）・ストリーミングを行う。ここでは
+        // 永続化用のコールバック（commitCompression、userMessages、prepareModel など）を注入している。
+        //   - userMessages: ターン途中に届いたユーザーメッセージを取り込み、記録する。
+        //   - prepareModel: Hook が無い場合のみ、モデルリクエストのスナップショットを公開（永続化）し、
+        //     クラッシュ後に同じリクエストを再発行（resumeModel）できるようにする。
         try {
           const result =
             workflowLaunch !== undefined
@@ -997,6 +1058,9 @@ export async function executeHostedTurn(
                     );
                     // A compaction is fresh context: the next loop fire must
                     // re-deliver the full guidance, not a dangling reminder.
+                    // 日本語
+                    // 圧縮（compaction）後は新しいコンテキストなので、次のループ発火では宙に浮いたリマインダーではなく
+                    // ガイダンス全体を再配信しなければならない。
                     session.loops?.resetResolverCache();
                   },
                   prompt: text,
@@ -1110,6 +1174,12 @@ export async function executeHostedTurn(
             // hold still observes the Turn's abort signal: a leaked flag must not
             // park a real Session uncancellably, so a cancel/deadline/daemon abort
             // rejects into the enclosing catch and settles the Turn instead.
+            // 日本語
+            // ストリームの Finished マーカーは既に永続化済み（モデル層の finally が usage のみの output_committed を
+            // コミットした）が、下の assistant の message.committed はまだである。ここで保留し、ランナーが B3a の窓の中で
+            // この世代をクラッシュさせ、次の世代が再発行しなければならない状況を作る。保留中もターンの中断シグナルは
+            // 監視する：漏れたフラグが本物のセッションをキャンセル不能なまま駐車させてはならないので、
+            // キャンセル/期限切れ/デーモンの中断は外側の catch へ reject され、ターンを決着させる。
             crashBeforeCommitFired = true;
             writeStderrLineSafe(
               `qwen serve: E2E holding finished turn before assistant commit for Session ${sessionId} prompt ${promptId}`,
@@ -1128,6 +1198,8 @@ export async function executeHostedTurn(
             result.model,
           );
         } catch (cause) {
+          // 【補足】失敗の分類。モニターウェイクのリカバリーが必要な例外だけは再送出し、それ以外は
+          // state/stopReason に変換して下で turn_result として記録する（例外を外へ出さない）。
           if (monitorWakeNeedsRecovery(cause)) throw cause;
           const outcome = settledTurnOutcome(abort);
           state = outcome.state;
@@ -1139,6 +1211,8 @@ export async function executeHostedTurn(
             stopReason = 'image_input_unsupported';
           // A deadline expiry must keep naming the deadline: only a generic
           // error outcome may be reclassified as a model-route failure.
+          // 期限切れは引き続き期限を名指さなければならない：モデル経路の失敗として再分類してよいのは、
+          // 汎用の error 結果だけである。
           if (
             stopReason === 'error' &&
             cause instanceof HostedModelUnavailableError
@@ -1159,6 +1233,10 @@ export async function executeHostedTurn(
             // (cancelStarting/abortAll reaches the run's controller with
             // this Turn's signal live) is a cancelled Turn, not a failed
             // one — the Workflow tool answers the same error as cancelled.
+            // 日本語
+            // ワークフロー開始が保留されている間のレジストリ側キャンセル（cancelStarting/abortAll が、このターンの
+            // シグナルが生きたままランのコントローラーに届く）は、失敗ではなくキャンセルされたターンである —
+            // Workflow ツールも同じエラーを cancelled として応答する。
             state = 'cancelled';
             stopReason = 'cancelled';
           }
@@ -1169,6 +1247,7 @@ export async function executeHostedTurn(
           if (state === 'error') {
             // The model layer surfaces any abort as a cancellation, so a
             // deadline expiry names the deadline, not the thrown cause.
+            // モデル層はあらゆる中断をキャンセルとして表に出すので、期限切れは投げられた原因ではなく期限を名指す。
             writeStderrLineSafe(
               stopReason === 'deadline_exceeded'
                 ? `qwen serve: Hosted Harness turn ${promptId} exceeded its deadline.`
@@ -1182,6 +1261,11 @@ export async function executeHostedTurn(
         await toolTurn?.finish();
         // #13856: a turn that ended with its Runtime held owes the close
         // that Runtime's drain — the run outlives the turn by design.
+        // 日本語
+        // #13856：Runtime を保持したまま終わったターンは、close 時にその Runtime のドレイン（排出）を負う —
+        // 設計上、ランはターンより長生きする。
+        // 【補足】以下で終端レコード turn_result を作成・書き込みする。onTurnResult には書き込み前に渡す
+        // （書き込み失敗時でも stopReason を呼び出し側が参照できるようにするため。startHostedRecoveredTurn 参照）。
         if (toolTurn?.runtimeHeld) session.heldRuntimeTurns.add(promptId);
         turnResult = record(session, sessionId, 'system', null, {
           subtype: 'turn_result',
@@ -1206,6 +1290,9 @@ export async function executeHostedTurn(
           // The owed cleanup keeps retrying its full release; the mount
           // goes back now, or the parked Session wedges its storage until
           // that release lands (#13800).
+          // 日本語
+          // 負っているクリーンアップは完全な解放を再試行し続ける。マウントは今すぐ返す。さもないと、
+          // 駐車したセッションがその解放が届くまでストレージを行き詰まらせてしまう（#13800）。
           await toolTurn?.releaseForRecoveryBlock();
         }
         // H4b: the tool-arm results this turn answered are consumed
@@ -1215,6 +1302,11 @@ export async function executeHostedTurn(
         // Turn; each id leaves the owed set as it commits, so a commit
         // that dies mid-flush keeps the remainder owed, never widened
         // and never silently dropped.
+        // 日本語
+        // H4b：このターンが応答したツール分岐の結果は、ターン自身の決着が永続的にコミットされて初めて
+        // 「消費済み」の事実になる — この時点より前のクラッシュは「受理済みだが未消費」の証拠を残す
+        // （H4b 決定 6）のであって、決着したターン無しに消費済みを主張することは決してない。各 ID はコミットするごとに
+        // 負債集合から外れるので、フラッシュ途中で死んだコミットは残りを負ったままにし、広げることも黙って落とすこともない。
         if (
           state === 'completed' &&
           session.childAgents &&
@@ -1224,6 +1316,9 @@ export async function executeHostedTurn(
           // commit must not turn this completed turn into a reported
           // failure. The failing id — and every id after it — stays owed
           // for the next completed turn or recovery.
+          // 日本語
+          // 上の決着は既に永続化されている：消費コミットが拒否されても、この完了ターンを失敗として報告してはならない。
+          // 失敗した ID — とそれ以降のすべての ID — は、次の完了ターンかリカバリーまで負債として残る。
           try {
             const consumed = [...session.childConsumption].sort();
             for (const childRunId of consumed) {
@@ -1243,6 +1338,11 @@ export async function executeHostedTurn(
   // unbounded, and a stalled Session Store would otherwise leave the Session
   // permanently unavailable and undeletable. Each turn owns its publisher,
   // so a next turn shares no listener or capture state with this drain.
+  // 日本語
+  // セッションの可用性をパブリッシャーのクリーンアップで止めてはならない：ドレインは上限が無く、
+  // 停止したセッションストアがあると、セッションが恒久的に利用不能かつ削除不能になってしまう。
+  // ターンごとに自分のパブリッシャーを持つので、次のターンはこのドレインとリスナーやキャプチャ状態を共有しない。
+  // 【補足】そのため toolTurn.close() は `void` で待たずに起動し、失敗時はセッションをブロック状態にするだけにする。
   try {
     await running.finally(() => {
       void toolTurn?.close().catch((cause: unknown) => {
@@ -1263,6 +1363,15 @@ export async function executeHostedTurn(
     // terminal record never landed skipped the cleanup its release is owed
     // to; the route may park it blocked over that write, and the durable
     // cleanup debt keeps owing the full release, so its mount goes back too.
+    //
+    // 日本語
+    // リカバリーブロックでの退出は、ブロック判定がセッションを駐車させる前にワークスペースのマウントを返す：
+    // リース（lease）はターンのものであり、二度と実行されないターンが、同じストレージ上の後続のすべての
+    // セッションに対してそれを握り続けてはならない（#13800）。finish() は不確実なケースのためにそれを保持していたが、
+    // ブロックへの遷移こそがターンが二度とリプレイされないことを証明する地点なので、ここで排他が終わる。
+    // 終端レコードが届かなかったターンは、解放が負っているクリーンアップをスキップしている：ルートはその書き込みを
+    // 理由にブロック状態で駐車させることがあり、永続的なクリーンアップ負債が完全な解放を負い続けるので、
+    // そのマウントも返す。
     if (monitorWakeNeedsRecovery(cause) || toolTurn?.cleanupPending)
       await toolTurn?.releaseForRecoveryBlock();
     throw cause;
@@ -1271,6 +1380,18 @@ export async function executeHostedTurn(
   return turnResult;
 }
 
+// 【補足】`POST /session/:id/prompt`（新しいターンの受付）を登録する。
+// 呼び出し元: packages/cli/src/serve/hosted-harness-session.ts。引数は分割代入（destructuring）で受ける
+// （Java でいうパラメータオブジェクトのフィールドを個別変数に展開する書き方）。
+// admitPrompt の処理順:
+//   1. セッション状態の前提チェック（復旧専用・終了中・Hook/MCP 処理中なら 409）。
+//   2. body の検証: approvalSelection / modelSelection / workflow_launch ブロック / promptId（UUID）/
+//      payloadDigest（prompt の SHA-256 と一致するか）/ deadlineMs / eventDelivery（ingest モード）/ サイズ上限（413）。
+//   3. 冪等性: 同じ promptId の受付が既にあれば、digest と選択内容が同一なら 202 を再送、違えば 409 conflict。
+//   4. Hook リカバリーフェンスがあれば、一度だけ調停してから admitPrompt を再実行（reconciled=true）。
+//   5. ターンスロットのラッチ確認、ジャーナル上の受理済み/決着済みの判定、ウェイク駐車の確認。
+//   6. input.accepted をジャーナルに追記して 202 を返し、executeHostedTurn() をバックグラウンドで実行する。
+// 応答 202 の lastEventId は「この位置以降のイベントを購読すればこのターンの進行が見える」という透かし（watermark）。
 export function registerHostedPromptRoute({
   app,
   sessions,
@@ -1378,6 +1499,10 @@ export function registerHostedPromptRoute({
     // it — a lined child Session at its very first prompt. Its byte-equal
     // replay answers through the ordinary dedup machinery; every other
     // shape keeps the pre-change refusal.
+    // 日本語
+    // #13803：workflow_launch ブロックはどのレコードにも無い作業を名指すので、コントロールプレーン自身の作成処理が
+    // それを生成し得る場所 — lineage を持つ子セッションの最初のプロンプト — でのみ受け付ける。
+    // バイト単位で同一のリプレイは通常の重複排除の仕組みで応答する。それ以外の形はすべて変更前の拒否を維持する。
     if (workflowLaunch !== undefined) {
       if (modelSelection !== undefined || approvalSelection !== undefined)
         return error(res, 400, 'invalid_hosted_model_selection');
@@ -1418,6 +1543,10 @@ export function registerHostedPromptRoute({
     }
     // The dispatcher asks for ingest on a fresh submission it hands to this
     // Harness; the pusher then delivers the Turn's events in its place.
+    // 日本語
+    // ディスパッチャーは、このハーネスに渡す新規投入に対して ingest（取り込み）を求める。以後はプッシャーが
+    // ディスパッチャーの代わりにターンのイベントを配送する。
+    // 【補足】eventDelivery は省略可。指定する場合は { mode: 'ingest', turnId: 1〜64 文字 } でなければ 400。
     const eventDelivery =
       body?.['eventDelivery'] === undefined
         ? undefined
@@ -1435,6 +1564,9 @@ export function registerHostedPromptRoute({
       return error(res, 409, 'hosted_event_ingest_unavailable');
     // A replayed admission asks again: the dispatcher hands the Turn off on
     // any 202, so the replay must push from the watermark it answers.
+    // 日本語
+    // リプレイされた受付も改めて求める：ディスパッチャーは 202 であればどれでもターンを手放すので、
+    // リプレイは自分が応答した透かし（watermark）からプッシュしなければならない。
     const pushEvents = (afterSequence: number): void => {
       if (typeof ingestTurnId === 'string')
         startHostedEventIngest({
@@ -1449,6 +1581,9 @@ export function registerHostedPromptRoute({
     // #13803: a workflow child Session's first Turn carries one
     // `workflow_launch` block instead of text; the journal's user record
     // keeps the one-line summary while the full payload rides the input.
+    // 日本語
+    // #13803：ワークフローの子セッションの最初のターンは、テキストの代わりに `workflow_launch` ブロックを 1 つ持つ。
+    // ジャーナルの user レコードには 1 行の要約を残し、完全なペイロードは入力側に載せる。
     const text = workflowLaunch
       ? workflowLaunchSummaryText(workflowLaunch)
       : promptInput!.text;
@@ -1458,6 +1593,8 @@ export function registerHostedPromptRoute({
       : HTTP_MANAGED_SESSION_STORE_CONTRACT.maxInlineResourceBytes;
     const maxUserRecordBytes = attachments ? maxBytes + 1024 * 1024 : maxBytes;
     // A parent UUID is the largest possible parentUuid in the durable record.
+    // 親 UUID は、永続レコード中で取り得る最大の parentUuid である。
+    // 【補足】つまりサイズ見積もり用に、parentUuid として promptId（UUID）を仮に入れた最悪ケースのレコードを作っている。
     const userRecord = record(session, req.params['id'], 'user', promptId, {
       daemonPromptId: promptId,
       message: { role: 'user', parts: promptInput?.parts ?? [{ text }] },
@@ -1515,6 +1652,19 @@ export function registerHostedPromptRoute({
     // so a stalled Runtime cannot hold the route open. hooksBusy holds a
     // concurrent prompt at the gate for the duration and is released
     // straight into the settle, which re-takes it before its first await.
+    //
+    // 日本語
+    // Hook のリカバリーフェンスは終端ではない：保留中のレコードを一度だけ調停し — キャンセルを伴わないポーリング
+    // なので、フェンスされた発生が再ディスパッチされることはない — 受付ゲートがどちらかを読む前に、フェンスが
+    // 駐車させたターンを決着させる。さもないと、評価中にキャンセルが届いたセッションは永遠にブロックされたままになる。
+    // ゲートは、レコードが保留中の間だけでなく、セッションがブロックされている間も再び有効になる：1 回のパスで
+    // 最後のレコードを排出しても決着を取り逃すことがある — 予算切れやクライアント切断がその 2 つの間で共有シグナルを
+    // 中断したり、hooksBusy が保持されている間は並行キャンセルの決着が辞退したりする — そして blocked が false に
+    // 書かれるのは settleCancelledHookTurn の中だけなので、次のプロンプトが再試行しなければならない。
+    // このパスの代価を払うのは、本文検証を通過し、かつ冪等リプレイに該当しなかったリクエストだけで、パスは上限付きで
+    // クライアントと共に終わるので、停止した Runtime がルートを開いたままにすることはできない。hooksBusy はその間
+    // 並行するプロンプトをゲートで足止めし、決着処理へ直接解放される。決着処理は最初の await の前にそれを再取得する。
+    // 【補足】調停後は admitPrompt(req, res, true) で受付処理を最初からやり直す（reconciled=true で再調停しない）。
     if (
       !reconciled &&
       session.hooks &&
@@ -1538,6 +1688,7 @@ export function registerHostedPromptRoute({
         try {
           // A blocked Session with nothing pending has nothing to
           // reconcile — only a dropped settle to retry.
+          // 何も保留していないブロック中のセッションには調停するものが無い — 取りこぼした決着を再試行するだけである。
           if (session.hooks!.hasPendingOperations) {
             session.hooksBusy = true;
             try {
@@ -1566,6 +1717,14 @@ export function registerHostedPromptRoute({
     // of them, so the claim's check-then-set is atomic only against the
     // LAST synchronous evaluation of this exact set: this first call
     // refuses early, the post-probe one is what guards the claim.
+    // 日本語
+    // ターンスロットを守るすべてのラッチを、1 つの式として再実行可能にしたもの。下のウェイク駐車の確認は
+    // イベントループに制御を返し、その間に実行されたもの（ポンプのリカバリー分類、並行する受付、セッションを閉じる
+    // DELETE）がどれかを反転させ得る。そのため取得の「確認してから設定」が原子的になるのは、まさにこの集合の
+    // 「最後の」同期評価に対してだけである：この最初の呼び出しは早期に拒否するためのもので、
+    // 確認後の呼び出しこそが取得を守る。
+    // 【補足】JavaScript はシングルスレッドなので、await を挟まない同期コード区間は他の処理に割り込まれない。
+    // これを利用して「最後のラッチ確認 → session.active の設定」を await 無しで連続実行し、排他を実現している。
     const turnSlotLatch = (): string | undefined => {
       if (compressionBusy(session)) return 'session_context_busy';
       if (session.mcpClosing) return 'hosted_session_closing';
@@ -1584,6 +1743,7 @@ export function registerHostedPromptRoute({
     };
     // The single-predicate codes are self-attributing; only the
     // multi-predicate recovery refusal names its sub-cause.
+    // 単一条件のコードはそれ自体で原因を示す。複数条件から成るリカバリー拒否だけが、その下位原因を名指す。
     const refuseTurnSlot = (code: string): void =>
       error(
         res,
@@ -1605,6 +1765,11 @@ export function registerHostedPromptRoute({
         // hint that loops the destination unboundedly. It is a replay ONLY
         // when the body proves identity: a different payload under an
         // accepted Id is a conflict, not an answer (R9-1).
+        // 日本語
+        // ジャーナルはこのプロンプトを既に受理し決着させている — リプレイこそジャーナルの commandId 冪等性の目的なので、
+        // 宛先を際限なくループさせるヒントではなく、そのターン自身が流れ出す透かし（input.accepted 自体のシーケンス）で
+        // 元の受付に応答する。それがリプレイであるのは、本文が同一性を証明する場合「だけ」である：受理済み ID の下で
+        // 異なるペイロードが来たら、それは応答ではなく競合（conflict）である（R9-1）。
         const acceptedEvent = session.managed.authority
           .eventsInSequenceRange(1, session.managed.authority.committedSequence)
           .findLast(
@@ -1630,6 +1795,10 @@ export function registerHostedPromptRoute({
             // hangs unhandled: a failed identity read can never certify
             // the replay, so it takes the same retriable refusal as the
             // unsettled duplicate (R9-1's deferred aftermath).
+            // 日本語
+            // 切り離された書き手はすべての結果に応答しなければならない。さもないとリクエストは処理されずに宙づりになる：
+            // 同一性の読み取りに失敗したらリプレイを証明できないので、未決着の重複と同じ再試行可能な拒否を返す
+            // （R9-1 の後回しにされた後始末）。
             try {
               const acceptedAdmission = object(
                 JSON.parse(
@@ -1677,6 +1846,10 @@ export function registerHostedPromptRoute({
     // A fresh Turn must not start over the recovered-but-undriven one: it
     // would supersede the checkpoint the takeover just advertised. A Session
     // that never receives continue/cancel is otherwise invisible to oncall.
+    // 日本語
+    // 新規ターンは、復旧済みだが駆動されていないターンの上で始まってはならない：引き継ぎ（takeover）が公示したばかりの
+    // チェックポイントを置き換えてしまうからである。continue/cancel を受け取らないセッションは、
+    // （ここでログを出さなければ）オンコール担当者から見えないままになる。
     if (session.recoveredTurn !== undefined) {
       writeStderrLineSafe(
         `qwen serve: Hosted Harness refused a fresh prompt while recovered Turn ${session.recoveredTurn} is undriven.`,
@@ -1695,6 +1868,17 @@ export function registerHostedPromptRoute({
     // one parked prompt (this promptId's own unsettled duplicate, emitter
     // above), because the coordinator proves a lost-reply adoption from it
     // (R11-1); a session-scope refusal must never mint that proof.
+    //
+    // 日本語
+    // ルート自身のジャーナル状態ガード（R10-2）：ジャーナルがまだ未決着として保持しているターンの上に、
+    // 新しい promptId を積み重ねる受付をしてはならない — submitInput は無条件の条件付き追記なので、このゲートが
+    // 無いと、接続済みだが駐車中のセッション（適用不能な引き継ぎは上のすべてのラッチをスキップする）が、駐車ターンの
+    // 途中チェックポイントから新しいプロンプトを実行し、そのコミットがそのターン唯一のチェックポイントを消してしまう。
+    // しかも 2 つの未決着入力があると、以後のすべての引き継ぎロードが安全側に失敗（fail closed）する。
+    // このコードは「セッション」レベルの行き詰まりであり、プロンプト単位のものではない：
+    // `hosted_prompt_recovery_required` はちょうど 1 つの駐車プロンプト（この promptId 自身の未決着の重複。
+    // 上で発行）を名指す。コーディネーターはそこから「応答喪失の採用（lost-reply adoption）」を証明するためである
+    // （R11-1）。セッション範囲の拒否がその証明を作り出してはならない。
     if (unsettledInputs(session).size !== 0)
       return error(
         res,
@@ -1710,6 +1894,14 @@ export function registerHostedPromptRoute({
     // retries it past the pre-admission budget while the durable
     // `hosted_turn_recovery_required` still meets it. Queued wake inputs
     // never match the checkpoint's turnId, so queuing is untouched.
+    //
+    // 日本語
+    // クラッシュによって await_runtime で駐車したまま残ったウェイクターン — このロードの背後でポンプがまだ決着させて
+    // いないもの — は、受付済みのプロンプトを受付「後」に "not a model-start phase" で殺してしまい、コーディネーターは
+    // それを再試行できない。そこで受付「前」に、一時的な窓を表すコードでここで拒否する：それはポンプ自身の
+    // リカバリーサイクルで解消されるので、コーディネーターは受付前の予算を超えても再試行し、その間も永続的な
+    // `hosted_turn_recovery_required` が引き続き適用される。キュー済みのウェイク入力はチェックポイントの turnId と
+    // 一致しないので、キューイングには影響しない。
     if (brokerOptions !== undefined) {
       try {
         if (await hasPendingWakePark(session)) {
@@ -1718,6 +1910,8 @@ export function registerHostedPromptRoute({
       } catch (cause) {
         // The probe could not prove the checkpoint free: refuse retriably
         // rather than admit against a park it read nothing about.
+        // 確認処理がチェックポイントの空きを証明できなかった：何も読めなかった駐車に対して受け付けるのではなく、
+        // 再試行可能な形で拒否する。
         writeStderrLineSafe(
           `qwen serve: Hosted prompt of session ${req.params['id']} could not probe a wake park: ${String(cause)}`,
         );
@@ -1730,6 +1924,12 @@ export function registerHostedPromptRoute({
     // re-reading session.active alone would certify a claim over a
     // Session the probe let wedge — then the journal's own guard; this
     // is what makes the check-then-claim above atomic again.
+    // 日本語
+    // 確認処理はイベントループに制御を返した：その間に、ポンプ自身のリカバリー分類、並行する受付、セッションを閉じる
+    // DELETE が実行されたかもしれない。ラッチ集合全体を再実行し — session.active だけを読み直すと、確認処理の間に
+    // 行き詰まったセッションに対する取得を認めてしまう — 次にジャーナル自身のガードを確認する。
+    // これが上の「確認してから取得」を再び原子的にする。
+    // 【補足】ここから session.active の設定までは await を挟まない（同期的に連続実行される）。
     const relatched = turnSlotLatch();
     if (relatched !== undefined) return refuseTurnSlot(relatched);
     if (instance?.accepting === false)
@@ -1754,12 +1954,18 @@ export function registerHostedPromptRoute({
     timer?.unref();
     session.deadlineTimer = timer;
     session.active = { promptId, digest, abort };
+    // 【補足】ここから先は非同期（fire-and-forget）。HTTP 応答 202 は input.accepted のコミット直後に返し、
+    // ターン本体（executeHostedTurn）の完了は待たない。クライアントはイベントストリームで進行を追う。
     void (async () => {
       // A settled Turn's owed file-history retirement runs at admission,
       // while the busy flag still holds the gate — a retirement deferred
       // past the Turn would let the next admission race the durable marker
       // (and this Turn's first write would block on it). A failure leaves
       // it owed; the finally below retries while the flag still holds.
+      // 日本語
+      // 決着済みターンが負っているファイル履歴の退役（retirement）は、ビジーフラグがまだゲートを保持している受付時に
+      // 実行する — ターンの後まで退役を遅らせると、次の受付が永続マーカーと競合する（そしてこのターンの最初の書き込みが
+      // それでブロックされる）。失敗すると負債のまま残り、下の finally がフラグを保持している間に再試行する。
       const admissionOwed = session.fileHistoryOwed;
       if (admissionOwed !== undefined) {
         try {
@@ -1771,6 +1977,7 @@ export function registerHostedPromptRoute({
             session.fileHistoryOwed = undefined;
         } catch {
           // Left owed: the finally retries it before the busy flag clears.
+          // 負債のまま残す：ビジーフラグが外れる前に finally が再試行する。
         }
       }
       let admitted = false;
@@ -1787,6 +1994,10 @@ export function registerHostedPromptRoute({
       try {
         // MCP connection and discovery are lazy: the first readiness of a
         // load is where the reinstall cost lands, so measure it once.
+        // MCP の接続と探索（discovery）は遅延実行される：ロード後最初の準備完了時に再インストールのコストが
+        // かかるので、それを一度だけ計測する。
+        // 【補足】準備完了後、入力本体（managed-input）と受付情報（managed-admission）を永続リソースとして公開し、
+        // submitInput() で input.accepted をジャーナルに追記する（commandId=promptId なので冪等）。
         const mcpReadyStart =
           session.mcp && !session.mcpReadyMeasured ? Date.now() : undefined;
         await session.mcp?.ensureReady(abort.signal);
@@ -1854,6 +2065,9 @@ export function registerHostedPromptRoute({
         );
         settled = true;
       } catch (cause) {
+        // 【補足】失敗時の扱い: (a) リカバリーが必要な例外 → 受付済みならセッションをリカバリーブロック、
+        // 未応答なら 503。(b) 受付済みだが未決着 → 終端レコードを書いて決着を試み、それも失敗したらブロック。
+        // (c) まだ HTTP 応答を返していなければ 409（MCP 接続数上限）または 503 を返す。
         if (monitorWakeNeedsRecovery(cause)) {
           if (admitted) blockOnTurnRecovery(session, promptId, cause);
           else if (!res.headersSent)
@@ -1886,6 +2100,10 @@ export function registerHostedPromptRoute({
             // name describes the block, not the turn's outcome, so the outer
             // cause counts even for a cancelled turn, and a settlement write
             // that was the first to meet the store names it too.
+            // 日本語
+            // 決着の書き込みがコミットできなかった（#13800）：素の真偽値ではなく、ステータス表示用に名前付きの失敗を保持する。
+            // その名前はターンの結果ではなくブロックを説明するので、キャンセルされたターンでも外側の原因を数え、
+            // 最初にストア障害に当たったのが決着の書き込みだった場合はそれも名前にする。
             const recordedStopReason = (
               turnResult?.systemPayload as { stopReason?: unknown } | undefined
             )?.['stopReason'];
@@ -1919,6 +2137,10 @@ export function registerHostedPromptRoute({
         // prompt meeting the still-pending marker would block with no
         // terminal record, and an unawaited drop would race the next Turn's
         // own commit.
+        // 日本語
+        // 受付時の退役の安全網：ビジーフラグの内側、つまりセッションが再受付可能になる前に完了しなければならない —
+        // まだ保留中のマーカーに出会った新しいプロンプトは終端レコード無しにブロックされ、await しない削除は
+        // 次のターン自身のコミットと競合してしまう。
         if (session.fileHistoryOwed !== undefined) {
           const owed = session.fileHistoryOwed;
           try {
@@ -1944,6 +2166,15 @@ export function registerHostedPromptRoute({
         // continue route does: the parked Turn still owns it, and a
         // release would persist RELEASED, wedging the later takeover's
         // same-identity re-acquire on runtime_session_not_acquirable.
+        //
+        // 日本語
+        // 決着したプロンプトターンは自然な再試行の間合いになる — ただし、終端ルートが既にブローカーに負っている
+        // リース（lease）に限る。受動的な引き継ぎが単に採用しただけのリースは、次の引き継ぎの冪等な再取得のために
+        // 負債のまま残さなければならない：ここで解放すると RELEASED が永続化され、以後のすべての取得が
+        // runtime_session_not_acquirable で行き詰まるので、close() がその唯一の返済者であり続ける。負っている ID は
+        // フラグからだけ読み、このターン自身のブローカーからは決して読まない。リカバリーブロックでの退出は、
+        // continue ルートと同様に負っているリースを保持し続ける：駐車中のターンがまだそれを所有しており、
+        // 解放すると RELEASED が永続化され、後の引き継ぎによる同一 ID の再取得が runtime_session_not_acquirable で行き詰まる。
         if (!session.blocked && session.runtimeLeaseOwedByTerminalRoute)
           releaseRecoveredRuntime(session);
       }

@@ -18,7 +18,7 @@ import type { ManagedSessionKey } from './managed-session-records.js';
 
 // 【補足】Harness の「配置（placement）」を識別する情報。どのインスタンス（instanceId）の、
 // どの起動（bootId。http-managed-session-store.ts では writerId と一致することを検証）で、
-// 何世代目の配置（placementEpoch。1 以上の安全な整数）かを表す。古い配置からの解放要求を
+// 何世代目の配置（placementEpoch。1 以上の安全な整数）かを表す。【推測】古い配置からの解放要求を
 // 取り違えないためのフェンス（fencing）として使われる。
 export interface HostedHarnessPlacement {
   readonly instanceId: string;

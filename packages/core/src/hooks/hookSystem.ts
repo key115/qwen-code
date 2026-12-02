@@ -147,7 +147,8 @@ export class HookSystem {
    * （フックシステムを初期化する）
    * 【補足】設定ファイル・拡張機能からフックを読み込んでレジストリを構築し、FileChanged 用の
    * ファイル監視を開始する。managedDispatcher がある場合は何もしない。
-   * skipFileWatching はファイル監視が不要な実行形態（非対話実行など）向け【推測】。
+   * skipFileWatching は初期化専用の Config 向け（例: cli の acp-integration/acpAgent.ts の
+   * ブートストラップや commands/mcp/reconnect.ts が true を渡す）。
    */
   async initialize(options?: { skipFileWatching?: boolean }): Promise<void> {
     if (this.managedDispatcher) return;
@@ -427,7 +428,8 @@ export class HookSystem {
 
   // 【補足】指定ツール名にマッチするフックが実際にあるか（イベント登録だけでなくマッチャーまで
   // 評価する）を判定する。セッションフックのうち信頼ゲート付きのものは、フォルダーが明示的に
-  // 信頼されている場合だけ数える。PreToolUse 等の発火前の絞り込みに使われる【推測】。
+  // 信頼されている場合だけ数える。core/llm-chat.ts で、PreToolUse / PermissionRequest フックが
+  // ツール引数（読み取り先パス）を書き換えた可能性があるかを判定するために使われる。
   hasHooksMatchingTool(
     eventName: string,
     toolName: string,

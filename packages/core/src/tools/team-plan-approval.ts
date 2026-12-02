@@ -45,7 +45,8 @@ class TeamPlanApprovalInvocation extends BaseToolInvocation<
     return `${this.params.action} teammate plan ${this.params.request_id}`;
   }
 
-  // 【補足】承認操作自体はファイル変更などの副作用を持たないため、確認なしで実行を許可する。
+  // 【補足】既定の権限を 'allow'（確認なし）にしている。リーダー自身がチームメイトの計画を承認 / 却下する
+  // 操作で、このツール自体はファイル変更などを直接行わないためと思われる【推測】。
   override async getDefaultPermission(): Promise<PermissionDecision> {
     return 'allow';
   }
@@ -118,7 +119,7 @@ class TeamPlanApprovalInvocation extends BaseToolInvocation<
   //  - リーダーが AUTO（分類器による自動判定）ならチームメイトは DEFAULT（都度確認）にする
   //  - 信頼されていないフォルダでは AUTO_EDIT / YOLO（確認省略系）を引き継がず DEFAULT に下げる
   //  - それ以外はリーダーと同じモード
-  // 権限をリーダー以上に広げないための安全側の判断。
+  // 権限をリーダー以上に広げないための安全側の判断と思われる【推測】。
   private getApprovalTargetMode(): ApprovalMode {
     const current = this.config.getApprovalMode();
     if (current === ApprovalMode.AUTO) {

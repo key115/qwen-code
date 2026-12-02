@@ -85,8 +85,8 @@ export const SOCKET_DIR_NAME = 'qwen-socks';
  * セッションレジストリのレコードからアドレスを知る。それでもバインドするには長すぎる場合は
  * `/tmp` そのものにフォールバックする。
  */
-// 【補足】末尾の `!` は非 null アサーション（non-null assertion）。配列が空でないことを
-// コンパイラに保証する（実行時チェックはない）。
+// 【補足】末尾の `!` は非 null アサーション（non-null assertion）。`[0]` の要素が undefined でないことを
+// コンパイラに保証する（実行時チェックはない）。最後の /tmp 候補は短いので、候補が空になることはない。
 export function resolvePeerSocketPath(pid: number = process.pid): string {
   return resolvePeerSocketCandidates(pid)[0]!;
 }

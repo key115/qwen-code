@@ -36,7 +36,8 @@ import { getJsInterpreterCommand } from '../utils/runtime-info.js';
  * 日本語
  * 記録される拒否理由の判別値。この値が現れるのは記録された拒否の中だけ:
  * 設計上、通信路（transport）の表面に新しい公開エラーコードを増やさないようにしている。
- * 【補足】各値の意味: platform=Linux 以外 / root_missing=ルート未指定 / root_shape=ルートが cgroup v2 の domain でない /
+ * 【補足】各値の意味: platform=Linux 以外 / root_missing=ルート未設定（managed-child-run-supervisor.ts 等が使用） /
+ * root_shape=ルートが絶対パスの cgroup v2 の domain でない（本ファイルの resolveRoot では未指定もこれになる） /
  * root_unreadable=ルートが読めない / unit_name_invalid=ユニット名が不正 / unit_name_taken=同名ユニットが既に存在 /
  * unit_not_empty=作成直後のユニットにメンバーがいる / membership_unproven=起動したプロセスの参加を確認できない。
  */
@@ -70,6 +71,7 @@ export class HookCommandIsolationUnavailableError extends Error {
 //   4. ユニット参加後に初めて本来のコマンドを spawn する（参加前にはデプロイ側のコマンドや環境変数を一切評価しない）。
 //   5. コマンド終了後、REAP 有効時は自分を兄弟ユニット `-reaper-<pid>` に移し、元ユニットが空になるまで待ってから、
 //      子と同じ終了コード/シグナルで終了する（監督側が子の終わり方を正しく知るため）。
+//      ただし KEPT に列挙したシグナル（コアダンプ系や SIGUSR1/SIGPIPE）で子が終わった場合は再送せず、終了コード 1 で終わる。
 const LAUNCHER = String.raw`
 const { mkdirSync, readFileSync, writeFileSync, writeSync } = require('node:fs');
 const { spawn } = require('node:child_process');

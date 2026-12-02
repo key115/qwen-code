@@ -5,7 +5,7 @@
  */
 
 // 【補足】このファイルの役割: 「ゴール（goal）」機能（エージェントが長期目標を持って複数ターン自律的に進める仕組み）の
-// バレル（まとめ再エクスポート）ファイル。packages/core/src/index.ts 経由でパッケージ外へ公開される【推測】。
+// バレル（まとめ再エクスポート）ファイル。packages/core/src/index.ts の `export * from './goals/index.js'` 経由でパッケージ外へ公開される。
 // 主な構成:
 //   - goal-protocol: データ型・定数の定義 / goal-reducer: 状態遷移（reduce）と入力のパース
 //   - goal-persistence: 永続化 / goal-card・goal-legacy-cards: UI 表示用カードへの投影

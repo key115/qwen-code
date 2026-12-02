@@ -47,7 +47,56 @@
  * remote one is answered `cancelled` from then on. A remote run whose lease
  * lapses (its Host went away) ends `offline` without a record and is offered
  * for retry like a restart failure.
+ *
+ * 日本語
+ * セッション・マルチエージェントのオーケストレーター。ワークスペースごとに 1 つ。
+ *
+ * チャットセッションごとに次を担う（session-multi-agent 設計書 §3.1）: エージェント run のキューイングと
+ * まとめ（coalesce）、run の開始（アダプター経由でローカル実行するか、メモリ上の受け取りキュー
+ * （pickup queue）経由でリモートの Host に渡す）、ライブな進捗フレーム、run のステータス、
+ * 権限（permission）要求の中継、Host のリース、そしてエージェント間の連鎖（chain）。
+ *
+ * 永続的な出力は ACP 子プロセス（`bridge.appendExternalRecord`）経由で書く: エージェントに
+ * 宛てた投稿には `agent_mention` レコード、完了した run ごとに `agent_message` レコード。
+ * 実行中の状態はここ（とイベントハブ）にのみ存在する。バインディングと run はチャットセッションごとに
+ * core のバインディングストアへ永続化される。デーモン稼働中はメモリ上のコピーが正となる
+ * （ワークスペースごとにデーモンは 1 つという前提）。
+ *
+ * 並行性のルール: （チャットセッション, エージェント）ごとに実行中の run は最大 1、待機中も最大 1
+ * （設計書 §8-3、run-queue.ts）。これによりネイティブセッションが 2 つのプロセスから駆動されることはない。
+ * さらにエージェントごとに、チャットセッションをまたいで実行中の run は最大 `maxConcurrentRuns`（既定 1）。
+ * 待機中の run はセッションをまたいで古い順に開始し、フレームの `queuePosition` は全セッションに
+ * おけるそのエージェントの待機中 run を数える。
+ *
+ * レコード状態: run の終端フレームは、その `agent_message` レコードがトランスクリプトに
+ * 書かれたかどうか（`recorded`、contract.ts 参照）を示す。ACP 子プロセスが保留（defer）したレコード
+ * （メインモデルのターンが実行中だった場合）や書き込みに失敗したレコードは、同じ冪等リクエストを
+ * バックオフ付きで再送して書き込まれるまで監視する（最大 {@link RECORD_WATCH_MAX_MS}）。
+ * その間スナップショットは当該 run を `recorded: false` として報告し続ける。
+ *
+ * 再起動: 前のデーモンが生存状態のまま残した run はディスクから引き継ぐ（adopt）。
+ * managed-host エージェントの待機中 run は待機中のまま。リースの下で実行中だったリモート run は、
+ * リースと最後に受理したイベントシーケンス番号ごと引き継ぎ、Host が続行できるようにする。
+ * それ以外はすべて "daemon restarted" で `failed` とし、{@link SessionAgentOrchestrator.retry} の
+ * 対象として提示する。レコードが保留のまま終わった run（`run.recorded: false`。レコードのリクエスト
+ * 自体はメモリにしかない）も再試行対象として提示しつつ、レコードが実は書かれていた場合に備えて
+ * トランスクリプトを確認する。
+ *
+ * 停止: 停止されたローカル run は、ターンが収束するまでの間にアダプターが報告してくる内容を無視する
+ * （遅れて来た権限要求は拒否し、表示はしない）。リモート run にはそれ以降 `cancelled` と応答する。
+ * リースが切れた（Host がいなくなった）リモート run はレコードなしで `offline` として終わり、
+ * 再起動時の失敗と同様に再試行対象として提示される。
  */
+
+// 【補足】このファイルの役割: チャットに参加する「セッションエージェント」（qwen / claude / codex 等）の
+// 実行（run）を一元管理する中枢クラス SessionAgentOrchestrator を定義する。
+// - 主な呼び出し元: packages/cli/src/serve/routes/session-agents.ts（@メンション投稿・停止・再試行・
+//   スナップショット等の HTTP ルート）、routes/agent-hosts.ts（リモート Host のリース・イベント・結果受信）、
+//   routes/session-agent-squads.ts（スクワッド）
+// - 依存先: ./run-queue.ts（キュー規則）、./events.ts（SSE 向けフレーム配信）、./adapters/（各プログラムの実行）、
+//   core の session-agents/*（契約型・バインディングストア・連鎖制御・入力組み立て）
+// - 状態は「メモリ上の SessionState / LiveRun / SettledRun」と「ディスク上のバインディングファイル」と
+//   「ACP 子プロセス経由のトランスクリプト」の 3 層に分かれる点が読み解きのポイント。
 
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { SessionService } from '@qwen-code/qwen-code-core/services/sessionService.js';
@@ -147,27 +196,33 @@ import {
   queuePosition,
 } from './run-queue.js';
 
-/** Runtime id of this daemon in bindings and author stamps. */
+/** Runtime id of this daemon in bindings and author stamps. （バインディングや作者スタンプに記録される、このデーモンのランタイム ID） */
 export const LOCAL_SESSION_AGENT_RUNTIME_ID = 'local';
 /**
  * A local run with no agent activity (and no person to wait on) for this
  * long is stopped. Paused while a permission is pending.
+ *
+ * 日本語
+ * エージェントの活動がない（かつ人の応答待ちでもない）状態がこの時間続いたローカル run は停止される。
+ * 権限要求が保留中の間は計測を一時停止する。
  */
 export const SESSION_AGENT_STALL_TIMEOUT_MS = 15 * 60_000;
 export const SESSION_AGENT_STALLED_ERROR = 'agent_run_stalled';
 export const SESSION_AGENT_RESTARTED_ERROR = 'daemon restarted';
-/** Why an orchestrator is stopped (see {@link SessionAgentOrchestrator.dispose}). */
+/** Why an orchestrator is stopped (see {@link SessionAgentOrchestrator.dispose}). （オーケストレーターが停止される理由。dispose を参照） */
 export type SessionAgentStopReason =
-  /** The daemon is stopping (or restarting). */
+  /** The daemon is stopping (or restarting). （デーモンが停止中、または再起動中） */
   | 'shutdown'
-  /** The workspace's runtime was replaced by a new bridge. */
+  /** The workspace's runtime was replaced by a new bridge. （ワークスペースのランタイムが新しいブリッジに置き換えられた） */
   | 'runtime_replaced'
-  /** The workspace was closed or removed from the daemon. */
+  /** The workspace was closed or removed from the daemon. （ワークスペースが閉じられた、またはデーモンから削除された） */
   | 'workspace_closed'
   | 'workspace_untrusted'
-  /** `experimental.agentCollaboration` was turned off for the workspace. */
+  /** `experimental.agentCollaboration` was turned off for the workspace. （ワークスペースで experimental.agentCollaboration が無効化された） */
   | 'collaboration_disabled';
-/** The error a local run stopped mid-turn by dispose ends with, per reason. */
+/** The error a local run stopped mid-turn by dispose ends with, per reason. （dispose によりターン途中で停止されたローカル run が、理由ごとに終わるときのエラー文言） */
+// 【補足】`Readonly<Record<K, V>>` は「キー K の全値を持つ読み取り専用マップ」型。
+// ユニオン型の全メンバーをキーに要求するので、停止理由を追加し忘れるとコンパイルエラーになる。
 export const SESSION_AGENT_STOPPED_ERRORS: Readonly<
   Record<SessionAgentStopReason, string>
 > = {
@@ -179,23 +234,26 @@ export const SESSION_AGENT_STOPPED_ERRORS: Readonly<
 };
 export const SESSION_AGENT_OFFLINE_ERROR = 'runtime went offline';
 export const SESSION_AGENT_HOST_REMOVED_ERROR = 'its Agent Host was removed';
-/** A run finished before a restart, its reply never in the transcript. */
+/** A run finished before a restart, its reply never in the transcript. （再起動前に終わった run で、その返信がトランスクリプトに書かれなかったもの） */
 export const SESSION_AGENT_REPLY_NOT_RECORDED_ERROR =
   'the reply was not recorded before the daemon stopped';
-/** Remote turn lease; a Host renews it while it works. */
+/** Remote turn lease; a Host renews it while it works. （リモートターンのリース期間。Host は作業中これを更新し続ける） */
 export const HOST_TURN_LEASE_MS = 60_000;
+// 【補足】リース切れ・ストール等を定期点検（sweep）する間隔。
 const SWEEP_INTERVAL_MS = 5_000;
 // A run's output is kept up to what its record may carry.
+// run の出力は、そのレコードが保持できる長さまで保持する。
 const MAX_OUTPUT_CHARS = MAX_AGENT_MESSAGE_DISPLAY_TEXT_CHARS;
 const MAX_THOUGHT_CHARS = 65_536;
 const MAX_FRAME_STEPS = 8;
-/** Steps a run keeps (the oldest go first): what its record may carry. */
+/** Steps a run keeps (the oldest go first): what its record may carry. （run が保持するステップ数（古いものから捨てる）: レコードが保持できる数） */
 const MAX_RUN_STEPS = MAX_AGENT_MESSAGE_STEPS;
 const CLIENT_MESSAGE_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
 // The ACP child's limit on a mention's display text, so an accepted mention
 // can be recorded.
+// ACP 子プロセス側のメンション表示テキスト長の上限。受理したメンションを確実に記録できるよう合わせている。
 const MAX_MENTION_TEXT_CHARS = MAX_EXTERNAL_RECORD_TEXT_LENGTH;
-/** Appended to a reply clipped to the record's display text limit. */
+/** Appended to a reply clipped to the record's display text limit. （レコードの表示テキスト上限で切り詰めた返信の末尾に付ける注記） */
 const CLIPPED_REPLY_NOTE = '\n\n[Reply truncated.]';
 /**
  * Tokens a turn that reported no count (a failed stats read, a Host that
@@ -204,54 +262,77 @@ const CLIPPED_REPLY_NOTE = '\n\n[Reply truncated.]';
  * chain limit is off (its default). A low estimate of one agent turn (the
  * system prompt and tools alone come near it): the default budget allows
  * about 100 such turns between a person's posts.
+ *
+ * 日本語
+ * トークン数を報告しなかったターン（統計の読み取り失敗や、使用量を省く Host）について、
+ * `experimental.agentTokenBudget` に計上するトークン数。0 として数えると、連鎖上限が無効（既定）の間に
+ * エージェント間ループが無制限に回り得てしまう。1 エージェントターンの低めの見積もり（システムプロンプトと
+ * ツール定義だけでもこれに近い）で、既定の予算なら人の投稿と投稿の間にこうしたターンを約 100 回許す。
  */
 export const UNREPORTED_TURN_TOKENS = 10_000;
-/** How long a deferred post is carried before it is assumed recorded. */
+/** How long a deferred post is carried before it is assumed recorded. （保留された投稿を、記録済みとみなすまで持ち越す時間） */
 const PENDING_POST_TTL_MS = 60 * 60_000;
-/** First re-check of a deferred / failed `agent_message` record write. */
+/** First re-check of a deferred / failed `agent_message` record write. （保留・失敗した agent_message レコード書き込みの最初の再確認までの時間） */
 export const RECORD_WATCH_INITIAL_MS = 1_000;
 const RECORD_WATCH_MAX_INTERVAL_MS = 15_000;
-/** How long a pending record is watched before the watcher gives up. */
+/** How long a pending record is watched before the watcher gives up. （保留中のレコードを、監視をあきらめるまで見守る時間） */
 export const RECORD_WATCH_MAX_MS = PENDING_POST_TTL_MS;
 /**
  * How long a restarted daemon checks the transcript for the record of a run
  * that finished with it pending. Its writer died with the previous daemon, so
  * this only catches a record that landed before the run's state was saved.
+ *
+ * 日本語
+ * 再起動したデーモンが、レコード保留のまま終わった run のレコードをトランスクリプトで探す時間。
+ * 書き手は前のデーモンと一緒に消えているので、これが拾えるのは run の状態が保存される前に
+ * 書き込まれていたレコードだけ。
  */
 export const RECORD_RECOVERY_WATCH_MAX_MS = 30_000;
-/** Terminal runs the snapshot still reports (record pending, or retryable). */
+/** Terminal runs the snapshot still reports (record pending, or retryable). （スナップショットが引き続き報告する終端済み run の上限数（レコード保留中、または再試行可能）） */
 const MAX_SETTLED_RUNS = 200;
-/** How long a Host is told "cancelled" for a run stopped while it ran it. */
+/** How long a Host is told "cancelled" for a run stopped while it ran it. （Host が実行中に停止された run について、Host へ "cancelled" と答え続ける期間） */
 const CANCELLED_LEASE_TTL_MS = 10 * 60_000;
 
 /**
  * Writes durable records through the ACP child. A record is deferred (and
  * `recordId` is empty) while a main-model turn runs; a Managed session
  * refuses with `errorKind: 'managed_session_unsupported'`.
+ *
+ * 日本語
+ * ACP 子プロセス経由で永続レコードを書き込むもの。メインモデルのターン実行中はレコードが保留され
+ * （`recordId` は空）、Managed セッションは `errorKind: 'managed_session_unsupported'` で拒否する。
+ *
+ * 【補足】`Pick<T, K>` は型 T から K のメンバーだけを抜き出したユーティリティ型。
+ * ブリッジ全体ではなく必要なメソッドだけに依存させ、テストでモックしやすくしている。
  */
 export type SessionAgentRecordWriter = Pick<
   AcpSessionBridge,
   'appendExternalRecord'
 >;
 
+// 【補足】`&` は交差型（intersection type）。両方の型のメンバーをすべて持つ型で、
+// Java で 2 つのインターフェースを実装したオブジェクトに相当する。
 export type SessionAgentBridge = QwenAcpAdapterBridge &
   SessionAgentRecordWriter;
 
+// 【補足】appendExternalRecord の第 2 引数（index 1）の型を取り出している（`Parameters<F>` は引数のタプル型）。
 type RecordRequest = Parameters<
   SessionAgentRecordWriter['appendExternalRecord']
 >[1];
 
-/** A linked agent definition, as far as a session turn needs it. */
+/** A linked agent definition, as far as a session turn needs it. （リンクされたエージェント定義のうち、セッションのターンに必要な部分） */
 export interface SessionAgentDefinition {
   systemPrompt?: string;
   model?: string;
   tools?: string[];
   disallowedTools?: string[];
-  /** Set when the definition names an external executor (refused). */
+  /** Set when the definition names an external executor (refused). （定義が外部実行器を指定している場合に設定される（拒否対象）） */
   executor?: unknown;
 }
 
-/** A refusal the route maps to an HTTP status. */
+/** A refusal the route maps to an HTTP status. （ルート側で HTTP ステータスに変換される拒否エラー） */
+// 【補足】status（HTTP ステータス）と code（機械可読なエラーコード）を持つ独自例外。
+// routes/session-agents.ts などで catch され、レスポンスに変換される。
 export class SessionAgentError extends Error {
   constructor(
     readonly status: number,
@@ -270,23 +351,24 @@ export interface SessionAgentRunSummary {
   status: SessionAgentRunStatus;
 }
 
-/** One live run, as {@link SessionAgentOrchestrator.liveRuns} reports it. */
+/** One live run, as {@link SessionAgentOrchestrator.liveRuns} reports it. （liveRuns が報告する、生存中の run 1 件分） */
 export interface SessionAgentLiveRunSummary {
   sessionId: string;
   runId: string;
   agentId: string;
   status: SessionAgentRunStatus;
-  /** The Host executing it, for a run handed to a remote runtime. */
+  /** The Host executing it, for a run handed to a remote runtime. （リモートランタイムに渡された run の場合、それを実行している Host） */
   hostId?: string;
 }
 
+// 【補足】@メンション投稿（SessionAgentOrchestrator.mention()）の戻り値。HTTP レスポンスとしてクライアントに返る。
 export interface SessionAgentMentionResult {
-  /** uuid of the `agent_mention` record; empty while it is deferred. */
+  /** uuid of the `agent_mention` record; empty while it is deferred. （agent_mention レコードの uuid。保留中は空文字） */
   recordId: string;
-  /** The ACP child holds the record until the main-model turn settles. */
+  /** The ACP child holds the record until the main-model turn settles. （メインモデルのターンが落ち着くまで ACP 子プロセスがレコードを保留している） */
   deferred?: boolean;
   runs: SessionAgentRunSummary[];
-  /** Why some mentioned squads were not started (also on the record). */
+  /** Why some mentioned squads were not started (also on the record). （メンションされたスクワッドの一部が開始されなかった理由（レコードにも記載される）） */
   squadError?: string;
 }
 
@@ -296,23 +378,32 @@ export interface SessionAgentMentionResult {
  * true`) means the person stopped the run here: abort it and post no
  * result. Host routes map it to `HostLeaseStatus.cancelled` (heartbeat) and
  * to 409 `{error: 'cancelled', cancelled: true}` (events, result).
+ *
+ * 日本語
+ * Host からのリース更新・イベントバッチ・結果に対する応答。失敗は Host がターンを止めなければ
+ * ならないことを意味する。`reason: 'cancelled'`（`cancelled: true` 付き）は、こちら側で人が run を
+ * 停止したことを意味する: Host は処理を中断し、結果を投稿しない。Host 向けルートはこれを
+ * `HostLeaseStatus.cancelled`（ハートビート）や 409 `{error: 'cancelled', cancelled: true}`
+ * （イベント・結果）に変換する。
  */
 export type HostAck =
   | { ok: true; duplicate?: boolean; leaseExpiresAt?: number }
   | { ok: false; reason: 'unknown_run' | 'lease_mismatch' }
   | { ok: false; reason: 'cancelled'; cancelled: true };
 
+// 【補足】オーケストレーターの生成オプション。必須は workspaceCwd と bridge（ACP 子プロセスとの通信路）だけで、
+// それ以外は既定実装を持つ差し替え口（主にテスト用）。設定値は「関数」で受け取り、使うたびに最新値を読む。
 export interface SessionAgentOrchestratorOptions {
   workspaceCwd: string;
   bridge: SessionAgentBridge;
   hub?: SessionAgentEventHub;
-  /** `experimental.agentChainLimit` for this workspace, read per use. */
+  /** `experimental.agentChainLimit` for this workspace, read per use. （このワークスペースの experimental.agentChainLimit。使用のたびに読む） */
   chainLimit?: () => number;
-  /** `experimental.agentTokenBudget` for this workspace, read per use. */
+  /** `experimental.agentTokenBudget` for this workspace, read per use. （このワークスペースの experimental.agentTokenBudget。使用のたびに読む） */
   tokenBudget?: () => number;
-  /** Configured `worktree.root` setting (or fail-closed sentinel) for this workspace. */
+  /** Configured `worktree.root` setting (or fail-closed sentinel) for this workspace. （このワークスペースで設定された worktree.root（または安全側に倒すための番兵値）） */
   getWorktreeRoot?: () => string | undefined;
-  /** Test seams. */
+  /** Test seams. （テスト用の差し替え口） */
   readAgents?: (workspaceCwd: string) => Promise<WorkspaceAgent[]>;
   readSquads?: (workspaceCwd: string) => Promise<SessionSquad[]>;
   loadRecords?: (
@@ -325,9 +416,9 @@ export interface SessionAgentOrchestratorOptions {
   now?: () => number;
   stallTimeoutMs?: number;
   leaseMs?: number;
-  /** First re-check delay of a pending record (doubles, capped at 15s). */
+  /** First re-check delay of a pending record (doubles, capped at 15s). （保留中レコードの最初の再確認までの遅延。倍々に増え、上限 15 秒） */
   recordWatchMs?: number;
-  /** Loads a linked agent definition (`WorkspaceAgent.agentType`) by name. */
+  /** Loads a linked agent definition (`WorkspaceAgent.agentType`) by name. （リンクされたエージェント定義（WorkspaceAgent.agentType）を名前で読み込む） */
   loadDefinition?: (
     workspaceCwd: string,
     name: string,
@@ -337,6 +428,11 @@ export interface SessionAgentOrchestratorOptions {
    * (chat session, agent) binding
    * (`POST .../sessions/:sessionId/agents/:agentId/send`). Undefined (or not
    * loopback) means local turns are not offered the `session_send` tool.
+   *
+   * 日本語
+   * （チャットセッション, エージェント）のバインディング 1 つに対応する、このデーモンの `session_send`
+   * エンドポイントのループバック URL（`POST .../sessions/:sessionId/agents/:agentId/send`）。
+   * undefined（またはループバックでない）なら、ローカルのターンに `session_send` ツールは提供されない。
    */
   sessionSendUrl?: (sessionId: string, agentId: string) => string | undefined;
   /**
@@ -344,58 +440,80 @@ export interface SessionAgentOrchestratorOptions {
    * external record is written to it again. Default: `bridge.resumeSession`.
    * A standalone (daemon-owned) chat session restores through its own
    * service instead (routes/session-agents.ts).
+   *
+   * 日本語
+   * ライブでないチャットセッションに再び外部レコードを書く前に、そのセッションをブリッジへ復帰させる。
+   * 既定は `bridge.resumeSession`。スタンドアロン（デーモン所有）のチャットセッションは、
+   * 代わりに専用のサービス経由で復元する（routes/session-agents.ts）。
    */
   restoreSession?: (sessionId: string) => Promise<void>;
-  /** Set false in tests to drive sweeps by hand. */
+  /** Set false in tests to drive sweeps by hand. （テストで点検（sweep）を手動実行するときは false にする） */
   startTimers?: boolean;
 }
 
+// 【補足】チャットセッション 1 つ分のメモリ上の状態。file はディスクのバインディングファイルの内容、
+// writeChain はファイル書き込みを直列化するための Promise チェーン（前の書き込み完了後に次を書く）。
 interface SessionState {
   sessionId: string;
   file: SessionAgentsFile;
   writeChain: Promise<void>;
 }
 
+// 【補足】保留中の権限要求 1 件。アダプターが await している Promise の resolve/reject を保持し、
+// 人が許可/拒否を選んだときにここから解決する（コールバックを外部へ持ち出す典型パターン）。
 interface PendingPermission {
   resolve(optionId: string): void;
   reject(error: Error): void;
 }
 
+// 【補足】実行中・待機中の run 1 件分のメモリ上の状態（ディスクには run だけが永続化される）。
 interface LiveRun {
   sessionId: string;
   run: SessionAgentRun;
   author: SessionAgentAuthor;
-  /** The agent's `maxConcurrentRuns`, as last read from the roster. */
+  /** The agent's `maxConcurrentRuns`, as last read from the roster. （ロスター（エージェント一覧）から最後に読んだ maxConcurrentRuns） */
   maxConcurrent: number;
   frame: SessionAgentRunFrame;
   steps: Map<string, SessionAgentStep>;
+  // 【補足】ローカル run の中断用 AbortController。stop/ストール/dispose で abort() される。
   controller?: AbortController;
-  /** `shutdown`: the orchestrator is stopping (see dispose). */
+  /** `shutdown`: the orchestrator is stopping (see dispose). （shutdown はオーケストレーター停止中を意味する。dispose 参照） */
   abortReason?: 'cancelled' | 'stalled' | 'shutdown';
   pendingPermissions: Map<string, PendingPermission>;
   voterContexts: Map<string, BridgeClientRequestContext>;
-  /** Newest chat record the run's prompt included (the next read cursor). */
+  /** Newest chat record the run's prompt included (the next read cursor). （run のプロンプトに含めた最新のチャットレコード。次回読み取りのカーソル） */
   lastRecordId?: string;
   /**
    * This turn offered the adapter a from-the-start prompt for a refused
    * resume. A fresh native session then already holds the conversation, so
    * the cursor advances normally instead of being reset.
+   *
+   * 日本語
+   * このターンでは、再開（resume）を拒否された場合に備えて、会話を最初から含むプロンプトを
+   * アダプターに提供した。その場合新しいネイティブセッションは既に会話全体を持っているので、
+   * カーソルはリセットせず通常どおり進める。
    */
   offeredFreshPrompt?: boolean;
   nativeSessionId?: string;
   totalTokens?: number;
   sendCount: number;
-  /** Serializes `session_send` handling so records keep their order. */
+  /** Serializes `session_send` handling so records keep their order. （session_send の処理を直列化し、レコードの順序を保つ） */
   sendChain: Promise<void>;
-  /** Name of the squad this run leads (`run.squadId`), once known. */
+  /** Name of the squad this run leads (`run.squadId`), once known. （この run が率いるスクワッドの名前（run.squadId）。判明したら設定） */
   squadName?: string;
   /**
    * The squad whose leader waited on this (member) run, kept once the run
    * finishes and is released from the engagement: its record and last frame
    * still name the squad.
+   *
+   * 日本語
+   * この（メンバーの）run をリーダーが待っていたスクワッド。run が終わってエンゲージメント
+   * （リーダーとメンバーの待ち合わせ関係）から外れた後も保持する: そのレコードと最終フレームは
+   * 引き続きスクワッド名を示すため。
    */
   memberSquadId?: string;
-  /** Lease, attempt and last sequence live on `run.lease` (persisted). */
+  /** Lease, attempt and last sequence live on `run.lease` (persisted). （リース・試行回数・最終シーケンスは run.lease 上にあり永続化される） */
+  // 【補足】remote が設定されていれば「リモート Host が実行する run」、なければローカル run。
   remote?: {
     hostId: string;
     program: SessionAgentProgram;
@@ -406,42 +524,56 @@ interface LiveRun {
 /**
  * A terminal run the snapshot still reports: its record is pending (watched
  * until it lands), or it was interrupted by a restart and can be retried.
+ *
+ * 日本語
+ * スナップショットが引き続き報告する終端済みの run: そのレコードが保留中（書き込まれるまで監視する）か、
+ * 再起動で中断されて再試行可能なもの。
  */
 interface SettledRun {
   sessionId: string;
   frame: SessionAgentRunFrame;
-  /** The record request being re-sent; absent for a retryable run. */
+  /** The record request being re-sent; absent for a retryable run. （再送中のレコードリクエスト。再試行可能な run では存在しない） */
   request?: RecordRequest;
   /**
    * Adopted after a restart with its record pending: the request is gone,
    * so the watcher only looks for the record in the transcript.
+   *
+   * 日本語
+   * 再起動後にレコード保留のまま引き継いだもの: リクエストは失われているので、
+   * 監視側はトランスクリプト内にレコードがあるかを探すだけ。
    */
   recovered?: true;
-  /** `error` to show once the record lands (a write error is cleared). */
+  /** `error` to show once the record lands (a write error is cleared). （レコードが書き込まれた後に表示する error（書き込みエラーは消去される）） */
   recordedError?: string;
   /**
    * Leaders a member reply owes a wake: fired with the record's uuid once it
    * lands, or with the reply carried as a post if the watcher gives up. The
    * engagement stays active meanwhile.
+   *
+   * 日本語
+   * メンバーの返信が起こすべきリーダーたち: レコードが書き込まれたらその uuid と共に起こし、
+   * 監視をあきらめた場合は返信本文を投稿として持たせて起こす。その間エンゲージメントは有効なまま。
    */
   wakes?: PendingWake[];
   timer?: ReturnType<typeof setTimeout>;
 }
 
-/** A squad leader to wake once a member reply's record settles. */
+/** A squad leader to wake once a member reply's record settles. （メンバー返信のレコードが確定したら起こすスクワッドリーダー） */
 interface PendingWake {
   squadId: string;
-  /** As read when the member finished; its run re-checks the roster. */
+  /** As read when the member finished; its run re-checks the roster. （メンバー終了時点で読んだ値。リーダーの run 側でロスターを再確認する） */
   leader: WorkspaceAgent;
   chainDepth: number;
 }
 
-/** A squad an agent's post addressed, with the leader it runs. */
+/** A squad an agent's post addressed, with the leader it runs. （エージェントの投稿が宛てたスクワッドと、それを率いるリーダー） */
 interface SquadTarget {
   squad: SessionSquad;
   leader: WorkspaceAgent;
 }
 
+// 【補足】Host が実行中に人が停止した run のリース情報。Host から後で届くハートビート/イベント/結果に
+// `cancelled` と答えるために CANCELLED_LEASE_TTL_MS の間だけ保持する。
 interface CancelledLease {
   sessionId: string;
   hostId: string;
@@ -454,10 +586,14 @@ interface CancelledLease {
  * A post the ACP child accepted but deferred (a main-model turn was running),
  * so it is not yet in the transcript the delta is read from. Carried here
  * and handed to agents until it shows up in the records.
+ *
+ * 日本語
+ * ACP 子プロセスが受理したが保留した投稿（メインモデルのターンが実行中だった）。そのため差分（delta）の
+ * 読み取り元であるトランスクリプトにはまだ存在しない。レコードに現れるまでここで保持し、エージェントに渡す。
  */
 interface PendingPost {
   sessionId: string;
-  /** The trigger id used for it (`pending:<recordKey>`). */
+  /** The trigger id used for it (`pending:<recordKey>`). （この投稿に使ったトリガー ID（pending:<recordKey>）） */
   id: string;
   kind: 'agent_mention' | 'agent_message';
   speaker: string;
@@ -467,16 +603,24 @@ interface PendingPost {
   createdAt: number;
 }
 
-/** Maps an external-record failure to the error the route / run reports. */
+/** Maps an external-record failure to the error the route / run reports. （外部レコード書き込みの失敗を、ルートや run が報告するエラーへ変換する） */
+// 【補足】【注意: 実装との差異】上の 1 行 JSDoc は本来 recordWriteError() の説明であり、
+// 位置がずれて clipReplyText() の直前に残っている（下の関数の説明ではない）。
 /**
  * A reply's display text within the ACP child's limit for an `agent_message`
  * record (the adapter's final answer is not bounded): longer text keeps its
  * start and says it was cut, so the record is never refused for its size.
+ *
+ * 日本語
+ * 返信の表示テキストを、ACP 子プロセスの `agent_message` レコード上限に収める（アダプターの最終回答には
+ * 長さの制限がない）: 長いテキストは先頭を残して切り詰めた旨を付記し、サイズを理由にレコードが拒否されないようにする。
  */
 function clipReplyText(text: string): string {
   if (text.length <= MAX_AGENT_MESSAGE_DISPLAY_TEXT_CHARS) return text;
   let end = MAX_AGENT_MESSAGE_DISPLAY_TEXT_CHARS - CLIPPED_REPLY_NOTE.length;
   // Never split a surrogate pair.
+  // サロゲートペアを決して分断しない（【補足】JS の文字列は UTF-16 なので、絵文字等は 2 コード単位で 1 文字。
+  // 切断位置の直前が上位サロゲート 0xD800〜0xDBFF なら 1 つ手前で切る）。
   const last = text.charCodeAt(end - 1);
   if (last >= 0xd800 && last <= 0xdbff) end -= 1;
   return text.slice(0, end) + CLIPPED_REPLY_NOTE;
@@ -486,6 +630,10 @@ function clipReplyText(text: string): string {
  * The steps an `agent_message` record carries, within the ACP child's
  * limits: the latest {@link MAX_AGENT_MESSAGE_STEPS}, titles cut to their
  * limit, and none whose id is too long to record.
+ *
+ * 日本語
+ * `agent_message` レコードが ACP 子プロセスの制限内で保持するステップ: 最新の
+ * {@link MAX_AGENT_MESSAGE_STEPS} 件、タイトルは上限で切り詰め、ID が長すぎて記録できないものは除く。
  */
 function recordSteps(steps: Iterable<SessionAgentStep>): SessionAgentStep[] {
   return [...steps]
@@ -505,6 +653,10 @@ function recordSteps(steps: Iterable<SessionAgentStep>): SessionAgentStep[] {
  * The ACP child refuses a record listing more ids than it holds, so a
  * message addressing more agents or squads is refused here, up front, instead
  * of being written and lost.
+ *
+ * 日本語
+ * ACP 子プロセスは保持できる数より多くの ID を列挙したレコードを拒否する。そのため、それより多くの
+ * エージェントやスクワッドに宛てたメッセージは、書き込んでから失われるのではなく、ここで事前に拒否する。
  */
 function assertMentionFitsRecord(agents: number, squads: number): void {
   if (
@@ -519,6 +671,8 @@ function assertMentionFitsRecord(agents: number, squads: number): void {
   }
 }
 
+// 【補足】ブリッジから reject されたエラーを SessionAgentError に変換する。Managed セッション非対応
+// （errorKind またはメッセージ文字列で判定）は 400、それ以外の書き込み失敗は 502（上流エラー）にする。
 function recordWriteError(error: unknown): SessionAgentError {
   const data = (error as { data?: unknown } | undefined)?.data;
   const kind =
@@ -533,6 +687,8 @@ function recordWriteError(error: unknown): SessionAgentError {
   ) {
     // TODO(multi-agent): confirm how the bridge surfaces the child's
     // invalidParams `data` (errorKind) on the rejected promise.
+    // TODO(multi-agent): 子プロセスの invalidParams の `data`（errorKind）を、ブリッジが reject した
+    // Promise 上でどう表に出すかを確認すること（そのため文字列一致でも判定している）。
     return new SessionAgentError(
       400,
       'managed_session_unsupported',
@@ -542,7 +698,8 @@ function recordWriteError(error: unknown): SessionAgentError {
   return new SessionAgentError(502, 'record_write_failed', message);
 }
 
-/** Trigger id for a written or deferred external record. */
+/** Trigger id for a written or deferred external record. （書き込み済み、または保留中の外部レコードに対するトリガー ID） */
+// 【補足】書き込み済みならレコードの uuid、保留中なら `pending:<recordKey>` という仮 ID を使う。
 function triggerIdFor(
   response: SessionExternalRecordResponse,
   recordKey: string,
@@ -552,13 +709,14 @@ function triggerIdFor(
     : response.recordId;
 }
 
+// 【補足】ローカル/リモートを問わず、run 終了時の結果を表す共通の形。
 interface FinishOutcome {
   status: SessionAgentTerminalStatus;
   outputText: string;
   error?: string;
   nativeSessionId?: string;
   totalTokens?: number;
-  /** The program refused the resume and used a fresh native session. */
+  /** The program refused the resume and used a fresh native session. （プログラムが再開を拒否し、新しいネイティブセッションを使った） */
   resumeRejected?: boolean;
 }
 
@@ -566,6 +724,12 @@ interface FinishOutcome {
  * The program an agent runs with: `execution.provider`, default `qwen`.
  * For a managed-host agent without `provider`, "the host's default" is taken
  * to be qwen when offered, else the first program the host advertises.
+ *
+ * 日本語
+ * エージェントが実行に使うプログラム: `execution.provider`、既定は `qwen`。
+ * `provider` を持たない managed-host エージェントでは、「Host の既定」を、Host が qwen を
+ * 提供していれば qwen、そうでなければ Host が広告する最初のプログラムとみなす。
+ * 【補足】hostPrograms を渡したのに provider を Host が提供していなければ undefined（実行不能）を返す。
  */
 export function programForAgent(
   agent: WorkspaceAgent,
@@ -574,6 +738,8 @@ export function programForAgent(
   if (agent.execution?.mode !== 'managed-host') {
     // A local agent may run Claude Code or Codex on this machine; whether the
     // CLI is installed is checked by the adapter when the turn starts.
+    // ローカルエージェントはこのマシン上で Claude Code や Codex を実行し得る。
+    // CLI がインストールされているかは、ターン開始時にアダプターが確認する。
     return agent.execution?.provider ?? 'qwen';
   }
   const provider = agent.execution.provider;
@@ -582,6 +748,8 @@ export function programForAgent(
   return hostPrograms.includes('qwen') ? 'qwen' : hostPrograms[0];
 }
 
+// 【補足】レコードやフレームに付ける「作者」情報を組み立てる。`...(cond ? {k: v} : {})` は
+// 値があるときだけプロパティを含めるための頻出イディオム（undefined のキー自体を作らない）。
 function authorFor(
   agent: WorkspaceAgent,
   runtimeId?: string,
@@ -598,6 +766,8 @@ function authorFor(
 
 const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 
+// 【補足】URL が http(s) かつループバック宛てかを判定する。session_send のトークンを外部ホストへ
+// 送らないためのセキュリティ上のガード。
 function isLoopbackUrl(url: string): boolean {
   try {
     const parsed = new URL(url);
@@ -614,21 +784,32 @@ function isLoopbackUrl(url: string): boolean {
  * The stdio MCP server that exposes `session_send` to a local Claude / Codex
  * turn: this CLI's hidden `agents session-send-mcp` command, pointed at the
  * run's endpoint, with the run's token in its environment.
+ *
+ * 日本語
+ * ローカルの Claude / Codex ターンに `session_send` を公開する stdio MCP サーバー:
+ * この CLI の隠しコマンド `agents session-send-mcp` を、run のエンドポイントを指すよう起動し、
+ * run のトークンを環境変数で渡す。
+ * 【補足】これにより外部 CLI のエージェントも MCP ツール経由でチャットへ投稿（他エージェントへの
+ * メンション含む）できる。トークンはコマンドライン引数ではなく環境変数で渡し、ps 等での漏洩を避けている。
  */
 export function buildSessionSendServer(
   url: string,
   token: string,
 ): NonNullable<AgentAdapterTurnInput['sessionSendServer']> | undefined {
   // Same entry precedent as `currentCliWorkerLaunch`.
+  // `currentCliWorkerLaunch` と同じエントリポイント決定方法に倣う。
   const cliEntry = process.env['QWEN_CLI_ENTRY'] || process.argv[1];
   if (!cliEntry) return undefined;
   // Inspector flags would make every MCP child open a debugger.
+  // インスペクター系のフラグを引き継ぐと、MCP 子プロセスがすべてデバッガーを開いてしまう。
   const execArgv = process.execArgv.filter(
     (arg) => !/^--(inspect|debug)/.test(arg),
   );
   // TODO(multi-agent): a dev build started through a loader env var (see
   // `processBootLoaderEnv`) does not pass it on here; production bundles do
   // not need it.
+  // TODO(multi-agent): ローダー用環境変数で起動した開発ビルド（`processBootLoaderEnv` 参照）は、
+  // ここでその変数を引き継がない。本番バンドルでは不要。
   return {
     command: process.execPath,
     args: [...execArgv, cliEntry, 'agents', 'session-send-mcp', '--url', url],
@@ -636,6 +817,8 @@ export function buildSessionSendServer(
   };
 }
 
+// 【補足】トークン比較を timingSafeEqual（定数時間比較）で行い、タイミング攻撃で一致文字数を
+// 推測されるのを防ぐ。長さが違うと timingSafeEqual は例外を投げるので先に長さを比べる。
 function tokensMatch(expected: string, given: string): boolean {
   const a = Buffer.from(expected);
   const b = Buffer.from(given);
@@ -648,10 +831,16 @@ function tokenBudgetError(budget: number, names: string[]): string {
     .join(', ')}. Post a message to continue.`;
 }
 
-/** Why mentioned squads were not started, one sentence each. */
+/** Why mentioned squads were not started, one sentence each. （メンションされたスクワッドが開始されなかった理由を、1 件 1 文で） */
+// 【補足】【注意: 実装との差異】上の 1 行 JSDoc は本来 squadUnavailableError() の説明であり、
+// 位置がずれて unreachedAgentsError() の直前に残っている。
 /**
  * Why an agent's post started no one: the agents it named that cannot run,
  * and the `@tokens` that matched no agent. Undefined when it named none.
+ *
+ * 日本語
+ * エージェントの投稿が誰も起動しなかった理由: 名指ししたが実行できないエージェント（一時停止・引退）と、
+ * どのエージェントにも一致しなかった `@トークン`。どちらもなければ undefined。
  */
 function unreachedAgentsError(
   unavailable: readonly WorkspaceAgent[],
@@ -694,6 +883,8 @@ const PROGRAM_LABELS: Readonly<Record<SessionAgentProgram, string>> = {
   codex: 'Codex',
 };
 
+// 【補足】空でないエラー文だけを空白でつなぐ。`(error): error is string` は型ガード（type predicate）で、
+// filter の結果を `string[]` に絞り込ませるための TypeScript 構文。
 function joinErrors(...errors: Array<string | undefined>): string | undefined {
   const present = errors.filter((error): error is string => !!error);
   return present.length > 0 ? present.join(' ') : undefined;
@@ -705,13 +896,15 @@ function chainLimitError(limit: number, names: string[]): string {
     .join(', ')}.`;
 }
 
-/** Reads a definition the way the daemon's agent-definition routes do. */
+/** Reads a definition the way the daemon's agent-definition routes do. （デーモンのエージェント定義ルートと同じ方法で定義を読み込む） */
 async function defaultLoadDefinition(
   workspaceCwd: string,
   name: string,
 ): Promise<SessionAgentDefinition | null> {
   // Lazy: the routes module is heavy and only an agent with `agentType`
   // running outside this daemon's ACP child needs it.
+  // 遅延読み込み: ルートモジュールは重く、必要なのは `agentType` を持ち、このデーモンの ACP 子プロセス
+  // の外で動くエージェントだけ（【補足】動的 import() で初回呼び出し時にだけモジュールを読み込む）。
   const { createDaemonSubagentManager } = await import(
     '../workspace-agents.js'
   );
@@ -726,6 +919,17 @@ async function defaultLoadDefinition(
  * remote qwen turn the Host wraps all of this under "configured with these
  * instructions", after the identity contract, while a local qwen turn puts
  * the definition prompt before it.
+ *
+ * 日本語
+ * ACP 子プロセスが自分では解決しないターン（Claude / Codex のターン、またはあらゆるリモートターン）向けの
+ * ペルソナ文: リンクされた定義のプロンプトの後に、エージェント自身の指示を続ける。
+ * `resolveAgentPersona` と同様に、安全側に倒して失敗する（fail closed）。
+ * TODO(multi-agent): モデルに見せるテキストなので、リリース前に評価が必要。リモートの qwen ターンでは
+ * Host がこれ全体を、アイデンティティ契約の後で "configured with these instructions" の下に包むが、
+ * ローカルの qwen ターンでは定義プロンプトをその前に置く。
+ *
+ * 【補足】例外を投げるケース: 定義が見つからない / 外部 executor を宣言している /
+ * qwen 以外のプログラムでツール制限を持つ（Claude/Codex 側では強制できないため）。
  */
 export async function resolveTurnPersona(
   agent: WorkspaceAgent,
@@ -761,6 +965,8 @@ export async function resolveTurnPersona(
     .join('\n\n');
   // A definition's model names a Qwen model; Claude / Codex keep their own
   // default unless the agent record names one.
+  // 定義の model は Qwen のモデル名を指す。Claude / Codex は、エージェントのレコードが
+  // モデルを指定しない限り自身の既定モデルを使う。
   const model =
     agent.model ??
     (program === 'qwen' && definitionModel && definitionModel !== 'inherit'
@@ -772,6 +978,10 @@ export async function resolveTurnPersona(
   };
 }
 
+// 【補足】ワークスペースごとのオーケストレーター本体。生成・保持はワークスペースのランタイム側
+// （routes/session-agents.ts 等から参照される）で行われ、ワークスペースを閉じる等の際に dispose() される。
+// 公開 API は mention / stop / retry / snapshot 系、Host 向け（pickup・リース更新・イベント・結果）、
+// session_send 系に大別される。
 export class SessionAgentOrchestrator {
   readonly workspaceCwd: string;
   readonly bridge: SessionAgentBridge;
@@ -784,7 +994,7 @@ export class SessionAgentOrchestrator {
   private readonly readSquads: (
     workspaceCwd: string,
   ) => Promise<SessionSquad[]>;
-  /** Squad names by id, as last read (frames carry them). */
+  /** Squad names by id, as last read (frames carry them). （最後に読んだスクワッド ID → 名前（フレームに載せる）） */
   private readonly squadNames = new Map<string, string>();
   private readonly loadRecords: (
     sessionId: string,
@@ -807,30 +1017,42 @@ export class SessionAgentOrchestrator {
     workspaceCwd: string,
     name: string,
   ) => Promise<SessionAgentDefinition | null>;
+  // 【補足】セッション ID → 読み込み中/読み込み済みの状態。Promise を保持するので、同じセッションへの
+  // 同時アクセスでもディスク読み込みは 1 回で済む。
   private readonly sessions = new Map<string, Promise<SessionState>>();
-  /** States adopted by startup recovery; `session()` hands these out. */
+  /** States adopted by startup recovery; `session()` hands these out. （起動時リカバリーで引き継いだ状態。session() がこれを渡す） */
   private readonly startupStates = new Map<string, SessionState>();
-  /** Every adopted state, by session id (for cross-session scheduling). */
+  /** Every adopted state, by session id (for cross-session scheduling). （引き継いだ全状態をセッション ID で保持（セッション横断のスケジューリング用）） */
   private readonly states = new Map<string, SessionState>();
+  // 【補足】run ID → 生存中（待機中・実行中）の run。
   private readonly live = new Map<string, LiveRun>();
+  // 【補足】保留された投稿（PendingPost）。トランスクリプトに現れるまでエージェントへの入力に補う。
   private readonly pendingPosts = new Map<string, PendingPost>();
-  /** By run id; insertion order is age (oldest evicted first). */
+  /** By run id; insertion order is age (oldest evicted first). （run ID がキー。挿入順＝古さで、古いものから追い出す） */
+  // 【補足】JS の Map は挿入順を保持する（Java の LinkedHashMap 相当）ので、先頭が最古になる。
   private readonly settled = new Map<string, SettledRun>();
-  /** By run id: remote runs cancelled here while a Host executed them. */
+  /** By run id: remote runs cancelled here while a Host executed them. （run ID がキー: Host の実行中にこちらで取り消したリモート run） */
   private readonly cancelledLeases = new Map<string, CancelledLease>();
   /**
    * `session_send` bearer token per (chat session, agent) binding
    * (32 random bytes, hex), in memory only. See {@link rotateSendToken}.
+   *
+   * 日本語
+   * （チャットセッション, エージェント）のバインディングごとの `session_send` 用 Bearer トークン
+   * （32 ランダムバイトの 16 進表現）。メモリ上にのみ保持する。{@link rotateSendToken} 参照。
    */
   private readonly sendTokens = new Map<string, string>();
-  /** States with unsaved event sequences, flushed by the sweep. */
+  /** States with unsaved event sequences, flushed by the sweep. （未保存のイベントシーケンスを持つ状態。sweep で書き出す） */
   private readonly dirty = new Set<SessionState>();
+  // 【補足】起動時リカバリー（recoverOnStartup）の完了を表す Promise。公開 API はこれを await してから動く。
   private readonly recovered: Promise<void>;
   private sweepTimer: ReturnType<typeof setInterval> | undefined;
   private stopped = false;
-  /** What a local run dispose stops ends with (see dispose's reason). */
+  /** What a local run dispose stops ends with (see dispose's reason). （dispose で止めたローカル run が終わるときのエラー文。dispose の reason 参照） */
   private stoppedError = SESSION_AGENT_RESTARTED_ERROR;
 
+  // 【補足】コンストラクター: オプションの既定値を埋め、起動時リカバリーを非同期で開始し（失敗しても
+  // 標準エラーに出すだけで例外にしない）、定期点検タイマー（sweep）を起動する。
   constructor(options: SessionAgentOrchestratorOptions) {
     this.workspaceCwd = options.workspaceCwd;
     this.bridge = options.bridge;
@@ -880,11 +1102,26 @@ export class SessionAgentOrchestrator {
   /* ---------------------------------------------------------------------- */
   /* Public API                                                             */
   /* ---------------------------------------------------------------------- */
+  // 公開 API
 
   /**
    * A person posted `text` addressing agents in chat session `sessionId`.
    * Records the post (it does not start a main-model turn) and starts or
    * queues one run per addressed agent. Idempotent on `clientMessageId`.
+   *
+   * 日本語
+   * 人がチャットセッション `sessionId` で、エージェント宛ての `text` を投稿した。
+   * 投稿を記録し（メインモデルのターンは開始しない）、宛先エージェントごとに run を 1 つ開始または
+   * キューに入れる。`clientMessageId` に対して冪等。
+   *
+   * 【補足】処理の流れ:
+   * 1. 入力検証（セッション ID・本文長・clientMessageId の形式）。
+   * 2. ロスターとスクワッドを読み、本文中の @メンションを解決（宛先がなければ 400）。
+   * 3. `agent_mention` レコードを ACP 子プロセス経由でトランスクリプトに追記（recordKey で冪等化）。
+   *    既存レコード（再送）なら、前回キューに入った run を返して終了。
+   * 4. 保留された場合は PendingPost として保持。人の投稿なのでトークン予算（chainTokens）をリセット。
+   * 5. スクワッドのリーダー → 個別エージェントの順に enqueue し、永続化してから pumpAgent で起動を試みる。
+   * 呼び出し元: packages/cli/src/serve/routes/session-agents.ts のメンション投稿ルート。
    */
   async mention(
     sessionId: string,
@@ -920,6 +1157,8 @@ export class SessionAgentOrchestrator {
     const squads = await this.loadSquads();
     const targets = resolveMentionTargetsWithSquads(text, roster, squads);
     // A squad target runs its leader (resolution already checked it can).
+    // スクワッド宛てならそのリーダーを実行する（実行可能かは解決時に確認済み）。
+    // 【補足】flatMap で「見つかれば 1 要素、なければ 0 要素」の配列を返し、filter+map を一度に行っている。
     const squadLeaders = targets.squads.flatMap((squad) => {
       const leader = roster.find((agent) => agent.id === squad.leaderAgentId);
       return leader ? [{ squad, leader }] : [];
@@ -965,6 +1204,7 @@ export class SessionAgentOrchestrator {
         recordKey,
         // Passed unchanged: the main model detects the envelope by its
         // exact start and end.
+        // 加工せずにそのまま渡す: メインモデルはエンベロープ（包み）をその正確な開始・終了文字列で検出するため。
         modelText: formatAgentMentionModelText(text, [
           ...targets.agents.map((agent) => agent.name),
           ...squadLeaders.map(({ squad }) => squad.name),
@@ -984,6 +1224,7 @@ export class SessionAgentOrchestrator {
     const triggerId = triggerIdFor(record, recordKey);
     if (!record.created) {
       // A replayed request: the first one already queued its runs.
+      // 再送されたリクエスト: 最初のリクエストが既に run をキューに入れている。
       return {
         recordId: record.recordId,
         ...(record.deferred ? { deferred: true } : {}),
@@ -1007,6 +1248,7 @@ export class SessionAgentOrchestrator {
       });
     }
     // A person posted: the agents' shared token budget starts over.
+    // 人が投稿したので、エージェント共有のトークン予算をリセットする。
     delete state.file.chainTokens;
     const depth = nextChainDepth({ kind: 'human' });
     const runs: SessionAgentRunSummary[] = [];
@@ -1016,6 +1258,8 @@ export class SessionAgentOrchestrator {
       }
     };
     // Squads first, so a leader also named directly runs in squad mode.
+    // スクワッドを先に処理する。リーダーが個別にも名指しされていた場合に、スクワッドモードで実行されるように
+    // （【補足】後続の個別 enqueue は既存の待機中 run にまとめられ、squadId が保たれる）。
     for (const { squad, leader } of squadLeaders) {
       this.startEngagement(state, squad, triggerId);
       addRun(this.enqueue(state, leader, triggerId, depth, squad.id));
@@ -1026,6 +1270,8 @@ export class SessionAgentOrchestrator {
     // The runs are already queued in memory and the record is written, so a
     // failed save is logged (by persist) rather than reported as a refusal;
     // a local run re-saves before it starts and fails there if it cannot.
+    // run は既にメモリ上でキューに入り、レコードも書き込み済みなので、保存失敗は拒否として返さず
+    // （persist が）ログに残すだけにする。ローカル run は開始前に再保存し、それもできなければそこで失敗する。
     await this.persist(state).catch(() => {});
     for (const agent of targets.agents) this.pumpAgent(agent.id);
     for (const { leader } of squadLeaders) this.pumpAgent(leader.id);
@@ -1042,6 +1288,11 @@ export class SessionAgentOrchestrator {
    * (its final frame then has neither `recorded` nor `retryable`). False
    * when it is neither: unknown, finished, or finished with its record still
    * pending.
+   *
+   * 日本語
+   * run を 1 つ取り消す（待機中または実行中）か、`retryable` な run を却下する（その場合最終フレームは
+   * `recorded` も `retryable` も持たない）。どちらでもない場合（不明、終了済み、またはレコード保留のまま
+   * 終了済み）は false を返す。
    */
   async cancel(sessionId: string, runId: string): Promise<boolean> {
     const live = this.live.get(runId);
@@ -1052,6 +1303,7 @@ export class SessionAgentOrchestrator {
       }
       this.dropSettled(runId, {});
       // Dismissed: a later restart must not offer it again.
+      // 却下済み: 後の再起動で再び再試行対象として提示してはならない（recorded: false を消して永続化する）。
       const state = await this.session(sessionId);
       const run = state.file.runs.find((candidate) => candidate.id === runId);
       if (run?.recorded === false) {
@@ -1081,6 +1333,20 @@ export class SessionAgentOrchestrator {
    * record is still pending owes its leaders a wake ({@link SettledRun.wakes}):
    * the new run takes its place as an outstanding run of those engagements,
    * so its reply wakes them instead.
+   *
+   * 日本語
+   * `failed` または `offline` の run（典型的にはデーモン再起動で中断されたもの）、またはスナップショットが
+   * `retryable` として提示する任意の run（再起動でレコードが失われたもの）を再実行する:
+   * 同じトリガーと連鎖深さで、`retryOf: runId` を持つ新しい run をキューに入れる。旧 run がまだ
+   * スナップショットにある（再試行可能、またはレコード保留中）なら、`retriedAsRunId` 付きの最終フレームを
+   * 発行する。レコードが既に書き込まれた run にはフレームを出さない。
+   * 次の場合は拒否（SessionAgentError）する: run が不明（404 `run_not_found`）、再試行不可
+   * （409 `run_not_retryable`）、既に再試行済み（409 `run_already_retried`）、
+   * エージェントがもう仕事を受けられない（409 `agent_unavailable`）。
+   * スクワッドは引き継がれる。リーダーの再試行は再びスクワッドを率い（`squadId`）、再起動や失敗で
+   * 終わったエンゲージメントを再開する。レコードがまだ保留中のメンバーはリーダーを起こす義務を負っている
+   * （{@link SettledRun.wakes}）: 新しい run がそれらのエンゲージメントの未完了 run として取って代わり、
+   * その返信が代わりにリーダーを起こす。
    */
   async retry(
     sessionId: string,
@@ -1121,6 +1387,7 @@ export class SessionAgentOrchestrator {
     }
     // The squad a leader run led, if it still exists and is still led by
     // this agent.
+    // リーダー run が率いていたスクワッド（まだ存在し、かつ今もこのエージェントが率いている場合のみ）。
     const ledSquad = run.squadId
       ? (await this.loadSquads()).find(
           (candidate) =>
@@ -1130,6 +1397,8 @@ export class SessionAgentOrchestrator {
       : undefined;
     // After the roster and squad reads, which another retry call may have
     // raced.
+    // ロスターとスクワッドの読み込み（await）の後で確認する。その間に別の retry 呼び出しが
+    // 競合して先に再試行しているかもしれないため。
     if (state.file.runs.some((candidate) => candidate.retryOf === runId)) {
       throw new SessionAgentError(
         409,
@@ -1147,9 +1416,13 @@ export class SessionAgentOrchestrator {
     }
     // Synchronous from here to the persist, so no settle ends a carried
     // engagement in between.
+    // ここから persist までは同期処理（await なし）なので、その間に終了処理が割り込んで
+    // 引き継いだエンゲージメントを終わらせることはない。
     if (ledSquad) this.startEngagement(state, ledSquad, trigger);
     // A new run id: the record key is `agent:<runId>`, and the old run may
     // already own one, which would make the retry's reply a silent no-op.
+    // 新しい run ID を使う: レコードキーは `agent:<runId>` で、旧 run が既にそのキーのレコードを
+    // 持っているかもしれず、そうなると再試行の返信が（冪等性により）黙って無視されてしまうため。
     let summary: SessionAgentRunSummary | undefined;
     for (const triggerId of run.triggerRecordIds) {
       summary = this.enqueue(
@@ -1171,12 +1444,14 @@ export class SessionAgentOrchestrator {
     retried.retryOf ??= runId;
     if (run.recorded === false) delete run.recorded;
     // The wakes a member's pending record owed: the new run answers for it.
+    // メンバーの保留レコードが負っていたリーダー起こし: 新しい run がそれを引き受ける。
     for (const { squadId } of this.settled.get(runId)?.wakes ?? []) {
       this.trackDelegation(state, squadId, retried.id);
     }
     this.dropSettled(runId, { retriedAsRunId: retried.id });
     // Saves the dropped `pendingWakeRunIds`; the engagements stay open on
     // the new run.
+    // 外した `pendingWakeRunIds` を保存する。エンゲージメントは新しい run の上で開いたまま。
     this.settleEngagements(state);
     await this.persist(state).catch(() => {});
     this.pumpAgent(agent.id);
@@ -1187,9 +1462,10 @@ export class SessionAgentOrchestrator {
     };
   }
 
-  /** "Stop all agents" for one chat session. Returns the runs it stopped. */
+  /** "Stop all agents" for one chat session. Returns the runs it stopped. （チャットセッション 1 つに対する「全エージェント停止」。停止した run の ID を返す） */
   async stopAll(sessionId: string): Promise<string[]> {
     // A member reply still being recorded no longer wakes its leader.
+    // まだ記録中のメンバー返信は、もうリーダーを起こさない。
     let droppedWakes = false;
     for (const settled of this.settled.values()) {
       if (settled.sessionId === sessionId && settled.wakes) {
@@ -1211,6 +1487,8 @@ export class SessionAgentOrchestrator {
     }
     const state = await this.session(sessionId);
     // Queued first, so finishing an executing run cannot start one of them.
+    // 待機中の run を先に止める。実行中 run の終了処理が、待機中の run を起動してしまわないように
+    // （【補足】Number(true)=1 なので、実行中でないもの（0）が前に並ぶ）。
     runs.sort(
       (a, b) => Number(isExecutingRun(a.run)) - Number(isExecutingRun(b.run)),
     );
@@ -1222,6 +1500,13 @@ export class SessionAgentOrchestrator {
    * Answers a pending permission of a run. `voter` is the requesting
    * client's context (loopback bit, client id), forwarded to the bridge so a
    * `local-only` policy judges the real voter.
+   *
+   * 日本語
+   * run の保留中の権限要求に回答する。`voter` は要求元クライアントのコンテキスト（ループバックかどうか、
+   * クライアント ID）で、`local-only` ポリシーが実際の投票者を判定できるようブリッジへ転送される。
+   *
+   * 【補足】リモート run なら回答を decisions に積み、即時フレームで Host のロングポーリングを起こす。
+   * ローカル run なら、アダプターが await している PendingPermission の Promise を resolve する。
    */
   resolvePermission(
     sessionId: string,
@@ -1252,6 +1537,8 @@ export class SessionAgentOrchestrator {
       // A second answer replaces the first (the Host applies the newest
       // `decisionId` it has not applied yet). The frame wakes the Host's
       // decisions long-poll, which follows run frames of its runtime.
+      // 2 回目の回答は 1 回目を置き換える（Host は未適用のうち最新の `decisionId` を適用する）。
+      // このフレームが Host の decisions ロングポーリング（自ランタイムの run フレームを追っている）を起こす。
       const decision: HostPermissionDecision = {
         runId,
         attempt: live.run.attempts,
@@ -1266,6 +1553,7 @@ export class SessionAgentOrchestrator {
         decision,
       ];
       // Unthrottled: this frame is the Host's wake-up, not streaming.
+      // 間引かない: このフレームはストリーミングではなく Host を起こすためのもの。
       this.publish(live, { immediate: true });
       return;
     }
@@ -1290,6 +1578,15 @@ export class SessionAgentOrchestrator {
    * SessionAgentError: 401 `invalid_session_send_token` (unknown binding or
    * wrong token), 400 `invalid_text`, 409 `run_not_running` (no run of that
    * agent is executing in the session right now).
+   *
+   * 日本語
+   * エージェントが `session_send` ツールで `text` を投稿した: MCP 子プロセスが、その
+   * （チャットセッション, エージェント）エンドポイントをバインディングのトークン付きで呼び出す。
+   * 投稿は、そのセッションでそのエージェントが「現在」実行中のローカル run に帰属させる。
+   * 投稿が記録・ルーティングされたら resolve し、次の SessionAgentError で reject する:
+   * 401 `invalid_session_send_token`（不明なバインディング、またはトークン不一致）、400 `invalid_text`、
+   * 409 `run_not_running`（そのセッションで今そのエージェントの run が実行されていない）。
+   * 【補足】エージェント間連鎖（A が B を @メンション）の入口。呼び出し元は routes/session-agents.ts の send ルート。
    */
   async postFromAgent(
     sessionId: string,
@@ -1301,6 +1598,8 @@ export class SessionAgentOrchestrator {
     const expected = this.sendTokens.get(this.sendKey(sessionId, agentId));
     // One answer for "no such binding" and "wrong token": the route is not
     // behind the daemon bearer.
+    // 「バインディングが存在しない」と「トークン不一致」を同じ応答にする: このルートはデーモンの
+    // Bearer 認証の内側にないため（【補足】区別するとバインディングの有無を外部から推測できてしまう）。
     if (!expected || !tokensMatch(expected, token)) {
       throw new SessionAgentError(
         401,
@@ -1335,7 +1634,8 @@ export class SessionAgentOrchestrator {
     await this.queueSessionSend(state, live, text);
   }
 
-  /** Live frames of one chat session (what a reconnecting client renders). */
+  /** Live frames of one chat session (what a reconnecting client renders). （チャットセッション 1 つ分のライブフレーム（再接続したクライアントが描画する内容）） */
+  // 【補足】events.ts のハブはリプレイしないため、クライアントは SSE 接続時にまずこれを取得する。
   async snapshot(sessionId: string): Promise<SessionAgentRunFrame[]> {
     if (!isValidSessionAgentsSessionId(sessionId)) {
       throw new SessionAgentError(
@@ -1349,6 +1649,7 @@ export class SessionAgentOrchestrator {
       .filter((live) => live.sessionId === sessionId)
       .map((live) => this.buildFrame(live));
     // Finished runs whose record is still pending, and retryable ones.
+    // 終了したがレコードがまだ保留中の run と、再試行可能な run も含める。
     for (const settled of this.settled.values()) {
       if (settled.sessionId === sessionId) frames.push({ ...settled.frame });
     }
@@ -1360,6 +1661,11 @@ export class SessionAgentOrchestrator {
    * the roster view reports agent status and runtime load from it, and roster
    * changes that would strand a run (retire, move) refuse on it. Waits for
    * startup recovery, so a run recovered from disk is never missed.
+   *
+   * 日本語
+   * 全チャットセッションにわたる生存中（待機中または実行中）の run すべて。読み取り専用:
+   * ロスター画面はここからエージェントの状態とランタイム負荷を表示し、run を宙に浮かせてしまうロスター変更
+   * （引退、移動）はこれを見て拒否する。起動時リカバリーを待つので、ディスクから復元した run を見落とさない。
    */
   async liveRuns(): Promise<SessionAgentLiveRunSummary[]> {
     await this.recovered;
@@ -1377,6 +1683,11 @@ export class SessionAgentOrchestrator {
    * left. Host routes await it before `renewLease` / `acceptHostEvents` /
    * `completeHostTurn`, so a Host whose run is being re-adopted is not
    * told `unknown_run` in that window.
+   *
+   * 日本語
+   * 前のデーモンが残した run を起動時リカバリーが引き継いだ時点で resolve する。Host 向けルートは
+   * `renewLease` / `acceptHostEvents` / `completeHostTurn` の前にこれを await するので、
+   * run を再引き継ぎ中の Host がその隙間で `unknown_run` と告げられることはない。
    */
   ready(): Promise<void> {
     return this.recovered;
@@ -1393,6 +1704,19 @@ export class SessionAgentOrchestrator {
    * or executing under their lease with the last accepted sequence), so the
    * next orchestrator (after a restart, or a replaced bridge) re-adopts them
    * and their Host carries on. Idempotent: a later call's reason is ignored.
+   *
+   * 日本語
+   * このデーモンで実行中のローカル run とタイマーを停止する。停止された run は `reason` に対応する
+   * エラー（shutdown なら "daemon restarted"。{@link SESSION_AGENT_STOPPED_ERRORS} 参照）で `failed`
+   * として終わり、レコードは書かず（ブリッジが消えようとしている、またはワークスペースが立ち入り禁止）、
+   * `recorded: false` で保存される。そのため、このワークスペースの次のオーケストレーターが再試行対象として
+   * 提示する。待機中のローカル run はディスク上で待機中のまま残り、同様に提示される（adopt 参照）。
+   * リモート run はディスク上にそのまま残す（待機中、またはリースの下で最終受理シーケンス付きで実行中）ので、
+   * 次のオーケストレーター（再起動後、またはブリッジ置き換え後）が再び引き継ぎ、Host は作業を続けられる。
+   * 冪等: 2 回目以降の呼び出しの reason は無視される。
+   *
+   * 【補足】abort() で各ローカル run の実行（アダプター）を中断させ、保留中の権限要求は reject して
+   * 待ち状態を解く。その後、未保存の状態（dirty）を書き出す。
    */
   async dispose(reason: SessionAgentStopReason = 'shutdown'): Promise<void> {
     if (this.stopped) return;
@@ -1403,6 +1727,7 @@ export class SessionAgentOrchestrator {
       if (settled.timer) clearTimeout(settled.timer);
     }
     // `stopped` already keeps queued runs from starting.
+    // `stopped` フラグにより、待機中の run は既に開始されなくなっている。
     for (const live of this.live.values()) {
       if (
         live.remote ||
@@ -1425,11 +1750,24 @@ export class SessionAgentOrchestrator {
   /* ---------------------------------------------------------------------- */
   /* Remote queue (Host protocol v2). HTTP wiring lives elsewhere.           */
   /* ---------------------------------------------------------------------- */
+  // リモートキュー（Host プロトコル v2）。HTTP との結線は別の場所（routes/agent-hosts.ts）にある。
 
   /**
    * Hands the next eligible queued turn to `hostId`, which offers `programs`.
    * The assignment carries a lease the Host must renew (events and
    * `renewLease` both renew it) before it expires.
+   *
+   * 日本語
+   * `programs` を提供する `hostId` に、次に実行可能な待機中ターンを渡す。割り当てにはリースが付き、
+   * Host は期限切れ前にそれを更新しなければならない（イベント送信と `renewLease` のどちらでも更新される）。
+   *
+   * 【補足】処理の流れ:
+   * 1. 全セッションの待機中 run を古い順に走査し、この Host に割り当て可能な managed-host エージェントの
+   *    ものを探す（同時実行数上限・提供プログラム・キュー先頭であることを確認）。
+   * 2. await の後で状況が変わり得るので再確認し、同期的に `running` へ遷移させて「確保（claim）」する。
+   * 3. リース（leaseId, attempt, 期限）を発行し、ペルソナ・会話差分からプロンプトを組み立てる。
+   * 4. 永続化してフレームを発行し、HostTurnAssignment を返す。失敗時は run を failed で終える。
+   * 呼び出し元: routes/agent-hosts.ts の Host 向け pickup ルート（ロングポーリング）。
    */
   async pickupForHost(
     hostId: string,
@@ -1439,6 +1777,7 @@ export class SessionAgentOrchestrator {
     await this.recovered;
     const roster = await this.readAgents(this.workspaceCwd);
     // Oldest first across chat sessions, like local runs.
+    // ローカル run と同様、チャットセッションをまたいで古い順に処理する。
     const queued = [...this.live.values()]
       .filter((live) => live.run.status === 'queued')
       .sort((a, b) => a.run.createdAt - b.run.createdAt);
@@ -1462,9 +1801,12 @@ export class SessionAgentOrchestrator {
       if (run.status !== 'queued') continue;
       if (nextRunnable(state.file.runs, agent.id)?.id !== run.id) continue;
       // Re-checked after the await: a concurrent pickup may have started one.
+      // await の後で再確認する: 並行する別の pickup が既に 1 つ開始したかもしれないため。
       if (this.executingCount(agent.id) >= live.maxConcurrent) continue;
 
       // Claim synchronously: a concurrent pickup sees `running` and skips.
+      // 同期的に確保する: 並行する pickup は `running` を見てスキップする
+      // （【補足】JS はシングルスレッドなので、await を挟まない区間は他の処理に割り込まれない）。
       const now = this.now();
       run.status = 'running';
       run.attempts += 1;
@@ -1493,10 +1835,14 @@ export class SessionAgentOrchestrator {
         // agent starts a fresh one that has seen nothing, so it gets the
         // conversation from the start (bounded by the budget), not the delta
         // after the old runtime's cursor.
+        // ネイティブセッションは 1 つのランタイム上にしか存在しない。別の Host ではエージェントは何も
+        // 見ていない新しいセッションを始めるので、旧ランタイムのカーソル以降の差分ではなく、
+        // 会話を最初から（予算の範囲内で）渡す。
         const sameRuntime =
           binding.runtimeId === hostId &&
           canReuseNativeSession(binding, hostId, program);
         // A native session lives on one runtime; resume only there.
+        // ネイティブセッションは 1 つのランタイム上にしかないので、再開（resume）はそこでのみ行う。
         const nativeSessionId = sameRuntime
           ? binding.nativeSessionId
           : undefined;
@@ -1521,6 +1867,8 @@ export class SessionAgentOrchestrator {
         live.lastRecordId = input.lastRecordId;
         // A resume the Host's program refuses starts a fresh native session,
         // which must get the conversation from the start in this same turn.
+        // Host 側のプログラムが再開を拒否すると新しいネイティブセッションが始まり、それにはこの同じターンで
+        // 会話を最初から渡さなければならない（【補足】そのため差分プロンプトとは別に freshPrompt も用意して渡す）。
         const freshPrompt =
           nativeSessionId && readThroughRecordId !== undefined
             ? buildAgentInput(inputOptions).prompt
@@ -1536,9 +1884,11 @@ export class SessionAgentOrchestrator {
           leaseId: lease.leaseId,
           // Renewals before this returns are not reflected; fine for a lease
           // this fresh.
+          // これが返る前の更新は反映されないが、発行直後のリースなので問題ない。
           leaseExpiresAt: lease.expiresAt,
           // The linked definition (`agentType`) is resolved here: the Host
           // does not have this workspace's definitions.
+          // リンクされた定義（`agentType`）はここで解決する: Host はこのワークスペースの定義を持っていないため。
           agent: { ...this.authorOf(live), ...persona },
           program,
           prompt: input.prompt,
@@ -1562,6 +1912,12 @@ export class SessionAgentOrchestrator {
    * when the run was cancelled here (the Host aborts the turn and posts no
    * result); `{ok: false, reason: 'unknown_run' | 'lease_mismatch'}` when
    * the lease is stale (the Host drops the turn).
+   *
+   * 日本語
+   * Host が実行中の run のリースを延長する。`{ok: true, leaseExpiresAt}` を返す。run がこちらで
+   * 取り消されていれば `{ok: false, reason: 'cancelled', cancelled: true}`（Host はターンを中断し結果を
+   * 投稿しない）。リースが古ければ `{ok: false, reason: 'unknown_run' | 'lease_mismatch'}`（Host はターンを破棄する）。
+   * 【補足】検証は fence()（フェンシング: 古い attempt / leaseId からの要求を弾く仕組み）で行う。
    */
   renewLease(
     hostId: string,
@@ -1581,6 +1937,11 @@ export class SessionAgentOrchestrator {
    * lost): the run is queued again for any Host, and the next claim gets
    * attempt + 1. Fenced like {@link renewLease}; returns `{ok: true}` or
    * the same failures.
+   *
+   * 日本語
+   * Host が受け取らなかった pickup を返却する（pickup のレスポンスが失われた場合）: run は任意の Host 向けに
+   * 再び待機中になり、次の確保では attempt + 1 になる。{@link renewLease} と同様にフェンシングされ、
+   * `{ok: true}` または同じ失敗を返す。
    */
   releaseHostAssignment(
     hostId: string,
@@ -1607,14 +1968,17 @@ export class SessionAgentOrchestrator {
     live.author = { ...live.author };
     delete live.author.runtimeId;
     // The Host never ran it: nothing it streamed belongs to the next attempt.
+    // Host は実行していないので、ストリーミングされた内容は次の試行には属さない（クリアする）。
     delete live.frame.permission;
     delete live.frame.outputText;
     delete live.frame.thoughtText;
     delete live.frame.steps;
     live.steps.clear();
     const state = this.states.get(live.sessionId);
+    // 【補足】`void` は「Promise を意図的に待たない（fire-and-forget）」ことを示す書き方（lint 対策も兼ねる）。
     if (state) void this.persist(state).catch(() => {});
     // Wakes other Hosts' pickups and refreshes queue positions.
+    // 他の Host の pickup を起こし、待ち順位を更新する。
     this.publish(live);
     this.republishQueued(live.run.agentId);
     return { ok: true };
@@ -1626,6 +1990,12 @@ export class SessionAgentOrchestrator {
    * for a batch at or below the last accepted sequence. The sequence is
    * persisted with the run (flushed by the sweep), so fencing survives a
    * daemon restart.
+   *
+   * 日本語
+   * Host から届いた順序付きイベントバッチを、ローカルターンのイベントと同様に取り込む。
+   * 戻り値は {@link renewLease} と同じで、加えて最終受理シーケンス以下のバッチには
+   * `{ok: true, duplicate: true}` を返す。シーケンスは run と共に永続化される（sweep で書き出し）ので、
+   * フェンシングはデーモン再起動を越えて有効。
    */
   acceptHostEvents(hostId: string, batch: HostTurnEventBatch): HostAck {
     const fenced = this.fence(
@@ -1644,6 +2014,8 @@ export class SessionAgentOrchestrator {
     // TODO(multi-agent): a gap in `sequence` is accepted as-is; a Host that
     // dropped a batch loses those deltas from the live frame only (the final
     // text comes with the result). Needs a real Host to decide on resend.
+    // TODO(multi-agent): `sequence` の欠番はそのまま受け入れる。バッチを落とした Host は、その差分を
+    // ライブフレームからのみ失う（最終テキストは結果と共に届く）。再送の要否は実際の Host で判断する必要がある。
     lease.lastSequence = batch.sequence;
     lease.expiresAt = this.now() + this.leaseMs;
     const state = this.states.get(live.sessionId);
@@ -1657,6 +2029,11 @@ export class SessionAgentOrchestrator {
   /**
    * A Host finished a turn. Returns `{ok: true}`, or a failure as in
    * {@link renewLease} (a cancelled run's result is dropped).
+   *
+   * 日本語
+   * Host がターンを終えた。`{ok: true}`、または {@link renewLease} と同様の失敗を返す
+   * （取り消された run の結果は破棄される）。
+   * 【補足】処理中の session_send（sendChain）を待ってから finishRun で終了処理（レコード書き込み等）を行う。
    */
   async completeHostTurn(
     hostId: string,
@@ -1691,6 +2068,10 @@ export class SessionAgentOrchestrator {
    * Permission decisions waiting for `hostId`. Kept until the Host reports
    * `permission_resolved` (or the run ends), so a lost response is resent;
    * the Host must apply each (runId, attempt, requestId) once.
+   *
+   * 日本語
+   * `hostId` を待っている権限判断の一覧。Host が `permission_resolved` を報告する（または run が終わる）まで
+   * 保持するので、失われた応答は再送される。Host は各 (runId, attempt, requestId) を 1 回だけ適用しなければならない。
    */
   decisionsForHost(hostId: string): HostPermissionDecision[] {
     const decisions: HostPermissionDecision[] = [];
@@ -1706,6 +2087,11 @@ export class SessionAgentOrchestrator {
    * running, and queued runs of agents it was the only Host for (now
    * local, so no Host picks them up and no local slot starts them). Each
    * ends `offline`, offered to the owner for a retry. Returns how many.
+   *
+   * 日本語
+   * 削除された Agent Host が取り残す run を終わらせる: その Host が実行中だった run と、その Host が
+   * 唯一の Host だったエージェントの待機中 run（エージェントはローカル扱いになったので、どの Host も拾わず、
+   * ローカルの枠も開始しない）。それぞれ `offline` で終わり、所有者に再試行対象として提示される。終了させた件数を返す。
    */
   async endRunsForRemovedHost(
     hostId: string,
@@ -1729,6 +2115,10 @@ export class SessionAgentOrchestrator {
         // (cancelLive skips finishRun for queued runs for the same reason).
         // Zero is not nullish, so it overrides the `?? UNREPORTED_TURN_TOKENS`
         // default and lands as `totalTokens: 0` on the run and record.
+        // 待機中の run はターンを開始していない: 「未報告ターン」の代替値を課すと、セッションの
+        // エージェント連鎖予算を無駄に消費してしまう（cancelLive が待機中 run で finishRun を省くのも同じ理由）。
+        // 0 は nullish ではないので `?? UNREPORTED_TURN_TOKENS` の既定値を上書きし、run とレコードに
+        // `totalTokens: 0` として記録される。
         ...(live.run.status === 'queued' ? { totalTokens: 0 } : {}),
       });
     }

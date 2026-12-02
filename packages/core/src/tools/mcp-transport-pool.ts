@@ -11,10 +11,11 @@
 //   参照カウント（refs）が 0 になると猶予時間（drain）後に閉じる。
 // - セッションごとのツール登録は SessionMcpView（session-mcp-view.ts）が担当し、プール本体は
 //   セッションのレジストリに直接書き込まない。
-// - WorkspaceMcpBudget（mcp-workspace-budget.ts）で同時接続数の上限を管理する。
+// - WorkspaceMcpBudget（mcp-workspace-budget.ts）で起動できる MCP サーバー数（サーバー名単位のスロット）の
+//   上限を管理する（予算は任意指定）。
 // - 各エントリの状態機械は PoolEntry（mcp-pool-entry.ts）、キー生成は mcp-pool-key.ts。
 // 主な利用元: packages/core/src/tools/mcp-client-manager.ts（プールモード時の discover/acquire）、
-// デーモン側の QwenAgent / ACP エージェント（生成・drainAll・releaseSession）。
+// packages/cli/src/acp-integration/acpAgent.ts（プールの生成・drainAll・releaseSession）。
 // 設計文書: docs/design/f2-mcp-transport-pool.md。
 // 【補足】コメント中の "Pre-fix"（修正前）や "R24" はレビューで直した競合（race）の経緯を指す。
 

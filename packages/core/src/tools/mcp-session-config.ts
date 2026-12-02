@@ -7,9 +7,10 @@
 // 【補足】このファイルの役割: MCP サーバー設定（MCPServerConfig）のうち「セッション単位で
 // 投影される」項目（trust / alwaysLoadTools / includeTools / excludeTools）を正規化し、
 // 意味的に同じ設定なら同じ文字列キーになるようにする。
-// 主な呼び出し元: packages/core/src/tools/mcp-client-manager.ts（接続 ID と
-// mcpSessionMetadataKey() を連結し、ツール登録をやり直すべきかの判定キーに使う）、
-// packages/core/src/tools/session-mcp-view.ts（include/exclude フィルタの正規化）。
+// 主な呼び出し元: packages/core/src/tools/mcp-client-manager.ts の singleSessionConnectedKeyOf()
+// （接続 ID と mcpSessionMetadataKey() を連結し、単一セッションで再接続が必要かの判定キーに使う）、
+// packages/core/src/tools/session-mcp-view.ts（include/exclude フィルタの正規化と、
+// updateConfig() でツール等の再登録が必要かの判定）。
 // キーが不要に変わると「再登録（registration churn）」が起きるため、順序・重複・引数部を無視する。
 
 import type { MCPServerConfig } from '../config/config.js';

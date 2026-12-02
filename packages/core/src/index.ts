@@ -140,7 +140,8 @@ export * from './tools/tools.js';
 // Individual tools — MCP/SDK infrastructure only (tool classes are lazy-loaded)
 // 個別ツール — ここでは MCP/SDK の基盤部分のみを公開する（ツールクラス本体は遅延ロード（lazy-load）される）
 // 【補足】ツールクラスを eager に export すると、ルート import 時に全ツールのモジュールが評価され
-// 起動が遅くなるため、ツール実装は tool-registry 側で必要時に動的 import される。
+// 起動が遅くなるため、ツール実装は config.ts の registerLazyTool() が ToolRegistry.registerFactory() に
+// 登録したファクトリ経由で、ensureTool()/warmAll() の時点で初めて動的 import される。
 export * from './tools/mcp-client.js';
 export * from './tools/mcp-client-manager.js';
 // Shared MCP resource content formatter (used by the `@` injection path and

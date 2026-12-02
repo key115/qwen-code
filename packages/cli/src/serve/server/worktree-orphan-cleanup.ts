@@ -507,7 +507,21 @@ const SIDECAR_SUFFIX = '.worktree.json';
  * tombstone, a sidecar carrying `supersededBy`: the direct predecessor
  * alone always, older ones once `isSessionLive` reports every session
  * naming the checkout gone.
+ *
+ * 日本語
+ * 完全な所有権検証。クリーンアップロックの下で、レコードが削除またはアーカイブされる前に呼ばれる。
+ * 事前読み込みは参考程度だったのでサイドカーを読み直す。マーカーはちょうどこのセッションを
+ * 指していなければならず、チェックアウトはワークスペースの worktree ルート配下に解決されなければ
+ * ならず、他のセッションのサイドカーが同じチェックアウトを指していてはならない（移譲されたばかりの
+ * 置き換え先は、superseded リダイレクトが修復のために存在するまさにその時間帯に、単純な所有権基準を
+ * 満たしてしまう）。例外は墓標（`supersededBy` を持つサイドカー）: 直接の前任者は常に許容し、
+ * より古いものは `isSessionLive` がチェックアウトを指すすべてのセッションの終了を報告した場合に限り許容する。
  */
+// 【補足】戻り値はユニオン型 `{ ok: true } | { ok: false; reason }`。Java なら Result クラスを作るところを、
+// TypeScript ではオブジェクトリテラル型の合併で表し、`ok` の値で型が絞り込まれる。
+// 検証の順序: (1) サイドカー再読込と事前読み込み値との一致 → (2) マーカーの所有者 → (3) 管理ルートへの包含
+// → (4) 兄弟サイドカーとの共有チェック（墓標の扱い） → (5) 削除処理が使うパスとの一致確認。
+// 呼び出し元: session-archive.ts（削除/アーカイブ）と worktree-retention.ts（保持期間掃除）。
 export async function verifyWorktreeCleanupOwnership(
   plan: WorktreeCleanupPlan,
   isSessionLive: (sessionId: string) => boolean,
@@ -535,6 +549,10 @@ export async function verifyWorktreeCleanupOwnership(
     // A `supersededBy` link appearing here means the session was
     // superseded between the advisory read and the lock — its checkout
     // ownership moved away mid-flight, so there is nothing to clean.
+    //
+    // 日本語
+    // ここで `supersededBy` リンクが現れたということは、参考読み込みとロック取得の間にセッションが
+    // 置き換えられた — チェックアウトの所有権が途中で移ったので、片付けるものは無い。
     return { ok: false, reason: 'sidecar changed before delete' };
   }
   const marker = await readWorktreeSessionMarkerStrict(plan.lockKey);
@@ -560,6 +578,8 @@ export async function verifyWorktreeCleanupOwnership(
       reason: `invalid worktree.root (${error instanceof Error ? error.message : String(error)})`,
     };
   }
+  // 【補足】lockKey（realpath 済み）がいずれかの許可ルートと一致するか、その配下にあるかを確認する。
+  // `realRoot + path.sep` を付けて前方一致を見るのは、`/a/wt` が `/a/wt2` に誤一致しないようにするため。
   const contained = allowedRoots.some((root) => {
     try {
       const realRoot = fs.realpathSync(root);
@@ -623,6 +643,13 @@ export async function verifyWorktreeCleanupOwnership(
       // this session. The link is not followed: each reset rewrites only the
       // pair it transfers between, so after several resets older tombstones
       // name sessions that may since have been deleted or archived.
+      //
+      // 日本語
+      // 墓標（リセットでチェックアウトを引き渡したセッション）は正当に同じチェックアウトを指す。
+      // それは移譲の証拠であって共有ではない。上で（すべてのリセットも取得する所有権ロックの下で）
+      // 読んだマーカーがこのセッションを指している限り、墓標がチェックアウトを所有することはできない。
+      // リンクは辿らない: 各リセットは移譲する 2 者のペアだけを書き換えるので、何度かリセットした後の
+      // 古い墓標は、その後削除やアーカイブされたかもしれないセッションを指している。
       if (other.session.supersededBy === undefined) {
         return { ok: false, reason: `checkout shared with ${entry}` };
       }
@@ -638,6 +665,14 @@ export async function verifyWorktreeCleanupOwnership(
   // either archive state's dir: a reset whose sever did not finish leaves
   // its superseded session running, possibly with background work in the
   // checkout.
+  //
+  // 日本語
+  // 直接の前任者だけなら、1 回リセットの規則によりそれは無条件に割り引く: bridge はその後
+  // ワークスペースのルートでそれを開き直しているかもしれず（スケジュールタスクのキープアライブ、
+  // ACP の読み込み）、そこで拒否するとチェックアウトが永久に取り残される。より古い墓標は、
+  // チェックアウトを指す置き換え済みセッションがどちらのアーカイブ状態のディレクトリにおいても
+  // bridge 上にもう存在しない場合に限って割り引く: 切り離し（sever）が完了しなかったリセットは、
+  // 置き換えられたセッションを動かしたままにし、チェックアウト内でバックグラウンド作業をしている可能性がある。
   if (olderTombstone) {
     for (const otherId of tombstoneIds) {
       if (isSessionLive(otherId)) {
@@ -653,6 +688,12 @@ export async function verifyWorktreeCleanupOwnership(
   // denote the same directory before the destructive phase may run —
   // both sides canonicalized, because the sidecar stores the realpath'd
   // path while the service joins against a merely resolved root.
+  //
+  // 日本語
+  // ここまでのガードはすべて plan.lockKey を検証したが、削除処理は originalCwd + slug から
+  // 自分で対象を導出し直す。破壊的な段階を実行する前に、両者が同じディレクトリを指すことを確かめる —
+  // サイドカーは realpath 済みのパスを保存する一方、サービスは単に resolve しただけのルートに join するので、
+  // 両側とも正規化して比較する。
   const removalTarget = canonicalPath(
     new GitWorktreeService(current.originalCwd, {
       worktreeRoot: plan.worktreeRoot,
@@ -666,6 +707,7 @@ export async function verifyWorktreeCleanupOwnership(
   }
   // Verification passed against the locked re-read — the destructive
   // phase must consume those values, not the advisory snapshot.
+  // ロック下で読み直した値に対して検証が通った — 破壊的な段階は参考読み込みのスナップショットではなく、それらの値を使わなければならない。
   plan.sidecar = current;
   return { ok: true };
 }
@@ -679,6 +721,14 @@ export async function verifyWorktreeCleanupOwnership(
  * must re-observe the filesystem instead of certifying preservation.
  * Unreadable or missing counts as not populated: when we cannot see
  * the contents we do not claim they survived.
+ *
+ * 日本語
+ * チェックアウトにまだ何かエントリが残っているかどうか。`removeWorktree` は中身を消したうえで
+ * 最後の `rmdir` だけ失敗することがある（フォールバックの `fs.rm(recursive, force)` は子を先に消し、
+ * git 自身も失敗する `rmdir` の前にファイルを unlink する）。したがって `success: false` は
+ * チェックアウトが無傷で残ったことを意味しない — ログ行は保全を保証するのではなく、ファイルシステムを
+ * 観察し直さなければならない。読めない・存在しない場合は「中身なし」とみなす: 中身が見えないのに
+ * 残っていると主張はしない。
  */
 async function checkoutStillPopulated(worktreePath: string): Promise<boolean> {
   try {
@@ -699,7 +749,26 @@ async function checkoutStillPopulated(worktreePath: string): Promise<boolean> {
  * Disposable ignored output and daemon bookkeeping never count as drift —
  * otherwise a build writing node_modules during the tar would strand every
  * checkout. Returns null on read failure so the caller preserves (fail-closed).
+ *
+ * 日本語
+ * アーカイブが失い得るすべてのものの同一性（identity）: パスごとに、状態と生バイト内容の同一性を記録する —
+ * 作業有無のゲートとキャプチャ除外が参照するのと同じ、折り畳まれた `status --ignored=matching -z` の
+ * 一覧を使い（R6-1）、使い捨てでない各ファイルについて `git hash-object --no-filters` の同一性を求める。
+ * 以前の status + `diff HEAD` のダイジェストは未追跡ファイルの「名前」と追跡ファイルの内容しか見なかったため、
+ * tar の途中で自動保存が未追跡/無視ファイルを書き換えても気付かなかった（R8-1）。また設定された
+ * textconv ドライバーを実行してしまっていた（R8-2）。使い捨ての無視出力とデーモンの管理ファイルは決して
+ * 変化（drift）とみなさない — さもないと、tar 中に node_modules を書き込むビルドがあるだけで、すべての
+ * チェックアウトが取り残される。読み取りに失敗したら null を返し、呼び出し元が保全する（フェイルクローズ）。
  */
+// 【補足】用途: executeWorktreeCleanup() でキャプチャ前と削除直前の 2 回計算し、文字列が一致しなければ
+// 「途中で変更された」とみなして削除を中止する（楽観的な変更検出）。
+// 手順:
+// 1. `git status --porcelain -z` の出力を NUL 区切りで分解し、XY（2 文字の状態コード）とパスを得る。
+// 2. 管理ファイル・使い捨ての無視エントリを除外し、折り畳まれたディレクトリ（末尾 '/'）は展開する。
+// 3. 各パスを lstat し、シンボリックリンクならリンク先を記録する。
+// 4. computeCarriedIdentities() で内容ハッシュと実行ビットを求め、
+//    「パス\0状態\0ハッシュ\0実行ビット\0種別」の行をソートして連結する。
+// NO_EXEC_CONFIG は git の外部コマンド実行（fsmonitor 等）を無効化する設定で、悪意あるリポジトリ設定対策。
 async function checkoutChangeDigest(
   worktreePath: string,
 ): Promise<string | null> {
@@ -731,6 +800,11 @@ async function checkoutChangeDigest(
       // Rename/copy entries have a second BARE source-path record: it has no
       // status prefix or path kind. Consuming it here avoids lstat-ing a
       // truncated source and making every rename look unreadable (audit).
+      //
+      // 日本語
+      // リネーム/コピーのエントリには、状態プレフィックスもパス種別も無い「素の」移動元パスのレコードが
+      // 2 つ目に続く。ここでそれを読み飛ばすことで、先頭が欠けた移動元を lstat して、すべてのリネームが
+      // 読めないように見えてしまうのを防ぐ（監査指摘）。
       if (xy[0] === 'R' || xy[0] === 'C' || xy[1] === 'R' || xy[1] === 'C') {
         i += 1;
       }
@@ -740,6 +814,7 @@ async function checkoutChangeDigest(
       const { xy, rel } = pending[i];
       // Disposable ignored output and daemon bookkeeping are waived by the
       // same gate geometry; they are not work and never count as drift.
+      // 使い捨ての無視出力とデーモンの管理ファイルは、同じゲート条件で免除される。それらは作業ではなく、変化とはみなさない。
       if (
         rel === WORKTREE_SESSION_FILE ||
         (rel.startsWith(`${WORKTREE_SESSION_FILE}.`) &&
@@ -751,6 +826,11 @@ async function checkoutChangeDigest(
       // Only the ORIGINAL collapsed ignored entry can authorize a disposable
       // waiver. A non-disposable parent makes the tar include every child,
       // including a nested node_modules subtree, so the digest must see it.
+      //
+      // 日本語
+      // 使い捨てとして免除できるのは、元の（git status が出した）折り畳まれた無視エントリだけ。
+      // 使い捨てでない親ディレクトリがあると tar はその子をすべて含める（入れ子の node_modules も）ので、
+      // ダイジェストもそれを見なければならない（展開して追加した子 = i >= originalStatusCount は免除しない）。
       if (
         i < originalStatusCount &&
         xy === '!!' &&
@@ -761,6 +841,11 @@ async function checkoutChangeDigest(
       // Enumerate collapsed directories without following links so a rewrite
       // inside an ignored directory or an untracked nested repository has a
       // raw identity just like an ordinary file. The archive walks both too.
+      //
+      // 日本語
+      // 折り畳まれたディレクトリはリンクを辿らずに列挙し、無視ディレクトリ内や未追跡の入れ子リポジトリ内の
+      // 書き換えにも、通常のファイルと同じく生の同一性を持たせる。アーカイブも両方を走査する。
+      // 【補足】列挙した子は pending の末尾に追加されるので、この for ループの中で順に処理される（幅優先の展開）。
       if ((xy === '!!' || xy === '??') && rel.endsWith('/')) {
         const entries = await fsp.readdir(path.join(worktreePath, rel), {
           withFileTypes: true,
@@ -780,6 +865,7 @@ async function checkoutChangeDigest(
       if (stat === null) {
         // A tracked deletion is a real, archivable state, not a digest read
         // failure. computeCarriedIdentities records it as a null identity.
+        // 追跡ファイルの削除は、ダイジェストの読み取り失敗ではなく、アーカイブ可能な実際の状態である。computeCarriedIdentities はそれを null の同一性として記録する。
         types.set(rel, xy);
         paths.push(rel);
         continue;
@@ -819,6 +905,7 @@ async function checkoutChangeDigest(
   }
 }
 
+// 【補足】テスト専用のエクスポート（本番コードからは使わない）。
 export const checkoutChangeDigestForTesting = checkoutChangeDigest;
 
 /**
@@ -832,16 +919,30 @@ export const checkoutChangeDigestForTesting = checkoutChangeDigest;
  * safely (never forced) and a preserved branch is logged so "checkout
  * removed, branch kept" stays distinguishable from "checkout kept,
  * ownership doubtful".
+ *
+ * 日本語
+ * レコードの削除またはアーカイブ移動が確定した後、まだクリーンアップロックを保持したまま、検証済みの
+ * クリーンアップを実行する。アーカイブではサイドカーは archived の場所に残る。削除では所有権レコードは
+ * 既に消えている。マーカーは再検証する（分類以降に何も切り替わっていないこと）。作業内容のある
+ * チェックアウトはスナップショットを取ってから削除する（P6 U3）。手付かず（pristine）のものは、持ち込み元
+ * （carry source）がまだオーバーレイを保持している間だけスナップショット無しで削除する。スナップショットで
+ * 忠実に表現できない状態は保全する。ブランチは安全に削除し（強制はしない）、保全したブランチはログに出す。
+ * これにより「チェックアウトは削除、ブランチは保持」と「チェックアウトを保持、所有権が疑わしい」を区別できる。
  */
+// 【補足】【注意: 実装との差異】このコメントは executeWorktreeCleanup() の説明だが、直後の
+// WorktreeCleanupExecutionOptions インターフェースの JSDoc として配置されている（内容自体は関数の振る舞いと一致）。
 export interface WorktreeCleanupExecutionOptions {
-  /** Retained chats always require an archive, unlike a bare carried delete. */
+  /** Retained chats always require an archive, unlike a bare carried delete. （保持対象のチャットは、素の carried 削除と異なり常にアーカイブを必要とする） */
   requireSnapshot?: boolean;
-  /** Last chance to protect a newly live/pinned chat before physical removal. */
+  /** Last chance to protect a newly live/pinned chat before physical removal. （物理削除の前に、新たに稼働/ピン留めされたチャットを守る最後の機会。false を返すと保全） */
   beforeRemoval?: (snapshot?: WorktreeSnapshotPaths) => Promise<boolean>;
-  /** Runs after all guards, immediately before the destructive Git operation. */
+  /** Runs after all guards, immediately before the destructive Git operation. （すべてのガードの後、破壊的な Git 操作の直前に実行される。false を返すと保全） */
   beforePhysicalRemoval?: () => Promise<boolean>;
 }
 
+// 【補足】executeWorktreeCleanup() の結果。removed: 実際に削除できたか、snapshot: 作成したスナップショットの
+// パス、removal: GitWorktreeService.removeUserWorktree() の生の結果（ブランチ保持の有無など）。
+// `Awaited<ReturnType<...>>` は「メソッドの戻り値 Promise を解決した型」を取り出す型ユーティリティ。
 export interface WorktreeCleanupExecution {
   removed: boolean;
   snapshot?: WorktreeSnapshotPaths;
@@ -854,6 +955,7 @@ export async function executeWorktreeCleanup(
 ): Promise<WorktreeCleanupExecution> {
   const { sessionId, sidecar } = plan;
   let snapshot: WorktreeSnapshotPaths | undefined;
+  // 【補足】「保全して終了」の結果オブジェクトを作るヘルパー（作成済みのスナップショットがあれば含める）。
   const preserved = (
     removal?: WorktreeCleanupExecution['removal'],
   ): WorktreeCleanupExecution => ({
@@ -874,6 +976,12 @@ export async function executeWorktreeCleanup(
   // checkout must be kept whole — before either the snapshot or the clean
   // deletion path (P1 submodule). The probe is fail-closed: an unreadable
   // checkout also reads as populated, so the reason names both arms (R5-7).
+  //
+  // 日本語
+  // 初期化済みのサブモジュールは独自のオブジェクトデータベース（未 push のコミットがあり得る）を持ち、
+  // worktree の tar にも削除処理にも保存されないので、チェックアウトを丸ごと残さなければならない —
+  // スナップショット経路にもクリーンな削除経路にも進む前に判定する（P1 submodule）。この判定はフェイル
+  // クローズ: 読めないチェックアウトも「サブモジュールあり」とみなすので、理由文は両方の場合を挙げる（R5-7）。
   if (await worktreeHasPopulatedGitlink(plan.lockKey)) {
     logWorktreeCleanupPreserve(
       sessionId,
@@ -889,6 +997,15 @@ export async function executeWorktreeCleanup(
   // the gate behaving exactly as before. Fingerprint the checkout BEFORE
   // this classification: source verification may read a large carried file,
   // and a new session file saved meanwhile must differ from this baseline.
+  //
+  // 日本語
+  // 記録された持ち込みオーバーレイ（carried overlay: worktree 作成時に元のチェックアウトから
+  // コピーした未コミットの変更）は、その内容が持ち込み時の同一性と一致している間だけ作業とみなさない。
+  // これにより、中身が手付かずの持ち込みコピーだけのチェックアウトは永遠に保全されずに回収され、
+  // 一方でセッションが持ち込みパスを変更した場合は作業として扱われスナップショットが取られる（R9-6）。
+  // carriedEntries が無い場合（古いサイドカー、持ち込み無しの作成）はゲートは従来どおりに動く。
+  // この分類の「前に」チェックアウトのフィンガープリントを取る: 持ち込み元の検証は大きなファイルを
+  // 読むことがあり、その間に保存された新しいセッションファイルはこの基準値と異なっていなければならない。
   const beforeDigest = await checkoutChangeDigest(plan.lockKey);
   let needsSnapshot =
     options.requireSnapshot === true ||
@@ -901,6 +1018,15 @@ export async function executeWorktreeCleanup(
   // checkout the carry came FROM (carriedFrom), which a /cd into a sibling
   // checkout makes differ from originalCwd — verifying originalCwd there
   // could authorize deleting the overlay's last copy (R5-14).
+  //
+  // 日本語
+  // 手付かずの持ち込みだけのチェックアウトはクリーンに見えるが、アーカイブ「無し」で回収してよいのは、
+  // 持ち込み元のチェックアウトがまだオーバーレイを保持している間だけ — オーバーレイは持ち込み元の
+  // 未コミット状態のコピーであり、持ち込み元はその後変化しているかもしれない（R5-2）。持ち込み元側を
+  // 検証し、もうオーバーレイを保持していない（または読めない）なら、素で削除せずスナップショットを取る。
+  // 持ち込み元とは持ち込みの「出発点」のチェックアウト（carriedFrom）であり、兄弟チェックアウトへの /cd に
+  // よって originalCwd と異なることがある — そこで originalCwd を検証すると、オーバーレイの最後のコピーの
+  // 削除を承認してしまいかねない（R5-14）。
   if (
     !needsSnapshot &&
     sidecar.carriedEntries &&
@@ -914,6 +1040,7 @@ export async function executeWorktreeCleanup(
     needsSnapshot = true;
   }
   // A bare carried-only path has no archive; its checked source gate applies.
+  // 素の持ち込みだけの経路にはアーカイブが無い。代わりに検証済みの持ち込み元ゲートが適用される。
   let checkoutMatchesCapture = true;
   if (needsSnapshot) {
     // P6 U3: a managed session worktree with genuine work is snapshotted then
@@ -922,6 +1049,12 @@ export async function executeWorktreeCleanup(
     // back to the conservative preserve: never delete without a durable
     // snapshot. Tool/agent worktrees are not cleaned here, so their refusal
     // semantics are unchanged.
+    //
+    // 日本語
+    // P6 U3: 本当に作業内容がある管理対象のセッション worktree は、永遠に保全する代わりに
+    // スナップショットを取ってから削除する — アーカイブが作業を保存し、チャットを開き直すとリストアが
+    // 提案される（D7）。キャプチャに失敗したら保守的な保全に戻る: 永続的なスナップショット無しには決して
+    // 削除しない。ツール/エージェントの worktree はここでは片付けないので、それらの拒否の動作は変わらない。
     try {
       const meta = await buildWorktreeSnapshotMeta(plan.lockKey, {
         sessionId,
@@ -938,6 +1071,11 @@ export async function executeWorktreeCleanup(
       // sidecar are gone. It is keyed by sessionId in the chats dir; the
       // reopen-restore affordance (P6 U5) reads it back by that key, and the
       // retention sweep (P6 U4) prunes it.
+      //
+      // 日本語
+      // レコードとサイドカーが消えた後でもスナップショットを見つけられるよう、アーカイブ名をログに出す。
+      // アーカイブは chats ディレクトリ内で sessionId をキーに保存され、開き直し時のリストア機能（P6 U5）が
+      // そのキーで読み戻し、保持期間掃除（P6 U4）が刈り取る。
       logWorktreeCleanupSnapshot(sessionId, snapshot.snapshotPath);
     } catch (error) {
       logWorktreeCleanupPreserve(
@@ -947,6 +1085,8 @@ export async function executeWorktreeCleanup(
       return preserved();
     }
   }
+  // 【補足】物理削除の直前に実行する一連のガード。どれか 1 つでも失敗したら false（保全）。
+  // beforeRemoval コールバックの待機後にもう一度実行するため関数として切り出している。
   const checkoutRemovalGuardsPass = async (): Promise<boolean> => {
     if (
       options.beforePhysicalRemoval &&
@@ -963,6 +1103,12 @@ export async function executeWorktreeCleanup(
     // checkout still matching the captured contents: any drift — a late file,
     // a new edit, a staged change — preserves rather than deleting what the
     // archive could not cover (fail-closed on a read failure too).
+    //
+    // 日本語
+    // エディタの自動保存が、作業有無ゲートと tar ストリームの終了の間に入り込むことがある
+    // （キャプチャ中の編集 P1）。削除はチェックアウトがキャプチャした内容とまだ一致していることが条件:
+    // 遅れて来たファイル、新しい編集、ステージした変更など、どんな変化でも、アーカイブが含められなかった
+    // ものを消さずに保全する（読み取り失敗でもフェイルクローズ）。
     const currentDigest = await checkoutChangeDigest(plan.lockKey);
     if (
       beforeDigest === null ||
@@ -977,6 +1123,7 @@ export async function executeWorktreeCleanup(
     }
     // An index bit set during capture can hide a tracked edit from every
     // content digest. The shared probe keeps the clean-sparse carve-out.
+    // キャプチャ中にインデックスのビット（assume-unchanged/skip-worktree）が立つと、追跡ファイルの編集がどの内容ダイジェストからも隠れてしまう。共有の判定関数はクリーンな sparse checkout の例外を維持する。
     if (await hasHiddenIndexBit(plan.lockKey)) {
       logWorktreeCleanupPreserve(
         sessionId,
@@ -986,6 +1133,7 @@ export async function executeWorktreeCleanup(
     }
     // The archive check below also runs Git, so administrative state must be
     // observed after it (and every other guard) rather than before it.
+    // 下のアーカイブ確認も Git を実行するので、管理状態（進行中の Git 操作）はその前ではなく、その後（他のすべてのガードの後）に観察しなければならない。
     if (
       !needsSnapshot &&
       sidecar.carriedEntries &&
@@ -1004,6 +1152,7 @@ export async function executeWorktreeCleanup(
     }
     // A submodule initialized during capture keeps its object store outside
     // the checkout root: neither the archive nor removal preserves that store.
+    // キャプチャ中に初期化されたサブモジュールは、オブジェクトストアをチェックアウトのルート外に持つ: アーカイブも削除もそのストアを保存しない。
     if (await worktreeHasPopulatedGitlink(plan.lockKey)) {
       logWorktreeCleanupPreserve(
         sessionId,
@@ -1011,6 +1160,8 @@ export async function executeWorktreeCleanup(
       );
       return false;
     }
+    // 【補足】作成したスナップショットが選択可能で（ファイルが差し替えられていない）、かつチェックアウトの
+    // 現在の内容がスナップショットから復元した内容と一致することを確認する（復元可能性の検証）。
     if (snapshot !== undefined) {
       const selected = await selectWorktreeSnapshot({
         directory: path.dirname(plan.sidecarPath),
@@ -1070,6 +1221,10 @@ export async function executeWorktreeCleanup(
     // The eligibility callback may wait, but no new capture follows it. Close
     // that ack-to-removal window with the same fail-closed guards; a rejected
     // removal still preserves every new file and any non-content Git state.
+    //
+    // 日本語
+    // 適格性コールバックは待機することがあるが、その後に新たなキャプチャは行わない。この「承認から削除まで」の
+    // 時間窓を同じフェイルクローズのガードで閉じる。拒否された削除では、新しいファイルも内容以外の Git 状態もすべて保全される。
     try {
       if (!(await checkoutRemovalGuardsPass())) return preserved();
     } catch (error) {
@@ -1086,6 +1241,11 @@ export async function executeWorktreeCleanup(
   // sidecar contract reserves it for exactly this resolution, and the
   // locked verification asserted this derived target is the verified
   // checkout.
+  //
+  // 日本語
+  // originalCwd は worktree を作成したサービスが使ったルートである。サイドカーの取り決めでは、まさにこの
+  // 解決のためにそれを予約しており、ロック下の検証で、ここで導出される対象が検証済みのチェックアウトである
+  // ことを確認済み。
   const result = await new GitWorktreeService(sidecar.originalCwd, {
     worktreeRoot: plan.worktreeRoot,
   }).removeUserWorktree(sidecar.slug, {
@@ -1094,11 +1254,18 @@ export async function executeWorktreeCleanup(
     // (which owns its ref); '' or a user branch means detached/in-place,
     // which never created the slug ref. The recorded base lets the guard
     // tell agent commits from an unreachable creation base.
+    //
+    // 日本語
+    // slug から導出したブランチを記録しているサイドカーは、名前付きの作成（その ref を所有する）を示す。
+    // '' やユーザーのブランチは detached/その場作成を意味し、slug の ref を作っていない。記録された
+    // base により、ガードはエージェントのコミットと到達不能な作成時 base とを区別できる。
     branchOwned:
       sidecar.worktreeBranch !== '' &&
       sidecar.worktreeBranch === worktreeBranchForSlug(sidecar.slug),
     baseCommit: sidecar.worktreeBase || sidecar.originalHeadCommit,
   });
+  // 【補足】削除後にチェックアウトが残っているかを観察する: null = 存在しない（ENOENT）、
+  // undefined = 確認できなかった、Stats = まだ存在する。この 3 値で後続のログと戻り値を決める。
   const remaining = await fsp
     .lstat(plan.lockKey)
     .catch((error: NodeJS.ErrnoException) => {
@@ -1132,6 +1299,10 @@ export async function executeWorktreeCleanup(
     // A later prune or bookkeeping step can fail after the directory really
     // disappeared. Keep that diagnostic, but use the observed ENOENT so the
     // caller can persist the already-complete snapshot binding.
+    //
+    // 日本語
+    // ディレクトリが本当に消えた後で、後段の prune や管理処理が失敗することがある。その診断情報は残すが、
+    // 観察された ENOENT を採用し、呼び出し元が完了済みのスナップショット結び付けを永続化できるようにする。
     logWarning(
       `worktree cleanup removal failed, checkout may be partially deleted action=delete session=${safeLogValue(
         sessionId,

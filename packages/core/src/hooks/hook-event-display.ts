@@ -9,7 +9,9 @@ import { HookEventName } from './types.js';
 // 【補足】このファイルの役割: フックイベントごとに「UI でフックの進行状況をどう表示すべきか」のメタ情報を定義する表。
 // - highFrequency: 1 ターン中に何度も発火するイベント（1 実行ごとに 1 行出すと画面が埋まる）。
 // - hasDedicatedMessage: ブロック時に別の箇所が専用メッセージを出すので、フック側の「blocked」表示は重複になるイベント。
-// packages/core/src/hooks/index.ts および core/src/index.ts から公開され、UI 側の表示処理が参照する想定【推測】。
+// packages/core/src/hooks/index.ts および core/src/index.ts から公開されている。
+// このコミット時点では、テスト以外にこの表（highFrequency / hasDedicatedMessage）を読む箇所は見当たらない。
+// 【推測】UI やプロトコル利用側（SDK など）が今後参照するための公開 API。
 
 /** How a consumer should present hook progress for one event. （利用側が 1 つのイベントのフック進行状況をどう表示すべきか） */
 export interface HookEventDisplayMeta {
@@ -93,7 +95,7 @@ export const HOOK_EVENT_DISPLAY: Readonly<
   // 日本語
   // coreToolScheduler.ts がエラーを表示するのはフックが `continue: false` を設定したときだけだが、
   // 進行状況は `decision: block` / `deny` のときに `blocked` を報告する。両者の判定条件が異なるので、
-  // ブロック結果に専用メッセージがあるとは限らない（よって ORDINARY 扱い）。
+  // ブロック結果には専用メッセージが無い（よって ORDINARY 扱い）。
   [HookEventName.PostToolUse]: ORDINARY,
   [HookEventName.PostToolUseFailure]: ORDINARY,
   [HookEventName.PostToolBatch]: ORDINARY,

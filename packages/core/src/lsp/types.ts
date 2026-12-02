@@ -659,7 +659,8 @@ export interface LspConnectionInterface {
  * 日本語
  * LSP サーバーのインスタンスの状態です。
  */
-// 【補足】状態遷移: NOT_STARTED → IN_PROGRESS（起動中）→ READY（初期化完了）または FAILED。
+// 【補足】基本の状態遷移: NOT_STARTED → IN_PROGRESS（起動中）→ READY（初期化完了）または FAILED。
+// lsp-server-manager.ts では、起動前の検査で失敗すると直接 FAILED に、停止すると NOT_STARTED に戻る。
 export type LspServerStatus =
   | 'NOT_STARTED'
   | 'IN_PROGRESS'
@@ -763,7 +764,7 @@ export type LspTextDocumentSync =
  * two coupled decisions cannot drift apart.
  *
  * 日本語
- * textDocumentSync の能力宣言を、文書の同期で必要な2つの情報に正規化します。送信するかを決めるサービスと、準備済みの印を付けるかを決めるマネージャーで同じ情報を使い、関連する2つの判定が食い違わないようにします。
+ * textDocumentSync の能力宣言を、文書の同期で必要な2つの情報に正規化します。送信するかを決めるサービスと、ウォームアップが完了扱い（latch）になったかを決めるマネージャーで同じ情報を使い、関連する2つの判定が食い違わないようにします。
  */
 // 【補足】数値形式なら change はその値、openClose は 0 以外なら true。オブジェクト形式なら
 // 各フィールドを読み、無ければ 0 / false とする。呼び出し元: native-lsp-service.ts と lsp-server-manager.ts。

@@ -1440,7 +1440,7 @@ function subtreeCreatesWorktree(node: ShellSyntaxNode): boolean {
  * 互いの効果を有効化することはない（休眠中の本体内で記録された呼び出しは数えない）。関数本体の外の
  * 呼び出しを起点（seed）とし、そこから到達する関数の本体を通じて閉包を広げる。
  * 【補足】手順: (1) スタックで AST を走査し「どの関数（'' はトップレベル）が何を呼ぶか」を callsBy に記録、
- * (2) トップレベルの呼び出しをキューに入れ、幅優先的に callsBy をたどって invoked を求める。
+ * (2) トップレベルの呼び出しを作業リストに入れ、callsBy を推移的にたどって invoked を求める。
  */
 function invokedFunctionNames(node: ShellSyntaxNode): Set<string> {
   // enclosing '' is the subtree's top level; a function name otherwise.
@@ -4393,7 +4393,7 @@ export class ShellToolInvocation extends BaseToolInvocation<
     // Extract minimum-scope permission rules only for sub-commands that
     // actually need confirmation.
     // 実際に確認が必要なサブコマンドについてだけ、最小スコープの権限ルールを抽出する。
-    // 【補足】ルールは `Bash(git push:*)` のような形式で、「常に許可」を選んだときに保存される候補になる。
+    // 【補足】ルールは `Bash(git clone *)` のような形式（extractCommandRules の結果を Bash(...) で包む）で、「常に許可」を選んだときに保存される候補になる。
     let permissionRules: string[] = [];
     try {
       const allRules: string[] = [];
@@ -8093,6 +8093,13 @@ export class ShellToolInvocation extends BaseToolInvocation<
       // process can advance HEAD between that capture and this
       // execFile — without the SHA pin, `-f` would silently land the
       // note on the wrong commit.
+      //
+      // 日本語
+      // note はシンボリックな `HEAD` ではなく、コミット検出時に取得した SHA（`postHead`）に固定する。post-commit フック、
+      // 連鎖した `git commit && git tag -m ...`、並行プロセスが、その取得とこの execFile の間に HEAD を進めうる —
+      // SHA で固定しないと、`-f`（強制上書き）が note を誤ったコミットに黙って付けてしまう。
+      // 【補足】buildGitNotesCommand（../services/attributionTrailer.ts）は `git notes` 用の argv を組み立て、
+      // ペイロードが大きすぎる場合は null を返す（下の分岐でスキップする）。
       const notesCommand = buildGitNotesCommand(note, postHead);
 
       if (!notesCommand) {
@@ -8285,6 +8292,13 @@ export class ShellToolInvocation extends BaseToolInvocation<
     // alias `--allow-empty` to a `--name-only` failure, which left
     // pending attributions tracked across the just-committed file
     // and re-attributed it on the next commit.
+    //
+    // 日本語
+    // 「出力の無い成功した git コマンド」（例: `--allow-empty` → `--name-only` の一覧が空）と「失敗した git コマンド」
+    // （ShellExecutionService に握りつぶされる）を区別し、呼び出し側が「空コミット」の番兵値と「解析失敗」の番兵値を
+    // 選び分けられるようにする。以前は両方に同じ `''` を返していたため、`--allow-empty` と `--name-only` の失敗が
+    // 同一視され、コミットされたばかりのファイルの保留中の帰属が追跡され続けて、次のコミットに再帰属されていた。
+    // 【補足】runGit は成功（終了コード 0）なら出力文字列、失敗なら null を返す。5 秒で中断する。
     const runGit = async (args: string): Promise<string | null> => {
       const handle = await ShellExecutionService.execute(
         `git ${args}`,
@@ -8332,6 +8346,29 @@ export class ShellToolInvocation extends BaseToolInvocation<
       // (only the local object is reachable), aliasing the shallow
       // and root cases. The parent-SHA approach disambiguates them
       // correctly.
+      //
+      // 日本語
+      // すべての確認と差分取得を、取得済みの `postHead`（amend なら `preHead` も）に SHA で固定する。ここでシンボリックな
+      // `HEAD` を使うと、`git notes` の書き込みですでに塞いだのと同じ種類の TOCTOU（確認時と使用時のずれ）を再び
+      // 開いてしまう: この解析段階と note の書き込みの間に、post-commit フック（husky/lefthook による自動 amend、
+      // sign-off、署名付きコミットの調整）、連鎖した `git tag -m ...`、並行する git プロセスが HEAD を進めうる —
+      // そうなると `HEAD~1..HEAD` / `diff-tree HEAD` は HEAD が今指しているコミットを説明する一方、note は元の
+      // `postHead` に付く。結果としてコミット A に付いた note がコミット B の内容を説明することになる。`postHead` に
+      // 固定すれば解析と note の整合性が保たれる。
+      //
+      // 3 つの呼び出しは互いに独立なので、並列に実行して（fan out）プロセス起動の待ち時間を直列に払わないようにする。
+      // 下の 3 つの差分取得も、どの形式を使うか決まった後は同様。
+      // - `rev-parse --verify ${postHead}~1`: 親の「オブジェクト」がローカルにあるかを確認する（親が刈り込まれた
+      //   shallow clone では失敗する）。
+      // - `log -1 --pretty=%P ${postHead}`: コミットのメタデータから親の SHA を読む。親の SHA は走査で導くのではなく
+      //   コミット自体に記録されているので、shallow かどうかに関係なく動く。出力が空 = postHead は本当のルートコミット。
+      //   出力が空でない = postHead に親がある（そのオブジェクトがローカルにあるかどうかは問わない）。
+      // - `rev-parse --show-toplevel`: リポジトリのルートを取得する（HEAD には依存しない）。
+      //
+      // 「ルートコミットか？」の確認に `rev-list --count` を使いたくなるが、深さ 1 の shallow clone では 1 を返す
+      // （ローカルのオブジェクトにしか到達できない）ので、shallow とルートのケースが区別できない。親 SHA を使う方式なら
+      // 正しく区別できる。
+      // 【補足】`Promise.all([...])` は複数の Promise を並行に待ち、結果を配列で返す（分割代入で受け取っている）。
       const [hasParentOutput, parentShaOutput, repoRootOutput] =
         await Promise.all([
           runGit(`rev-parse --verify ${postHead}~1`),
@@ -8340,10 +8377,13 @@ export class ShellToolInvocation extends BaseToolInvocation<
         ]);
       // `rev-parse --verify <sha>~1` is allowed to fail (shallow
       // clone, true root commit) — treat null and '' uniformly.
+      // `rev-parse --verify <sha>~1` は失敗してもよい（shallow clone、本当のルートコミット）— null と '' を同じに扱う。
       const hasParent = hasParentOutput !== null && hasParentOutput.length > 0;
       // `log -1 --pretty=%P <sha>` MUST succeed; if git can't read
       // postHead's metadata we have no way to tell shallow apart from
       // a real root commit. Bail.
+      // `log -1 --pretty=%P <sha>` は成功しなければならない。git が postHead のメタデータを読めないなら、shallow と
+      // 本当のルートコミットを区別する手段が無いので打ち切る。
       if (parentShaOutput === null) {
         debugLogger.warn(
           'getCommittedFileInfo: log -1 --pretty=%P <postHead> failed; ' +
@@ -8354,6 +8394,8 @@ export class ShellToolInvocation extends BaseToolInvocation<
       const isTrueRootCommit = parentShaOutput.trim().length === 0;
       // Shallow clone: postHead has a parent recorded but the object
       // isn't local. Bail rather than over-attribute via --root.
+      // shallow clone: postHead には親が記録されているがオブジェクトがローカルに無い。--root で過剰に帰属させるより
+      // 打ち切る（--root だとコミット内容全体を帰属させてしまう）。
       if (!hasParent && !isTrueRootCommit) {
         debugLogger.warn(
           'getCommittedFileInfo: <postHead>~1 unreadable but commit is not ' +
@@ -8368,6 +8410,9 @@ export class ShellToolInvocation extends BaseToolInvocation<
       // Using the configured target directory as base would zero out
       // attribution for any file outside it. Tolerate failure (null
       // -> empty string -> caller falls back to targetDir).
+      // リポジトリのルートを取得し、帰属サービスが `git diff` のパス（トップレベルからの相対）と、edit/write ツールが
+      // 記録した絶対パスを突き合わせられるようにする。設定上の対象ディレクトリを基準にすると、その外にあるファイルの
+      // 帰属がゼロになってしまう。失敗は許容する（null → 空文字列 → 呼び出し側が targetDir にフォールバック）。
       const repoRoot = (repoRootOutput ?? '').trim();
 
       // Choose the diff range:
@@ -8386,12 +8431,25 @@ export class ShellToolInvocation extends BaseToolInvocation<
       //   commits as deletions, dramatically over-attributing.
       // - root commit: `diff-tree --root <postHead>` against the empty
       //   tree.
+      //
+      // 日本語
+      // 差分の範囲を選ぶ:
+      // - amend: `${preHead}..${postHead}` — 実際の amend 差分。`preHead` はユーザーのコマンド実行「前」に取得したので、
+      //   元の（amend 前の）コミットを指す。amend はそのコミットを postHead に書き換えたので、両者を比較すればこの amend で
+      //   変わった部分だけが得られ、amend 後のコミット内容全体にはならない（`${postHead}~1..${postHead}` だと誤ってそれを
+      //   含んでしまう — postHead の親は元コミットの親なので、それとの差分は両コミット分の変更に及ぶ）。
+      // - 親がある: `${postHead}~1..${postHead}` — 両端を固定する。ここで `${preHead}..${postHead}` は使わない:
+      //   `git reset HEAD~3 && git commit` のようなチェーンでは preHead が postHead の親よりかなり上を指し、差分に
+      //   reset で捨てたコミットが削除として含まれ、帰属が大幅に過大になる。
+      // - ルートコミット: 空のツリーに対する `diff-tree --root <postHead>`。
       let diffArgs: { name: string; status: string; numstat: string };
       if (isAmend) {
         // For amend, the pre-amend SHA we need is `preHead`. It must
         // be non-null (caller's `attributableInCwd` gate already
         // captured it for any commit attempt); a missing preHead means
         // a brand-new repo where amend isn't meaningful anyway.
+        // amend で必要な amend 前の SHA は `preHead`。これは null でないはず（呼び出し側の `attributableInCwd` ゲートが、
+        // コミットの試みにはすでに取得している）。preHead が無いのは新規リポジトリで、そもそも amend に意味が無い。
         if (preHead === null) {
           debugLogger.warn(
             'getCommittedFileInfo: --amend with no preHead; skipping ' +
@@ -8403,6 +8461,8 @@ export class ShellToolInvocation extends BaseToolInvocation<
         // synchronously before spawn, but a concurrent `git gc` /
         // `git prune` could in principle remove the object before we
         // try to diff against it.
+        // amend 前の SHA がまだ解決できるか確認する。preHead は起動前に同期的に取得しているが、並行する `git gc` /
+        // `git prune` が、差分を取る前にそのオブジェクトを消すことは理論上ありうる。
         const preHeadProbe = await runGit(`rev-parse --verify ${preHead}`);
         if (preHeadProbe === null || preHeadProbe.length === 0) {
           debugLogger.warn(
@@ -8440,6 +8500,9 @@ export class ShellToolInvocation extends BaseToolInvocation<
       // failed silently used to alias to `--allow-empty`, leaving the
       // just-committed file's tracked AI edit in the singleton and
       // re-attributing it to the next commit.
+      // 3 つの差分のいずれかが失敗（null）したら、それは空コミットではなく解析失敗である。このチェックが無かった頃は、
+      // 黙って失敗した `--name-only` が `--allow-empty` と同一視され、コミットされたばかりのファイルの追跡中の AI 編集が
+      // シングルトンに残り、次のコミットに再帰属されていた。
       if (
         nameOutput === null ||
         statusOutput === null ||
@@ -8459,6 +8522,8 @@ export class ShellToolInvocation extends BaseToolInvocation<
       if (files.length === 0) return empty;
 
       // Get deleted files
+      // 削除されたファイルを取得する。
+      // 【補足】`--name-status` の各行は `D\t<path>`（削除）や `R<類似度>\t<旧>\t<新>`（リネーム）の形式。
       const deletedFiles = new Set<string>();
       const renamedFiles = new Map<string, string>();
       for (const line of statusOutput.split('\n')) {
@@ -8479,6 +8544,9 @@ export class ShellToolInvocation extends BaseToolInvocation<
       // anyway would force every file's diffSize to 0, then
       // generateNotePayload would clamp aiChars to 0 and emit a
       // structurally valid but factually wrong all-zero attribution.
+      // numstat の出力から差分サイズを得る。`--name-only` が成功したのに `--numstat` が何も返さなかったら打ち切る —
+      // それは `Promise.all` の部分的な失敗のシグナルであり、それでも note を書くと全ファイルの diffSize が 0 になり、
+      // generateNotePayload が aiChars を 0 に抑えて、構造的には正しいが事実として誤った全ゼロの帰属を出してしまう。
       const diffSizes = parseNumstat(numstatOutput);
       if (diffSizes.size === 0) {
         debugLogger.warn(
@@ -8506,9 +8574,17 @@ export class ShellToolInvocation extends BaseToolInvocation<
    * commands when the commit co-author feature is enabled. No-op for
    * commands that don't carry an inline `-m`/`-am` message (those open
    * an editor, which we don't try to rewrite).
+   *
+   * 日本語
+   * コミットの co-author 機能が有効なとき、`git commit` コマンドに設定済みの `Co-authored-by:` トレーラーを追記する。
+   * インラインの `-m`/`-am` メッセージを持たないコマンド（エディタを開くもの。書き換えは試みない）には何もしない。
+   * 【補足】execute() と executeBackground() から（サンドボックス外のとき）addAttributionToPR と組み合わせて呼ばれ、書き換え後の文字列が
+   * 実際に実行される。手順: 設定確認 → bash か確認 → コミットのセグメント特定 → コメント除去 → 最後の -m を選択
+   * → `$(` を含めば断念 → メッセージ末尾にトレーラーを連結して元のコマンドへ戻す。
    */
   private addCoAuthorToGitCommit(command: string): string {
     // Check if commit co-author feature is enabled
+    // コミットの co-author 機能が有効か確認する。
     const gitCoAuthorSettings = this.config.getGitCoAuthor();
 
     if (!gitCoAuthorSettings.commit) {
@@ -8519,6 +8595,9 @@ export class ShellToolInvocation extends BaseToolInvocation<
     // wrong for cmd/PowerShell. Gating on the active shell rather than
     // the OS platform keeps Windows + Git Bash users (where
     // getShellConfiguration() reports shell:'bash') working.
+    // addAttributionToPR と同じシェル種別のガード — bash のエスケープは cmd/PowerShell では誤りになる。OS ではなく
+    // 実際に使うシェルで判定するので、Windows + Git Bash のユーザー（getShellConfiguration() が shell:'bash' を返す）
+    // でも動作する。
     if (getShellConfiguration().shell !== 'bash') {
       return command;
     }
@@ -8528,6 +8607,9 @@ export class ShellToolInvocation extends BaseToolInvocation<
     // (with the trailer mid-string) back to the executor. The
     // in-cwd check is what we want here: only inject the
     // trailer when we're confident the commit lands in our cwd.
+    // シェルの文法を考慮した検出 — 生の正規表現だと `echo "git commit"` のようなクォート内のテキストに誤って一致し、
+    // （文字列の途中にトレーラーが入った）壊れたコマンドを実行側に渡してしまう。ここで必要なのは cwd 内かの判定で、
+    // コミットが cwd に入ると確信できるときだけトレーラーを注入する。
     const segmentRange = findAttributableCommitSegment(
       command,
       this.params.directory || this.config.getTargetDir(),
@@ -8557,6 +8639,26 @@ export class ShellToolInvocation extends BaseToolInvocation<
     // and git's long alias `--message` (with optional `=` separator:
     // `--message="..."`). Inner alternation is non-capturing so the
     // existing `[full, prefix, body]` destructure still applies.
+    //
+    // 日本語
+    // さまざまな git commit の書き方に対応する:
+    // -m "message" や -m 'message' に一致させる（-am のようなまとめたフラグも含む）。
+    // ReDoS（壊滅的なバックトラッキング）を避けるため、パターンは別々に分ける。
+    // 正規表現は `-m"msg"` の省略形（空白なし）も許容する — bash は `-m foo` と `-mfoo` の両方を受け付けるので、
+    // 省略形を黙ってスキップすべきではない。
+    //
+    // 正規表現の適用範囲は（複合コマンド全体ではなく）実際の `git commit` セグメントに限定するので、同じチェーン内の
+    // 後続の `git tag -a v1 -m "..."` をコミットメッセージと取り違えることはない。
+    //
+    // パターンの内訳:
+    //   -[a-zA-Z]*m  -m、-am、-nm などに一致（まとめた短縮フラグ）
+    //   \s*          フラグの後の任意の空白に一致
+    //   [^"\\]       ダブルクォートとバックスラッシュ以外の任意の文字に一致
+    //   \\.          \" や \\ のようなエスケープシーケンスに一致
+    //   (?:...|...)* 通常の文字またはエスケープの繰り返しに一致
+    // 短縮形（`-m`、`-am`、まとめた短縮フラグ）と、git の長い別名 `--message`（`=` 区切りも可:
+    // `--message="..."`）の両方に一致させる。内側の選択は非キャプチャなので、既存の `[full, prefix, body]` の
+    // 分割代入はそのまま使える。
     const FLAG_PREFIX = `(?:-[a-zA-Z]*m|--message)\\s*=?\\s*`;
     const doubleQuotePattern = new RegExp(
       `(${FLAG_PREFIX})"((?:[^"\\\\]|\\\\.)*)"`,
@@ -8570,6 +8672,11 @@ export class ShellToolInvocation extends BaseToolInvocation<
     // FINAL closing `'` after the user's content — rather than after
     // the first interior apostrophe. Mirrors `bodySinglePattern` in
     // `addAttributionToPR`.
+    // bash のシングルクォートはエスケープできないので、シングルクォートのメッセージ内のアポストロフィは
+    // 「閉じる→エスケープ→開き直す」形式 `'\''` を使う（例: `git commit -m 'don'\''t'`）。内側の選択は
+    // アポストロフィ以外の文字か、そのエスケープシーケンス全体のどちらかに一致するので、トレーラーは最初の内部
+    // アポストロフィの後ではなく、本文の本当の末尾 — ユーザーの内容の後の「最後の」閉じ `'` — に入る。
+    // `addAttributionToPR` の `bodySinglePattern` と同じ形。
     const singleQuotePattern = new RegExp(
       `(${FLAG_PREFIX})'((?:[^']|'\\\\'')*)'`,
       'g',
@@ -8579,6 +8686,9 @@ export class ShellToolInvocation extends BaseToolInvocation<
     // pick the comment's `-m "fake"` and splice the trailer into the
     // comment (where bash discards it), leaving the actual commit
     // unattributed.
+    // セグメント末尾のシェルコメントを取り除き、無効な `git commit -m "real" # -m "fake"` で `lastMatchOf` がコメント側の
+    // `-m "fake"` を選んで、トレーラーを（bash が捨てる）コメントの中に差し込み、実際のコミットに帰属が付かない、
+    // という事態を防ぐ。
     const fullSegment = command.slice(segmentRange.start, segmentRange.end);
     const commentStart = findUnquotedCommentStart(fullSegment);
     const segment =
@@ -8587,6 +8697,8 @@ export class ShellToolInvocation extends BaseToolInvocation<
     // co-author trailer has to land in the *last* `-m` value to be
     // recognised by `git interpret-trailers`. matchAll → take the
     // last match (`lastMatchOf` is the shared helper).
+    // git は複数の `-m` の値を空行でつなぐので、`git interpret-trailers` に co-author トレーラーとして認識させるには
+    // 「最後の」`-m` の値に入れる必要がある。matchAll → 最後のマッチを取る（`lastMatchOf` が共有ヘルパー）。
     const doubleMatch = lastMatchOf(segment.matchAll(doubleQuotePattern));
     const singleMatch = lastMatchOf(segment.matchAll(singleQuotePattern));
 
@@ -8596,12 +8708,16 @@ export class ShellToolInvocation extends BaseToolInvocation<
     // single-quoted `-m 'flag'` lives INSIDE the double-quoted real
     // message; without the nesting check the later (inner) `-m` would
     // win and the trailer would be spliced into the body text.
+    // クォート形式に関係なくセグメント内で「最後に」現れるマッチを選ぶ — ただし相手の範囲内に入れ子になった候補は
+    // 除外する。`git commit -m "docs mention -m 'flag'"` では、シングルクォートの `-m 'flag'` はダブルクォートの本当の
+    // メッセージの「内側」にある。入れ子判定が無いと後ろ（内側）の `-m` が勝ち、トレーラーが本文テキストに差し込まれる。
     const picked = pickOuterLastMatch(doubleMatch, singleMatch);
     const match = picked.match;
     const quote = picked.isDouble ? '"' : "'";
 
     // Escape the configured name/email for the surrounding quote
     // style — has to follow the actually-selected match.
+    // 設定された名前/メールアドレスを、囲んでいるクォート形式に合わせてエスケープする — 実際に選ばれたマッチに従う必要がある。
     const escape = picked.isDouble
       ? escapeForBashDoubleQuote
       : escapeForBashSingleQuote;
@@ -8634,6 +8750,20 @@ export class ShellToolInvocation extends BaseToolInvocation<
       // anyway — almost certainly a user error rather than a real
       // commit message — so the rewrite is at most one of several
       // things that go wrong.
+      //
+      // 日本語
+      // 取り込んだ本文内に `$(...)` のコマンド置換があれば断念する: 正規表現の本文グループ `(?:[^"\\]|\\.)*` は最初の
+      // 内部の `"` で止まるので、ヒアドキュメント形式の `git commit -m "$(cat <<'HEREDOC' ... HEREDOC)"`（複数行
+      // メッセージ用にツール説明文が推奨している書き方）は最初の内側の `"` までしか一致せず、トレーラーがコマンド置換の
+      // 途中に差し込まれてシェルコマンドが壊れる。`$(` を認識すれば十分 — それがあると、本物のシェルパーサー無しでは
+      // 安全に書き換えられない。
+      //
+      // 単独のバッククォートでは断念「しない」: `\`cmd "with" quotes\`` も同じ正規表現の途切れの問題を抱えるが、
+      // コミット本文によくある Markdown 風の `\`func()\`` は内部に `"` を持たず問題なく動く。バッククォートがあるだけで
+      // 断念すると、よくあるケースの帰属を失うことになり、守る相手はユーザーがダブルクォートの本文の中に生の
+      // バッククォートを書き、さらにその中にダブルクォートを入れるという、ほぼ発生しない異常ケースにすぎない。
+      // bash 自身もそれをコマンド置換として解釈する — ほぼ確実に本当のコミットメッセージではなくユーザーの誤り — ので、
+      // 書き換えはせいぜい複数の不具合の 1 つにすぎない。
       if (existingMessage.includes('$(')) {
         return command;
       }
@@ -8644,6 +8774,8 @@ export class ShellToolInvocation extends BaseToolInvocation<
       // Splice the modified segment back into the original command,
       // preserving everything outside the commit segment exactly as
       // the caller had it.
+      // 変更したセグメントを元のコマンドに差し戻す。コミットのセグメント外は呼び出し側が渡したとおりに保つ。
+      // 【補足】match.index はセグメント内の位置なので、segmentRange.start を足して元のコマンド上の位置に変換する。
       const matchStart = (match.index ?? 0) + segmentRange.start;
       if (matchStart >= segmentRange.start) {
         return (
@@ -8656,6 +8788,8 @@ export class ShellToolInvocation extends BaseToolInvocation<
 
     // If no -m flag found, the command might open an editor
     // In this case, we can't easily modify it, so return as-is
+    // -m フラグが見つからない場合、コマンドはエディタを開く可能性がある。
+    // その場合は簡単に書き換えられないので、そのまま返す。
     return command;
   }
 
@@ -8670,11 +8804,26 @@ export class ShellToolInvocation extends BaseToolInvocation<
    * so on those shells our injection could either break the user-approved
    * `gh pr create` command or be evaluated as command substitution.
    * Losing PR attribution on Windows is an acceptable trade for safety.
+   *
+   * 日本語
+   * `gh pr create` コマンドを検出し、PR 本文に AI の帰属テキストを追記する。形式は、前回のコミット以降にユーザーの
+   * プロンプトが 1 つ以上記録されていれば "Generated with Qwen Code (N-shotted by Qwen-Coder)"、そうでなければ
+   * 単に "Generated with Qwen Code"。
+   *
+   * Windows ではスキップする: 追記するテキストは cmd.exe や PowerShell が解釈しない bash のクォート・エスケープの
+   * 約束事（`\$`、`'\''`）に依存しているので、それらのシェルでは注入によってユーザーが承認した `gh pr create` コマンドが
+   * 壊れるか、コマンド置換として評価されうる。Windows で PR の帰属を失うのは、安全のための許容できるトレードオフである。
+   * 【注意: 実装との差異】実装は OS ではなくシェル種別で判定しており（下のガード参照）、Windows でも Git Bash
+   * （shell が 'bash'）なら帰属を付ける。
+   * 【補足】N（shots）は CommitAttributionService.getPromptsSinceLastCommit() の値で、前回コミット以降の
+   * ユーザープロンプト数。
    */
   private addAttributionToPR(command: string): string {
     // Shell-aware detection — a raw regex would falsely match quoted
     // text such as `echo "gh pr create --body \"x\""` and rewrite a
     // command that wasn't actually creating a PR.
+    // シェルの文法を考慮した検出 — 生の正規表現だと `echo "gh pr create --body \"x\""` のようなクォート内の
+    // テキストに誤って一致し、実際には PR を作らないコマンドを書き換えてしまう。
     const ghSegment = findGhPrCreateSegment(command);
     if (!ghSegment) {
       return command;
@@ -8683,6 +8832,8 @@ export class ShellToolInvocation extends BaseToolInvocation<
     // Gate on shell type rather than OS platform: bash escaping is
     // invalid under cmd/PowerShell but works fine under Windows +
     // Git Bash, which `getShellConfiguration()` reports as `'bash'`.
+    // OS ではなくシェル種別でゲートする: bash のエスケープは cmd/PowerShell では無効だが、Windows + Git Bash
+    // （`getShellConfiguration()` が `'bash'` と報告する）では問題なく動く。
     if (getShellConfiguration().shell !== 'bash') {
       return command;
     }
@@ -8712,6 +8863,15 @@ export class ShellToolInvocation extends BaseToolInvocation<
     // `curl -b "session=abc" && gh pr create --body "summary"` would
     // have the body regex match `curl`'s `-b` cookie flag and inject
     // attribution into the cookie value, corrupting the curl call.
+    //
+    // 日本語
+    // 長い形式 `--body` と短い別名 `-b`（`gh pr create --help` に記載）の両方に、空白または `=` 区切りで一致させる:
+    // `--body "..."`、`--body="..."`、`-b "..."`、`-b="..."`。内側の選択は非キャプチャなので、既存の
+    // `[full, prefix, body]` の分割代入はそのまま保たれる。
+    //
+    // 正規表現はコマンド全体ではなく gh のセグメントだけに適用する。そうしないと
+    // `curl -b "session=abc" && gh pr create --body "summary"` のような複合コマンドで、本文の正規表現が `curl` の
+    // `-b`（Cookie 指定フラグ）に一致し、Cookie の値に帰属情報を注入して curl の呼び出しを壊してしまう。
     const BODY_FLAG = `(?:--body|-b)[\\s=]+`;
     const bodyDoublePattern = new RegExp(
       `(${BODY_FLAG})"((?:[^"\\\\]|\\\\.)*)"`,
@@ -8722,6 +8882,9 @@ export class ShellToolInvocation extends BaseToolInvocation<
     // either a non-apostrophe character or that escape sequence as a
     // whole, so the trailer lands at the true end of the body rather
     // than after only the first quoted segment.
+    // シングルクォートの本文内の bash のアポストロフィは「閉じる→エスケープ→開き直す」形式 `'\''` を使う。内側の選択は
+    // アポストロフィ以外の文字か、そのエスケープシーケンス全体に一致するので、トレーラーは最初のクォート区間の後ではなく
+    // 本文の本当の末尾に入る。
     const bodySinglePattern = new RegExp(
       `(${BODY_FLAG})'((?:[^']|'\\\\'')*)'`,
       'g',
@@ -8731,6 +8894,9 @@ export class ShellToolInvocation extends BaseToolInvocation<
     // # --body "fake"` would otherwise let `lastMatchOf` pick the
     // comment's `--body "fake"` and inject attribution into a `--body`
     // flag bash discards.
+    // addCoAuthorToGitCommit と同じ理由でセグメント末尾のシェルコメントを取り除く — そうしないと
+    // `gh pr create --body "real" # --body "fake"` で `lastMatchOf` がコメント側の `--body "fake"` を選び、bash が
+    // 捨てる `--body` フラグに帰属情報を注入してしまう。
     const fullSegment = command.slice(ghSegment.start, ghSegment.end);
     const commentStart = findUnquotedCommentStart(fullSegment);
     const segment =
@@ -8740,6 +8906,9 @@ export class ShellToolInvocation extends BaseToolInvocation<
     // matchAll → take the last match for each quote style, then pick
     // whichever sits later in the segment (mirrors addCoAuthorToGitCommit;
     // shares the `lastMatchOf` helper).
+    // gh は最後の `--body`/`-b` フラグ以外を無視するので、トレーラーを実際に PR に表示させるには最後の出現箇所に
+    // 入れる必要がある。matchAll → クォート形式ごとに最後のマッチを取り、セグメント内でより後ろにある方を選ぶ
+    // （addCoAuthorToGitCommit と同じ。`lastMatchOf` ヘルパーを共有）。
     const bodyDoubleMatch = lastMatchOf(segment.matchAll(bodyDoublePattern));
     const bodySingleMatch = lastMatchOf(segment.matchAll(bodySinglePattern));
     // Pick whichever match appears LAST in the segment, regardless of
@@ -8749,6 +8918,10 @@ export class ShellToolInvocation extends BaseToolInvocation<
     // a nesting check the inner (later) `-b` would win and the trailer
     // would be spliced into the body text rather than appended after it.
     // Shared with addCoAuthorToGitCommit via `pickOuterLastMatch`.
+    // クォート形式に関係なくセグメント内で「最後に」現れるマッチを選ぶ — ただし相手の範囲内に入れ子になった候補は
+    // 除外する。`gh pr create --body "docs mention -b 'flag'"` では内側の `-b 'flag'` が外側の `--body "..."` の
+    // 「内側」にある。入れ子判定が無いと内側（後ろ）の `-b` が勝ち、トレーラーが本文の後ろではなく本文テキストの中に
+    // 差し込まれる。`pickOuterLastMatch` で addCoAuthorToGitCommit と共有している。
     const pickedBody = pickOuterLastMatch(bodyDoubleMatch, bodySingleMatch);
     const bodyMatch = pickedBody.match;
     const bodyQuote = pickedBody.isDouble ? '"' : "'";
@@ -8761,6 +8934,10 @@ export class ShellToolInvocation extends BaseToolInvocation<
       // group can't span — the match would terminate at the first
       // interior quote and the splice would land mid-substitution,
       // corrupting the user-approved command.
+      // addCoAuthorToGitCommit と同じ `$(...)` での断念: ヒアドキュメント形式の本文
+      // （`gh pr create --body "$(cat <<'EOF' ... EOF)"`）は入れ子の `"` を含み、正規表現の本文グループ
+      // `(?:[^"\\]|\\.)*` はそれをまたげない — マッチは最初の内部のクォートで終わり、差し込みがコマンド置換の途中に
+      // 入って、ユーザーが承認したコマンドを壊してしまう。
       if (existingBody.includes('$(')) {
         return command;
       }
@@ -8768,12 +8945,16 @@ export class ShellToolInvocation extends BaseToolInvocation<
       // Without this, a configured generator name containing `"`, `$`, a
       // backtick, or `'` would either break the user-approved `gh pr
       // create` command or, worse, be interpreted as command substitution.
+      // 追記するテキストを、囲んでいるクォート形式に合わせてエスケープする。これが無いと、設定された generator 名に
+      // `"`、`$`、バッククォート、`'` が含まれる場合、ユーザーが承認した `gh pr create` コマンドを壊すか、さらに悪いことに
+      // コマンド置換として解釈されてしまう。
       const escapedAttribution = pickedBody.isDouble
         ? escapeForBashDoubleQuote(attribution)
         : escapeForBashSingleQuote(attribution);
       const newBody = existingBody + escapedAttribution;
       // Splice the modified segment back into the original command,
       // offsetting the in-segment match index by the segment start.
+      // 変更したセグメントを元のコマンドに差し戻す。セグメント内のマッチ位置にセグメントの開始位置を足して補正する。
       const idx = (bodyMatch.index ?? 0) + ghSegment.start;
       if (idx >= ghSegment.start) {
         const replacement = prefix + bodyQuote + newBody + bodyQuote;
@@ -8797,6 +8978,15 @@ export class ShellToolInvocation extends BaseToolInvocation<
     // only safe automatic path — `--body-file` would require us to
     // mutate the user's file on disk; `--fill` and editor flows
     // have no body in argv at all.
+    //
+    // 日本語
+    // ここに来たということは: `gh pr create`/`gh pr new` を検出し、`gitCoAuthor.pr` も有効だが、帰属情報を差し込む
+    // インラインの `--body`/`-b` が正規表現で見つからなかった。よくある原因は `--body-file <path>`、`--fill`（コミット
+    // メッセージを本文に使う）、または素の `gh pr create`（エディタを開く）。コマンドはユーザーが入力したとおりに
+    // 実行され、帰属行を追加しないだけである。「なぜ PR にトレーラーが付かないのか」と疑問に思ったユーザーが
+    // `QWEN_DEBUG_LOG_FILE` でスキップを確認できるよう、デバッグ警告として出す。安全に自動化できるのはインライン本文の
+    // 書き換えだけ — `--body-file` だとディスク上のユーザーのファイルを書き換える必要があり、`--fill` やエディタの流れでは
+    // そもそも argv に本文が無い。
     debugLogger.warn(
       'addAttributionToPR: gh pr create detected but no inline ' +
         '`--body`/`-b` argument found to append attribution to ' +
@@ -8808,6 +8998,8 @@ export class ShellToolInvocation extends BaseToolInvocation<
   }
 }
 
+// 【補足】ここから下はツール説明文（LLM に渡すツール定義の description）の生成関数群と ShellTool クラス。
+// getShellExecutionWrapper は「bash -c <command>」のような実行形式の表示文字列を返す。
 function getShellExecutionWrapper(
   shellConfiguration = getShellConfiguration(),
 ): string {
@@ -8815,6 +9007,9 @@ function getShellExecutionWrapper(
   return `${executable} ${shellConfiguration.argsPrefix.join(' ')} <command>`;
 }
 
+// 【補足】シェル種別（bash / powershell / cmd）ごとの、引数のクォートと特殊文字の扱いに関するモデル向け案内文を返す。
+// default 分岐の `const _exhaustive: never = shell` は網羅性チェック: ShellType に新しい値が追加されて case が
+// 漏れると、never 型に代入できずコンパイルエラーになる（Java の switch 式の網羅性チェックに近い）。
 function getShellQuotingGuidance(shell: ShellType): string {
   switch (shell) {
     case 'bash':
@@ -8851,6 +9046,8 @@ function getShellQuotingGuidance(shell: ShellType): string {
   }
 }
 
+// 【補足】複数コマンドの連結方法（&&、;、& など）に関するシェル別の案内文を返す。引数は ShellConfiguration の
+// 分割代入。PowerShell は、`&&` を使える pwsh（PowerShell 7 以降）と、使えない Windows PowerShell で文面を分ける。
 function getShellCommandSequencingGuidance({
   executable,
   shell,
@@ -8896,6 +9093,9 @@ function getShellCommandSequencingGuidance({
   }
 }
 
+// 【補足】run_shell_command ツールの説明文（モデルが読むプロンプトの一部）を組み立てる。専用ツール
+// （Glob/Grep/ReadFile/Edit/WriteFile）を優先すること、タイムアウト、クォート、コマンド連結、
+// バックグラウンド実行の使い分け、プロセス停止の注意などを含む。Windows 以外ではプロセスグループの説明も加える。
 function getShellToolDescription(
   shellConfiguration: ShellConfiguration,
 ): string {
@@ -8944,6 +9144,7 @@ ${processGroupNote}${processStopNote}
 `;
 }
 
+// 【補足】パラメータ `command` の JSON スキーマ上の説明文を、使用中のシェルに合わせて返す。
 function getCommandDescription(shellConfiguration: ShellConfiguration): string {
   const executionWrapper = getShellExecutionWrapper(shellConfiguration);
   switch (shellConfiguration.shell) {
@@ -8960,16 +9161,23 @@ function getCommandDescription(shellConfiguration: ShellConfiguration): string {
   }
 }
 
+// 【補足】シェルツールの「宣言」側クラス。ツール名・表示名・説明文・パラメータの JSON スキーマを基底クラス
+// BaseDeclarativeTool に渡し、LLM へのツール定義として公開する。呼び出しごとに validateToolParamValues で
+// パラメータを検証し、createInvocation で ShellToolInvocation（実行の本体）を生成する。
+// packages/core/src/config/config.ts のツール登録処理や services/local-execution-environment.ts で new される。
 export class ShellTool extends BaseDeclarativeTool<
   ShellToolParams,
   ToolResult
 > {
   static Name: string = ToolNames.SHELL;
 
+  // 【補足】出力の最大文字数（getter）。execute() 内の切り詰め予算と一致させる。
   override get maxOutputChars(): number {
     return getShellOutputThreshold(this.config);
   }
 
+  // 【補足】`private readonly config: Config` はコンストラクタ引数をそのままフィールドにする TypeScript の
+  // 「パラメータプロパティ」構文。SSH 実行環境では、リモート側は常に bash -c で実行する前提でシェル設定を固定する。
   constructor(private readonly config: Config) {
     const shellConfiguration: ShellConfiguration =
       config.getExecutionEnvironment?.() instanceof SshExecutionEnvironment
@@ -9011,11 +9219,12 @@ export class ShellTool extends BaseDeclarativeTool<
         },
         required: ['command'],
       },
-      false, // output is not markdown
-      true, // output can be updated
+      false, // output is not markdown （出力は Markdown ではない）
+      true, // output can be updated （出力は実行中に更新されうる）
     );
   }
 
+  // 【補足】パラメータ検証。エラーメッセージ文字列を返すと呼び出しは拒否され、null なら有効。
   protected override validateToolParamValues(
     params: ShellToolParams,
   ): string | null {
@@ -9023,6 +9232,14 @@ export class ShellTool extends BaseDeclarativeTool<
     // L3 (getDefaultPermission) and L4 (PM override) in coreToolScheduler.
     // This method handles parameter validation plus non-overridable shell
     // safety gates that must run before auto/YOLO execution.
+    //
+    // 日本語
+    // 注: 権限チェック（読み取り専用の判定、PermissionManager のルール）は coreToolScheduler の L3（getDefaultPermission）と
+    // L4（PermissionManager による上書き）で行う。このメソッドはパラメータ検証に加えて、auto/YOLO 実行の前に必ず通す
+    // 上書き不可能なシェルの安全ゲートを担当する。
+    // 【補足】主な安全ゲート: 空コマンド、自分自身（CLI プロセス）を kill するコマンド、is_background と末尾 `&` の併用、
+    // コマンドルートを特定できないもの、タイムアウトの範囲（1〜600000ms の整数）、相対パスやユーザースキル
+    // ディレクトリ内の directory、サンドボックス外の directory、フォアグラウンドでの 2 秒以上の sleep。
     if (!params.command.trim()) {
       return 'Command cannot be empty.';
     }
@@ -9070,6 +9287,8 @@ export class ShellTool extends BaseDeclarativeTool<
 
       // The sandbox refuses any other cwd at run time, so reject now rather
       // than ask for approval of a command that cannot start.
+      // サンドボックスは実行時に（ワークスペース外などの）それ以外の cwd を拒否するので、起動できないコマンドの承認を
+      // 求めるのではなく、ここで拒否する。
       const sandbox = this.config.getShellExecutionSandbox?.();
       if (sandbox) {
         try {

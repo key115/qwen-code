@@ -1,3 +1,7 @@
+// 【補足】このファイルの役割: メッセージ削除モード中に会話の下部に表示するツールバーと確認ダイアログ。
+// 「N 件選択中」の表示、キャンセル・削除ボタン、エラー/処理中表示、および削除確定前の AlertDialog を描画する。
+// 状態とロジック（選択集合、削除 API 呼び出し等）は hooks/useMessageDeletion.ts の MessageDeletionControls が持ち、
+// このコンポーネントは表示だけを担う。DaemonTranscriptViewport.tsx から使われる。
 import styles from './MessageDeletionToolbar.module.css';
 import type { MessageDeletionControls } from '../hooks/useMessageDeletion';
 import { useI18n } from '../i18n';
@@ -19,6 +23,10 @@ export function MessageDeletionToolbar({
   controls: MessageDeletionControls;
 }) {
   const { t } = useI18n();
+  // 【補足】削除モードでもなく、エラーも処理中でもなければ何も表示しない。
+  // 削除モード終了後もエラーや処理中表示を出すため、active だけでは判定しない。
+  // 確認ダイアログの「削除」ボタンでは preventDefault() で Radix の既定の「閉じる」動作を止め、
+  // submit() 側の処理結果に応じてダイアログを閉じさせる【推測】。
   if (!controls.active && !controls.error && !controls.busy) return null;
   return (
     <>

@@ -38,7 +38,8 @@ import type { MCPServerConfig } from '../config/config.js';
 // 主な利用箇所:
 //   - packages/core/src/tools/mcp-transport-pool.ts（プールエントリ生成時・非プール接続時）
 //   - packages/core/src/tools/mcp-pool-entry.ts の doRestart()（再起動時）
-//   - packages/core/src/tools/mcp-client.ts（discoverMcpTools 系の処理）
+//   - packages/core/src/tools/mcp-client.ts（mcpVersionNegotiationFor() のプローブ時間計算、
+//     disconnect() のセッション終了 DELETE、GET SSE 応答本文の抜粋読み取りの時間制限）
 // ハングした MCP サーバーがエージェント全体の起動や HTTP 応答を止めないための安全装置。
 
 /** Hard floor for the per-server `discoveryTimeoutMs` override. （サーバーごとの `discoveryTimeoutMs` 上書き値の下限） */

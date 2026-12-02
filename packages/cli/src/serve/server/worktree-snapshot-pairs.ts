@@ -19,10 +19,28 @@ import type {
 import { canonicalPathForTesting } from './worktree-orphan-cleanup.js';
 import { reconcileUnrecordedRemovedWorktree } from './worktree-snapshot-binding.js';
 
+// 【補足】このファイルの役割: worktree スナップショットの「組（pair）」= アーカイブ本体
+// `<sessionId>.<...>.worktree-snapshot.tar.gz` とメタ情報 `<...>.worktree-snapshot.json` を、
+// セッションのアーカイブ/アーカイブ解除に合わせて active ⇔ archived のディレクトリ間で移動する。
+// 移動は 2 段階（two-phase）: Phase 1 で移動先にハードリンク（fs.link）を作り、Phase 2 で移動元を
+// unlink する。こうすると途中でクラッシュしても組が両ディレクトリに分断されない
+// （同じ inode を指すハードリンクの「双子（twin）」が一時的に両側に存在し、nlink === 2 になる）。
+// 主な呼び出し元:
+// - moveWorktreeSnapshotsWithSession: packages/cli/src/serve/server/session-archive.ts
+// - finishInterruptedSnapshotMove: packages/cli/src/serve/server/session-worktree-restore.ts
+// - canConvergeInterruptedSnapshotMove: packages/cli/src/serve/server/session-list.ts（一覧のプレビュー）
+// 【補足】ファイル同一性の確認には lstat の `{ bigint: true }` で得る dev（デバイス番号）と
+// ino（inode 番号）を使う。bigint にするのは、大きな inode 番号を number（倍精度浮動小数）で
+// 表すと精度が落ちるため。`2n` / `1n` は BigInt リテラル。
+
+// 【補足】反対側のアーカイブ状態を返す（active → archived、archived → active）。
+
 function otherState(state: SessionArchiveState): SessionArchiveState {
   return state === 'active' ? 'archived' : 'active';
 }
 
+// 【補足】作成したハードリンク 1 本の記録。source = 移動元パス、target = 移動先パス、
+// dev/ino = リンクした時点のファイル同一性（ロールバック時に「別のファイルにすり替わっていないか」を確認する）。
 interface SnapshotLink {
   source: string;
   target: string;
@@ -30,6 +48,9 @@ interface SnapshotLink {
   ino: bigint;
 }
 
+// 【補足】Phase 1 で作ったハードリンクを取り消す。戻り値はロールバック中に発生したエラーの配列
+// （空ならロールバック成功）。例外を投げずに集めるのは、呼び出し元が元のエラーと合わせて
+// AggregateError にまとめるため。toReversed() は作成と逆順に処理する（元配列を変更しない ES2023 のメソッド）。
 async function rollbackSnapshotLinks(
   links: SnapshotLink[],
 ): Promise<unknown[]> {
@@ -38,6 +59,12 @@ async function rollbackSnapshotLinks(
   // destination twin. If any source cannot be restored, stop before touching
   // destination entries so the destination retains both members and remaining
   // twins stay at nlink === 2 for finishInterruptedSnapshotMove to converge.
+  //
+  // 日本語
+  // パス 1: 移動先の双子を unlink する前に、欠けている移動元の別名（alias）をすべて復元する。
+  // どれか 1 つでも移動元を復元できなければ、移動先のエントリに触れる前に止める。そうすれば
+  // 移動先には組の両方が残り、残りの双子は nlink === 2 のままになるので、
+  // finishInterruptedSnapshotMove が後で収束（converge）させられる。
   for (const link of links.toReversed()) {
     try {
       let source: { dev: bigint; ino: bigint } | undefined;
@@ -62,6 +89,7 @@ async function rollbackSnapshotLinks(
       }
       // Restore the source alias before dropping the only other known
       // alias. link() also refuses a concurrently created source path.
+      // 既知の唯一の別名を消す前に、移動元の別名を復元する。link() は、並行して作られた移動元パスがあれば（EEXIST で）拒否もする。
       await fs.link(link.target, link.source);
     } catch (error) {
       errors.push(error);
@@ -71,6 +99,7 @@ async function rollbackSnapshotLinks(
     return errors;
   }
   // Pass 2: every source alias is verified intact; now drop destination twins.
+  // パス 2: すべての移動元の別名が無傷であることを確認済み。ここで移動先の双子を削除する。
   for (const link of links.toReversed()) {
     try {
       const target = await fs.lstat(link.target, { bigint: true });
@@ -93,6 +122,8 @@ async function rollbackSnapshotLinks(
   return errors;
 }
 
+// 【補足】lstat（シンボリックリンクを辿らない stat）を行い、存在しなければ null を返す。それ以外のエラーは再送出。
+// 戻り値型の `import('node:fs').BigIntStats` は、import 文を書かずに型だけを参照するインポート型（import type expression）。
 async function statOrNull(
   filePath: string,
 ): Promise<import('node:fs').BigIntStats | null> {
@@ -104,15 +135,25 @@ async function statOrNull(
   }
 }
 
+// 【補足】中断された移動における組の各メンバー（tar.gz / json）の状態:
+// - linked: 移動元と移動先が同じ inode の双子（nlink === 2）。Phase 1 完了・Phase 2 未完了。
+// - sourceOnly: 移動元だけに存在（nlink === 1）。まだリンクされていない。
+// - destOnly: 移動先だけに存在（nlink === 1）。移動済み。
 interface InterruptedMemberState {
   source: string;
   target: string;
   kind: 'linked' | 'sourceOnly' | 'destOnly';
 }
 
+// 【補足】git のコミット ID（SHA-1 の 40 桁、または SHA-256 の 64 桁の小文字 16 進）の形式チェック用。
 const COMMIT_OID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const MAX_SNAPSHOT_META_BYTES = 64 * 1024;
 
+// 【補足】移動元/移動先ディレクトリにある組の状態を分類し、安全に収束できる形なら状態配列
+// （[アーカイブ本体, メタ] の順）を返す。安全でない・該当なしなら null。
+// 安全条件: archiveKey にパス区切りや `..` が無く sessionId で始まる、両ディレクトリが実ディレクトリ
+// （シンボリックリンクでない）で別物、各メンバーが linked/sourceOnly/destOnly のいずれか、かつ
+// 少なくとも 1 つが linked（= 中断された移動の痕跡がある）。他所へのハードリンク（nlink が想定外）があれば null。
 async function classifyInterruptedSnapshotMove(
   sourceDirectory: string,
   destinationDirectory: string,
@@ -135,6 +176,10 @@ async function classifyInterruptedSnapshotMove(
   // Never follow a directory-level symlink at either endpoint (matches
   // selectWorktreeSnapshot's directory boundary), and skip if both paths
   // resolve to the same physical directory.
+  //
+  // 日本語
+  // どちらの端点でもディレクトリ単位のシンボリックリンクは決して辿らない（selectWorktreeSnapshot の
+  // ディレクトリ境界と同じ扱い）。また両パスが同じ物理ディレクトリに解決される場合はスキップする。
   if (
     !srcDirLstat?.isDirectory() ||
     !dstDirLstat?.isDirectory() ||
@@ -178,7 +223,14 @@ async function classifyInterruptedSnapshotMove(
  * interrupted two-phase move between `sourceDirectory` and
  * `destinationDirectory` can be safely converged by
  * `finishInterruptedSnapshotMove` and its metadata matches the owning session.
+ *
+ * 日本語
+ * セッション一覧のプレビューが使う読み取り専用の判定: `sourceDirectory` と `destinationDirectory` の間で
+ * 中断された 2 段階移動を `finishInterruptedSnapshotMove` で安全に収束でき、かつそのメタ情報が
+ * 所有セッションと一致する場合に true を返す。
  */
+// 【補足】ファイルを一切変更しない（一覧表示で「リストア可能」と表示してよいかの判断にだけ使う）。
+// メタファイルはサイズ上限（64KiB）を確認してから読み、sessionId/slug/コミット ID の形式を検証する。
 export async function canConvergeInterruptedSnapshotMove(
   sourceDirectory: string,
   destinationDirectory: string,
@@ -221,7 +273,16 @@ export async function canConvergeInterruptedSnapshotMove(
  * (`nlink === 1n` in source only), or already moved (`nlink === 1n` in
  * destination only). Any foreign hardlink or conflicting destination file is
  * left untouched so downstream validation fails closed.
+ *
+ * 日本語
+ * Phase 1 の `fs.link` と Phase 2 の `fs.unlink` の間でのクラッシュにより残された、中断された 2 段階の
+ * スナップショット移動を完了させる。動作するのは、組のメンバーの少なくとも 1 つが移動元と移動先に
+ * またがる完全に同じ inode の双子（`nlink === 2n`）であり、もう一方のメンバーも双子であるか、
+ * 未移動（移動元にだけあり `nlink === 1n`）か、移動済み（移動先にだけあり `nlink === 1n`）である場合だけ。
+ * 他所へのハードリンクや競合する移動先ファイルがある場合は手を付けず、後段の検証がフェイルクローズする。
  */
+// 【補足】手順: (1) sourceOnly のメンバーを移動先へリンクする（Phase 1 の残り）→ (2) destOnly 以外の
+// 移動元を unlink する（Phase 2）。(1) の途中で失敗した場合だけ、作ったリンクをロールバックする。
 export async function finishInterruptedSnapshotMove(
   sourceDirectory: string,
   destinationDirectory: string,
@@ -255,6 +316,9 @@ export async function finishInterruptedSnapshotMove(
       };
       createdLinks.push(link);
       const targetIdentity = await fs.lstat(entry.target, { bigint: true });
+      // 【補足】lstat(source) と link() の間に移動元がすり替わった場合、target は新しい inode の双子になる。
+      // その場合はロールバックで自分が作った target を安全に消せるよう、記録する inode を更新してから失敗させる
+      // （moveWorktreeSnapshotsWithSession 内の同じ処理の英語コメントを参照）。
       if (targetIdentity.dev !== link.dev || targetIdentity.ino !== link.ino) {
         const currentSource = await statOrNull(entry.source);
         if (
@@ -273,6 +337,12 @@ export async function finishInterruptedSnapshotMove(
     // createdLinks once source unlinks begin, otherwise a second-member unlink
     // error would unlink the new destination twin without restoring the already
     // unlinked first source member and permanently split the pair.
+    //
+    // 日本語
+    // これで組のすべてのメンバーが destinationDirectory に存在する。移動元の unlink を始めた後は
+    // createdLinks をロールバックしてはならない。さもないと、2 つ目のメンバーの unlink エラーで、
+    // 既に unlink 済みの 1 つ目の移動元を復元しないまま新しい移動先の双子を unlink してしまい、
+    // 組を永久に分断してしまう。
     phase1Complete = true;
     for (const entry of states) {
       if (entry.kind === 'destOnly') continue;
@@ -284,6 +354,7 @@ export async function finishInterruptedSnapshotMove(
     }
     const rollbackErrors = await rollbackSnapshotLinks(createdLinks);
     if (rollbackErrors.length > 0) {
+      // 【補足】AggregateError は複数のエラーをまとめて 1 つの例外として投げる標準クラス。
       throw new AggregateError(
         [error, ...rollbackErrors],
         'Worktree snapshot move failed and rollback was incomplete',
@@ -293,7 +364,17 @@ export async function finishInterruptedSnapshotMove(
   }
 }
 
-/** Move an owned exact pair after reconciling any eligible historical binding. */
+// 【補足】セッションを destination（'active' か 'archived'）へ移すときに、そのセッションが所有する
+// スナップショットの組も一緒に移動する。呼び出し元: session-archive.ts（アーカイブ/アーカイブ解除処理）。
+// 手順:
+// 1. 移動先側のサイドカーを読み、worktreeRemoved（削除済み + archiveKey）が未記録なら
+//    reconcileUnrecordedRemovedWorktree() で履歴の結び付けを試みる。
+// 2. サイドカーの workspaceCwd が現在のプロジェクトルートと一致することを確認する（他ワークスペースの組は動かさない）。
+// 3. 以前の中断された移動があれば finishInterruptedSnapshotMove() で収束させる。
+// 4. 移動元で組を選択（無ければ移動先に既にあるか確認して終了）し、移動先に同名ファイルが無いことを確認する。
+// 5. Phase 1（ハードリンク作成）→ Phase 2（移動元 unlink）→ 移動先で組を選び直して検証する。
+//    途中で失敗したらロールバックする。
+/** Move an owned exact pair after reconciling any eligible historical binding. （対象となる履歴上の結び付けを整合させた後、所有する完全な組を移動する） */
 export async function moveWorktreeSnapshotsWithSession(
   service: SessionService,
   sessionId: string,
@@ -309,6 +390,11 @@ export async function moveWorktreeSnapshotsWithSession(
   // Arbitrary orphan files still carry no move authority. When the surviving
   // record lost its post-removal binding, first prove a unique exact pair on
   // either side of the same archive, then let the normal move protocol proceed.
+  //
+  // 日本語
+  // 任意の孤児ファイルには依然として移動の権限は無い。生き残ったレコードが削除後の結び付けを失っている
+  // 場合は、まず同じアーカイブのどちらか一方の側に一意の完全な組があることを証明し、その後で通常の
+  // 移動プロトコルを進める。
   if (record.state !== 'valid') return;
   if (record.session.worktreeRemoved === undefined) {
     let expectedManagedRoot: string | undefined;
@@ -401,9 +487,14 @@ export async function moveWorktreeSnapshotsWithSession(
     // Phase 1: hardlink every pair member into the destination before removing
     // any source entry, so a mid-move failure or crash never splits the pair
     // across source and destination directories.
+    //
+    // 日本語
+    // Phase 1: 移動元のエントリを 1 つでも消す前に、組のすべてのメンバーを移動先へハードリンクする。
+    // これにより、移動途中の失敗やクラッシュで組が移動元と移動先のディレクトリに分断されることはない。
     for (const source of [selected.snapshotPath, selected.metaPath]) {
       const target = path.join(destinationDirectory, path.basename(source));
       // link() cannot overwrite a destination created after the preflight.
+      // link() は事前確認の後に作られた移動先を上書きできない（EEXIST で失敗する）。
       const sourceIdentity = await fs.lstat(source, { bigint: true });
       await fs.link(source, target);
       const link = {
@@ -413,6 +504,7 @@ export async function moveWorktreeSnapshotsWithSession(
         ino: sourceIdentity.ino,
       };
       // Register a successful attempt before a later identity probe can fail.
+      // 後続の同一性確認が失敗し得る前に、成功したリンク作成を登録しておく（ロールバック対象にするため）。
       links.push(link);
       const targetIdentity = await fs.lstat(target, { bigint: true });
       if (targetIdentity.dev !== link.dev || targetIdentity.ino !== link.ino) {
@@ -420,6 +512,11 @@ export async function moveWorktreeSnapshotsWithSession(
         // target)`, `target` is a hardlink twin of the new source inode; record
         // that inode so rollback can safely unlink our twin instead of leaving
         // the replacement poisoned at nlink === 2.
+        //
+        // 日本語
+        // `lstat(source)` と `link(source, target)` の間に `source` がすり替えられた場合、`target` は新しい
+        // 移動元 inode のハードリンクの双子になる。その inode を記録しておくことで、ロールバックは自分が作った
+        // 双子を安全に unlink でき、すり替え後のファイルを nlink === 2 の汚染された状態で残さずに済む。
         const currentSource = await statOrNull(source);
         if (
           currentSource?.isFile() &&
@@ -434,6 +531,7 @@ export async function moveWorktreeSnapshotsWithSession(
       }
     }
     // Phase 2: remove source aliases only after both destination entries exist.
+    // Phase 2: 移動先のエントリが両方とも存在するようになってから、移動元の別名を削除する。
     for (const link of links) {
       await fs.unlink(link.source);
     }

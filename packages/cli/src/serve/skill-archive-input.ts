@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: スキル（Skill）を ZIP アーカイブからインストールする API で、
+// 入力 ZIP を安全に一時ファイルへコピーし、SHA-256 ハッシュを計算するモジュール。
+// 入力は 2 種類:
+// - HTTP リクエストボディのストリーム（アップロード）
+// - デーモンホスト上の ZIP ファイルパス（SkillZipFileSource）
+// サイズ上限（MAX_SKILL_ARCHIVE_BYTES = 50 MiB）、シンボリックリンク/FIFO の拒否、コピー中のファイル
+// 差し替え検出、期待ハッシュとの照合を行う。
+// 呼び出し元: routes/skill-archive-install.ts（acquireSkillArchive / validateSkillZipFileSource）。
+
 import { createHash } from 'node:crypto';
 import { constants, createWriteStream, promises as fs } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
@@ -16,18 +25,24 @@ import {
   WorkspaceSkillManagementError,
 } from './workspace-skill-management.js';
 
+// 【補足】ホスト上の ZIP ファイルを指す入力。sha256 を指定するとコピー後に照合する。
+// `type: 'zip-file'` はリテラル型で、Readable との判別（`'type' in input`）に使う。
 export interface SkillZipFileSource {
   type: 'zip-file';
   path: string;
   sha256?: string;
 }
 
+// 【補足】準備済みアーカイブ。path は一時ディレクトリ内のコピー、dispose() で一時ディレクトリごと削除する。
+// 呼び出し側は使い終わったら必ず dispose() を呼ぶ責任がある。
 export interface PreparedSkillArchive {
   path: string;
   sha256: string;
   dispose(): Promise<void>;
 }
 
+// 【補足】入力の事前検証。パスは絶対パス必須（デーモンのカレントディレクトリに依存させない）、
+// sha256 は 16 進 64 桁。違反は 'invalid_skill_source' エラー（HTTP 400 相当）【推測】。
 export function validateSkillZipFileSource(source: SkillZipFileSource): void {
   if (!path.isAbsolute(source.path)) {
     throw new WorkspaceSkillManagementError(
@@ -43,6 +58,18 @@ export function validateSkillZipFileSource(source: SkillZipFileSource): void {
   }
 }
 
+// 【補足】ZIP を一時ファイルへコピーしてハッシュを返す。手順:
+// 1. ファイル入力なら lstat でリンクや特殊ファイルでないことを確認し、O_NOFOLLOW|O_NONBLOCK で開く。
+//    開いた後の stat（inode/デバイス番号）が lstat と一致するか確認し、検査と open の間の
+//    差し替え（TOCTOU: time-of-check to time-of-use 競合）を検出する。サイズ上限も先に確認。
+// 2. 一時ディレクトリ（qwen-skill-archive-XXXX）を作り、ストリームを
+//    source → bridge(PassThrough) → guard(Transform: サイズ計測とハッシュ) → 書き込み
+//    の順にパイプする。書き込みは 'wx'（既存なら失敗）と 0o600（所有者のみ読み書き）。
+// 3. ファイル入力ならコピー後に再度 stat し、サイズ・inode・更新時刻などが変わっていないか確認する。
+// 4. 期待ハッシュがあれば照合する。
+// 失敗時は一時ディレクトリを削除。finally で必ずストリームとファイルハンドルを後始末する。
+// signal（AbortSignal）が中断されると pipeline も途中で止まる。
+// bigint: true の stat は inode やナノ秒時刻を精度を落とさず BigInt で得るため（`0n` は BigInt リテラル）。
 export async function acquireSkillArchive(
   input: Readable | SkillZipFileSource,
   signal: AbortSignal,
@@ -67,6 +94,8 @@ export async function acquireSkillArchive(
       }
       // NONBLOCK also prevents a raced-in FIFO from hanging the open forever.
       // Identity checks cover platforms without O_NOFOLLOW.
+      // NONBLOCK は、競合で差し込まれた FIFO（名前付きパイプ）によって open が永遠に止まるのも防ぐ。
+      // O_NOFOLLOW が無いプラットフォームは、同一性チェック（inode/デバイス比較）でカバーする。
       handle = await fs.open(
         fileSource.path,
         constants.O_RDONLY |
@@ -118,6 +147,9 @@ export async function acquireSkillArchive(
         callback(null, chunk);
       },
     });
+    // 【補足】入力ストリームのエラーを bridge へ転送し、pipeline 全体を失敗させる。
+    // bridge を挟むのは、呼び出し元所有のストリーム（HTTP リクエスト）を pipeline に直接渡して
+    // 破棄されないようにするため【推測】。
     source.on('error', forwardError);
     source.pipe(bridge);
     await pipeline(

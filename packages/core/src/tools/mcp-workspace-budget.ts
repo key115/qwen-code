@@ -6,7 +6,9 @@
 
 // 【補足】このファイルの役割: MCP トランスポートプール（McpTransportPool）用の、
 // ワークスペース単位の「MCP サーバー起動数の予算（上限）」を管理する WorkspaceMcpBudget を定義する。
-// 生成元は packages/core/src/tools/mcp-transport-pool.ts。定数・イベント型は
+// 生成元は packages/cli/src/acp-integration/acpAgent.ts（環境変数 QWEN_SERVE_MCP_CLIENT_BUDGET 等から
+// 生成し、プールのオプション budget として渡す）。利用側は mcp-transport-pool.ts と
+// mcp-client-manager.ts（バルクパスの開始/終了）。定数・イベント型は
 // packages/core/src/tools/mcp-client-manager.ts から取り込み、セッション単位の旧来の予算機構と
 // 同じ挙動（75% 警告 / 37.5% 再武装 / 拒否のバッチ通知）をワークスペース全体に対して実現する。
 // 【補足】`type McpBudgetEvent` のように import 内で `type` を付けると型専用の import になり、
@@ -90,8 +92,10 @@ const debugLogger = createDebugLogger('McpPool:Budget');
  *
  * 【補足】このファイルの役割: MCP サーバーの同時起動数に上限（clientBudget）を設け、
  * mode が 'off'（無制限）/'warn'（警告のみ）/'enforce'（超過分を拒否）のいずれかで制御する。
- * 生成・利用元は packages/core/src/tools/mcp-transport-pool.ts（McpTransportPool の
- * コンストラクタで生成し、acquire 前に tryReserve、エントリ終了時に release を呼ぶ）。
+ * 生成は packages/cli/src/acp-integration/acpAgent.ts で行い、McpTransportPool にオプション
+ * （opts.budget）として渡される。プールは acquire 前に tryReserve、拒否時に recordRefusal、
+ * エントリ終了時に release を呼ぶ。beginBulkPass/endBulkPass は mcp-client-manager.ts の
+ * プール経由ディスカバリー処理（pool.getBudget() で取得）から呼ばれる。
  * イベント（budget_warning / refused_batch）は onEvent 経由で上位（デーモン/UI）へ通知される。
  * 【注意: 実装との差異】本文の "(which bypass the pool per )" は参照先が欠落した文になっている。
  */

@@ -162,7 +162,7 @@ export function displayOffsetToCodePointIndex(
   return index;
 }
 
-/** Code-point index over the whole buffer → global display-width offset. */
+/** Code-point index over the whole buffer → global display-width offset. （バッファ全体でのコードポイント添字 → 全体での表示幅オフセット） */
 export function codePointIndexToDisplayOffset(
   text: string,
   index: number,
@@ -176,28 +176,37 @@ export function codePointIndexToDisplayOffset(
   return width;
 }
 
+// 【補足】補完モード。IDLE = 補完なし、AT = `@` によるファイルパス補完、SLASH = `/` コマンド補完。
+// TS の文字列 enum は Java の enum に近いが、値は単なる文字列として実行時に存在する。
 export enum CompletionMode {
   IDLE = 'IDLE',
   AT = 'AT',
   SLASH = 'SLASH',
 }
 
+// 【補足】detectCompletionTarget() の結果。「カーソル行のどの範囲（start〜end）を、
+// どのモードで、どんな入力（query）として補完するか」を表す。
 export interface CompletionTarget {
   mode: CompletionMode;
-  /** The partial text being completed (path for AT, `/partial` for SLASH). */
+  /** The partial text being completed (path for AT, `/partial` for SLASH). （補完中の部分文字列。AT ならパス、SLASH なら `/partial`） */
   query: string;
-  /** Code-point column on the cursor line where replacement begins. */
+  /** Code-point column on the cursor line where replacement begins. （カーソル行で置換を開始するコードポイント列） */
   start: number;
-  /** Code-point column on the cursor line where replacement ends. */
+  /** Code-point column on the cursor line where replacement ends. （カーソル行で置換を終了するコードポイント列） */
   end: number;
   /** SLASH-only completion surface (ink slashCompletionContext parity): a
    * mid-input token completes against a filtered command pool, a
    * stacked-skill continuation against another; line-led commands see the
    * full registry. */
+  // SLASH 専用の補完対象の範囲（ink の slashCompletionContext と同等）: 入力途中のトークンは
+  // 絞り込んだコマンド群に対して、スキルの連結（stacked-skill）の続きは別の群に対して補完され、
+  // 行頭のコマンドは登録済みの全コマンドを対象にする。
   slashContext?: 'mid-input' | 'stacked-skill';
 }
 
-/** Escape-aware space scan shared by the forward/backward AT scans. */
+/** Escape-aware space scan shared by the forward/backward AT scans. （AT の前方/後方走査で共有する、エスケープを考慮した空白判定） */
+// 【補足】直前に連続するバックスラッシュの数が偶数ならエスケープされていない空白。
+// 例: "a\ b" の空白はエスケープ済み（パスの一部）、"a\\ b" の空白は区切り。
 function isUnescapedSpace(codePoints: string[], index: number): boolean {
   if (codePoints[index] !== ' ') return false;
   let backslashCount = 0;
@@ -211,6 +220,11 @@ function isUnescapedSpace(codePoints: string[], index: number): boolean {
  * ink isExactMidInputModelInvocableCommand port (useCommandCompletion): a
  * canonical-name exact match routes through the ghost-text fallback instead
  * of the dropdown, so an altName still surfaces via fzf there.
+ *
+ * 日本語
+ * ink の isExactMidInputModelInvocableCommand の移植（useCommandCompletion）: 正式名との
+ * 完全一致はドロップダウンではなくゴーストテキストのフォールバックに回される。そのため
+ * 別名（altName）はそちらで引き続き fzf により候補に出る。
  */
 function isExactMidInputModelInvocableCommand(
   partialCommand: string,
@@ -229,6 +243,19 @@ function isExactMidInputModelInvocableCommand(
  * command still triggers file search), then the slash-command cases.
  * `cursorOffset` is the absolute code-point offset in `text` (for the
  * mid-input slash scan); `cursorCol` is the column within `lines[cursorRow]`.
+ *
+ * 日本語
+ * useCommandCompletion.tsx にある補完モード検出の移植: まずカーソル行を後ろ向きに走査して
+ * `@` 参照を探し（スラッシュコマンドの後の `@` でもファイル検索が起動するように）、
+ * 次にスラッシュコマンドの各ケースを調べる。`cursorOffset` は `text` 全体での絶対的な
+ * コードポイントオフセット（入力途中のスラッシュ走査用）、`cursorCol` は `lines[cursorRow]` 内の列。
+ * 【補足】判定順:
+ *   1. カーソルから左へ走査し、エスケープされていない空白に当たる前に「行頭または空白直後の `@`」を
+ *      見つけたら AT モード（`@` の次からカーソル右側の次の空白までを query にする）。
+ *   2. 入力途中の `/token`（空白の直後）なら、スキル連結または通常の入力途中として SLASH モード。
+ *   3. 1 行目がスラッシュコマンドで始まっていれば、行全体を query とする SLASH モード。
+ *   4. どれでもなければ null（補完なし）。
+ * 呼び出し元は input-prompt.tsx（入力内容・カーソル移動のたびに補完状態を再計算する）。
  */
 export function detectCompletionTarget(
   lines: readonly string[],
@@ -271,6 +298,13 @@ export function detectCompletionTarget(
   // stacked-skill continuation or regular mid-input text — not as the
   // line-led command itself and not as a slash argument — and an exact
   // model-invocable name suppresses the dropdown (ghost text owns it).
+  // 入力途中のスラッシュトークン（直前が空白で、カーソルがトークンの末尾にある）。
+  // ink の判定（useCommandCompletion）: このトークンが補完されるのは、スキル連結の続き、
+  // または通常の入力途中のテキストとしてのみで、行頭のコマンドそのものやスラッシュコマンドの
+  // 引数としては補完しない。また、モデルから呼び出せるコマンド名と完全一致する場合は
+  // ドロップダウンを出さない（ゴーストテキストが担当する）。
+  // 【補足】startOnLine は、全体オフセット midCmd.startPos をカーソル行内の列に直したもの
+  // （前の行までのコードポイント数 + 改行 1 つ分を引く）。
   const midCmd = findMidInputSlashCommand(text, cursorOffset);
   if (midCmd) {
     const lineStartOffset = toCodePoints(
@@ -312,6 +346,8 @@ export function detectCompletionTarget(
 
   // Line-led slash command: only on the first line, like the original
   // (isSlashCommand — '/' led, not '//' or '/*', not a bare path).
+  // 行頭のスラッシュコマンド: 元と同じく 1 行目のみ対象（isSlashCommand — '/' で始まり、
+  // '//' や '/*' ではなく、単なるパスでもないもの）。
   if (cursorRow === 0 && isSlashCommand(currentLine.trim())) {
     return {
       mode: CompletionMode.SLASH,
@@ -329,6 +365,11 @@ export function detectCompletionTarget(
  * mid-input tokens see only model-invocable non-hidden commands,
  * stacked-skill continuations only stacked-skill commands, and line-led
  * commands the full registry.
+ *
+ * 日本語
+ * SLASH の補完対象に使うコマンド群（ink の slashCommandsForCompletion と同等）: 入力途中の
+ * トークンはモデルから呼び出せる非表示でないコマンドだけ、スキル連結の続きはスキル連結可能な
+ * コマンドだけ、行頭のコマンドは登録済みの全コマンドを対象にする。
  */
 export function slashCommandPool(
   target: CompletionTarget,
@@ -347,6 +388,13 @@ export function slashCommandPool(
  * Ranking strength mirroring useSlashCompletion's CommandMatchStrength:
  * fuzzy hits rank below segment-boundary prefixes (`mcp-servers` for `se`),
  * which rank below plain prefixes, which rank below exact matches.
+ *
+ * 日本語
+ * 順位付けに使う一致の強さ。useSlashCompletion の CommandMatchStrength を写したもの:
+ * あいまい一致は区切り位置での前方一致（`se` に対する `mcp-servers`）より下、それは単純な
+ * 前方一致より下、それは完全一致より下に並ぶ。
+ * 【補足】`const enum` はコンパイル時に数値リテラルへインライン展開される enum で、実行時の
+ * オブジェクトは生成されない。数値が大きいほど強い一致。
  */
 const enum MatchStrength {
   FUZZY = 0,
@@ -355,6 +403,7 @@ const enum MatchStrength {
   EXACT = 3,
 }
 
+// 【補足】順位付け用に 1 候補分の比較材料をまとめたもの（compareRankedMatches で使う）。
 interface RankedMatch {
   command: SlashCommand;
   strength: MatchStrength;
@@ -368,8 +417,10 @@ interface RankedMatch {
   matchedAlias?: string;
 }
 
+// 【補足】「最近使った」ボーナスが 0 まで減衰するまでの時間（10 分）。
 const RECENT_DECAY_MS = 10 * 60 * 1000;
 
+// 【補足】start の直前の文字が区切り文字（- _ / 空白）なら、そこは単語の区切り位置。
 function isSegmentBoundary(value: string, start: number): boolean {
   if (start <= 0) {
     return false;
@@ -377,7 +428,7 @@ function isSegmentBoundary(value: string, start: number): boolean {
   return ['-', '_', '/', ' '].includes(value[start - 1] ?? '');
 }
 
-/** useSlashCompletion's getCommandMatchStrength port (fzf `start` aware). */
+/** useSlashCompletion's getCommandMatchStrength port (fzf `start` aware). （useSlashCompletion の getCommandMatchStrength の移植。fzf の一致開始位置 `start` を考慮する） */
 function getMatchStrength(
   matchedValue: string,
   query: string,
@@ -397,7 +448,8 @@ function getMatchStrength(
   return MatchStrength.FUZZY;
 }
 
-/** useSlashCompletion's getRecentScore port (count × 10 + fresh-use bonus). */
+/** useSlashCompletion's getRecentScore port (count × 10 + fresh-use bonus). （useSlashCompletion の getRecentScore の移植。使用回数 × 10 + 直近使用ボーナス） */
+// 【補足】直近使用ボーナスは使用直後に 10 点で、RECENT_DECAY_MS（10 分）かけて線形に 0 へ減る。
 function getRecentScore(
   command: SlashCommand,
   recentCommands?: RecentSlashCommands,
@@ -409,6 +461,7 @@ function getRecentScore(
   return recent.count * 10 + 10 * Math.max(0, 1 - ageMs / RECENT_DECAY_MS);
 }
 
+// 【補足】fzf が一致した文字列が別名（altName）なら、その別名を返す（正式名なら undefined）。
 function getMatchedAlias(
   command: SlashCommand,
   matchedValue: string,
@@ -422,6 +475,13 @@ function getMatchedAlias(
  * useSlashCompletion's compareRankedCommandMatches port: match strength, then
  * completionPriority, then name-over-alias, then recency, then fzf score,
  * match position, item length, and registration order.
+ *
+ * 日本語
+ * useSlashCompletion の compareRankedCommandMatches の移植: 一致の強さ、次に completionPriority、
+ * 次に別名より正式名を優先、次に最近の利用、次に fzf のスコア、一致位置、項目の長さ、
+ * 登録順の順で比較する。
+ * 【補足】`a || b || c` の連鎖は「最初に 0 以外になった差」を返すイディオム。Java の
+ * Comparator.comparing(...).thenComparing(...) に相当する。負なら left が先、正なら right が先。
  */
 function compareRankedMatches(left: RankedMatch, right: RankedMatch): number {
   const leftIsName = left.matchedAlias === undefined ? 1 : 0;
@@ -438,7 +498,7 @@ function compareRankedMatches(left: RankedMatch, right: RankedMatch): number {
   );
 }
 
-/** Case-insensitive name-or-altName exact match (useCommandParser parity). */
+/** Case-insensitive name-or-altName exact match (useCommandParser parity). （大文字小文字を区別しない、正式名または別名との完全一致。useCommandParser と同等） */
 function matchesCommandName(cmd: SlashCommand, part: string): boolean {
   return (
     cmd.name.toLowerCase() === part.toLowerCase() ||
@@ -447,24 +507,24 @@ function matchesCommandName(cmd: SlashCommand, part: string): boolean {
   );
 }
 
-/** Tree-parse result for one `/…` composer query (code-point positions). */
+/** Tree-parse result for one `/…` composer query (code-point positions). （入力欄の `/…` クエリ 1 つをコマンドツリーとして解析した結果。位置はコードポイント単位） */
 export interface CommandParseResult {
   hasTrailingSpace: boolean;
-  /** Fully resolved command path parts (e.g. ['directory', 'add']). */
+  /** Fully resolved command path parts (e.g. ['directory', 'add']). （完全に解決できたコマンドパスの各部分。例: ['directory', 'add']） */
   commandPathParts: string[];
-  /** The token currently being typed (after the resolved path). */
+  /** The token currently being typed (after the resolved path). （解決済みパスの後ろで現在入力中のトークン） */
   partial: string;
-  /** Commands to complete at this level (root list or a subCommands list). */
+  /** Commands to complete at this level (root list or a subCommands list). （この階層で補完対象となるコマンド群。ルートの一覧または subCommands の一覧） */
   currentLevel: readonly SlashCommand[] | undefined;
-  /** Deepest command matched by the resolved path (argument-completion owner). */
+  /** Deepest command matched by the resolved path (argument-completion owner). （解決済みパスで一致した最も深いコマンド。引数補完の担当者） */
   leafCommand: SlashCommand | null;
-  /** Set when `partial` exactly names a command that itself has subCommands. */
+  /** Set when `partial` exactly names a command that itself has subCommands. （`partial` が、自身もサブコマンドを持つコマンド名と完全一致したときに設定される） */
   exactMatchAsParent: SlashCommand | undefined;
-  /** True when the leaf command's `completion()` should supply suggestions. */
+  /** True when the leaf command's `completion()` should supply suggestions. （末端コマンドの `completion()` が候補を出すべきなら true） */
   isArgumentCompletion: boolean;
-  /** Argument string passed to `completion()` (the in-progress last word). */
+  /** Argument string passed to `completion()` (the in-progress last word). （`completion()` に渡す引数文字列。入力中の最後の単語） */
   argumentString: string;
-  /** `invocation.raw` parity for the completion context. */
+  /** `invocation.raw` parity for the completion context. （補完コンテキスト用の `invocation.raw` と同等の値） */
   invocationRaw: string;
 }
 
@@ -473,6 +533,18 @@ export interface CommandParseResult {
  * by part (`/cmd sub partial`), drilling into `subCommands`, so `/directory `
  * offers `add` and `/curator pin ` reaches the pin subcommand's argument
  * completion. MCP prompt commands stop the walk like the original.
+ *
+ * 日本語
+ * useSlashCompletion の useCommandParser の移植: コマンドツリーを部分ごと（`/cmd sub partial`）に
+ * たどり、`subCommands` へ降りていく。これにより `/directory ` では `add` が候補に出て、
+ * `/curator pin ` では pin サブコマンドの引数補完に到達する。MCP プロンプトのコマンドでは
+ * 元と同様にたどるのを止める。
+ * 【補足】手順:
+ *   1. 先頭の '/' を除いて空白で分割。末尾が空白でなければ最後の語を partial（入力中）とする。
+ *   2. 確定した各語で currentLevel からコマンドを探し、見つかれば subCommands へ降りる。
+ *      見つからなければ候補なし（currentLevel = []）。
+ *   3. partial がサブコマンドを持つコマンド名と完全一致すれば、その下の階層を補完対象にする。
+ *   4. 末端コマンドが completion() を持ち、引数位置にいるなら引数補完モード。
  */
 export function parseSlashCommandQuery(
   query: string | null,
@@ -557,6 +629,7 @@ export function parseSlashCommandQuery(
     exactMatchAsParent,
     isArgumentCompletion,
     // useCommandParser feeds only the in-progress last word to completion().
+    // useCommandParser は入力中の最後の単語だけを completion() に渡す。
     argumentString: partial,
     invocationRaw: `/${invocationParts.join(' ')}`,
   };
@@ -565,6 +638,12 @@ export function parseSlashCommandQuery(
 /**
  * Port of useSlashCompletion's useCompletionPositions: the replacement range
  * RELATIVE TO THE QUERY string (query[0] is the leading '/'), in code points.
+ *
+ * 日本語
+ * useSlashCompletion の useCompletionPositions の移植: 置換範囲を「クエリ文字列に対する相対位置」
+ * （query[0] は先頭の '/'）としてコードポイント単位で返す。
+ * 【補足】末尾が空白、またはサブコマンドを持つ親と完全一致 → 末尾に挿入（start = end = 長さ）。
+ * 引数補完中 → 引数部分を置換。入力中の語がある → その語を置換。それ以外 → '/' の後ろ全体を置換。
  */
 export function slashCompletionPositions(
   query: string,
@@ -596,6 +675,11 @@ export function slashCompletionPositions(
  * Port of useSlashCompletion's usePerfectMatch: the typed query already names
  * a runnable command exactly, so Enter should submit instead of accepting a
  * suggestion.
+ *
+ * 日本語
+ * useSlashCompletion の usePerfectMatch の移植: 入力済みのクエリが実行可能なコマンド名と
+ * 既に完全一致しているので、Enter は候補の確定ではなく送信として扱うべき状態かを判定する。
+ * 【補足】「実行可能」= action を持つコマンド（サブコマンドの入れ物だけのコマンドは除く）。
  */
 export function isPerfectSlashMatch(parsed: CommandParseResult): boolean {
   if (parsed.hasTrailingSpace) return false;
@@ -616,6 +700,12 @@ export function isPerfectSlashMatch(parsed: CommandParseResult): boolean {
  * published completion state — that state is render-derived and trails the
  * buffer by a render, and reading it on Enter accepts the row of an earlier
  * keystroke instead of submitting what was typed.
+ *
+ * 日本語
+ * 現時点のバッファから検出した補完対象に対する {@link isPerfectSlashMatch}。これにより、
+ * キーイベントを処理中の呼び出し側が、公開済みの補完状態に頼らずに判定できる。その状態は
+ * 描画から導出されるため 1 描画分バッファより遅れており、Enter のときにそれを読むと、
+ * 入力された内容を送信する代わりに、1 つ前のキー入力時点の候補行を確定してしまう。
  */
 export function isPerfectMatchForTarget(
   target: CompletionTarget,
@@ -638,6 +728,14 @@ export function isPerfectMatchForTarget(
  * the prefix fallback when fzf cannot run. Ranking follows the original's
  * compareRankedCommandMatches (strength → completionPriority → name-over-
  * alias → recency → fzf score → position → length → registration order).
+ *
+ * 日本語
+ * 1 つのコマンド階層に対する候補生成。useSlashCompletion の useCommandSuggestions の移植:
+ * 入力中の語が空なら表示対象のコマンドをすべて、最近使ったものを先頭にして並べる。空でなければ
+ * fzf のあいまい一致（正式名と別名の両方を索引化、大文字小文字を区別しない、v2 アルゴリズム）に
+ * かけ、fzf が動かない場合は前方一致にフォールバックする。並び順は元の compareRankedCommandMatches に
+ * 従う（一致の強さ → completionPriority → 別名より正式名 → 最近の利用 → fzf スコア → 位置 →
+ * 長さ → 登録順）。
  */
 export function subcommandSuggestions(
   parsed: CommandParseResult,
@@ -654,6 +752,8 @@ export function subcommandSuggestions(
         command: cmd,
         // Every candidate matches an empty query the same way; the recent-
         // first ordering below is what actually differentiates rows.
+        // 空のクエリにはすべての候補が同じように一致する。実際に行の順序を分けるのは
+        // 下の「最近使ったもの優先」の並び替えである。
         strength: MatchStrength.PREFIX,
         completionPriority: cmd.completionPriority ?? 0,
         recentScore: getRecentScore(cmd, recentCommands),
@@ -667,6 +767,7 @@ export function subcommandSuggestions(
     });
     ranked.sort((left, right) => {
       // Recently used commands are the most prominent with no query typed.
+      // クエリ未入力のときは、最近使ったコマンドを最も目立つ位置に置く。
       const recentDifference = right.recentScore - left.recentScore;
       if (recentDifference !== 0) {
         return recentDifference;
@@ -697,11 +798,19 @@ interface FzfCommandCacheEntry {
 // One Fzf instance per command-level array — keyed by the level's stable
 // reference (a subCommands array or the root list), NOT the filtered copy
 // the caller builds (which would defeat the WeakMap on every keystroke).
+// コマンド階層の配列ごとに Fzf インスタンスを 1 つ持つ。キーは階層の安定した参照
+// （subCommands の配列またはルートの一覧）であり、呼び出し側が作る絞り込み済みのコピーではない
+// （コピーをキーにすると、キー入力のたびに WeakMap のキャッシュが効かなくなる）。
+// 【補足】WeakMap はキーのオブジェクトが他から参照されなくなると、エントリーごと GC で回収される
+// Map。コマンド一覧が再読み込みで差し替わっても古い Fzf インスタンスがメモリに残らない。
 const fzfInstanceCache = new WeakMap<
   readonly SlashCommand[],
   FzfCommandCacheEntry
 >();
 
+// 【補足】指定階層の Fzf インスタンスを取得（キャッシュに無ければ生成）する。索引には
+// 表示対象のコマンドの正式名と別名の両方を入れ、commandMap で「一致した文字列 → コマンド」を引けるようにする。
+// 生成に失敗した場合は null を返し、呼び出し側は前方一致にフォールバックする。
 function getFzfForCommands(
   commands: readonly SlashCommand[],
 ): FzfCommandCacheEntry | null {
@@ -743,6 +852,12 @@ function getFzfForCommands(
  * performFuzzySearch + getPrefixSuggestions), keeping the best match per
  * command when both a name and an alias hit. `level` is the cache-key
  * source; `visible` its description/hidden-filtered view.
+ *
+ * 日本語
+ * fzf で順位付けした一致と、前方一致へのフォールバック（useCommandSuggestions の
+ * performFuzzySearch + getPrefixSuggestions）。正式名と別名の両方が一致した場合は、
+ * コマンドごとに最も良い一致だけを残す。`level` はキャッシュのキーの出所で、`visible` はそれを
+ * 説明の有無/hidden で絞り込んだもの。
  */
 function fuzzyOrPrefixSuggestions(
   level: readonly SlashCommand[],
@@ -756,6 +871,8 @@ function fuzzyOrPrefixSuggestions(
       const results = fzfInstance.fzf.find(partial);
       // Registration order over the full level (the original indexes
       // commandsToSearch the same way; fzf only holds visible items).
+      // 登録順は階層全体に対するもの（元の実装も commandsToSearch を同じように添字付けしている。
+      // fzf が保持しているのは表示対象の項目だけ）。
       const commandOrder = new Map(level.map((cmd, index) => [cmd, index]));
       const best = new Map<SlashCommand, RankedMatch>();
       results.forEach((result: FzfResultItem) => {
@@ -782,6 +899,7 @@ function fuzzyOrPrefixSuggestions(
       return Array.from(best.values()).sort(compareRankedMatches);
     } catch {
       // fall through to the prefix path
+      // 前方一致の経路へ処理を流す
     }
   }
   return prefixSuggestions(visible, partial, recentCommands);
@@ -790,6 +908,10 @@ function fuzzyOrPrefixSuggestions(
 /**
  * The deterministic prefix fallback (useSlashCompletion's
  * getPrefixSuggestions): exact matches score 100, plain prefixes 80.
+ *
+ * 日本語
+ * 決定的（結果が常に同じ）な前方一致のフォールバック（useSlashCompletion の
+ * getPrefixSuggestions）: 完全一致は 100 点、単純な前方一致は 80 点。
  */
 function prefixSuggestions(
   visible: readonly SlashCommand[],
@@ -831,6 +953,11 @@ function prefixSuggestions(
  * async (per-command `completion()` calls) and owned by the composer, so it
  * reports no suggestions here — check `parseSlashCommandQuery(...).
  * isArgumentCompletion` first.
+ *
+ * 日本語
+ * クエリに対する 1 回限りの同期的なスラッシュコマンド候補。引数補完は非同期（コマンドごとの
+ * `completion()` 呼び出し）で入力欄側が担当するので、ここでは候補を返さない。先に
+ * `parseSlashCommandQuery(...).isArgumentCompletion` を確認すること。
  */
 export function slashSuggestions(
   query: string,
@@ -842,7 +969,10 @@ export function slashSuggestions(
   return subcommandSuggestions(parsed, recentCommands);
 }
 
-/** Maps `command.completion()` results onto suggestions (ink toSuggestion). */
+/** Maps `command.completion()` results onto suggestions (ink toSuggestion). （`command.completion()` の結果を候補に変換する。ink の toSuggestion と同等） */
+// 【補足】completion() は文字列または CommandCompletionItem を返し得る。value の無い項目は捨てる。
+// `...(cond && { isDirectory })` は、条件が真のときだけプロパティを足すスプレッドのイディオム
+// （偽なら `...false` となり何も足されない）。
 export function commandCompletionItemsToSuggestions(
   items: ReadonlyArray<string | CommandCompletionItem>,
 ): Suggestion[] {
@@ -866,6 +996,8 @@ export function commandCompletionItemsToSuggestions(
     .filter((suggestion): suggestion is Suggestion => suggestion !== null);
 }
 
+// 【補足】SlashCommand を候補一覧の 1 行（Suggestion）に変換する。label は表示名（一致した別名や
+// 別名一覧を含み得る）、value は確定時に挿入する正式名。
 function toCommandSuggestion(
   command: SlashCommand,
   matchedAlias?: string,
@@ -882,15 +1014,19 @@ function toCommandSuggestion(
   };
 }
 
-/** Result of accepting one suggestion into the cursor line. */
+/** Result of accepting one suggestion into the cursor line. （候補 1 つをカーソル行に確定した結果） */
 export interface AppliedCompletion {
-  /** The new cursor-line text. */
+  /** The new cursor-line text. （新しいカーソル行のテキスト） */
   line: string;
-  /** Code-point column the caret lands on. */
+  /** Code-point column the caret lands on. （確定後にキャレットが置かれるコードポイント列） */
   cursorCol: number;
   /**
    * Set when the original would auto-submit on Enter-accept (leaf commands
    * with submitOnAccept): the `/name` text to submit instead of inserting.
+   *
+   * 日本語
+   * 元の実装が Enter での確定時に自動送信する場合（submitOnAccept を持つ末端コマンド）に
+   * 設定される: 挿入する代わりに送信すべき `/name` のテキスト。
    */
   submitNow?: string;
 }
@@ -907,6 +1043,20 @@ export interface AppliedCompletion {
  * completion insert AFTER the leading '/', so the value is used verbatim).
  * Without it, the whole-token range is replaced and the leading '/' is
  * re-added (top-level command and `@` behavior).
+ *
+ * 日本語
+ * useCommandCompletion.handleAutocomplete にあるカーソル行の置換規則の移植: [start, end) を
+ * 候補の値で置き換え、入力途中への挿入で直前の文字にくっついている場合は空白を前置し、
+ * 直後に空白が無ければ末尾に空白を付ける。ただしディレクトリは例外で、Tab でさらに深い階層の
+ * 補完を続けられるよう空白を付けない。
+ *
+ * SLASH の補完対象では、`slashRange` に `slashCompletionPositions` が計算したクエリ相対の
+ * 置換位置が入る（サブコマンドや引数の補完は先頭の '/' の「後ろ」に挿入するので、値をそのまま使う）。
+ * これが無い場合はトークン全体の範囲を置き換え、先頭の '/' を付け直す（トップレベルの
+ * コマンドと `@` の場合の挙動）。
+ * 【補足】例: 行 "/dir" で候補 "directory" を確定 → "/directory "、キャレットは末尾。
+ * `({ start, end } = target);` は既存の変数への分割代入（文の先頭が `{` だとブロックと
+ * 解釈されるため括弧で囲む必要がある）。
  */
 export function applyCompletion(
   currentLine: string,
@@ -971,7 +1121,8 @@ export function applyCompletion(
   };
 }
 
-/** Fixed display order of `@` category tabs (ink's CATEGORY_ORDER). */
+/** Fixed display order of `@` category tabs (ink's CATEGORY_ORDER). （`@` 補完のカテゴリタブの固定表示順。ink の CATEGORY_ORDER） */
+// 【補足】`@` 補完の候補はファイルだけでなく、セッション・MCP リソース・拡張機能も含み得る。
 const CATEGORY_ORDER: SuggestionCategory[] = [
   'file',
   'session',
@@ -984,6 +1135,10 @@ export type CompletionCategory = SuggestionCategory | 'all';
 /**
  * Tabs for a raw `@` suggestion set. A single present category yields just
  * `['all']`, which is what keeps the bar hidden for files-only results.
+ *
+ * 日本語
+ * `@` の生の候補集合に対するタブ一覧。存在するカテゴリが 1 つだけなら `['all']` だけを返し、
+ * これによりファイルだけの結果ではタブバーが表示されない。
  */
 export function atCategoryTabs(
   suggestions: readonly Suggestion[],
@@ -993,6 +1148,7 @@ export function atCategoryTabs(
   return ordered.length > 1 ? ['all', ...ordered] : ['all'];
 }
 
+// 【補足】選択中のタブで候補を絞り込む。category 未設定の候補はファイル扱い。
 export function filterByCategory(
   suggestions: readonly Suggestion[],
   category: CompletionCategory,
@@ -1002,7 +1158,7 @@ export function filterByCategory(
     : suggestions.filter((s) => (s.category ?? 'file') === category);
 }
 
-/** Step one tab, wrapping; a tab that left the set falls back to `'all'`. */
+/** Step one tab, wrapping; a tab that left the set falls back to `'all'`. （タブを 1 つ進める/戻す（端では折り返す）。選択中のタブが一覧から消えていれば `'all'` に戻る） */
 export function nextCategory(
   tabs: readonly CompletionCategory[],
   active: CompletionCategory,
@@ -1013,7 +1169,9 @@ export function nextCategory(
   return tabs[(idx + direction + tabs.length) % tabs.length];
 }
 
-/** What the view should show in the suggestion window. */
+/** What the view should show in the suggestion window. （候補ウィンドウに表示すべき内容） */
+// 【補足】最大 MAX_SUGGESTIONS_TO_SHOW 件の表示窓を、選択中の項目（activeIndex）が窓の最下段に
+// 来るようにずらして切り出す。hasMoreAbove/Below は「上/下にまだ候補がある」表示に使う。
 export function suggestionWindow(
   suggestions: readonly Suggestion[],
   activeIndex: number,
@@ -1042,6 +1200,8 @@ export function suggestionWindow(
   };
 }
 
+// 【補足】Enter 押下時の判断結果。noop = 何もしない、submit = text を送信、
+// newline-continuation = 直前の `\` を消して改行を入れる（呼び出し側が実施）。
 export type SubmitDecision =
   | { kind: 'noop' }
   | { kind: 'submit'; text: string }
@@ -1051,6 +1211,10 @@ export type SubmitDecision =
  * Enter decision from the original SUBMIT handler: whitespace-only input is a
  * no-op; a `\` right before the caret becomes a newline (the backslash is
  * removed by the caller); otherwise submit the whole buffer.
+ *
+ * 日本語
+ * 元の SUBMIT ハンドラーにある Enter の判断: 空白だけの入力なら何もしない。キャレットの直前が
+ * `\` なら改行にする（バックスラッシュは呼び出し側が取り除く）。それ以外はバッファ全体を送信する。
  */
 export function decideSubmit(
   text: string,
@@ -1069,18 +1233,26 @@ export function decideSubmit(
 // Pastes over the thresholds fold into a `[Pasted Content N chars]`
 // placeholder in the composer; the full text is restored when the buffer is
 // submitted (InputPrompt.tsx LARGE_PASTE_* thresholds + pendingPastes).
+//
+// 日本語
+// ── 大きな貼り付けの折りたたみ（ink の useBracketedPaste と同等） ──
+// しきい値を超える貼り付けは、入力欄では `[Pasted Content N chars]` というプレースホルダーに
+// 折りたたまれ、バッファを送信するときに全文が復元される（InputPrompt.tsx の LARGE_PASTE_* の
+// しきい値 + pendingPastes）。
+// 【補足】しきい値: 1000 文字超、または 10 行超。復元処理は ../utils/paste-placeholders.ts の
+// expandPendingPastePlaceholders（このファイルから再エクスポートしている）。
 
 export const LARGE_PASTE_CHAR_THRESHOLD = 1000;
 export const LARGE_PASTE_LINE_THRESHOLD = 10;
 
-/** Normalizes CRLF/CR pastes onto LF exactly like the original. */
+/** Normalizes CRLF/CR pastes onto LF exactly like the original. （元とまったく同じく、CRLF/CR の貼り付けを LF に正規化する） */
 export function normalizePastedText(raw: string): string {
   return raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
 }
 
-/** Whether a normalized paste must collapse into a placeholder. */
+/** Whether a normalized paste must collapse into a placeholder. （正規化済みの貼り付けをプレースホルダーに折りたたむべきか） */
 export function isLargePaste(pasted: string): boolean {
-  const charCount = [...pasted].length; // Unicode-aware, like the original
+  const charCount = [...pasted].length; // Unicode-aware, like the original （元と同様に Unicode を考慮。スプレッドでコードポイント単位に分割して数える）
   const lineCount = pasted.split('\n').length;
   return (
     charCount > LARGE_PASTE_CHAR_THRESHOLD ||
@@ -1088,7 +1260,8 @@ export function isLargePaste(pasted: string): boolean {
   );
 }
 
-/** The placeholder for one collapsed paste (ink nextLargePastePlaceholder). */
+/** The placeholder for one collapsed paste (ink nextLargePastePlaceholder). （折りたたんだ貼り付け 1 件分のプレースホルダー。ink の nextLargePastePlaceholder） */
+// 【補足】同じ文字数の貼り付けが複数あれば、2 件目以降に " #2" のような番号を付けて区別する。
 export function largePastePlaceholder(charCount: number, id: number): string {
   const base = `[Pasted Content ${charCount} chars]`;
   return id === 1 ? base : `${base} #${id}`;
@@ -1098,6 +1271,13 @@ export function largePastePlaceholder(charCount: number, id: number): string {
  * Allocates the next free placeholder id for a char count, marking it active
  * in `activeIds` so concurrent pastes of identical size get distinct ids
  * (ids freed by `freePastePlaceholderId` are reused, like the original).
+ *
+ * 日本語
+ * 文字数ごとに次の空き番号を割り当て、`activeIds` に使用中として記録する。これにより同じ
+ * サイズの貼り付けが同時に存在しても別々の番号になる（`freePastePlaceholderId` で解放された
+ * 番号は、元と同様に再利用される）。
+ * 【補足】activeIds は「文字数 → 使用中の番号の集合」の Map で、呼び出し側（input-prompt.tsx）が
+ * 保持し、この関数がその場で書き換える（副作用あり）。
  */
 export function nextLargePastePlaceholder(
   charCount: number,
@@ -1111,7 +1291,7 @@ export function nextLargePastePlaceholder(
   return largePastePlaceholder(charCount, id);
 }
 
-/** Parses a placeholder back into its char count and id. */
+/** Parses a placeholder back into its char count and id. （プレースホルダー文字列を解析して文字数と番号に戻す） */
 export function parsePastePlaceholder(
   placeholder: string,
 ): { charCount: number; id: number } | null {
@@ -1125,7 +1305,7 @@ export function parsePastePlaceholder(
   };
 }
 
-/** Frees a placeholder id for reuse (backspace deleted the placeholder). */
+/** Frees a placeholder id for reuse (backspace deleted the placeholder). （プレースホルダーの番号を解放して再利用可能にする。Backspace でプレースホルダーが削除されたとき） */
 export function freePastePlaceholderId(
   activeIds: Map<number, Set<number>>,
   charCount: number,
@@ -1136,7 +1316,9 @@ export function freePastePlaceholderId(
 
 export { expandPendingPastePlaceholders } from '../utils/paste-placeholders.js';
 
-/** The double-Esc clear state machine (500ms arm window). */
+/** The double-Esc clear state machine (500ms arm window). （Esc 2 回押しでクリアする状態機械。待機の時間枠は 500ms） */
+// 【補足】状態は timer の有無だけ: timer あり = 1 回目の Esc 後で 2 回目を待っている（armed）。
+// 時間枠が過ぎるとタイマーのコールバックで timer=null に戻る。
 export class EscapeClearModel {
   private timer: ReturnType<typeof setTimeout> | null = null;
 
@@ -1149,6 +1331,10 @@ export class EscapeClearModel {
   /**
    * Returns the effect for one Esc press: 'clear' empties the buffer,
    * 'arm' awaits a second press, 'noop' ignores (empty buffer).
+   *
+   * 日本語
+   * Esc 1 回の押下に対する効果を返す: 'clear' はバッファを空にする、'arm' は 2 回目の押下を
+   * 待つ、'noop' は無視する（バッファが空の場合）。
    */
   handleEscape(text: string): 'noop' | 'arm' | 'clear' {
     if (!this.armed) {
@@ -1160,7 +1346,7 @@ export class EscapeClearModel {
     return 'clear';
   }
 
-  /** Any non-Esc key resets the pending double-press, like the original. */
+  /** Any non-Esc key resets the pending double-press, like the original. （元と同様に、Esc 以外のキーが押されたら保留中の 2 回押しをリセットする） */
   disarm(): void {
     if (this.timer) {
       clearTimeout(this.timer);
@@ -1168,6 +1354,8 @@ export class EscapeClearModel {
     }
   }
 
+  // 【補足】unref() すると、このタイマーだけが残っていても Node.js のプロセス終了を妨げない。
+  // `?.()` は unref が存在する環境（Node.js）でだけ呼ぶためのオプショナル呼び出し。
   private arm(): void {
     this.disarm();
     this.timer = setTimeout(() => {
@@ -1181,12 +1369,20 @@ export class EscapeClearModel {
  * History edge decisions for the composer: the original walks history only
  * at the buffer edges, snapping the caret to the edge column on the first
  * press (the "two-step edge transition").
+ *
+ * 日本語
+ * 入力欄の履歴の端での判断: 元の実装はバッファの端にいるときだけ履歴を移動し、最初の押下では
+ * キャレットを端の列に寄せるだけにする（「2 段階の端遷移」）。
+ * 【補足】例: 複数行入力の 2 行目で ↑ → passthrough（エディタが 1 行目へ移動）。1 行目の途中で ↑ →
+ * snap-edge（行頭へ寄せる）。1 行目の行頭で ↑ → history（前の履歴に置き換え）。
  */
 export type HistoryEdgeDecision =
-  | { kind: 'passthrough' } // caret not at the edge → let the editor move it
-  | { kind: 'snap-edge' } // at edge row but not edge column → snap only
-  | { kind: 'history'; text: string }; // navigate → replace buffer text
+  | { kind: 'passthrough' } // caret not at the edge → let the editor move it （キャレットが端に無い → エディタに移動させる）
+  | { kind: 'snap-edge' } // at edge row but not edge column → snap only （端の行だが端の列ではない → 寄せるだけ）
+  | { kind: 'history'; text: string }; // navigate → replace buffer text （履歴を移動 → バッファのテキストを置き換える）
 
+// 【補足】↑ キー: 先頭行・先頭列にいるときだけ InputHistory.navigateUp() を呼ぶ。
+// 履歴が尽きた（null）場合も snap-edge として扱う。lineCount は ↑ の判定では使っていない。
 export function historyUpDecision(
   history: InputHistory,
   currentText: string,
@@ -1200,6 +1396,7 @@ export function historyUpDecision(
   return text === null ? { kind: 'snap-edge' } : { kind: 'history', text };
 }
 
+// 【補足】↓ キー: 最終行・行末にいるときだけ InputHistory.navigateDown() を呼ぶ。
 export function historyDownDecision(
   history: InputHistory,
   lineCount: number,

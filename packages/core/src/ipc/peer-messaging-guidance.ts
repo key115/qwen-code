@@ -14,7 +14,7 @@
 // Java のように明示的な implements がなくても、形が合えば Config をそのまま渡せる。
 // `isSafeMode?.()` はメソッドが存在する場合だけ呼ぶオプショナル呼び出し。
 // セーフモードなら原因を断定できるが、そうでなければ「アドレスが公開されていない」という事実だけを述べる
-// （設定でオフなのか起動失敗なのかは、ここからは判別できないため）。
+// 【推測】設定でオフなのか起動失敗なのかは、ここからは判別できないため。
 export function peerMessagingOffReason(config: {
   isSafeMode?(): boolean;
 }): string {

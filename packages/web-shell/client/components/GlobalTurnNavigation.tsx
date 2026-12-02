@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: セッション全体の「ターン」（ユーザー入力 1 回 + その応答）を縦に並んだ
+// 目盛り（tick）として表示するタイムライン・ナビゲーション。クリックやキーボード操作で任意のターンへ
+// ジャンプできる。DaemonTranscriptViewport.tsx から、ターン数が多い場合に表示される。
+// 【補足】数千ターンでも軽いよう「仮想スクロール（virtualization）」を自前で実装している:
+// 見えている範囲 + 前後 OVERSCAN 行だけを <li> として描画し、各行は絶対位置で配置する。
+// ターンのラベル等のインデックスは daemon/session/turn-navigation-store.ts のストアが
+// ページ単位（WEB_SHELL_TURN_INDEX_PAGE_SIZE = 200 件）で遅延ロードする。
 import {
   useEffect,
   useLayoutEffect,
@@ -26,9 +33,12 @@ import {
 } from './ui/tooltip';
 import timelineStyles from './MessageList.module.css';
 
+// 【補足】1 ターン分の行の高さ（px）と、表示範囲の外側に余分に描画する行数。
 const ROW_HEIGHT = 16;
 const OVERSCAN = 4;
 
+// 【補足】指定ターン（ordinal は 0 始まりの通し番号）の行がスクロール領域に見えるよう scrollTop を調整する。
+// 上にはみ出していれば行の上端に、下にはみ出していれば行の下端に合わせる。既に見えていれば何もせず false。
 function revealOrdinal(
   element: HTMLElement,
   ordinal: number,
@@ -47,6 +57,12 @@ function revealOrdinal(
   return true;
 }
 
+// 【補足】props:
+// - state: ターンナビゲーションストアの現在のスナップショット（総ターン数、ロード済みページ、選択中ターン等）
+// - store: ページの遅延ロード（loadOrdinal）を行うストア本体
+// - follow: 画面に表示中のターン範囲と現在のターン（スクロール追従のハイライト用）
+// - onSelect: ターンが選ばれたときに呼ぶコールバック（そのターンへジャンプする）
+// - action: タイムライン下部に置く追加ボタン等
 export function GlobalTurnNavigation({
   state,
   store,
@@ -69,6 +85,11 @@ export function GlobalTurnNavigation({
   const pendingFocus = useRef(false);
   const [failed, setFailed] = useState(false);
   const [retry, setRetry] = useState(0);
+  // 【補足】top: 現在のスクロール位置、height: 表示領域の高さ、focus: キーボードフォーカス対象のターン
+  // （ロービングタブインデックス方式で 1 つのボタンだけ tabIndex=0 にする）、pendingFocus: 描画後に
+  // フォーカスを移す必要があるかのフラグ（再描画を起こさないよう useRef）、failed/retry: ページ読込失敗時の再試行用。
+  // count は確定済みターン数 + 送信直後でまだ確定していない暫定ターン（provisional）を含めた数。
+  // start〜end が実際に描画する行の範囲。
   const count = state.effectiveTurnCount;
   const start = Math.max(
     0,
@@ -78,12 +99,15 @@ export function GlobalTurnNavigation({
     count,
     start + Math.ceil(height / ROW_HEIGHT) + 2 * OVERSCAN,
   );
+  // 【補足】ロード済みの全ページを「ordinal → エントリ」の Map に平坦化する。
   const entries = new Map(
     [...state.indexPages.values()].flatMap((page) =>
       page.turns.map((entry) => [entry.ordinal, entry] as const),
     ),
   );
 
+  // 【補足】表示領域の高さとボタン幅を計測し、ResizeObserver でサイズ変化を追跡する。
+  // useLayoutEffect は DOM 更新後・画面描画前に同期実行されるため、ちらつきなく計測結果を反映できる。
   useLayoutEffect(() => {
     const element = viewport.current;
     if (!element) return;
@@ -100,6 +124,7 @@ export function GlobalTurnNavigation({
     return () => observer.disconnect();
   }, []);
 
+  // 【補足】セッションごとに 1 回だけ、タイムラインを末尾（最新ターン）までスクロールしてフォーカス位置も末尾にする。
   const [initializedSession, setInitializedSession] = useState<string>();
   useLayoutEffect(() => {
     if (!count || initializedSession === state.sessionId) return;
@@ -111,6 +136,9 @@ export function GlobalTurnNavigation({
     setInitializedSession(state.sessionId);
   }, [count, state.sessionId, height, initializedSession]);
 
+  // 【補足】「現在のターン」: ジャンプ先をロード中ならその ordinal、そうでなければスクロール追従の現在ターン、
+  // それも無ければ選択中ターン。現在ターンが見えなくなったらタイムラインをスクロールして見せる。
+  // フォーカスがタイムライン内にある場合はフォーカスも追従させる。
   const selected = state.selected;
   const currentOrdinal =
     selected?.status === 'loading'
@@ -128,6 +156,8 @@ export function GlobalTurnNavigation({
     setTop(element.scrollTop);
   }, [currentOrdinal, count, height]);
 
+  // 【補足】描画範囲のうちまだインデックスが読み込まれていないターンについて、それを含むページの
+  // 先頭 ordinal を集める。暫定ターン（ordinal >= totalTurns）はサーバーにまだ無いので対象外。
   const missing = new Set<number>();
   for (
     let ordinal = start;
@@ -143,6 +173,10 @@ export function GlobalTurnNavigation({
   }
   const missingPages = [...missing].join(',');
   const focusOrdinal = Math.max(start, Math.min(focus ?? count - 1, end - 1));
+  // 【補足】不足ページを並列にロードする。依存配列に配列ではなく結合文字列 missingPages を使うことで、
+  // 毎回の再描画で新しい Set が作られても内容が同じなら effect を再実行しない。
+  // current フラグはアンマウント・依存変化後に届いた古い失敗結果で state を更新しないためのもの。
+  // retry を増やすと effect が再実行され再試行になる。
   useEffect(() => {
     if (!missingPages) return;
     let current = true;
@@ -159,6 +193,8 @@ export function GlobalTurnNavigation({
     };
   }, [missingPages, store, retry]);
 
+  // 【補足】キーボード移動などでフォーカス予約がある場合、対象ボタンが描画されたらフォーカスを移す
+  // （仮想スクロールのため、ボタンはスクロール後の再描画で初めて DOM に現れる）。
   useLayoutEffect(() => {
     if (!pendingFocus.current) return;
     const button = viewport.current?.querySelector<HTMLButtonElement>(
@@ -170,6 +206,10 @@ export function GlobalTurnNavigation({
     }
   }, [focus, start, end]);
 
+  // 【補足】下の JSX 内の既存コメント「Allow hover ticks to expand past the gutter without covering
+  // message hit targets.」の訳: ホバー時に目盛りが余白（gutter）の外まで広がれるようにしつつ、
+  // メッセージ側のクリック対象を覆わないようにする（-mr-8 / mr-8 と pointer-events の組み合わせ）。
+  // 【補足】キーボード操作: Home/End で先頭/末尾、↑↓ で 1 つずつ、PageUp/PageDown で 1 画面分移動する。
   return (
     <TooltipProvider disableHoverableContent>
       <nav

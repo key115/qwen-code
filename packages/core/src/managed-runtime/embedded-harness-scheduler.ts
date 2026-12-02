@@ -31,7 +31,7 @@ const debugLogger = createDebugLogger('EMBEDDED_HARNESS_SCHEDULER');
 
 // 【補足】ハンドラに渡される実行コンテキスト。
 // - fence: このリース（テナント/セッション/アクティベーション/ワーカー/世代 epoch）の識別子。
-//   ハンドラが下流のストアに書き込む際に「自分がまだ正当な実行者か」を示すフェンストークンとして使う想定。
+//   【推測】ハンドラが下流のストアに書き込む際に「自分がまだ正当な実行者か」を示すフェンストークンとして使う想定。
 // - signal: 中断シグナル（AbortSignal）。リース喪失・dispose・halt 時に abort され、
 //   ハンドラは協調的に処理を打ち切ることが期待される。
 export interface ManagedActivationHandlerContext {
@@ -217,7 +217,8 @@ export class EmbeddedHarnessScheduler {
   // 【補足】実行中の run（activationKey → ActiveRun）。サイズがそのまま使用中スロット数になる。
   private readonly active = new Map<string, ActiveRun>();
   // 【補足】pump を直列化するための Promise チェーンの末尾。requestPump() が次の pump を then でつなぐことで、
-  // 複数の pump が同時に走って同じ候補を二重 claim するのを防ぐ（非同期版のミューテックス）。
+  // pump が常に 1 つずつ走るようにする（非同期版のミューテックス）。【推測】同時に走ると active.size の確認と
+  // claim の間に別の pump が割り込み、スロット上限の超過や同じ候補の二重 claim が起き得るため。
   private pumpTail: Promise<void> = Promise.resolve();
   // 【補足】次回 pump を起こすタイマー（リース期限切れ回収・一時失敗後の再確認・メモリ待ちポーリング共用）。
   private recoveryTimer: NodeJS.Timeout | undefined;
@@ -345,7 +346,9 @@ export class EmbeddedHarnessScheduler {
   // 【補足】pump の実行を予約する。pumpTail の後ろに then でつなぐので、pump は常に 1 つずつ順番に走る。
   // 戻り値（result）は呼び出し元が待てるように元の成否を保つ一方、チェーン側（pumpTail）は catch で
   // 例外を halt に変換して常に resolve させ、後続の pump が詰まらないようにしている。
-  // 停止済みなら assertUsable() が投げ、その例外は halt（既に停止済みなので実質無視）に回る。
+  // 停止済みなら assertUsable() が投げ、その例外は halt() に回る。halt 済みなら halt() は何もしない（最初の理由を保持）が、
+  // dispose 済み（未 halt）だと 'is disposed' エラーが fatalError として記録されてしまう。そのため他の箇所では
+  // ウェイクやタイマーを仕掛ける前に disposed/fatalError を確認している。
   private requestPump(options?: {
     restartBlockedCadence?: boolean;
   }): Promise<void> {
@@ -1089,7 +1092,7 @@ export class EmbeddedHarnessScheduler {
    * その早いリースウェイクを採用する。いずれにせよ回収にはメモリ余裕が必要なので、それより遅い期限は
    * ポーリングで拾える。仕掛けたものを返す — 'lease' はブロック時のバックオフをリセットする
    * （リースの状態遷移は新たに claim できる機会だから）。
-   * 【補足】'none' は何も仕掛けなかったことを表す（待つべきリースが無く、ブロックもしていない）。
+   * 【補足】'none' は何も仕掛けなかったことを表す（待つべきリースが無くブロックもしていない、または停止済み）。
    */
   private scheduleRecoveryWake(
     blockedPollMs?: number,

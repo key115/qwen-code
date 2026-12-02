@@ -31,7 +31,8 @@ import { recordAutoSkillUsage } from '../skills/skill-curator.js';
 import { getCurrentToolCallSource } from '../code-mode/tool-call-runtime.js';
 
 // 【補足】このファイルの役割: モデルがスキル（SKILL.md で定義された手順書・専門知識）を読み込むための
-// `skill` ツール（SkillTool）。packages/core/src/config/config.ts で SkillManager がある場合に遅延登録される。
+// `skill` ツール（SkillTool）。packages/core/src/config/config.ts で registerLazy により遅延登録される
+// （SkillManager を持たないサブエージェント用 Config では登録しない）。
 // 主な流れ:
 //   1. モデルが skill ツールを名前付きで呼ぶ → validateToolParams() で存在・有効性・paths: 条件をチェック
 //   2. execute() でスキル本文（または MCP プロンプト等の「モデルが呼び出せるコマンド」）を読み込み、
@@ -546,7 +547,8 @@ export class SkillTool extends BaseDeclarativeTool<SkillParams, ToolResult> {
   //  - isSkillLoaded: 既に読み込み済みか（二重注入の防止）
   //  - isSkillHidden: モデルから隠されたスキルか
   //  - getPinnedSkill: ターン固定のスキル（ある場合）
-  // pinned は「同梱以外のスキルがターン固定スナップショットにある」場合のスナップショット。この場合の追跡は
+  // pinned は「ターン固定スナップショットがあり、要求されたスキルが同梱（bundled）スキルでない」場合の
+  // スナップショット（それ以外は undefined）。この場合の追跡は
   // そのターン限りで、ターン終了後に消えるディレクトリに対して重複判定しないよう、通常の追跡とは分けている。
   protected createInvocation(params: SkillParams) {
     const snapshot = getTurnSkillSnapshot();
@@ -998,7 +1000,8 @@ class SkillToolInvocation extends BaseToolInvocation<SkillParams, ToolResult> {
    * （privileged sink）である。AUTO モードでは、スキルが読み込まれる前に分類器がスキル名とインラインの引数を
    * 検査する必要があるが、スケジューラーは `finalPermission === 'allow'` のとき L4 で判定を省略してしまう。
    * この PR で追加した分類器への射影（toAutoClassifierInput）に到達できるよう、L3 の既定値は `'ask'` でなければならない。
-   * 【補足】L3 / L4 は coreToolScheduler の権限判定の段階を指す【推測】。
+   * 【補足】L3 / L4 は packages/core/src/core/permissionFlow.ts の evaluatePermissionFlow() の段階。
+   * L3 = ツール固有の既定権限（この getDefaultPermission）、L4 = PermissionManager のルールによる上書き。
    */
   override async getDefaultPermission(): Promise<PermissionDecision> {
     return 'ask';

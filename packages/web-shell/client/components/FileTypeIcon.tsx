@@ -1,3 +1,8 @@
+// 【補足】このファイルの役割: ファイル名（拡張子）と MIME タイプからファイル種類のアイコンを選んで描画する。
+// まず artifacts/ArtifactIcon.tsx の専用カラー画像アイコン（csv / pdf / word など）を優先し、
+// 該当しなければ lucide-react の汎用線画アイコンを使う。
+// 主な呼び出し元: FileAttachmentContent.tsx、ChatEditor.tsx、messages/UserMessage.tsx、
+// sources/SourceList.tsx、panels/EnvironmentPanel.tsx。
 import {
   BracesIcon,
   FileArchiveIcon,
@@ -17,6 +22,8 @@ import {
   getArtifactIconKind,
 } from './artifacts/ArtifactIcon';
 
+// 【補足】「拡張子の集合 → lucide アイコン」の対応表。配列の先頭から順に照合し、最初に一致したものを使う。
+// 型 `[ReadonlySet<string>, LucideIcon]` はタプル型（要素ごとに型が決まった固定長配列。Java には直接の対応がない）。
 const EXTENSION_ICONS: ReadonlyArray<[ReadonlySet<string>, LucideIcon]> = [
   [new Set(['json', 'jsonl', 'geojson']), BracesIcon],
   [
@@ -68,6 +75,7 @@ const EXTENSION_ICONS: ReadonlyArray<[ReadonlySet<string>, LucideIcon]> = [
   ],
 ];
 
+// 【補足】lucide アイコンの選択: 拡張子で一致 → MIME タイプの大分類（image/audio/video/text）→ 汎用 FileIcon。
 function iconForFile(name: string, mimeType?: string): LucideIcon {
   const extension = name.split('.').pop()?.toLowerCase() ?? '';
   for (const [extensions, Icon] of EXTENSION_ICONS) {
@@ -87,12 +95,18 @@ export function FileTypeIcon({
   absoluteStrokeWidth,
   ...props
 }: ComponentProps<LucideIcon> & { name: string; mimeType?: string }) {
+  // 【補足】props の残り（...props）は SVG 属性（aria-hidden、className など）としてそのまま渡す。
   const Icon = iconForFile(name, mimeType);
   const kind = getArtifactIconKind({
     kind: 'file',
     title: name.replace(/[?#]/g, '_'),
     mimeType,
   });
+  // 【補足】getArtifactIconKind に渡すタイトルから "?" と "#" を置換しているのは、
+  // URL のクエリ/フラグメントとして解釈されて拡張子判定がずれるのを防ぐため【推測】。
+  // 専用アイコン種別が見つかった場合、または lucide 側でも汎用アイコンしか無い場合は、
+  // ArtifactIcon の画像（汎用 'file' 画像を含む）を <svg><image> で描画する。
+  // それ以外（コードや JSON など lucide 側に専用アイコンがある場合）は lucide アイコンを使う。
   if (kind !== 'file' || Icon === FileIcon) {
     return (
       <svg width={size} height={size} {...props} data-file-type-icon={kind}>

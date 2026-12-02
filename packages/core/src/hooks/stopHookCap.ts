@@ -8,7 +8,9 @@
 // もう一度応答させる）できる連続回数の上限（cap）を決め、上限到達時の警告文を作る。
 // フックが毎回ブロックを返すと無限ループになるため、その安全弁として使われる。
 // 呼び出し元: config/config.ts（resolveStopHookBlockingCap で設定値を確定）、
-// tools/agent/agent.ts と agents/background-agent-resume.ts（警告文の生成・付加）。
+// core/client.ts（メインエージェントの Stop フック上限到達時の警告文生成）、
+// tools/agent/agent.ts と agents/background-agent-resume.ts（サブエージェント側の警告文の生成・付加）、
+// packages/cli/src/serve/hosted-harness-model.ts（上限値の確定と警告文生成）。
 // 【補足】優先順位: 環境変数 QWEN_CODE_STOP_HOOK_BLOCK_CAP > 設定値 > 既定値 8。上限は 100。
 
 export const DEFAULT_STOP_HOOK_BLOCK_CAP = 8;

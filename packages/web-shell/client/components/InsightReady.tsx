@@ -1,3 +1,6 @@
+// 【補足】このファイルの役割: Insight レポートの生成完了を表示し、生成されたレポートのパスを示す。
+// onInsightReportOpen が渡されていればパスをボタンにしてクリックでレポートを開けるようにし、
+// 無ければただのテキストとして表示する。MessageItem.tsx から呼ばれ、見た目は InsightProgress と CSS を共有する。
 import styles from './InsightProgress.module.css';
 import { useI18n } from '../i18n';
 

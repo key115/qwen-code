@@ -8,6 +8,14 @@ import { isFileSourcedEnvKey } from '../../../config/environment.js';
 import { parseJsoncObject } from '../../../utils/jsonc-editor.js';
 import { parseDiff } from './diff-plan.js';
 
+// 【補足】このファイルの役割: 「ドキュメントのナビゲーション定義（Nextra の docs/**/_meta.ts）の
+// 表示名だけを変える小さな差分」を判定し、軽量なレビュープロファイル `docs-nav` を適用して
+// よいかを決める。fetch-pr.ts が automaticReviewRequested() と isStaticDocsNavDiff() の両方を
+// 満たすときにプロファイルを付け、roster.ts / coverage.ts / resume.ts / agent-prompt.ts /
+// repo-context.ts は DOCS_NAV_PROFILE を見て処理を切り替える。
+// PR の内容を実行・評価せずに判定するため、_meta.ts を限定的なトークン解析で JSON に変換する。
+
+// 【補足】レビュープロファイル名。計画（plan）の reviewProfile に書かれる。
 export const DOCS_NAV_PROFILE = 'docs-nav';
 // This also guards paths embedded in git-show commands; keep the character
 // class closed when changing profile eligibility.
@@ -42,8 +50,16 @@ export function automaticReviewRequested(
   );
 }
 
+// 【補足】ナビゲーション定義の形。値は文字列（表示名）か、入れ子のオブジェクト。
+// 自分自身を参照する再帰的な型エイリアス（Java の Map<String, Object> を型で絞ったものに近い）。
 type NavObject = { [key: string]: string | NavObject };
 
+// 【補足】_meta.ts のソースを `export default { ... }` 形式のリテラルとして読み、JSON に
+// 変換して NavObject を返す。想定外の構文（関数呼び出し、変数参照、テンプレート文字列、
+// 大きすぎる入力、U+2028/2029 を含む入力など）があれば null を返し、通常の全面レビューに回す。
+// 手順: (1) 粘着フラグ `y` 付き正規表現で先頭から順にトークン化、(2) 空白とコメントを捨てる、
+// (3) `export default` を取り除く、(4) 識別子キーと単一引用符の文字列を JSON の文字列に変換、
+// (5) parseJsoncObject() で解析。
 function literalNavigation(source: string): NavObject | null {
   if (source.length > 32_768 || /[\u2028\u2029]/.test(source)) return null;
   // Recognize only this literal subset. Unsupported JavaScript stays on the
@@ -97,6 +113,8 @@ function literalNavigation(source: string): NavObject | null {
   }
 }
 
+// 【補足】表示に関わる部分（文字列値そのもの、title、display）を取り除いた残りを JSON 文字列で返す。
+// 変更前後でこの値が一致すれば「表示だけの変更」とみなせる。title/display が想定外の型なら null。
 function nonPresentation(value: string | NavObject): string | null {
   if (typeof value === 'string') return '{}';
   const { title, display, ...rest } = value;
@@ -107,6 +125,11 @@ function nonPresentation(value: string | NavObject): string | null {
   return JSON.stringify(rest);
 }
 
+// 【補足】差分が docs-nav プロファイルの対象かを判定する。fetch-pr.ts から呼ばれる。
+// 条件: (1) 変更ファイルは DOCS_NAV_PATH_RE に一致する 1 つだけ、(2) バイナリ・リネーム・
+// モード変更・新規/削除・コピーでない、(3) 変更行数が 1〜24 行、(4) 変更前後の両方が
+// literalNavigation() で読め、キーの集合と順序が同じ、(5) 各項目の表示以外の部分が不変。
+// readFile は base/head 各側のファイル内容を返すコールバック（git show 相当）。
 export function isStaticDocsNavDiff(
   diff: string,
   readFile: (side: 'base' | 'head', path: string) => string,

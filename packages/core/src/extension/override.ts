@@ -9,7 +9,7 @@
 //   "/home/me/proj/"   → そのディレクトリだけで有効
 //   "!/home/me/proj/*" → そのディレクトリ以下（サブディレクトリ含む）で無効（先頭 `!` が無効、末尾 `*` が配下全体）
 // 主な利用箇所: extension-store.ts の setLegacyPathActivation() / clearWorkspaceActivation() など
-// （旧形式のパスルール legacyPathRules の読み書き）。
+// （旧形式のパスルール legacyPathRules の読み書き）、extensionManager.ts（fromFileRule() でルールを復元して判定）。
 
 // 【補足】拡張機能 1 つ分の上書きルール（文字列）のリスト。
 export interface ExtensionEnablementConfig {

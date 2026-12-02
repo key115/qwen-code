@@ -65,7 +65,7 @@ const DOMAINS = {
 export type LocalShellStreamRecordDomain = keyof typeof DOMAINS;
 
 // 【補足】ManagedShellResultSession と同様のフェンシング（アクティベーション確認）を行うが、
-// 継承はせず独立したクラスになっている（受理の根拠が checkpoint ではなく child_run/monitor_run レコードのため）。
+// 継承はせず独立したクラスになっている（受理の根拠が checkpoint ではなく child_run/monitor_run レコードのため【推測】）。
 export class LocalShellStreamResultSession {
   // 【補足】構築時点のアクティベーション（書き込み権のリース）。以後の書き込みのたびに現在値と比較する。
   private readonly activation: ManagedSession['activation'];
@@ -134,7 +134,7 @@ export class LocalShellStreamResultSession {
    *    キャプチャポリシー・background フラグがこのインスタンスと一致するか検証する。
    * 2. セッションの拡張レコード（recordDomain, executionCallId）を取得・解析し、run の execution が
    *    dispatch_started / running_attached（実行中）であることを確認する。
-   * 3. captureId を [sessionKey, executionCallId, bindingGeneration] の SHA-256 先頭 32 桁から決定的に生成する
+   * 3. captureId を [sessionKey, executionCallId, bindingGeneration] の SHA-256（16 進文字列）の先頭 32 文字から決定的に生成する
    *    （同じ入力なら再実行・復旧時も同じ ID になる＝冪等）。
    * 4. identity を組み立て、同一 executionCallId で既に別の identity が準備済みなら競合として例外。
    * 5. LocalShellStreamCapture（書き込みのたびに assertWritable() で権限確認する sink）を返す。

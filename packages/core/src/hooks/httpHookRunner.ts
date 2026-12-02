@@ -53,13 +53,13 @@ const MAX_OUTPUT_LENGTH = 10000;
  *
  * 日本語
  * ホスト名を解決し、解決されたすべての IP がブロック対象範囲に無いことを検証する。
- * これは DNS レベルの SSRF 対策の中核であり、（Claude Code の実装に）合わせている。
+ * これは DNS レベルの SSRF 対策の中核であり、〜に合わせている（原文はここで途切れている）。
  *
  * 注意: Node.js ネイティブの `fetch` は（axios と違い）独自の `lookup` オプションをサポートしない。
  * リバインディングの時間窓を最小化するため、fetch 呼び出しの直前に解決済み IP を検証する。
  *
- * 【注意: 実装との差異】英語原文 1 段落目は "aligned with" の後が途切れており、何に合わせたのかが
- * 書かれていない（ssrfGuard.ts の記述から Claude Code の実装と推測される）。
+ * 【補足】英語原文 1 段落目は "aligned with" の後が途切れており、何に合わせたのかが
+ * 書かれていない。ssrfGuard.ts の記述から Claude Code の実装と思われる【推測】。
  * 【補足】戻り値は { ok, error? }。ok=false なら error に理由が入る。コールバック型の dns.lookup を
  * `new Promise` で包んで async/await で使えるようにしている。reject は一切使わず、常に resolve する。
  */

@@ -202,8 +202,8 @@ export class IdeClient {
 
   // 【補足】IDE への接続を試みる。試行順序:
   //  1. 未対応環境（currentIde 無し）なら Disconnected にして終了。
-  //  2. ロックファイルを再読み込みし、認証トークンとワークスペースパスを得る。
-  //     ワークスペースパスが現在の cwd を含まなければ（validateWorkspacePath）接続しない。
+  //  2. ロックファイルを再読み込みし、認証トークンとワークスペースパスを得る（ワークスペースパスが無ければ
+  //     環境変数 QWEN_CODE_IDE_WORKSPACE_PATH）。それが現在の cwd を含まなければ（validateWorkspacePath）接続しない。
   //  3. ロックファイルにポートがあれば HTTP 接続 → 失敗時は他のロックファイルのポートを試す（tryFallbackPorts）。
   //     stdio 設定があれば stdio 接続。
   //  4. 環境変数のポート（QWEN_CODE_IDE_SERVER_PORT 等）→ 環境変数の stdio 設定を試す。

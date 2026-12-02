@@ -59,6 +59,10 @@ const debugLogger = createDebugLogger('SKILL_HOOKS');
  * 引数: sessionHooksManager = セッションフック管理インスタンス、sessionId = 現在のセッション ID、
  * skill = フックを含むスキル設定。戻り値: 登録したフックの件数。
  *
+ * 【注意: 実装との差異】`once` は HTTP フック設定（types.ts）にしか無く、セッションフックを
+ * 自動削除する処理も見当たらない。実際は httpHookRunner.ts が実行「前」に実行済みとして記録し、
+ * 以後の実行をスキップするだけである（成功・失敗を問わない）。
+ *
  * 【補足】処理の流れ:
  *   1. skill.hooks が無ければ 0 を返す。
  *   2. イベント名 → マッチャー → フック の 3 重ループで走査する。

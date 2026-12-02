@@ -10,7 +10,7 @@
 // 主な呼び出し元:
 // - packages/core/src/managed-runtime/managed-session-resource-references.ts
 //   （参照グラフをたどって到達可能なリソースを集める処理）
-// - packages/core/src/managed-runtime/http-managed-session-store.ts（リソース種別の判定）
+// - packages/core/src/managed-runtime/http-managed-session-store.ts（リソース種別・サイズ上限の判定と参照の列挙）
 // - packages/cli/src/serve/hosted-harness-session/workspace-restore.ts（ワークスペース復元時の参照検証）
 // - packages/cli/src/serve/hosted-approval-continuation.ts / hosted-model-recovery.ts /
 //   hosted-turn-cleanup.ts（各レコードの本体を読み出す側）
@@ -34,9 +34,10 @@ export const HOSTED_RECOVERY_RESOURCE_KINDS = new Set([
   'hosted-turn-cleanup',
 ]);
 
-// 【補足】'hosted-model-request' レコードの最大バイト数（32 MiB）。モデルへのリクエスト本体は
+// 【補足】'hosted-model-request' レコードの最大バイト数（32 MiB）。【推測】モデルへのリクエスト本体は
 // 会話履歴を丸ごと含み得るため大きい。それ以外の復旧レコードは下の関数で 64 KiB に制限される。
-// packages/cli/src/serve/hosted-harness-model.ts（書き込み時）と hosted-model-recovery.ts（読み込み時）でも参照される。
+// http-managed-session-store.ts（種別ごとのサイズ上限）、packages/cli/src/serve/hosted-harness-model.ts
+// （書き込み時）と hosted-model-recovery.ts（読み込み時）でも参照される。
 export const HOSTED_MODEL_REQUEST_BYTES = 32 * 1024 * 1024;
 
 // 【補足】復旧リソースのバイト列を JSON として解析し、最低限の形を検証して返す。
@@ -88,7 +89,7 @@ export function parseHostedRecoveryResource(
 // 参照が置かれ得る場所は固定で、トップレベルの 5 フィールド（definitionRef 等）と、
 // `calls` 配列の各要素の inputRef / definitionRef。
 // 同じ resourceId が複数回現れた場合は 1 件にまとめるが、kind・スキーマ版・サイズ・ダイジェストの
-// いずれかが食い違えば改ざん/破損とみなして例外を投げる。
+// いずれかが食い違えば参照の矛盾（conflict）として ManagedSessionRecordError を投げる。
 // 用途: 参照グラフをたどって到達可能なリソースを確定する（復元時の検証やリソース保持判定）。
 // 呼び出し元: managed-session-resource-references.ts、cli の workspace-restore.ts など。
 export function hostedRecoveryReferences(

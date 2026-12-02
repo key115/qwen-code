@@ -27,7 +27,7 @@ import { stripAnsiAndControl } from '../utils/textUtils.js';
 
 const debugLogger = createDebugLogger('HOOK_REGISTRY');
 
-// 【補足】command 型フックに `args`（Claude Code 互換の引数配列）が指定されているかを判定する。
+// 【補足】command 型フックに `args`（引数配列。【推測】Claude Code のフック設定由来）が指定されているかを判定する。
 // Qwen Code は未対応なので、空配列以外の args を持つ定義は validateHookConfig でスキップされる。
 export function hasUnsupportedCommandHookArgs(
   config: Record<string, unknown>,
@@ -381,7 +381,7 @@ export class HookRegistry {
   // 【補足】reloadConfiguredHooks() で enabled 状態を引き継ぐためのキー。
   // 複数の値を配列にして JSON.stringify することで、区切り文字の衝突が起きない複合キーを作っている
   // （Java ならレコード型を Map のキーにするのに相当）。名前の無いフックは name が null になるため、
-  // 同じイベント/ソース/matcher の無名フック同士は区別できない点に注意。
+  // イベント/ソース/agentScope/matcher/sequential がすべて同じ無名フック同士は区別できない点に注意。
   private getHookStateKey(entry: HookRegistryEntry): string {
     return JSON.stringify([
       entry.eventName,
@@ -559,6 +559,7 @@ export class HookRegistry {
 
       // Add source to hook config (only for command and http hooks)
       // フック設定にソースを付与する（command と http フックのみ）
+      // 【注意: 実装との差異】条件は `type !== 'function'` なので、実際には prompt フックにも source が付く。
       // 【補足】設定オブジェクト自体を書き換えている点に注意（型上は source? を持つ command/http 用）。
       // 【推測】HookConfig 単体からも出所を辿れるようにするため。現状、core 内で config.source を
       // 読む箇所は見当たらず、実行計画では HookExecutionPlan.hookSources（hookPlanner.ts）が使われる。
@@ -589,7 +590,7 @@ export class HookRegistry {
    * 2. type ごとの必須フィールド（command→command, http→url, prompt→prompt）があること。
    * 3. function 型は callback が関数であること。
    * 4. 未対応の `args` を持つ command 型は不可。
-   * 5. Claude Code にあって Qwen Code が未対応のフィールド（onFailure, asyncRewake, if, once）は、
+   * 5. Qwen Code が未対応のフィールド（onFailure, asyncRewake, if, once。【推測】Claude Code のフック仕様由来）は、
    *    既定値（no-op）以外が設定されていれば警告だけ出して読み込みは続行する
    *    （http 型の once は例外的に警告しない）。
    * false を返すとそのフックはスキップされる。

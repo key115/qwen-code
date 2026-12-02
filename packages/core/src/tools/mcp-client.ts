@@ -608,7 +608,7 @@ export function mcpVersionNegotiationFor(
 
 // 【補足】SDK の MCP Client インスタンスを生成する。クライアント名・バージョン、ネゴシエーション方式、
 // ページ数上限、および MCP Apps 拡張（ツールの UI を HTML リソースで返す仕組み）の対応を宣言する。
-// McpClient のコンストラクターや、プール/非プールの接続作成時に呼ばれる。
+// 呼び出し元: McpClient のコンストラクターと connectToMcpServer()（プール経路も McpClient 経由で使う）。
 export function createMcpClient(name: string, cfg: MCPServerConfig): Client {
   return new Client(
     { name, version: '0.0.1' },
@@ -1276,7 +1276,7 @@ export class McpClient {
   }
 
   // 【補足】initialize 応答でサーバーが返した instructions（LLM 向けの利用説明）。
-  // システムプロンプトへの組み込みなどに使われる。
+  // McpClientManager.getServerInstructions() が集め、モデル向けのリマインダーに組み込まれる。
   getInstructions(): string | undefined {
     return this.instructions;
   }
@@ -1286,7 +1286,8 @@ export class McpClient {
   }
 
   // 【補足】MCP の resources/read を実行してリソース内容を取得する。
-  // 呼び出し元は ToolRegistry.readMcpResource（read_mcp_resource ツールや `@server:uri` 展開）。
+  // 呼び出し元は McpClientManager.readResource()（さらにその上流が ToolRegistry.readMcpResource で、
+  // read_mcp_resource ツールや `@server:uri` 展開から使われる）。
   // 結果は mcp-resource-content.ts の formatMcpResourceContents() で LLM 用に整形される。
   async readResource(
     uri: string,
@@ -1895,7 +1896,7 @@ export async function discoverMcpTools(
   }
 }
 
-// 【補足】`--mcp-server-command` 等で渡されたコマンド文字列を shell-quote で引数に分解し、
+// 【補足】設定 `mcp.serverCommand`（Config の mcpServerCommand）で渡されたコマンド文字列を shell-quote で引数に分解し、
 // `mcp` という名前のサーバーとして設定に追加する。さらに cwd が渡されていれば、cwd 未指定の
 // stdio サーバーにセッションの cwd を補う。
 /** Visible for Testing （テストのために公開） */
@@ -3110,7 +3111,8 @@ export async function connectToMcpServer(
           >;
           try {
             // Try to discover OAuth configuration from the base URL
-            // ベース URL から OAuth 設定の発見を試みる（失敗時は 1 回だけリトライ）
+            // ベース URL から OAuth 設定の発見を試みる
+            // 【補足】retryWithBackoff は一時的なネットワークエラーのときだけ指数バックオフで再試行する（mcp-retry.ts）。
             oauthConfig = await retryWithBackoff(
               () => OAuthUtils.discoverOAuthConfig(baseUrl),
               `${mcpServerName}/oauth-discovery`,

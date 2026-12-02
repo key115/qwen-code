@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Node.js（V8 エンジン）のヒープ上限フラグ `--max-old-space-size` を
+// オプション文字列から読み取り・除去・引き上げする関数と、テスト実行がメモリ不足で落ちたかを判定する関数。
+// - 呼び出し元: lib/sandboxed-exec.ts（raiseNpmHeap で npm_config_node_options を作る）、
+//   lib/workspaces.ts（heapFlagMb）、lib/npm-toolchain.ts（ranOutOfHeap / killedFromOutside で失敗理由を 'heap' / 'killed' に分類）
+// 用途: build-test 段階のテスト/ビルドの失敗が「差分の欠陥」か「メモリ不足というインフラ要因」かを
+// 区別し、レビュー用メモの文言を変える（npm-toolchain.ts の memoryDeath / failureSentences）。
+// また sandboxed-exec.ts ではテスト実行時のヒープ上限を引き上げる。
+
 /** V8's heap-limit flag, in the spellings V8 accepts. */
 // V8 が受け付ける各表記のヒープ上限フラグ。
 export const MAX_OLD_SPACE_FLAG = '--max[-_]old[-_]space[-_]size';
@@ -27,6 +35,8 @@ const HEAP_TOKEN_RE = new RegExp(
 // 指定がなければ undefined。
 // 複数あるときは、V8 が採用する最後の指定を返す。
 export function heapFlagMb(options: string): number | undefined {
+  // 【補足】matchAll は g フラグ付き正規表現の全一致を順に返すイテレーター。
+  // m[1] は `=6144` 形式の値、m[2] は空白区切り形式の値（どちらか一方だけが入る）。
   let mb: number | undefined;
   for (const m of options.matchAll(HEAP_TOKEN_RE)) {
     const value = m[1] || m[2];
@@ -67,6 +77,8 @@ const NPM_ENV_REF_RE = /(?<!\\)(\\*)\$\{([^${}]+)\}/g;
 // npm はここから読んだ ${VAR} を展開する一方、options は npmNodeOptions ですでに展開済みである。
 // npm がエスケープを外す規則に合わせて個々の表記をエスケープし、スクリプトには二重展開せず、npm が算出した値を渡す。
 export function raiseNpmHeap(options: string, mb: number): string | undefined {
+  // 【補足】`?.` はオプショナルチェーン: raiseHeap が undefined（引き上げ不要）なら replace を呼ばず undefined を返す。
+  // 置換関数は `${X}` の直前のバックスラッシュ列を 2 倍にし、さらに `\$` を付けて npm の展開を抑止する。
   return raiseHeap(options, mb)?.replace(
     NPM_ENV_REF_RE,
     (_, esc: string, name: string) => `${esc}${esc}\\\${${name}}`,

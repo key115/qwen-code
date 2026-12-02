@@ -144,7 +144,7 @@ export function restoreUserPromptSubmitContextReceipt(
  * 全体が UserPromptSubmit のタグ付きコンテキストブロックである末尾の part を取り除く。
  * 通常の注入はユーザー自身の part の後ろに追加される。来歴が無い場合、一致する part が唯一の part なら
  * ユーザーが書いたテキストとして残す。何も除去しなければ同じ配列参照をそのまま返す。
- * 【補足】ここは受領印を見ず形だけで判定する（表示・タイトル生成用の除去なので安全側に倒す）。
+ * 【補足】ここは受領印を見ず形だけで判定する（呼び出し元の services/sessionTitle.ts がタイトル生成前の除去に使う）。
  * `<T>` はジェネリクスで、part の型を問わず使える。
  */
 export function stripTrailingUserPromptSubmitContextPart<T>(
@@ -192,7 +192,8 @@ export function stripTrailingUserPromptSubmitContextPart<T>(
  * そうやってブロックを救出することがある）場合に一致とする。ユーザーやモデルが書いただけのタグ付きテキストは
  * どんなエントリ形状でも受領印を持たないので、新たな配信を抑止しない。来歴を確認できないときは従来どおり注入する。
  * 【補足】既存英語コメントの末尾 2 行は直前の文の重複（編集の名残）と思われる。
- * 呼び出し元: core/llm-chat.ts（圧縮後に同じブロックを二重に追加しないための判定）。
+ * 呼び出し元: core/llm-chat.ts（圧縮後に同じブロックを二重に追加しないための判定）、
+ * cli の acp-integration/session/Session.ts。
  */
 export function hasUserPromptSubmitContext(
   entry: unknown,

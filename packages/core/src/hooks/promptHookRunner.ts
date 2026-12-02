@@ -355,7 +355,9 @@ export class PromptHookRunner {
         throw error;
       }
       // 【補足】フック設定でメインと異なるモデルが指定された場合は、そのモデル用の
-      // ContentGenerator を解決する。failClosed: true は解決できなければ失敗させる指定【推測】。
+      // ContentGenerator を解決する。failClosed: true は、そのモデル用のジェネレーターを
+      // 作れないときにメインのジェネレーターへ黙ってフォールバックせず例外を投げる指定
+      // （core/baseLlmClient.ts の resolveForModel() 参照）。
       // ここでも timeout/abort と競わせる。`...(signal ? [abortPromise] : [])` は
       // signal がある時だけ配列要素を追加する条件付きスプレッド。
       if (model !== this.getModel()) {
@@ -406,7 +408,8 @@ export class PromptHookRunner {
         thinkingConfig: { includeThoughts: false },
       };
 
-      // 【補足】第 2 引数 'prompt_hook' はリクエストの用途を示す識別子（ログ・テレメトリ用）【推測】。
+      // 【補足】第 2 引数 'prompt_hook' は ContentGenerator.generateContent() の userPromptId。
+      // ユーザー入力由来ではないため、用途を示す固定文字列を渡している（ログ・テレメトリの紐づけ用）【推測】。
       internalSignal.throwIfAborted();
       const response = await Promise.race([
         generator.generateContent(

@@ -25,7 +25,8 @@
 // 【補足】このファイルの役割: 宛先文字列が「同一プロセス内のチーム（リーダー/メンバー）宛て」か
 // 「別セッション（ピア）宛て」かを判定する isInProcessRecipient() を提供する。
 // 呼び出し元: packages/core/src/tools/send-message.ts（送信経路の決定と予約名チェック）、
-// packages/core/src/tools/list-agents.ts（ピア一覧から予約名と衝突するものを除外）。
+// packages/core/src/tools/list-agents.ts（予約名と衝突するピアは素の名前ではなく `name [ref]` 形式で
+// 表示させる。advertisablePeerAddress() の isReserved として渡す）。
 
 import { sanitizeName } from '../agents/team/teamHelpers.js';
 import { LEADER_NAME } from '../agents/team/types.js';

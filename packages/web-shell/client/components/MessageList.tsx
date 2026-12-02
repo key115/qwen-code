@@ -1,3 +1,15 @@
+// 【補足】このファイルの役割: Web Shell のチャット履歴（トランスクリプト）本体を描画する
+// MessageList コンポーネントと、その表示用データ変換関数群を定義する。
+// - 受け取った Message[]（daemon から届いたメッセージ）を DisplayItem[]（表示行）へ変換する
+//   （ツールグループの分割・コンパクト集約、並列エージェントのグループ化、ターン折りたたみ、
+//   ターン成果物カードの挿入など）。
+// - 仮想スクロール（@tanstack/react-virtual）、末尾追従スクロール、過去履歴のページング、
+//   セッションタイムライン（右側のターン一覧）、メッセージ位置へのジャンプ（ハイライト）を担う。
+// - 主な利用元: components/TranscriptViewport.tsx、components/DaemonTranscriptViewport.tsx、
+//   components/WebShellTranscript.tsx。MessageListHandle は App.tsx / ChatPane.tsx /
+//   hooks/useMessageNavigation.ts からスクロール操作に使われる。
+// - export されている純粋関数（groupParallelAgents, applyTurnCollapse 等）は
+//   MessageList.test.ts で単体テストされている。
 import { getSourcesByTurn } from './sources/sourceEntries';
 import {
   forwardRef,
@@ -119,8 +131,15 @@ const AGENT_SUMMARY_COLLAPSE_DELAY_MS = 400;
 // A reconciled-terminal sibling whose completion notification is delayed (not
 // lost) lands within moments; bound the unmatched-completion hold so a truly
 // lost notification cannot hide the final footer forever.
+//
+// 日本語
+// 照合済み（reconciled）で終了扱いになった兄弟エージェントの完了通知が「遅れて」届く場合
+// （失われたのではなく）は、すぐに到着する。対応の取れない完了通知を待つ時間に上限を設け、
+// 本当に失われた通知のせいで最終フッターが永遠に隠れたままにならないようにする。
 const UNMATCHED_AGENT_COMPLETION_GRACE_MS = 5_000;
 
+// 【補足】MessageList に渡されるプロパティ（props）。Java でいえば コンストラクタ引数の DTO に近い。
+// `?:` は省略可能（optional）なプロパティ。on〜 で始まるものは親コンポーネントが渡すコールバック。
 export interface MessageListProps {
   deletion?: MessageDeletionControls;
   messages: Message[];
@@ -128,23 +147,23 @@ export interface MessageListProps {
   hookStatisticsSessionId?: string;
   terminalBackgroundShellTaskIds?: ReadonlySet<string>;
   pendingApproval: PermissionRequest | null;
-  /** Run /context detail, exactly like typing it (context-usage panels). */
+  /** Run /context detail, exactly like typing it (context-usage panels). （/context detail を入力したのと同じように実行する。コンテキスト使用量パネル用） */
   onShowContextDetail?: () => void;
-  /** Open a context instruction file in a read-only preview. */
+  /** Open a context instruction file in a read-only preview. （コンテキスト指示ファイル（QWEN.md 等）を読み取り専用プレビューで開く） */
   onOpenMemoryFile?: (
     file: DaemonContextMemoryDetail,
     workspaceCwd: string,
   ) => void;
-  /** Click an uploaded image in a user message to preview it in the right panel. */
+  /** Click an uploaded image in a user message to preview it in the right panel. （ユーザーメッセージ内のアップロード画像をクリックすると右パネルでプレビューする） */
   onImagePreview?: (src: string, alt?: string) => void;
   onAttachmentPreview?: (file: AttachmentPreviewRequest) => void;
   onInsightReportOpen?: (path: string) => void;
-  /** Open the in-place editor; return true when a host owns the lifecycle. */
+  /** Open the in-place editor; return true when a host owns the lifecycle. （その場編集エディタを開く。ホスト側がライフサイクルを管理する場合は true を返す） */
   onEditUserMessage?: (
     targetTurnIndex: number,
     content: string,
   ) => boolean | void;
-  /** Send the text confirmed in the in-place editor. `false` keeps it open. */
+  /** Send the text confirmed in the in-place editor. `false` keeps it open. （その場編集で確定したテキストを送信する。`false` を返すとエディタは開いたまま） */
   onSubmitUserMessageEdit?: (
     targetTurnIndex: number,
     content: string,
@@ -160,6 +179,11 @@ export interface MessageListProps {
    * Identity of the session whose transcript `messages` show. Block ids are
    * per-session ordinals, so changing it resets the reading pause, collapse
    * overrides, pagination keep-open, pending page snapshots and scroll anchor.
+   *
+   * 日本語
+   * `messages` が表示しているトランスクリプトのセッション識別子。ブロック ID は
+   * セッションごとの連番なので、この値が変わると「読書中の一時停止」、折りたたみの上書き、
+   * ページングによる展開維持、保留中のページスナップショット、スクロールアンカーをリセットする。
    */
   sessionKey?: string;
   transcriptBlockCount?: number;
@@ -179,6 +203,13 @@ export interface MessageListProps {
    * by a restored replay are settled before render — and stay settled when
    * the session responds again, for as long as their content is unchanged —
    * which is what hosts observe through MarkdownRenderContext.isStreaming.
+   *
+   * 日本語
+   * エージェントがまだ応答中なら true。その間、最新ターンは展開されたまま折りたためず、
+   * ストリーミング出力が隠れることはない。false の場合、復元されたリプレイが残した
+   * 古い assistant / thinking / tool-group 内 thought の「ストリーミング中」フラグを描画前に
+   * 確定（false に）する。セッションが再び応答し始めても、内容が変わらない限り確定状態を保つ。
+   * ホストはこれを MarkdownRenderContext.isStreaming として観測する。
    */
   isResponding?: boolean;
   welcomeHeader?: ReactNode;
@@ -192,12 +223,22 @@ export interface MessageListProps {
    * When true, scroll the tail content into view the moment it first appears
    * even if the user had scrolled up. Opt-in per caller so unrelated inline
    * panels don't yank the reader to the bottom. Defaults to false.
+   *
+   * 日本語
+   * true の場合、末尾コンテンツ（tailContent）が初めて現れた瞬間に、ユーザーが上へ
+   * スクロールしていても末尾を表示位置へスクロールする。無関係なインラインパネルで
+   * 読者が最下部へ引き戻されないよう、呼び出し側ごとのオプトイン。既定は false。
    */
   autoScrollTailIntoView?: boolean;
   /**
    * Height reserved for app-level floating UI below the transcript, such as the
    * bottom todo/status panel. When it changes while the transcript is following
    * the bottom, perform one more bottom alignment after layout settles.
+   *
+   * 日本語
+   * トランスクリプトの下に重なるアプリ全体のフローティング UI（下部の todo / ステータス
+   * パネル等）のために確保する高さ。最下部追従中にこれが変わったら、レイアウト確定後に
+   * もう一度最下部へ合わせ直す。
    */
   bottomOverlayInset?: number;
   hideSessionTimeline?: boolean;
@@ -266,9 +307,17 @@ function getLastTurnStartMessageId(messages: Message[]): string | null {
   return null;
 }
 
+// 【補足】DisplayItem は仮想リストの 1 行に相当する「表示用アイテム」の判別共用体
+// （discriminated union）。`type` フィールドで種類を見分ける（Java の sealed interface +
+// instanceof 分岐に近い）。
+// - 'message': 通常のメッセージ 1 件（最終回答なら turnCollapse でターン指標を持つ）
+// - 'parallel_agents': 並列実行されたサブエージェント群をまとめた 1 行
+// - 'turn_collapse': 折りたたまれたターンの見出し行
+// - 'turn_outputs': ターンの成果物（ファイル変更・アーティファクト・予約タスク）カード
+// `Extract<U, {type:'message'}>` はユニオン U から該当メンバーだけを取り出す型ユーティリティ。
 export type DisplayItem =
   | (Extract<ParallelAgentDisplayItem, { type: 'message' }> & {
-      /** Metrics info for the final answer assistant message. */
+      /** Metrics info for the final answer assistant message. （最終回答の assistant メッセージに付く指標情報） */
       turnCollapse?: TurnCollapseHead;
     })
   | Extract<ParallelAgentDisplayItem, { type: 'parallel_agents' }>
@@ -338,6 +387,11 @@ function isStandaloneTool(tool: ACPToolCall): boolean {
   return isCompletedAskUserQuestion(tool) || !!getMcpAppDisplay(tool.rawOutput);
 }
 
+// 【補足】複数ツールを含む tool_group のうち、単独表示すべきツール（回答済みの
+// AskUserQuestion や MCP App 表示を持つツール）を独立した tool_group に切り出す。
+// 例: [Read, AskUser(完了), Grep] → [Read] / [AskUser] / [Grep] の 3 メッセージ。
+// 2 つ目以降の分割片には `${元id}-${先頭ツールのcallId}` という ID を振り、React key の衝突を防ぐ。
+// 変更が無ければ元の配列をそのまま返す（参照同一性を保ち、useMemo の再計算を減らすため）。
 function splitStandaloneToolGroups(messages: Message[]): Message[] {
   const result: Message[] = [];
   let changed = false;
@@ -382,6 +436,9 @@ function splitStandaloneToolGroups(messages: Message[]): Message[] {
   return changed ? result : messages;
 }
 
+// 【補足】コンパクト表示モード用: 連続する thinking と tool_group を 1 つの
+// 「要約 tool_group」に集約する。承認待ちツールを含むグループと単独表示ツールは集約しない
+// （承認 UI や MCP App が折りたたまれて見えなくならないように）。
 function mergeCompactToolGroups(
   messages: Message[],
   pendingApproval: PermissionRequest | null,
@@ -406,6 +463,8 @@ function mergeCompactToolGroups(
 
     // A run of thinking + adjacent tool groups aggregates into one summary,
     // keeping the original interleaved order.
+    // 連続する thinking と隣接 tool_group のまとまり（run）を、元の交互の順序を保ったまま
+    // 1 つの要約に集約する。
     const run: Message[] = [];
     let lastRunIdx = i - 1;
     let j = i;
@@ -431,6 +490,9 @@ function mergeCompactToolGroups(
       // A lone thought or tool stays a standalone row: only multi-item runs
       // aggregate into a summary. A parallel-agent-only run keeps its direct
       // x/x row; it nests only when thinking or other tools join the run.
+      // 単独の thought やツールは独立した行のまま残す（要約にするのは複数要素の run のみ）。
+      // 並列エージェントだけの run は直接の x/x 行を保ち、thinking や他ツールが加わったときだけ
+      // 要約の中に入れ子にする。
       for (const item of run) result.push(item);
       i = lastRunIdx + 1;
       continue;
@@ -439,6 +501,9 @@ function mergeCompactToolGroups(
     // Each thought remembers the tool that follows it. Consecutive agents may
     // later render as one row anchored at the first agent; launch narration
     // bound to later agents follows that aggregate row.
+    // 各 thought は直後に続くツールを記憶する（beforeToolCallId）。連続するエージェントは後で
+    // 先頭エージェントを基点とする 1 行にまとめて描画されることがあり、後続エージェントに
+    // 紐づく起動時の説明文はその集約行に従う。
     const thoughts: NonNullable<DaemonToolGroupMessage['thoughts']> = [];
     const thoughtsAwaitingTool: Array<(typeof thoughts)[number]> = [];
     for (const item of run) {
@@ -465,6 +530,8 @@ function mergeCompactToolGroups(
       // Synthetic id so the aggregated group never collides with an original
       // message key: React then remounts instead of carrying the expanded
       // summary state into non-compact mode.
+      // 集約グループが元メッセージの key と衝突しないよう合成 ID を使う。これにより React は
+      // 展開済みの要約状態を非コンパクトモードへ持ち越さず、再マウントする。
       id: summaryRunId(run[0]!.id),
       role: 'tool_group',
       tools,
@@ -477,6 +544,10 @@ function mergeCompactToolGroups(
   return result;
 }
 
+// 【補足】ストリーミング中の高速パス: コンパクト集約済みリストの末尾付近（tailPosition は
+// 負のインデックス）にある要約グループの最後の thought だけを、届いた thinking の内容で
+// 差し替えた新しい配列を返す。毎フレーム全メッセージを再集約するコストを避けるため。
+// 条件に合わない場合は undefined を返し、呼び出し側は通常の全再計算にフォールバックする。
 function updateCompactStreamingThinkingTail(
   messages: readonly Message[],
   tail: DaemonThinkingMessage,
@@ -510,6 +581,8 @@ function updateCompactStreamingThinkingTail(
   return result;
 }
 
+// 【補足】ストリーミング中フラグ（isStreaming）が残ったままのメッセージを「確定済み」に
+// したコピーを返す（イミュータブル更新。変更が無ければ同じ参照を返す）。
 function settleStaleStreamingMessage(message: Message): Message {
   if (message.role === 'assistant' || message.role === 'thinking') {
     return message.isStreaming ? { ...message, isStreaming: false } : message;
@@ -530,6 +603,11 @@ function settleStaleStreamingMessage(message: Message): Message {
  * idle-settle latch records it so a responding render can tell a stale replay
  * row (content never changes) from a genuinely live row that reused the id
  * (content grows every tick).
+ *
+ * 日本語
+ * 確定対象メッセージが持つ内容（ストリーミングフラグは無視）。アイドル時の確定ラッチは
+ * これを記録しておき、応答中の描画で「古いリプレイ行（内容が変わらない）」と
+ * 「同じ ID を再利用した本当に生きている行（毎ティック内容が増える）」を区別できるようにする。
  */
 function staleStreamingContentSignature(message: Message): string | undefined {
   if (message.role === 'assistant' || message.role === 'thinking') {
@@ -542,7 +620,10 @@ function staleStreamingContentSignature(message: Message): string | undefined {
 }
 
 /** Settled copies are pure in the source message; reuse them per source
- * object instead of recloning the same latched rows every streaming frame. */
+ * object instead of recloning the same latched rows every streaming frame.
+ * （確定済みコピーは元メッセージだけで決まる純粋な値なので、ストリーミングの毎フレームで
+ * 同じラッチ済み行を複製し直さず、元オブジェクト単位で WeakMap にキャッシュして再利用する）
+ * 【補足】WeakMap はキーのオブジェクトが不要になれば GC で自動的にエントリも消える。 */
 function settleStaleStreamingMessageCached(
   cache: WeakMap<Message, Message>,
   message: Message,
@@ -559,18 +640,29 @@ function settleStaleStreamingMessageCached(
  * Reads ignore latches recorded for another `sessionKey`: block ids are
  * per-projection ordinals, so a different session's latch can never be
  * trusted to denote the rows on screen.
+ *
+ * 日本語
+ * アイドル時の描画で確定させた ID と、確定時点の内容の対応表。別の `sessionKey` で
+ * 記録されたラッチは読み取り時に無視する。ブロック ID は投影（projection）ごとの連番なので、
+ * 別セッションのラッチが画面上の行を指しているとは決して信用できないため。
  */
 interface SettledStaleMessages {
   sessionKey: string | undefined;
   ids: ReadonlyMap<string, string>;
 }
 
+// 【補足】Message[] → DisplayItem[] 変換の入口。終了済みバックグラウンドエージェントの
+// ツール表示を正規化してから、adapters/parallelAgentGrouping.ts の groupParallelAgents で
+// 並列エージェントを 1 行にまとめる。getSessionTimelineEntries や MessageList 本体から呼ばれる。
 export function groupParallelAgents(sourceMessages: Message[]): DisplayItem[] {
   return groupParallelAgentsBase(
     normalizeTerminalBackgroundAgentTools(sourceMessages),
   );
 }
 
+// 【補足】仮想スクロールの各行に使う安定キーを作る。種類ごとに接頭辞を付けて衝突を防ぐ。
+// 実行中ターンの折りたたみ行は開始時刻（liveStartedAt）もキーに含め、新しい実行で
+// 行が作り直されるようにしている。
 export function getDisplayItemVirtualKey(item: DisplayItem): string {
   if (item.type === 'parallel_agents') return `group:${item.key}`;
   if (item.type === 'turn_outputs') return `outputs:${item.key}`;
@@ -583,6 +675,9 @@ export function getDisplayItemVirtualKey(item: DisplayItem): string {
   return `msg:${item.key}`;
 }
 
+// 【補足】各ターンの末尾に「ターン成果物カード」（turn_outputs: ファイル変更・
+// アーティファクト・予約タスク）を挿入する。ターン境界はユーザー/シェルプロンプト行で判定。
+// 最終ターンは応答中（isResponding）の間は成果物が確定していないので挿入しない。
 export function attachTurnOutputs(
   items: DisplayItem[],
   isResponding: boolean,
@@ -617,6 +712,9 @@ export function attachTurnOutputs(
     // that trails the turn rather than after it. Status rows are not turn
     // content, and the walk stops at the turn's own last row, so the card can
     // never land inside the turn.
+    // このカードはターン自身の内容を締めくくるものなので、ターンの後ろに続くローカルの
+    // 要約（recap）より上に置く。ステータス行はターンの内容ではなく、走査はターン自身の
+    // 最後の行で止まるため、カードがターンの途中に入り込むことはない。
     let insertAt = result.length;
     for (let index = result.length - 1; index >= 0; index -= 1) {
       const item = result[index];
@@ -648,6 +746,8 @@ export function attachTurnOutputs(
   return result;
 }
 
+// 【補足】実行中（または自動展開中）の並列エージェント行を、そのターンの末尾へ移動する。
+// 実行中のエージェント群が常にターンの一番下（最新の位置）に見えるようにするため。
 export function pinActiveParallelAgentsToTurnEnd(
   items: DisplayItem[],
   automaticallyExpandedKeys?: ReadonlySet<string>,
@@ -685,11 +785,20 @@ export interface ApplyTurnCollapseOptions {
    * Per-turn user override keyed by the turn's user-message id:
    * `true` = forced expanded, `false` = forced collapsed. Turns absent from the
    * map follow the default (completed turns collapse).
+   *
+   * 日本語
+   * ターンごとのユーザーによる上書き。キーはターンのユーザーメッセージ ID。
+   * `true` = 強制展開、`false` = 強制折りたたみ。マップに無いターンは既定動作
+   * （完了したターンは折りたたむ）に従う。
    */
   overrides: ReadonlyMap<string, boolean>;
   /**
    * True while the agent is still answering. The final turn then stays expanded
    * and un-collapsible so live output is never hidden.
+   *
+   * 日本語
+   * エージェントが応答中なら true。その間、最終ターンは展開されたまま折りたためず、
+   * 実行中の出力が隠れることはない。
    */
   isResponding: boolean;
   activeTurnStartedAt?: number;
@@ -698,6 +807,11 @@ export interface ApplyTurnCollapseOptions {
    * Whether the final turn's collapse should keep waiting for unmatched
    * background-agent completions. Pass false once the bounded grace expires
    * so a lost notification cannot pin the turn expanded forever.
+   *
+   * 日本語
+   * 最終ターンの折りたたみを、対応の取れないバックグラウンドエージェント完了通知の到着まで
+   * 待たせ続けるかどうか。上限付きの猶予が切れたら false を渡し、失われた通知のせいで
+   * ターンが永遠に展開されたまま固定されないようにする。
    */
   waitForUnmatchedAgentCompletions?: boolean;
   /**
@@ -705,6 +819,12 @@ export interface ApplyTurnCollapseOptions {
    * screen before the completion landed, summary narration still expected).
    * Pass false once the caller's grace window expires so a summary that never
    * arrives cannot pin the turn (and its parallel-agents group) open forever.
+   *
+   * 日本語
+   * 対応の取れた通知の「順序待ち」（完了通知が届く前に最終回答が既に画面にあり、
+   * 要約の説明文がまだ届く見込みの状態）に上限を設ける。呼び出し側の猶予時間が切れたら
+   * false を渡し、届かない要約のせいでターン（とその並列エージェントグループ）が
+   * 永遠に開いたままにならないようにする。
    */
   waitForOrderedNarration?: boolean;
   terminalBackgroundShellTaskIds?: ReadonlySet<string>;
@@ -713,6 +833,11 @@ export interface ApplyTurnCollapseOptions {
    * Tool-call id of a pending approval, if any. The turn containing it is
    * force-expanded so the inline approve/reject UI is never folded away (mirrors
    * compact mode's `isForceExpandGroup`).
+   *
+   * 日本語
+   * 承認待ちのツール呼び出し ID（あれば）。それを含むターンは強制展開され、インラインの
+   * 承認/拒否 UI が折りたたまれて隠れることはない（コンパクトモードの
+   * `isForceExpandGroup` と同じ考え方）。
    */
   pendingApprovalCallId?: string | null;
   includeSubagentToolUsageInMetrics?: boolean;
@@ -722,9 +847,16 @@ export interface ApplyTurnCollapseOptions {
    * the user prompt), and the anchor fallback (a turn collapsed while a
    * history anchor sat on it). Entries persist until the user toggles the
    * turn or the screen is cleared; an explicit user toggle always wins.
+   *
+   * 日本語
+   * 完了していても展開したまま保つターン。由来は 2 つ: ページングによる分割ターン検出
+   * （ページングでユーザープロンプトが補完される前に、ターンの末尾部分が既に画面に
+   * 表示されていた場合）と、アンカーのフォールバック（履歴アンカーが載っている間に
+   * ターンが折りたたまれた場合）。エントリはユーザーがターンを切り替えるか画面がクリア
+   * されるまで残る。ユーザーの明示的な切り替えが常に優先される。
    */
   paginatedExpanded?: ReadonlySet<string>;
-  /** Master switch; when false the items pass through untouched. */
+  /** Master switch; when false the items pass through untouched. （マスタースイッチ。false の場合アイテムはそのまま素通りする） */
   enabled: boolean;
 }
 
@@ -734,6 +866,13 @@ export interface ApplyTurnCollapseOptions {
  * while the agent ran), and taking it as that turn's final answer would fold
  * the main reply on collapse and move the copy / feedback / branch footer
  * onto the agent's reply.
+ *
+ * 日本語
+ * セッション内のワークスペースエージェントからの返信かどうか。これはセッション自身の回答では
+ * ない。その記録はメインモデルのターンの途中に入り込むことがあり（エージェント実行中に
+ * ユーザーがプロンプトを送った場合）、それをターンの最終回答とみなすと、折りたたみ時に
+ * メインの回答が畳まれ、コピー/フィードバック/ブランチのフッターがエージェントの返信側に
+ * 移ってしまう。
  */
 function isAgentReply(item: DisplayItem): boolean {
   return (
@@ -758,11 +897,19 @@ function isFinalContentCandidate(
     // runtime (transcriptToMessages copies `textBlock.text` through). Guard it:
     // `applyTurnCollapse` runs in render, so a bare `.trim()` would blank the
     // whole transcript.
+    // `content` の型は `string` だが、daemon の SSE テキストは実行時に undefined になりうる
+    // （transcriptToMessages が `textBlock.text` をそのまま写すため）。ガードしておく:
+    // `applyTurnCollapse` は描画中に動くので、素の `.trim()` で例外が出るとトランスクリプト
+    // 全体が真っ白になってしまう。
     !!item.message.content &&
     item.message.content.trim().length > 0
   );
 }
 
+// 【補足】ターン範囲 (start, end] を後ろから走査し、「最終回答」とみなせる行の
+// インデックスを返す（無ければ -1）。回答テキストより後ろにツール実行などの作業行がある場合、
+// その回答は途中経過なので最終回答にしない。バックグラウンド通知でターンが再開された
+// マーカーを越えたら「後続作業あり」フラグをリセットする。
 function findFinalAnswerIndex(
   items: readonly DisplayItem[],
   start: number,
@@ -823,6 +970,8 @@ function collectFinalAssistantTurnIds(
     }
     // A turn that still owns active background-agent work is not final,
     // whether it is the latest turn or the user has moved on to a newer one.
+    // 実行中のバックグラウンドエージェント作業を抱えるターンは、最新ターンであっても、
+    // ユーザーが既に新しいターンへ進んでいても、確定（final）とはみなさない。
     if (
       gateBackgroundAgentStatus &&
       turnHasActiveBackgroundAgent(items, start, end)
@@ -846,6 +995,9 @@ function collectFinalAssistantTurnIds(
 
 // A passive completion can split one streamed answer into several rows.
 // Keep those segments, but stop at work or an automatic execution marker.
+// 受動的な完了通知（background_task_completed）によって、1 つのストリーミング回答が
+// 複数行に分割されることがある。それらの断片は回答の一部として残すが、作業行や自動実行の
+// マーカーに当たったら遡りを止める。
 function findAnswerStartIndex(
   items: readonly DisplayItem[],
   start: number,
@@ -891,6 +1043,12 @@ function isTurnFromSession(data: unknown): boolean {
  * non-final background notifications, and background result markers. Final
  * content and other system/shell/insight rows (errors, cancellations, command
  * output) are kept visible even when the turn is collapsed.
+ *
+ * 日本語
+ * ターンの「隠せるステップ」: ツール実行、プラン、ターン途中の assistant テキスト、
+ * 最終でないバックグラウンド通知、バックグラウンド結果マーカー。最終的な内容や、
+ * その他の system/shell/insight 行（エラー、キャンセル、コマンド出力）はターンを
+ * 折りたたんでも表示したまま残す。
  */
 function isHideableStep(item: DisplayItem, isFinalAnswer: boolean): boolean {
   if (item.type === 'parallel_agents') return true;
@@ -903,6 +1061,7 @@ function isHideableStep(item: DisplayItem, isFinalAnswer: boolean): boolean {
       return true;
     case 'assistant':
       // An agent's reply is its own message, kept like a user row.
+      // エージェントの返信は独立したメッセージなので、ユーザー行と同様に表示を残す。
       return !isFinalAnswer && !isAgentReply(item);
     case 'thinking':
       return true;
@@ -911,6 +1070,7 @@ function isHideableStep(item: DisplayItem, isFinalAnswer: boolean): boolean {
         return !isFinalAnswer;
       }
       // A turn another session's reply started keeps its source in view.
+      // 別セッションからの返信で始まったターンは、その発生源の行を表示したまま残す。
       if (
         item.message.source === 'background_notification_turn_started' &&
         isTurnFromSession(item.message.data)
@@ -934,6 +1094,10 @@ function isHideableStep(item: DisplayItem, isFinalAnswer: boolean): boolean {
       // assign to `never` here. At runtime (e.g. a newer daemon sending an
       // unknown role) it falls through as not-hideable — kept visible rather
       // than crashing the transcript or vanishing from a collapsed turn.
+      // コンパイル時の網羅性チェック: DaemonMessage に新しい role が追加されると、ここで
+      // `never` への代入が型エラーになる（Java の switch パターンマッチの網羅性に近い）。
+      // 実行時（例: 新しい daemon が未知の role を送ってきた場合）は「隠せない」扱いで
+      // 素通りさせる。トランスクリプトをクラッシュさせたり折りたたみで消したりせず表示を残す。
       const _exhaustive: never = item.message;
       return false;
     }
@@ -1030,6 +1194,8 @@ function compactTimelineText(
     : compact;
 }
 
+// 【補足】タイムライン表示用に Markdown 記法を簡易的に取り除く。コードは一時的に
+// \u0000番号\u0000 のプレースホルダーへ退避し、強調記号の除去処理から守ってから最後に戻す。
 function cleanTimelineMarkdown(raw: string | null | undefined): string {
   if (!raw) return '';
   const inlinePlaceholders: string[] = [];
@@ -1111,12 +1277,17 @@ function isScheduledTaskMessage(message: {
 
 // Collapse and timeline turns start at chat prompts and shell prompts; new-chat
 // auto-follow still uses getLastUserMessageId so shell prompts do not jump.
+// 折りたたみとタイムラインのターンは、チャットプロンプトとシェルプロンプトから始まる。
+// 新規チャットの自動追従は引き続き getLastUserMessageId を使うので、シェルプロンプトでは
+// 表示位置がジャンプしない。
 function isTurnStartMessage(message: Message): boolean {
   return message.role === 'user' || message.role === 'user_shell';
 }
 
 // Find the turn head (user message id) owning the message referenced by a
 // `msg:` row key, when the message is still present.
+// `msg:` 形式の行キーが指すメッセージを所有するターン先頭（ユーザーメッセージ ID）を探す
+// （そのメッセージがまだ存在する場合のみ）。
 function turnIdOfMessageRow(
   messages: Message[],
   rowKey: string,
@@ -1127,6 +1298,9 @@ function turnIdOfMessageRow(
   // through it so the key still maps to its turn when looked up in the raw
   // message list, including after a page extending the run re-keyed the
   // aggregate.
+  // コンパクト集約行のキーには run の先頭メンバー ID が埋め込まれている。それを経由して
+  // 解決することで、生のメッセージ一覧で引いてもキーが正しいターンに対応する
+  // （run を延長するページの読み込みで集約行のキーが変わった後でも）。
   messageId = summaryRunFirstMemberId(messageId) ?? messageId;
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
@@ -1141,6 +1315,7 @@ function turnIdOfMessageRow(
 }
 
 // True when the given turn currently renders as a collapsed turn_collapse row.
+// 指定ターンが現在、折りたたまれた turn_collapse 行として描画されていれば true。
 function isTurnCollapsedInVisibleItems(
   items: DisplayItem[],
   turnId: string,
@@ -1160,6 +1335,7 @@ function timelineDetailSnippetForMessage(
   switch (message.role) {
     case 'thinking':
       // Thinking content may include private model reasoning; keep details label-only.
+      // thinking の内容にはモデルの非公開の推論が含まれうるので、詳細はラベルだけにする。
       return t ? t('timeline.kind.thought') : 'thinking';
     case 'assistant':
       return compactTimelineText(message.content, 120, { stripMarkdown: true });
@@ -1254,6 +1430,10 @@ function timelineDetailForTurn(
   return t ? t('timeline.noActivity') : 'No activity';
 }
 
+// 【補足】セッションタイムライン（ターン一覧ナビゲーション）のエントリを作る。
+// メッセージをターン先頭（user / user_shell）で区切り、各ターンについて
+// ラベル（プロンプト先頭 32 文字）、詳細（最終回答の要約、無ければ各ステップの要約）、
+// 含まれるノード種別（thought/tool/agents など）をまとめる。
 export function getSessionTimelineEntries(
   messages: readonly Message[],
   t?: (key: string, vars?: Record<string, string | number>) => string,
@@ -1362,6 +1542,9 @@ function toolTimelineSignature(tool: ACPToolCall): string {
   ].join(':');
 }
 
+// 【補足】タイムラインの再計算が必要かを判定するための文字列シグネチャ。タイムラインに
+// 影響する情報だけを連結する（ストリーミング中の本文は 'streaming' に置き換え、
+// 1 文字ごとの再計算を避ける）。
 export function getSessionTimelineSignature(
   messages: readonly Message[],
 ): string {
@@ -1470,6 +1653,10 @@ function assistantContentTimestamp(item: DisplayItem): number | undefined {
 /**
  * Main-agent token usage contribution of a row. Subagent usage is carried by
  * the root agent tool's execution summary and is added separately below.
+ *
+ * 日本語
+ * 行ごとのメインエージェントのトークン使用量。サブエージェントの使用量は、ルートの
+ * エージェントツールの実行サマリ（executionSummary）に含まれており、下で別途加算する。
  */
 function itemAssistantUsage(item: DisplayItem):
   | {
@@ -1545,6 +1732,10 @@ function itemToolCallCount(item: DisplayItem): number {
 /**
  * Walk backwards from `index` to the user-message row that heads its turn and
  * return that turn's id, or null when `index` precedes the first turn.
+ *
+ * 日本語
+ * `index` から後ろ向きに、そのターンの先頭にあるユーザーメッセージ行まで遡り、
+ * そのターンの ID を返す。`index` が最初のターンより前なら null を返す。
  */
 export function findTurnIdForIndex(
   items: readonly DisplayItem[],
@@ -1587,6 +1778,8 @@ function timelineIndexForDisplayIndex(
   return entryIndexById.get(turnId) ?? null;
 }
 
+// 【補足】画面に見えている行インデックス群から、タイムライン上で「いま見えている範囲」
+// （開始/終了エントリ番号と現在位置）を求める。タイムラインのハイライト表示に使う。
 export function getSessionTimelineRangeForIndexes(
   visibleItems: readonly DisplayItem[],
   visibleItemIndexes: readonly number[],
@@ -1648,8 +1841,21 @@ export function getSessionTimelineRangeForIndexes(
  * final answer's own thinking is stripped so only its purple-prefixed content
  * remains. Returns the original array untouched when disabled or when there is
  * nothing to collapse.
+ *
+ * 日本語
+ * 完了した各ターンを「プロンプトと最終回答」だけに畳み、途中のステップ（thinking、
+ * ツール呼び出し、ターン途中の assistant テキスト）をプロンプト行に付いたトグルの裏に隠す。
+ * ターンは 1 つのユーザーメッセージから次のユーザーメッセージ直前までで、その「最終回答」は
+ * 可視内容を持つ最後の assistant 行。折りたためる各ターンの先頭ユーザー行には
+ * `TurnCollapseHead` が付き、折りたたみ時は隠れる中間行が取り除かれ、最終回答自身の
+ * thinking も除かれて紫色の接頭辞付きの内容だけが残る。無効時や畳むものが無い場合は
+ * 元の配列をそのまま返す。
+ * 【注意: 実装との差異】この JSDoc は本来 applyTurnCollapse（下方で export されている関数）の
+ * 説明だが、someTurnToolCall の直前に置かれている。また現行実装では先頭ユーザー行ではなく、
+ * その直後に独立した 'turn_collapse' 行を挿入して TurnCollapseHead を持たせている。
+ * 「最終回答自身の thinking を除く」処理も applyTurnCollapse 内には見当たらない。
  */
-/** Does any tool-carrying row in [start, end] hold a tool matching `pred`? */
+/** Does any tool-carrying row in [start, end] hold a tool matching `pred`? （範囲 [start, end] のツールを持つ行に、`pred` を満たすツールがあるか） */
 function someTurnToolCall(
   items: readonly DisplayItem[],
   start: number,
@@ -1667,7 +1873,7 @@ function someTurnToolCall(
   return false;
 }
 
-/** Does any tool group / parallel-agents row in [start, end] own `callId`? */
+/** Does any tool group / parallel-agents row in [start, end] own `callId`? （範囲 [start, end] のツールグループ/並列エージェント行が `callId` を持つか） */
 function turnOwnsCallId(
   items: DisplayItem[],
   start: number,
@@ -1731,6 +1937,7 @@ function completedBackgroundShellTaskIds(
     if (!data || typeof data !== 'object' || Array.isArray(data)) continue;
     if (!('kind' in data) || data.kind !== 'shell') continue;
     // Shell background notifications are terminal-only.
+    // シェルのバックグラウンド通知は終了時にしか来ないので、通知があれば完了済みとみなせる。
     const taskId = 'taskId' in data ? data.taskId : undefined;
     if (typeof taskId === 'string') taskIds.add(taskId);
   }
@@ -1786,6 +1993,8 @@ function backgroundAgentCallIds(item: DisplayItem): string[] {
   // Launches core rejected (status 'failed') never registered a background
   // task, so no completion notification can ever arrive for them; counting
   // them as awaited would keep the turn open forever.
+  // core が起動を拒否したもの（status 'failed'）はバックグラウンドタスクとして登録されて
+  // いないため、完了通知は決して届かない。待ち対象に数えるとターンが永遠に開いたままになる。
   if (item.type === 'parallel_agents') {
     return item.agents
       .filter(
@@ -1805,6 +2014,9 @@ function backgroundAgentCallIds(item: DisplayItem): string[] {
   return [];
 }
 
+// 【補足】system メッセージがバックグラウンドエージェントの完了通知なら、
+// { callId（対応するツール呼び出し ID。不明なら無し）, 終了ステータス, 終了時刻 } を返す。
+// data が無い古い形式でも本文が "background agent " で始まれば完了扱いにする。
 function backgroundAgentCompletionForMessage(message: Message): {
   callId?: string;
   status: TerminalBackgroundAgentStatus;
@@ -1870,6 +2082,9 @@ function backgroundAgentCompletion(
     : null;
 }
 
+// 【補足】完了通知が届いているのにツール側の状態がまだ「実行中」のバックグラウンド
+// エージェントを、通知のステータス/終了時刻で終了状態に投影（projection）して表示を揃える。
+// 1) 全メッセージから完了通知を callId 単位で集める → 2) 該当ツールを置き換えた新配列を返す。
 function normalizeTerminalBackgroundAgentTools(messages: Message[]): Message[] {
   const updates = new Map<
     string,
@@ -1918,6 +2133,8 @@ interface BackgroundAgentSummaryState {
 
 // Returns null when nothing in this turn's tail awaits a background summary:
 // no notification landed, or a terminal turn status precedes every one.
+// このターン末尾にバックグラウンド要約を待つものが何も無ければ null を返す
+// （通知が 1 件も届いていない、またはすべての通知より後ろにターン終了ステータスがある場合）。
 function backgroundAgentSummaryState(
   items: DisplayItem[],
   start: number,
@@ -1962,6 +2179,9 @@ function backgroundAgentSummaryState(
   // scan above may cross turns. The anonymous fallback must stay inside this
   // turn: sweeping older turns would let a launch whose notification was lost
   // pin this turn open forever.
+  // 通知は起動から数ターン後に届くことがあるため、上の callId 照合による走査はターンを
+  // またぎうる。一方、匿名（callId 無し）のフォールバックはこのターン内に留める必要がある:
+  // 古いターンまで走査すると、通知が失われた起動のせいでこのターンが永遠に開いたままになる。
   for (let i = end; i >= start; i--) {
     if (latestAgentLaunchIndex >= 0) break;
     if (backgroundAgentCallIds(items[i]).length > 0) {
@@ -2029,6 +2249,10 @@ function turnAwaitsBackgroundSummary(
   // model already delivered its final answer before the notification and no
   // narration follows within the caller's grace window, the wait releases so
   // the turn (and its parallel-agents group) can collapse.
+  // 失われた完了通知がターンを保持できるのは呼び出し側の猶予時間の間だけ。下の順序ルールは、
+  // 要約の説明文がまだ届く見込みのある「対応の取れた通知」専用。こちらも同様に上限付きで、
+  // 通知より前にモデルが既に最終回答を出していて、猶予時間内に説明文が続かなければ待ちを
+  // 解除し、ターン（とその並列エージェントグループ）を折りたためるようにする。
   if (state.sawAgentCompletion && state.unmatchedAgentCallIds.size > 0) {
     return waitForUnmatchedAgentCompletions;
   }
@@ -2044,6 +2268,12 @@ function turnAwaitsBackgroundSummary(
   );
 }
 
+// 【補足】ターン折りたたみの本体（説明は上方の誤配置された JSDoc を参照）。処理の流れ:
+// 1. ターン先頭（user / user_shell）のインデックスを集める。
+// 2. 各ターンについて、実行中エージェント・MCP App・未完了シェル・承認待ちなど
+//    「開いたままにすべき条件」と、最終回答の位置を調べる。
+// 3. 隠せるステップ数・トークン使用量・ツール呼び出し数・経過時間などの指標を集計する。
+// 4. ユーザー行の直後に 'turn_collapse' 行を挿入し、折りたたみ時は中間ステップを除外する。
 export function applyTurnCollapse(
   items: DisplayItem[],
   {
@@ -2080,6 +2310,8 @@ export function applyTurnCollapse(
   const result: DisplayItem[] = [];
   // Anything before the first prompt (e.g. a session-restore banner) is not
   // part of any turn and passes through verbatim.
+  // 最初のプロンプトより前にあるもの（例: セッション復元のバナー）はどのターンにも属さないので、
+  // そのまま出力する。
   for (let i = 0; i < userIdxs[0]; i++) result.push(items[i]);
 
   for (let k = 0; k < userIdxs.length; k++) {
@@ -2186,6 +2418,7 @@ export function applyTurnCollapse(
         item.message.thoughts
       ) {
         // Compact mode folds thinking into tool summaries; count it too.
+        // コンパクトモードでは thinking がツール要約の中に畳み込まれているので、それも数える。
         thinkingCount += item.message.thoughts.length;
       }
       if (
@@ -2257,6 +2490,8 @@ export function applyTurnCollapse(
     if (hasPendingApproval || (hiddenCount === 0 && !hasMetrics)) {
       // Nothing to add: the inline approve/reject UI must stay reachable, or the
       // turn has neither foldable steps nor a measured metric. Emit it untouched.
+      // 追加するものが無い: インラインの承認/拒否 UI には常に到達できる必要があるか、
+      // そのターンには畳めるステップも計測済みの指標も無い。そのまま出力する。
       for (let i = start; i <= end; i++) result.push(items[i]);
       continue;
     }
@@ -2268,6 +2503,12 @@ export function applyTurnCollapse(
     // expanded and shows a chevron-less metrics line. An explicit user toggle
     // always wins; a turn whose tail was shown before pagination finished its
     // head stays open so that content never vanishes mid-read.
+    // 畳めるステップを持つターンにはシェブロン（▸）が付き、ストリーミング中、バックグラウンド
+    // 作業が実行中、または最新ターンが未完了の間は既定で展開される。それ以外は新しいターンが
+    // 始まった時点で折りたたまれる。ステップの無いターン（例: 単なる「hi」への返答）は畳むものが
+    // 無いので展開のままで、シェブロン無しの指標行を表示する。ユーザーの明示的な切り替えが
+    // 常に優先され、ページングで先頭が補完される前に末尾が表示されていたターンは、読書中に
+    // 内容が消えないよう開いたままにする。
     const shouldStayOpen =
       isActiveTurn ||
       hasActiveAgent ||
@@ -2286,6 +2527,7 @@ export function applyTurnCollapse(
             : shouldStayOpen;
     const collapsed = !expanded;
     // Push the user message
+    // ユーザーメッセージを出力する
     result.push({
       type: 'message',
       key: head.key,
@@ -2294,6 +2536,8 @@ export function applyTurnCollapse(
 
     // Insert standalone turn_collapse item right after user message
     // This keeps the toggle at the top of the turn regardless of expand state
+    // ユーザーメッセージの直後に独立した turn_collapse 行を挿入する。
+    // こうすることで、展開状態にかかわらずトグルが常にターンの先頭に来る。
     const turnCollapseInfo: TurnCollapseHead = {
       turnId,
       collapsed,
@@ -2315,6 +2559,7 @@ export function applyTurnCollapse(
       for (let i = start + 1; i <= end; i++) {
         const item = items[i]!;
         // Attach turnCollapse to final answer for metrics display
+        // 指標表示のため、最終回答に turnCollapse を付ける
         if (
           i === answerIdx &&
           item.type === 'message' &&
@@ -2335,6 +2580,9 @@ export function applyTurnCollapse(
     // Keep the final answer and non-step rows (errors, cancellations, command
     // output) in their original places. Expanded rows remain individual
     // virtualizer entries instead of one oversized turn wrapper.
+    // 折りたたみ時: 隠せる行を除外し、その DOM とレイアウト処理を無くす。最終回答と
+    // ステップでない行（エラー、キャンセル、コマンド出力）は元の位置に残す。展開時の行は
+    // 1 つの巨大なターンラッパーではなく、仮想リスト（virtualizer）の個別エントリのまま保つ。
     for (let i = start + 1; i <= end; i++) {
       const item = items[i];
       if (i === answerIdx && isActiveTurn) continue;
@@ -2359,6 +2607,11 @@ export function applyTurnCollapse(
 /**
  * Locate a tool by call id when available because compacting or splitting can
  * move it under a different message id. Otherwise locate the message itself.
+ *
+ * 日本語
+ * callId があればツールを callId で探す（コンパクト集約や分割によって、ツールが別の
+ * メッセージ ID の下へ移動していることがあるため）。無ければメッセージ自体を ID で探す。
+ * 【補足】scrollToMessage（メッセージ位置へのジャンプ）で使われる。
  */
 export function findDisplayItemIndex(
   items: readonly DisplayItem[],
@@ -2439,21 +2692,32 @@ function displayItemSourceBlockIds(
   );
 }
 
+// 【補足】親コンポーネントが ref 経由で呼べる命令的 API（useImperativeHandle で公開）。
+// React は通常データ駆動だが、「この位置へスクロール」のような操作はメソッド呼び出しの方が
+// 自然なため、この形をとる。hooks/useMessageNavigation.ts や ConversationSearch.tsx から使われる。
 export interface MessageListHandle {
   /**
    * Scroll the transcript so the given message is visible and briefly
    * highlight it. Returns false when the message is not in the list.
+   *
+   * 日本語
+   * 指定メッセージが見えるようにトランスクリプトをスクロールし、一瞬ハイライトする。
+   * メッセージが一覧に無ければ false を返す。
    */
   scrollToMessage: (messageId: string, callId?: string) => boolean;
-  /** 定位持久化历史搜索结果；调用方可取消仍在加载的选择。 */
+  /** 定位持久化历史搜索结果；调用方可取消仍在加载的选择。 （永続化された履歴の検索結果の位置へ移動する。読み込み中の選択は呼び出し側が取り消せる） */
   scrollToSearchHit?: (
     hit: import('../daemon/session/turn-navigation-store').ConversationSearchHit,
     isCurrent?: () => boolean,
   ) => Promise<boolean | 'cancelled'>;
-  /** Resume bottom-follow mode and scroll to the latest output. */
+  /** Resume bottom-follow mode and scroll to the latest output. （最下部追従モードを再開し、最新の出力までスクロールする） */
   scrollToBottom: (behavior?: ScrollBehavior) => void;
 }
 
+// 【補足】仮想スクロール関連の定数。ESTIMATE_* は実測前の行の高さ見積もり（px）、
+// FOLLOW_BOTTOM_THRESHOLD_PX は「最下部にいる」とみなす距離、LOAD_OLDER_HISTORY_THRESHOLD_PX は
+// 上端にこれだけ近づいたら過去履歴を読み込む距離。行数が VIRTUAL_SCROLL_THRESHOLD を超えると
+// 仮想スクロール（見えている行だけ DOM に描画する方式）に切り替える。
 const HEADER_INDEX = 0;
 const ESTIMATE_HEADER = 120;
 const ESTIMATE_MESSAGE = 80;
@@ -2542,6 +2806,9 @@ function hasTurnMetadataRow(turn: TurnCollapseHead): boolean {
   );
 }
 
+// 【補足】ターン折りたたみ行（「処理済み 12s ↑1.2k ↓300 · 3 tool calls ▸」のような行）。
+// memo() で props が変わらない限り再描画しない。実行中（liveStartedAt あり）は useSharedNow で
+// 現在時刻を購読して経過時間を毎秒更新し、elapsedSeenRef で表示値が逆戻りしないようにしている。
 const TurnCollapseRow = memo(function TurnCollapseRow({
   turnCollapse,
   onToggleCollapse,
@@ -2704,6 +2971,10 @@ const SESSION_TIMELINE_TOOLTIP_THEME_VARS = [
 
 const SESSION_TIMELINE_TOOLTIP_ID = 'session-timeline-detail-tooltip';
 
+// 【補足】トランスクリプト横に表示するセッションタイムライン（ターンごとの目盛り一覧）。
+// 現在位置のエントリを中央へ自動スクロールし、ホバー/フォーカスでターン詳細のツールチップを
+// ポータル（useWebShellPortalRoot）に描画する。プログラムによるスクロール中は
+// programmaticScrollRef / focusScrollGuardRef でツールチップを閉じないようにしている。
 const SessionTimeline = memo(function SessionTimeline({
   entries,
   currentTurnId,
@@ -2752,6 +3023,7 @@ const SessionTimeline = memo(function SessionTimeline({
         entry,
         top: rect.top + rect.height / 2,
         // Anchor to the 28px hovered tick, not the full-width button.
+        // 横幅いっぱいのボタンではなく、ホバーされた 28px の目盛りを基準に位置を決める。
         left: rect.left + 28 + 8,
         clamped: false,
         themeVars: Object.fromEntries(
@@ -3070,6 +3342,9 @@ function LoadingTranscriptSkeleton({ label }: { label: string }) {
   );
 }
 
+// 【補足】生成 UI カード（generated-ui）の改訂関係（どのカードがどのカードに置き換えられたか）と、
+// 置き換え先カードへジャンプする locate() を React Context で子孫に提供する。
+// locate は revealStore にフォーカス要求を登録してからスクロールし、見つからなければ取り消す。
 function GeneratedUiRevisionsProvider({
   messages,
   scrollToMessage,
@@ -3085,6 +3360,8 @@ function GeneratedUiRevisionsProvider({
     [parentRevealStore],
   );
   // Keyed by content so streaming updates elsewhere keep the same value.
+  // 内容（JSON 文字列）をキーにすることで、他の箇所のストリーミング更新では同じ値を保つ
+  // （messages 配列の参照が変わっても、改訂情報が同じなら Context 値を作り直さない）。
   const revisionKey = useMemo(
     () => JSON.stringify([...collectCardRevisions(messages)]),
     [messages],
@@ -3115,6 +3392,14 @@ function GeneratedUiRevisionsProvider({
   );
 }
 
+// 【補足】本ファイルの主コンポーネント。memo（props が浅く等しければ再描画しない）と
+// forwardRef（親が ref で MessageListHandle を受け取れるようにする）でラップしている。
+// 大まかな処理の流れ:
+// 1. messages → mergedMessages（ツールグループ分割・コンパクト集約・古いストリーミングフラグの確定）
+// 2. → displayItems（並列エージェントのグループ化・ターン成果物カード挿入）
+// 3. → applyTurnCollapse によるターン折りたたみ → 仮想スクロールで描画
+// ストリーミング中は末尾 1 行だけが変わることが多いので、各段階で
+// streamingTailPosition を使った差分更新（キャッシュの末尾だけ差し替え）を行い、再計算を抑えている。
 export const MessageList = memo(
   forwardRef<MessageListHandle, MessageListProps>(function MessageList(
     {
@@ -3209,6 +3494,11 @@ export const MessageList = memo(
     // Render-phase caches below are reusable only against this post-commit
     // identity. An abandoned render cannot advance it, so its cache writes are
     // rejected by the next committed render.
+    // 以下の描画フェーズ用キャッシュは、このコミット後の参照（previousMessagesRef）と一致する
+    // 場合にだけ再利用できる。破棄された描画（React の並行レンダリングで中断されたもの）は
+    // これを進められないため、そのキャッシュ書き込みは次のコミット済み描画で拒否される。
+    // 【補足】useLayoutEffect は DOM 反映（コミット）直後に同期実行されるので、
+    // 「コミットされた描画の messages」だけが previousMessagesRef に入る。
     const previousMessagesRef = useRef<Message[] | undefined>(undefined);
     const streamingTailPosition = streamingTailUpdatePosition(
       previousMessagesRef.current,
@@ -3232,6 +3522,11 @@ export const MessageList = memo(
     // releases the id and lets a genuinely live row that reused it stream
     // again. Advanced only post-commit — render-phase writes go to the
     // pending ref.
+    // アイドル時の描画でまだストリーミングフラグを持っていた行は、セッションが再び応答しても
+    // 確定状態のまま保つ。ただし内容が記録したシグネチャと一致する間だけ。古いリプレイ行は
+    // 内容が増えないので、内容が増えたらその ID を解放し、同じ ID を再利用した本当に生きている
+    // 行を再びストリーミングさせる。確定状態の更新はコミット後にだけ行い、描画フェーズの
+    // 書き込みは pending 側の ref に入れる。
     const settledStaleMessagesRef = useRef<SettledStaleMessages | undefined>(
       undefined,
     );
@@ -3241,6 +3536,8 @@ export const MessageList = memo(
     const settledStaleCopiesRef = useRef<WeakMap<Message, Message> | undefined>(
       undefined,
     );
+    // 【補足】段階 1: messages → mergedMessages。ストリーミング末尾だけが変わった場合は
+    // 前回結果をコピーして末尾だけ差し替える高速パス、それ以外は分割・集約を全再計算する。
     const mergedMessages = useMemo(() => {
       const cached = mergedMessagesCache.current;
       let value: Message[] | undefined;
@@ -3287,6 +3584,13 @@ export const MessageList = memo(
       // reviving them until the next idle render. The cache keeps the
       // unsettled array so the compact thinking-tail patcher can still find
       // the streaming flag it patches on.
+      // 復元されたリプレイでは、daemon がセッション全体をアイドルと報告した後も assistant /
+      // thinking テキストにストリーミングフラグが残ることがあり、発生源で修復するものは無い。
+      // アイドル時の描画で表示上それらのフラグを確定させ（古いツールステータスは対象外）、
+      // 確定した ID を記録して、応答中の描画でも次のアイドル描画まで復活させずに確定状態を保つ。
+      // キャッシュには未確定の配列を残すので、コンパクト thinking 末尾の差し替え処理は
+      // 自身が書き換え対象とするストリーミングフラグを引き続き見つけられる。
+      // 【補足】`??=` は左辺が null/undefined のときだけ代入する演算子（遅延初期化）。
       const settleCopyCache = (settledStaleCopiesRef.current ??= new WeakMap());
       const committedLatch = settledStaleMessagesRef.current;
       const settledIds =
@@ -3296,6 +3600,8 @@ export const MessageList = memo(
       if (isResponding) {
         // Only the branch that produced a pending latch may promote it; a
         // discarded idle render's write must not leak into this commit.
+        // pending のラッチを昇格させてよいのはそれを作った分岐だけ。破棄されたアイドル描画の
+        // 書き込みがこのコミットに漏れてはならない。
         pendingSettledMessagesRef.current = undefined;
         if (!settledIds?.size) return value;
         let surviving: Map<string, string> | undefined;
@@ -3304,6 +3610,9 @@ export const MessageList = memo(
           // A latched aggregated group also latches its first member's id so
           // the row stays settled when a pending approval force-expands the
           // run; keep that entry alive while the group is present.
+          // ラッチされた集約グループは先頭メンバーの ID もラッチしている。承認待ちで run が
+          // 強制展開されても行が確定状態のままになるように。グループが存在する間はその
+          // エントリを生かしておく。
           const memberId = summaryRunFirstMemberId(message.id);
           if (memberId !== undefined) {
             const memberSignature = settledIds.get(memberId);
@@ -3313,6 +3622,8 @@ export const MessageList = memo(
           }
           // The standalone first member of a latched group re-aggregates once
           // the pending approval resolves; keep the group entry alive too.
+          // ラッチ済みグループの先頭メンバーが単独行になっている場合、承認待ちが解消されると
+          // 再び集約される。グループ側のエントリも生かしておく。
           const groupSignature = settledIds.get(summaryRunId(message.id));
           if (groupSignature !== undefined) {
             (surviving ??= new Map()).set(
@@ -3325,6 +3636,8 @@ export const MessageList = memo(
           if (staleStreamingContentSignature(message) !== signature) {
             // The content moved past the settle point: this row is genuinely
             // live, not stale — release the id and let it stream.
+            // 内容が確定時点より進んでいる: この行は古いのではなく本当に生きている。
+            // ID を解放してストリーミングさせる。
             return message;
           }
           (surviving ??= new Map()).set(message.id, signature);
@@ -3333,6 +3646,7 @@ export const MessageList = memo(
         });
         // Release and prune post-commit: rows no longer present and rows
         // whose content changed drop out of the latch.
+        // 解放と整理はコミット後に行う: もう存在しない行と内容が変わった行はラッチから外れる。
         if ((surviving?.size ?? 0) !== settledIds.size) {
           pendingSettledMessagesRef.current = {
             sessionKey,

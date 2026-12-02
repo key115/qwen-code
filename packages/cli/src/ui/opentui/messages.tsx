@@ -23,7 +23,31 @@
  * The pure `*-Meta` helpers below compute the exact glyph/color/label the ink
  * components produce so they can be unit-tested; TodoRows and AnsiRows are
  * the shared sub-renderers the backend's tool cards embed.
+ *
+ * 日本語
+ * OpenTUI バックエンド共通のメッセージ描画ヘルパー。元の Ink 版の描画仕様
+ * （packages/cli/src/ui/components/HistoryItemDisplay.tsx → UserMessage / AssistantMessage /
+ * ThinkMessage / ToolMessage）に合わせている。Ink のコンポーネントは次のように描画する:
+ *
+ *  - ユーザーのターン: theme.text.accent 色で `> text`
+ *  - アシスタントのターン: アクセント色の `◆`（ICON.DIAMOND）の後ろに Markdown 本文
+ *  - 思考（thinking）のターン: 暗色・斜体の `∵`/`∴`（BECAUSE/THEREFORE）行。完了すると
+ *    1 行のヒントに折りたたまれる
+ *  - ツールのターン: 状態ごとに色分けされた固定幅の TOOL_STATUS 記号（✓/o/⊷/?/-/x）、
+ *    太字のツール名、暗色の説明、その下に結果
+ *
+ * 下にある純粋関数の `*-Meta` ヘルパーは、Ink のコンポーネントが出すのと全く同じ記号・色・ラベルを
+ * 計算するので単体テストできる。TodoRows と AnsiRows は、バックエンドのツールカードが埋め込む
+ * 共通のサブレンダラー。
  */
+// 【補足】このファイルの役割: 主な利用元は transcript-view.tsx（トランスクリプト＝会話履歴の描画）と
+// dialogs-confirm.tsx（ツール実行確認ダイアログ）。内容は大きく 3 種類:
+//  1) 行数・表示幅の計算（tailWindow / headWindowPhysical / pendingCardMaxRows など）
+//     — 画面に収まるよう長い出力を切り詰める
+//  2) ツールカードの表示名・説明・状態記号の決定（toolCardName / toolCardDescription / toolStatusMeta）
+//  3) 小さな描画コンポーネント（TodoRows / AnsiRows）
+// 「論理行」は改行区切りの 1 行、「物理行」はターミナル幅で折り返された後の実際の表示行を指す。
+// 表示幅は UTF-16 の文字数ではなく、全角文字を 2 列と数える表示列数（getCachedStringWidth）で測る。
 
 import { C } from './theme.js';
 import { TOOL_DISPLAY_BY_NAME } from '../utils/tool-display-map.js';
@@ -39,38 +63,46 @@ import type { AnsiToken } from '@qwen-code/qwen-code-core';
 import type { LiveToolItem } from './live-session-model.js';
 import type { TodoItem } from '../components/TodoDisplay.js';
 
-/** Width the ink ToolStatusIndicator reserves for the glyph column. */
+/** Width the ink ToolStatusIndicator reserves for the glyph column. （Ink の ToolStatusIndicator が状態記号の列として確保する幅） */
 export const STATUS_INDICATOR_WIDTH = 2;
 
 /**
  * Theme-aware mouse-selection colors. OpenTUI's default invert fallback
  * (selection bg = cell fg, fg = black) is unreadable on light themes, so
  * every selectable text/code renderable gets explicit colors.
+ *
+ * 日本語
+ * テーマに応じたマウス選択時の色。OpenTUI 既定の反転フォールバック（選択背景 = セルの文字色、
+ * 文字色 = 黒）はライトテーマでは読めないため、選択可能なテキスト/コードの描画要素すべてに
+ * 明示的な色を与える。
+ * 【補足】JSX で `{...selectionProps()}` とスプレッドして使う。関数にしているのはテーマ切替後の色を読むため。
  */
 export const selectionProps = () => ({
   selectionBg: C.selectionBg,
   selectionFg: C.selectionFg,
 });
 
-/** TextAttributes bitmask (1 << 7) for the canceled strikethrough. */
+/** TextAttributes bitmask (1 << 7) for the canceled strikethrough. （取り消し線用の TextAttributes ビットマスク（1 << 7）） */
 const STRIKETHROUGH_ATTR = 128;
 
-/** ink TodoDisplay STATUS_ICONS (components/TodoDisplay.tsx). */
+/** ink TodoDisplay STATUS_ICONS (components/TodoDisplay.tsx). （Ink の TodoDisplay の STATUS_ICONS と同じ対応表） */
+// 【補足】`as const` は値をリテラル型・読み取り専用として固定する TypeScript 構文（Java の final より強く、型も確定する）。
 const TODO_STATUS_ICONS = {
   pending: ICON.CIRCLE_EMPTY,
   in_progress: ICON.CIRCLE_LEFT_HALF,
   completed: ICON.CIRCLE_FILLED,
 } as const;
 
-/** ink ToolMessage MAXIMUM_RESULT_DISPLAY_CHARACTERS. */
+/** ink ToolMessage MAXIMUM_RESULT_DISPLAY_CHARACTERS. （Ink の ToolMessage の MAXIMUM_RESULT_DISPLAY_CHARACTERS と同値） */
 export const MAX_RESULT_DISPLAY_CHARACTERS = 1000000;
 
-/** ink AppContainer staticAreaMaxItemHeight: max(terminalHeight * 4, 100). */
+/** ink AppContainer staticAreaMaxItemHeight: max(terminalHeight * 4, 100). （Ink の AppContainer の staticAreaMaxItemHeight と同じ式: max(ターミナル高さ × 4, 100)） */
+// 【補足】履歴 1 項目に許す最大行数。これを超える出力は tailWindow 等で切り詰められる。
 export function maxHistoryItemRows(terminalHeight: number): number {
   return Math.max(Math.floor(terminalHeight) * 4, 100);
 }
 
-/** ink StringResultRenderer: over-long results keep the trailing content. */
+/** ink StringResultRenderer: over-long results keep the trailing content. （Ink の StringResultRenderer と同じく、長すぎる結果は末尾側の内容を残す） */
 export function truncateResultDisplayChars(text: string): string {
   return text.length > MAX_RESULT_DISPLAY_CHARACTERS
     ? '...' + text.slice(-MAX_RESULT_DISPLAY_CHARACTERS)
@@ -86,6 +118,12 @@ export interface TailWindow<T> {
  * ink MaxSizedBox (overflowDirection 'top') parity: an item taller than
  * `maxRows` keeps its LAST maxRows-1 rows; the hidden head is summarized by
  * a `... first N lines hidden ...` indicator (hiddenLinesLabel).
+ *
+ * 日本語
+ * Ink の MaxSizedBox（overflowDirection 'top'）と同等: `maxRows` より高い項目は最後の maxRows-1 行を
+ * 残し、隠れた先頭部分は `... first N lines hidden ...` 表示（hiddenLinesLabel）で要約する。
+ * 【補足】1 行分を「隠れた行数」表示に使うため、見える内容は maxRows-1 行になる。maxRows は最低 2 に丸める。
+ * `<T>` はジェネリクス（Java の型パラメータと同じ）で、文字列行にも ANSI トークン行にも使える。
  */
 export function tailWindow<T>(
   lines: readonly T[],
@@ -100,17 +138,18 @@ export function tailWindow<T>(
   };
 }
 
-/** ink MaxSizedBox hidden-lines indicator text. */
+/** ink MaxSizedBox hidden-lines indicator text. （Ink の MaxSizedBox の「隠れた行」表示テキスト） */
 export function hiddenLinesLabel(hiddenCount: number): string {
   return `... first ${hiddenCount} line${hiddenCount === 1 ? '' : 's'} hidden ...`;
 }
 
-/** Physical rows a logical row occupies when soft-wrapped to `cols` columns. */
+/** Physical rows a logical row occupies when soft-wrapped to `cols` columns. （論理行 1 行を `cols` 列で折り返したときに占める物理行数） */
 function physicalRowCount(row: string, cols: number): number {
   return Math.max(1, Math.ceil(getCachedStringWidth(row) / cols));
 }
 
-/** Cuts a row to `maxCols` display columns without splitting a surrogate pair. */
+/** Cuts a row to `maxCols` display columns without splitting a surrogate pair. （サロゲートペアを分断せずに、行を `maxCols` 表示列ぶんに切り詰める） */
+// 【補足】side='head' なら先頭から、'tail' なら末尾から（逆順に走査して最後に戻す）コードポイント単位で詰める。
 function sliceRowToWidth(
   row: string,
   maxCols: number,
@@ -139,6 +178,16 @@ function sliceRowToWidth(
  * wrap to dozens of physical rows that a logical-row window never bounds.
  * An over-budget tail logical row is sliced to its head display columns; the
  * hidden tail is summarized by hiddenTailLinesLabel.
+ *
+ * 日本語
+ * 物理的な高さに基づく先頭ウィンドウ（Ink の MaxSizedBox overflowDirection 'bottom' と同等）。
+ * 上限は width - 2 表示列で折り返した後の行数で数える（UTF-16 のコード単位で数えると全角文字の
+ * 本文が約半分に過小評価され、上限が黙って一切効かなくなる）。理由は、論理行 1 行
+ * （例: JSON.stringify した確認用ペイロード）が数十の物理行に折り返されることがあり、論理行単位の
+ * ウィンドウではそれを抑えられないため。予算を超える最後の論理行は先頭側の表示列だけに切り詰め、
+ * 隠れた末尾は hiddenTailLinesLabel で要約する。
+ * 【補足】呼び出し元は dialogs-confirm.tsx（確認ダイアログの折りたたみ表示）。
+ * 予算は maxRows-1 行（1 行は「last N lines hidden」表示用）。
  */
 export function headWindowPhysical(
   rows: readonly string[],
@@ -169,7 +218,7 @@ export function headWindowPhysical(
   return { visible, hiddenRows: Math.max(total - used, 1) };
 }
 
-/** ink MaxSizedBox bottom-overflow hidden-tail indicator text. */
+/** ink MaxSizedBox bottom-overflow hidden-tail indicator text. （Ink の MaxSizedBox で下側があふれた場合の「末尾が隠れている」表示テキスト） */
 export function hiddenTailLinesLabel(hiddenCount: number): string {
   return `... last ${hiddenCount} line${hiddenCount === 1 ? '' : 's'} hidden ...`;
 }
@@ -181,6 +230,13 @@ export function hiddenTailLinesLabel(hiddenCount: number): string {
  * fixed alt-screen viewport, so an expanded dialog body taller than the
  * screen must surface its tail (where the content ends) instead of letting
  * the screen clip it away.
+ *
+ * 日本語
+ * 物理的な高さに基づく末尾ウィンドウ。headWindowPhysical の展開（expand）側の鏡像で、折り返し後の
+ * 高さが予算に収まる最後の行群を残し、予算を超える先頭側の論理行は末尾側の文字だけに切り詰める。
+ * OpenTUI は固定の代替スクリーン（alt-screen）のビューポートに描画するため、画面より高い展開済み
+ * ダイアログ本文は、画面に切り取られるのではなく末尾（内容が終わる位置）を見せる必要がある。
+ * 【補足】こちらは予算 = maxRows（隠れ行表示の分を差し引かない）。呼び出し元は dialogs-confirm.tsx。
  */
 export function tailWindowPhysical(
   rows: readonly string[],

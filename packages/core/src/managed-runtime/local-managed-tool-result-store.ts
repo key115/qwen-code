@@ -1092,7 +1092,8 @@ export class LocalToolResultSegmentStore implements ToolResultSegmentStore {
   }
 
   // 【補足】ストリームの先頭から連続して存在するセグメントの数・総バイト数・ダイジェスト・seal 済みか、を返す。
-  // 復旧時に「どこまで保存できていたか」を知るために使う【推測】。
+  // managed-shell-result-session.ts の acceptPrepared() が、complete な結果の受理時（復旧中でない場合）に
+  // 「マニフェストの各ストリームが実際に seal 済みで、バイト数・ダイジェスト・セグメント数が一致するか」の照合に使う。
   // 読み取り専用モードで破損が見つかった場合は、writer の書き込み途中を読んだ可能性があるため 1 回だけ再試行する。
   // 書き込みモードでは確認できたアンカーを補完する（以前の書き込みがアンカー作成前に中断した場合の修復）。
   prefix(request: unknown): Promise<ToolResultStoreOutcome<ToolResultPrefix>> {

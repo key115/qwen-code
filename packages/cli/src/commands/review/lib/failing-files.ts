@@ -18,6 +18,13 @@
 // ベースを再実行する側は自身の生の出力を解析し、PR 側は `build-test` がレポートを `trimOutput` で短くする前に解析する。
 // PR #9113 の実測では packages/core の要約に「Test Files 11 failed」とあっても、短縮後に test-delta へ届いた FAIL 行は一件だけで、残り十件が既存の失敗か PR によるものか調べられなかった。
 
+// 【補足】このファイルの役割: テスト実行ログ（文字列）から失敗したテストファイル名の一覧を取り出す純粋関数群。
+// - 呼び出し元: packages/cli/src/commands/review/build-test.ts（PR 側の生ログを解析）、
+//   test-delta.ts（ベース側の再実行ログを解析し、PR 側と突き合わせて「PR で新たに壊れたテスト」を判定）
+// - test-delta.ts は failingFilesOf / relativeToRoot を再エクスポートしている。
+// 戻り値は `プロジェクト名::ルート相対パス` 形式（プロジェクト名がなければパスのみ）の昇順配列。
+// 下の ANSI_SGR_RE は端末の色付けエスケープシーケンス（例: `ESC[31m`）を除去するための正規表現。
+
 // eslint-disable-next-line no-control-regex -- ESC is the character under test
 const ANSI_SGR_RE = /\x1b\[[0-9;]*m/g;
 
@@ -45,6 +52,12 @@ export function failingFilesOf(output: string, root = ''): string[] {
     // Windows のランナーが `FAIL  C:\\repo\\src\\x.test.ts` のように出力するため、許可するパス文字にはバックスラッシュとコロンを含める。
     // POSIX だけに合わせると、エラーを出さずに失敗ファイルの特定を取りこぼしてしまう。
     /(?:^|\s)(?:FAIL\s+|❯\s+)(?:\|([^|]+)\|\s+)?([\w@.:\\/-]+\.(?:test|spec)\.[cm]?[jt]sx?)\b([^\n]*)/gm;
+
+  // 【補足】正規表現のキャプチャグループ:
+  //   m[1] = Vitest のプロジェクト名（`|core|` のような縦棒囲みトークン、任意）
+  //   m[2] = テストファイルのパス（`.test.ts` / `.spec.tsx` 等で終わるもの）
+  //   m[3] = パスの後ろの行末まで（`❯` 行で "failed" を含むか判定するのに使う）
+  // `g` フラグ付き RegExp の exec() は lastIndex を進めながら次の一致を返し、尽きると null を返す。
   let m: RegExpExecArray | null;
   while ((m = re.exec(text))) {
     // The `❯` progress line lists every file; only a failing one counts.

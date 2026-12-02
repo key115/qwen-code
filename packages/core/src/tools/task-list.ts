@@ -89,7 +89,7 @@ class TaskListInvocation extends BaseToolInvocation<
     // 空（空文字 / 空白のみ）の任意フィルターは未指定と同じに扱う。スキーマではこれらは任意項目で、
     // `getDescription()` も truthy なフィルター値しか表示しないため、空の値でフィルターを有効化しては
     // ならない（#9281）。
-    // 【補足】owner は sanitizeName() で正規化し、正規化結果が空になる（英数字・ハイフンを含まない）なら
+    // 【補足】owner は sanitizeName() で正規化し、正規化結果が空になる（英数字を 1 文字も含まない）なら
     // 黙って全件を返すのではなくエラーにする（fail closed）。
     let ownerFilter: string | undefined;
     if (this.params.owner !== undefined && this.params.owner.trim() !== '') {
