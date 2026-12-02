@@ -5625,6 +5625,8 @@ describe('workspace change propagation', () => {
     },
   );
 
+  // 【補足】サブスクリプションからのログアウトを伴うモデルプロバイダー再読み込みは、managed へ「厳格化（tightening）」の
+  // modelProviders 変更として伝播されることを検証する（ログアウト後に旧認証で動き続けないため）。
   it('propagates subscription logout to managed channels as a tightening change', async () => {
     const p = paired(
       {},
@@ -5657,6 +5659,8 @@ describe('workspace change propagation', () => {
     );
   });
 
+  // 【補足】プロンプトの添付ファイル解決（SessionAttachmentStore.resolveContent をスパイで止める）の最中に隔離が始まったら、
+  // 子へ送る前に再確認して拒否することを検証する（受け付け後の非同期処理の隙間で隔離を追い越されないため）。
   it('refuses a prompt the quarantine overtakes while its attachments resolve', async () => {
     const resolving = deferred<void>();
     const p = paired(
@@ -5694,6 +5698,9 @@ describe('workspace change propagation', () => {
     expect(p.managed.agent.promptCalls).toEqual([]);
   });
 
+  // 【補足】隔離されたセッションで作業を始めるあらゆる経路（プロンプト・サイド質問・要約・継続・生成・フォーク・
+  // シェルコマンド・ターン途中メッセージ・ゴール再開・ワークフロー実行）がすべて workspace_change_unacknowledged で
+  // 拒否され、作業を止める操作（pause）だけは子へ届くことを網羅的に検証する。
   it('refuses every other way to start work on a quarantined session', async () => {
     const answer = deferred<Record<string, unknown>>();
     const p = paired(
@@ -5711,6 +5718,7 @@ describe('workspace change propagation', () => {
     const context = { clientId: managed.clientId };
     await p.bridge.preheat();
     // Answering a side question, so not settled and kept by the drain.
+    // サイド質問に回答中なので決着しておらず、排出（drain）でも残される。
     const side = p.bridge.generateSessionBtw(
       sessionId,
       'first',
@@ -5802,6 +5810,7 @@ describe('workspace change propagation', () => {
     );
 
     // Stopping work still reaches the engine.
+    // 作業を止める操作は引き続きエンジンに届く。
     await p.bridge.controlSessionGoal(
       sessionId,
       { action: 'pause', ...goal },
@@ -5839,6 +5848,9 @@ describe('workspace change propagation', () => {
   it.each([false, true])(
     'lets a running turn settle when a change that keeps permissions is not acknowledged (user=%s)',
     async (includeUserSettings) => {
+      // 【補足】権限を厳しくしない変更（スキル再読み込み、tightening:false）が確認応答されなかった場合、チャネルは隔離されて
+      // 新しいプロンプトは拒否されるが、実行中のターンは cancel されず決着まで走れることを検証する。
+      // 偽の子は revision を 1 ずらした応答を返す（＝確認応答とみなされない）。
       const running = deferred<void>();
       const p = paired(
         {},
@@ -5869,6 +5881,7 @@ describe('workspace change propagation', () => {
       );
 
       // An answer carrying another revision is not an acknowledgement.
+      // 別の revision を載せた応答は確認応答ではない。
       await expect(
         p.bridge.invokeWorkspaceCommand(
           SERVE_CONTROL_EXT_METHODS.workspaceSkillsRefresh,
@@ -5900,6 +5913,8 @@ describe('workspace change propagation', () => {
   ])(
     'treats a Session Workflow gate of %s as a change that %s running turns',
     async (enabled) => {
+      // 【補足】セッションワークフロー機能の有効化（enabled:true）は厳格化扱いで、未確認応答なら実行中ターンを cancel し、
+      // 無効化（false）は厳格化ではないので実行中ターンを残すことを検証する。
       const running = deferred<void>();
       const p = paired(
         {},
@@ -5943,6 +5958,11 @@ describe('workspace change propagation', () => {
     },
   );
 
+  // 【補足】隔離を早期に終わらせるには「欠けている変更すべて」の確認応答が必要であることを検証する。
+  // 2 つの変更（revision 1, 2）のうち revision 1 だけが応答されても隔離は続き、2 つ目の要求への応答が
+  // revision 1 を名乗っていても数えられない（'cleared' イベントが出ない）ことを確認する。
+  // 【注意: 実装との差異】タイトルは「全部応答されたら早期終了する」だが、このテストが実際に確かめているのは
+  // 「一部だけでは終了しない」側のみ（全部揃って終了する側は次のテストが単一変更で確認している）。
   it('ends the quarantine early when every missing change is acknowledged late', async () => {
     const answers: Array<(value: Record<string, unknown>) => void> = [];
     const running = deferred<void>();
@@ -5968,6 +5988,7 @@ describe('workspace change propagation', () => {
     const managed = await p.bridge.spawnOrAttach({ workspaceCwd: WS_A });
     await p.bridge.preheat();
     // A running turn keeps the channel from draining meanwhile.
+    // その間、実行中のターンがチャネルの排出完了（退役）を防ぐ。
     const turn = p.bridge.sendPrompt(
       managed.sessionId,
       prompt(managed.sessionId, 'running'),
@@ -5985,6 +6006,7 @@ describe('workspace change propagation', () => {
     expect(answers).toHaveLength(2);
 
     // Revision 1 alone still leaves revision 2 missing.
+    // revision 1 だけでは、まだ revision 2 が欠けている。
     answers[0]({ v: 1, revision: 1, acknowledged: true });
     await new Promise((resolve) => setTimeout(resolve, 0));
     await expect(
@@ -5992,6 +6014,7 @@ describe('workspace change propagation', () => {
     ).rejects.toMatchObject({ reason: 'workspace_change_unacknowledged' });
 
     // An answer for another revision does not count.
+    // 別の revision に対する応答は数えない。
     answers[1]({ v: 1, revision: 1, acknowledged: true });
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(quarantine.named('cleared')).toEqual([]);

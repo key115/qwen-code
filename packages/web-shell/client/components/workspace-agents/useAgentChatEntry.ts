@@ -173,9 +173,14 @@ export interface AgentMentionSession {
  * An @-mention the daemon accepted but deferred behind a running main-model
  * turn (`deferred: true`): its record, and so the user's message, only lands
  * once that turn settles. Shown as the user's message until then.
+ *
+ * 日本語
+ * デーモンが受け付けたが、実行中のメインモデルのターンの後ろに保留した（`deferred: true`）@メンション。
+ * その記録、つまりユーザーのメッセージは、そのターンが落ち着いてから初めて書き込まれる。
+ * それまではユーザーのメッセージとして仮表示する（session-agent-live-runs.tsx の PendingAgentMentions）。
  */
 export interface PendingAgentMention {
-  /** The post's `clientMessageId`. */
+  /** The post's `clientMessageId`. （投稿時の `clientMessageId`） */
   id: string;
   sessionId: string;
   text: string;
@@ -183,6 +188,13 @@ export interface PendingAgentMention {
    * Recorded mentions with this text the session already had, plus earlier
    * pending ones, when it was posted: the record that settles this one is
    * the next.
+   *
+   * 日本語
+   * 投稿時点で、セッションにすでにあった同じテキストの記録済みメンション数と、それ以前の保留中メンション数の合計。
+   * このメンションを確定させる記録はその次に現れるもの。
+   * 【補足】記録には clientMessageId が付かないためテキストで照合するしかなく、同じ文面を複数回送った場合に
+   * 区別するための「何件目か」のカウンター。例: 既に「@a hi」が 2 件記録済みなら recordedBefore=2 で、
+   * 3 件目が現れたら確定する（isPendingMentionRecorded）。
    */
   recordedBefore: number;
 }
@@ -190,6 +202,10 @@ export interface PendingAgentMention {
 /**
  * The text of each recorded @-mention (`agent_mention` user message) in the
  * transcript, in order. Compare with {@link isPendingMentionRecorded}.
+ *
+ * 日本語
+ * トランスクリプト中の記録済み @メンション（`agent_mention` 種別のユーザーメッセージ）のテキストを順に返す。
+ * {@link isPendingMentionRecorded} で比較に使う。
  */
 export function recordedAgentMentionTexts(
   blocks: readonly DaemonTranscriptBlock[],
@@ -207,6 +223,7 @@ export function recordedAgentMentionTexts(
   return texts;
 }
 
+// 【補足】前後の空白を無視して同一テキストの件数を数える。Number(true) は 1、Number(false) は 0。
 function countMentionText(texts: readonly string[], text: string): number {
   const wanted = text.trim();
   return texts.reduce(
@@ -215,7 +232,7 @@ function countMentionText(texts: readonly string[], text: string): number {
   );
 }
 
-/** True once the record of `mention` is among the recorded mention texts. */
+/** True once the record of `mention` is among the recorded mention texts. （`mention` の記録が記録済みメンションテキストに現れたら true） */
 export function isPendingMentionRecorded(
   mention: PendingAgentMention,
   recordedTexts: readonly string[],
@@ -223,13 +240,23 @@ export function isPendingMentionRecorded(
   return countMentionText(recordedTexts, mention.text) > mention.recordedBefore;
 }
 
+// 【補足】既定値用の空配列をモジュールレベルで 1 つだけ作る。引数既定値に `[]` と書くと描画ごとに
+// 新しい配列になり、依存配列に入れた useEffect/useMemo が毎回再実行されてしまうため。
 const NO_MENTION_TEXTS: readonly string[] = [];
 
-/** Idempotency key for one @-mention post (`[A-Za-z0-9_.:-]{1,128}`). */
+/** Idempotency key for one @-mention post (`[A-Za-z0-9_.:-]{1,128}`). （@メンション投稿 1 件分の冪等性キー（idempotency key）） */
+// 【補足】同じキーで再投稿すると、デーモンは記録を二重に作らず既存の結果を返す（下の unsettledMention 参照）。
 function newClientMessageId(): string {
   return `mention:${randomUUID()}`;
 }
 
+// 【補足】戻り値:
+// - providers: ChatEditor の @ ピッカーに渡す候補プロバイダー（エージェント・小隊・「新規エージェント」）
+// - submit: ChatEditor の onSubmit に渡す送信関数（メンションなら mention 投稿、そうでなければ onSubmit へ委譲）
+// - pending: メンション投稿の処理中フラグ
+// - pendingMentions: 現在のセッションで保留中（未記録）のメンション
+// 多くのコールバックを useRef 経由で読んでいるのは、親が毎描画で新しい関数を渡しても
+// providers / submit の参照を安定させ、メモ化された ChatEditor の再描画を避けるため。
 export function useAgentChatEntry({
   enabled,
   cwd,
@@ -251,17 +278,27 @@ export function useAgentChatEntry({
   baseUrl: string;
   token?: string;
   client?: DaemonClient;
-  /** The session routes of the same workspace (`cwd`). */
+  /** The session routes of the same workspace (`cwd`). （同じワークスペース（`cwd`）のセッションルート） */
   sessionApi?: SessionAgentsApi;
   /**
    * The session routes of another workspace, for a session that lives
    * elsewhere. Defaults to the HTTP routes of that workspace.
+   *
+   * 日本語
+   * 別のワークスペースにあるセッション用の、そのワークスペースのセッションルート。
+   * 省略時はそのワークスペースの HTTP ルートを使う。
    */
   sessionApiFor?: (workspaceCwd: string) => SessionAgentsApi;
   /**
    * The current chat session, creating it first when this is a new chat (the
    * same lazy creation an ordinary first prompt goes through), with the
    * workspace it was created in.
+   *
+   * 日本語
+   * 現在のチャットセッション。新しいチャットなら先に作成する（通常の最初のプロンプトと同じ遅延作成）。
+   * 作成先のワークスペースも返す。
+   * 【補足】戻り値は 4 通りのユニオン: AgentMentionSession（詳細付き）、string（セッション ID のみ）、
+   * `{ paused: true }`（過負荷で一時停止中）、undefined（作成失敗）。下の submit 内で分岐する。
    */
   ensureSession: () => Promise<
     AgentMentionSession | string | { paused: true } | undefined

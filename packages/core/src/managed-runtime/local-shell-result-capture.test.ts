@@ -403,6 +403,8 @@ describe('foreground Shell local result capture', () => {
     }
   });
 
+  // 【補足】実パイプで 1MiB + 64KiB（セグメント境界を少し越える）を出力した場合に、端数部分も含めて
+  // 全バイトが保存され complete になることを検証する（境界直後の最終セグメントの取りこぼし防止）。
   it('seals a real pipe that ends just past a segment boundary', async () => {
     const { root, lease, store, resources } = await createStore();
     try {
@@ -435,6 +437,9 @@ describe('foreground Shell local result capture', () => {
     }
   }, 30_000);
 
+  // 【補足】1 セグメント目を公開した後でセッション書き込みリースを失うと、以後の公開は行われず、
+  // キャプチャは unavailable / storage_failed になることを検証する。読み取り専用で確認すると、
+  // リース喪失前の 1MiB だけが保存されている（リースの無い書き手がデータを書き足さない）。
   it('stops publishing after the Session writer lease is lost', async () => {
     const { root, lease, store, resources } = await createStore();
     try {
@@ -478,6 +483,9 @@ describe('foreground Shell local result capture', () => {
     }
   });
 
+  // 【補足】セグメントストアが publish を拒否（digest_mismatch / invalid）しても、コマンド自体の実行結果
+  // （executionStatus: 'success'）は変えず、キャプチャだけを unavailable / storage_failed とすることを検証する。
+  // 保存の失敗を「コマンドの失敗」と混同しないための仕様。
   it.each([
     'managed_tool_result_digest_mismatch',
     'managed_tool_result_invalid',

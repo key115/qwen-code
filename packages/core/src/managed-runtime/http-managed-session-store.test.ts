@@ -6154,6 +6154,8 @@ describe('HTTP Managed Session store', () => {
       expect(session.authority.writesStopped).toBe(true);
       // A fenced log must not keep extending the lease it just acquired:
       // the takeover this error asks for can only start once it lapses.
+      // フェンスされたログは、取得したばかりのリースを延長し続けてはならない。
+      // このエラーが求める引き継ぎ（takeover）は、そのリースが失効して初めて始められるため。
       const renewalsAtFence = server.renewCount;
       await vi.advanceTimersByTimeAsync(90_000);
       expect(server.renewCount).toBe(renewalsAtFence);
@@ -6166,6 +6168,9 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】ドメインレコード（goal_state）のコミットが着地後に応答だけ失われても、同じ呼び出しの中で
+  // 決着して成功として返ること、同じコマンドの再実行は 2 つ目の本文を公開せずリプレイ（replayed: true）と
+  // して同じリソース参照を返すことを検証。冪等性（同一 commandId で 1 回だけコミット）の確認。
   it('replays a landed domain record before publishing a second body', async () => {
     const server = new FakeManagedSessionStore();
     const originalFetch = server.fetch.getMockImplementation()!;
@@ -6201,6 +6206,8 @@ describe('HTTP Managed Session store', () => {
       };
       // Same-call settlement proves the lost acknowledgement landed on this
       // call, so the caller observes a successful commit.
+      // 同じ呼び出し内での決着により、失われた応答のコミットがこの呼び出しで着地したと証明できるので、
+      // 呼び出し元からは成功したコミットとして見える。
       await expect(
         session.authority.commitDomainRecord(command, request, {
           class: 'trusted_entry',
@@ -6231,6 +6238,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】拡張レコード（MCP 設定。契約フィクスチャ JSON を使用）でも同様に、着地済みのコミットを
+  // 本文を作り直さずにリプレイし、コミットが 1 回だけであることを検証。
   it('replays a landed extension record before rebuilding its body', async () => {
     const server = new FakeManagedSessionStore();
     const originalFetch = server.fetch.getMockImplementation()!;
@@ -6271,6 +6280,8 @@ describe('HTTP Managed Session store', () => {
       };
       // Same-call settlement proves the lost acknowledgement landed on this
       // call, so the caller observes a successful commit.
+      // 同じ呼び出し内での決着により、失われた応答のコミットがこの呼び出しで着地したと証明できるので、
+      // 呼び出し元からは成功したコミットとして見える。
       await expect(
         session.authority.commitExtensionRecord(
           command,
@@ -6297,6 +6308,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】決着処理中のヘッド読み取り（/restore）の間にリースが失効して 409 になっても、
+  // ライターを再取得して決着を完了し、書き込みを続けられることを検証。
   it('re-acquires when the read grant lapses during settlement', async () => {
     vi.useFakeTimers({ now: 1_790_000_000_000 });
     const server = new FakeManagedSessionStore();
@@ -6363,6 +6376,10 @@ describe('HTTP Managed Session store', () => {
 
   // A claim fenced refusal reaches an ordinary write that was sent before
   // the Harness set the lifecycle claim; it is a non-commit either way.
+  // クレームによるフェンス拒否は、ハーネスがライフサイクル・クレームを設定する前に送られた通常の書き込みにも
+  // 届く。どちらにせよ非コミット（コミットされていない）である。
+  // 【補足】ライフサイクル/コンテキスト圧縮の認可取り消しなど、ロールバック可能な 409 拒否の後でも
+  // 書き込み停止にならず、ライター更新を続け、再試行でコミットできる（再取得・seal はしない）ことを検証。
   it.each([
     ['workspace_lifecycle_admission_closed', 'message.commit'],
     ['workspace_lifecycle_claim_fenced', 'message.commit'],
@@ -6428,6 +6445,8 @@ describe('HTTP Managed Session store', () => {
     },
   );
 
+  // 【補足】アクティベーション更新が障害でリトライ中でも、ライターが明示的に封印（close）されたら
+  // リトライを止め、以後は更新も再取得もしないことを検証。
   it('stops activation retries when its writer is explicitly sealed', async () => {
     vi.useFakeTimers({ now: 1_790_000_000_000 });
     const server = new FakeManagedSessionStore();
@@ -6471,6 +6490,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】ライター・リースのバックグラウンド更新が 503 障害で失敗しても（個々のリクエストのリトライを
+  // 使い切った場合も含め）、更新スケジュールを諦めずに続け、障害解消後に更新が成功することを検証。
   it.each([false, true])(
     'keeps background renewal after an outage (request retries exhausted=%s)',
     async (exhausted) => {
@@ -6516,6 +6537,7 @@ describe('HTTP Managed Session store', () => {
     },
   );
 
+  // 【補足】403 / 409 による明確な更新拒否はリトライしない（10 秒経っても更新は 1 回だけ）ことを検証。
   it.each([403, 409])(
     'does not retry a refused writer renewal (%s)',
     async (status) => {
@@ -6553,6 +6575,8 @@ describe('HTTP Managed Session store', () => {
     },
   );
 
+  // 【補足】障害中の更新リトライは、元のグラントのリース期限（ここでは 2 秒）を過ぎたら止まり、
+  // 勝手に再取得もしないことを検証。
   it('stops outage retries when the original writer grant expires', async () => {
     vi.useFakeTimers();
     const server = new FakeManagedSessionStore();

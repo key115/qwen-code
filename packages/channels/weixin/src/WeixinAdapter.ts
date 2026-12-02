@@ -1,7 +1,20 @@
 /**
  * WeChat channel adapter for Qwen Code.
  * Extends ChannelBase with WeChat iLink Bot API integration.
+ *
+ * 日本語
+ * Qwen Code 用の WeChat（微信）チャネルアダプター。
+ * ChannelBase を拡張し、WeChat iLink Bot API との連携を追加する。
  */
+
+// 【補足】このファイルの役割: WeChat の個人チャットとエージェント（Qwen Code）を橋渡しするチャネル実装。
+// - 受信: monitor.ts の startPollLoop() がロングポーリングで取得したメッセージを Envelope に変換し、
+//   ChannelBase.prepareThenHandleInbound() に渡す（画像・ファイルは CDN からダウンロード・復号してから渡す）。
+// - 送信: エージェントの応答テキストから [IMAGE: パス] マーカーを抜き出し、テキストは send.ts の sendText()、
+//   画像は sendImage()（CDN アップロード経由）で送る。
+// - 「入力中…」表示（typing indicator）を、ターン（1 回の応答生成）の間だけ定期的に送り直して維持する。
+// 生成元: index.ts の plugin.createChannel()。plugin は packages/cli/src/commands/channel/channel-registry.ts
+// から動的 import で読み込まれる。共通処理は packages/channels/base/src/ChannelBase.ts。
 
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -31,7 +44,9 @@ import { downloadAndDecrypt } from './media.js';
 import { getConfig, sendTyping, WeixinApiError } from './api.js';
 import { TypingStatus } from './types.js';
 
-/** In-memory typing ticket cache: userId -> typingTicket */
+/** In-memory typing ticket cache: userId -> typingTicket （メモリ上の typing チケットキャッシュ: userId → typingTicket） */
+// 【補足】typing_ticket は getConfig API で取得する「入力中表示を送るための許可証」。ユーザーごとに一度取れば
+// 再利用できるため、モジュールスコープ（プロセス内で全インスタンス共有）の Map にキャッシュしている。
 const typingTickets = new Map<string, string>();
 
 /**
@@ -39,6 +54,11 @@ const typingTickets = new Map<string, string>();
  * one-shot TYPING indicator dies mid-turn. Re-send TYPING on this cadence
  * while the turn is active — a sub-expiry refresh, mirroring the Telegram
  * adapter's 4s repeat against its ~5s expiry.
+ *
+ * 日本語
+ * iLink の「入力中」状態は設定後すぐに失効するため、長いターンでは 1 回だけ送った TYPING 表示が
+ * ターンの途中で消えてしまう。ターンが続いている間はこの間隔で TYPING を送り直す。失効前に更新する
+ * 方式で、Telegram アダプターが約 5 秒の失効に対して 4 秒ごとに繰り返しているのと同じ考え方。
  */
 const TYPING_KEEPALIVE_INTERVAL_MS = 4000;
 
@@ -47,27 +67,48 @@ const TYPING_KEEPALIVE_INTERVAL_MS = 4000;
  * documents turns whose finally "may settle long after — or never"). After
  * this long, the keepalive reaps itself and sends CANCEL, so a wedged chat
  * cannot be refreshed indefinitely.
+ *
+ * 日本語
+ * 終了イベントを一切出さないターンに対する安全装置（backstop）。ChannelBase には、ターンの finally が
+ * 「ずっと後で、あるいは永遠に完了しないこともある」と記載されている。この時間が経過すると keepalive は
+ * 自ら停止して CANCEL を送るので、固まったチャットで入力中表示が無限に更新され続けることはない。
  */
 export const TYPING_KEEPALIVE_MAX_MS = 10 * 60 * 1000;
 
-/** Escape special regex characters in a string. */
+/** Escape special regex characters in a string. （文字列中の正規表現の特殊文字をエスケープする） */
+// 【補足】画像パスをそのまま RegExp に埋め込むと "." などがメタ文字として解釈されるため、
+// sendProjectedMessage() でマーカーを除去する前にエスケープする。
 function escapeRegex(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+// 【補足】WeChat チャネル本体。ChannelBase（共通のセッション管理・コマンド処理・エージェント連携）を継承し、
+// connect()/disconnect()/sendMessage() と各種フック（onPromptStart 等）を WeChat 向けに実装する。
+// Java でいえば抽象クラスを extends して Template Method の穴を埋める構造。
 export class WeixinChannel extends ChannelBase {
+  // 【補足】ポーリングループ停止用の中断コントローラー（AbortController）。connect() で作り、disconnect() で abort する。
   private abortController: AbortController | null = null;
+  // 【補足】chatId → (sessionId → ターン開始時刻ms)。同じチャットで複数セッションが同時に動く場合も、
+  // 最後のセッションが終わるまで入力中表示を維持するための参照カウント的な管理。
   private activeTypingSessions = new Map<string, Map<string, number>>();
+  // 【補足】chatId → keepalive 用 setInterval のハンドル。ReturnType<typeof setInterval> は
+  // 「setInterval の戻り値の型」を取り出す TypeScript の型演算（Node とブラウザで型が違うため）。
   private typingKeepaliveIntervals = new Map<
     string,
     ReturnType<typeof setInterval>
   >();
+  // 【補足】keepalive の TYPING 送信が通信中のチャット。同じチャットへのリクエストを重ねないために使う。
   private typingKeepaliveInFlight = new Set<string>();
   /**
    * Per-chat generation token; stale setTyping continuations bail out.
    * Entries are reclaimed only by `disconnect()` — deleting them in
    * `stopTyping` would restart the numbering and let a stale continuation
    * carrying the same generation match again.
+   *
+   * 日本語
+   * チャットごとの世代番号（generation token）。古い setTyping の後続処理はこれを見て中断する。
+   * エントリーは `disconnect()` でのみ回収する。`stopTyping` で削除すると番号が振り直しになり、
+   * 同じ世代番号を持った古い後続処理が再び一致してしまうため。
    */
   private typingGenerations = new Map<string, number>();
   private baseUrl: string;

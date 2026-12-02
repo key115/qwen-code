@@ -595,6 +595,7 @@ describe('ChannelQrLogin pagehide release', () => {
     expect(a.cancel).not.toHaveBeenCalled();
   });
 
+  // 【補足】他者のログインに再接続（attached）した場合は pagehide でも解放しないこと。
   it('does not release a login it attached to', async () => {
     const a = actions({ start: async () => ({ ...START, attached: true }) });
     await render({ actions: a });
@@ -603,6 +604,7 @@ describe('ChannelQrLogin pagehide release', () => {
     expect(a.release).not.toHaveBeenCalled();
   });
 
+  // 【補足】既に成功したログインは pagehide でも解放しないこと。
   it('does not release a login that already succeeded', async () => {
     const a = actions({
       state: async () => ({ ...VIEW, status: 'succeeded' as const }),
@@ -616,6 +618,8 @@ describe('ChannelQrLogin pagehide release', () => {
     expect(a.release).not.toHaveBeenCalled();
   });
 
+  // 【補足】アンマウント後は pagehide リスナーが外れていること（removeEventListener の検証）。
+  // mockClear で、アンマウント時の挙動による記録を消してから pagehide だけを観測する。
   it('stops listening once the panel unmounts', async () => {
     const { a } = await render();
     await click('Scan to bind');

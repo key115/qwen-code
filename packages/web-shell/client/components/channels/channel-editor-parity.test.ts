@@ -30,11 +30,32 @@ import {
 // hypothetical missing descriptor fails with a clear message instead of a
 // module-load TypeError (and stays TS18048-clean if test files ever join the
 // package typecheck).
+//
+// 日本語
+// エディタ側のクライアント実装（ミラー）と、デーモン側の正式な検証（authority）が一致するかを確かめる。
+// descriptor はプラグイン自身のフィールド一覧なので、どちらか一方だけの変更（依存関係の削除、
+// 2 つ目の前提条件の追加、語彙の移動など）があると、両方のテストスイートが緑のまま見逃されるのではなく、
+// この表のテストが失敗する。テスト専用の import: プラグインは devDependency であり、web-shell の
+// バンドルには決して含まれない。
+// ChannelPlugin の management は契約上オプショナル。一度ここで絞り込んでおくことで、仮に descriptor が
+// 無い場合でも、モジュール読み込み時の TypeError ではなく分かりやすいメッセージで失敗する
+// （また、将来テストファイルがパッケージの型チェック対象になっても TS18048 エラーが出ない）。
+//
+// 【補足】このファイルの役割: channel-editor-state.ts（Web シェルのチャネル編集フォームの状態・検証・
+// 保存リクエスト生成）が、実際のチャネルプラグイン（packages/channels/github と packages/channels/email）
+// の validateConfig と同じ判定をするかを、同じ入力を両方に通して突き合わせる「パリティ（一致性）テスト」。
+// - クライアント側: createChannelEditorDraft → validateChannelEditorDraft（エラーコードを返す）
+//   / buildChannelUpsertRequest（デーモンに送る config を作る）
+// - デーモン側: plugin.management.validateConfig（エラーメッセージ文字列を返す。問題無ければ undefined）
+// - 各テーブルの code はクライアントの期待エラーコード、daemon はデーモン側メッセージの期待正規表現。
+// 【補足】TypeScript のナローイング: `if (!management) throw` の後では management が非 undefined 型として扱われる。
 const management = plugin.management;
 if (!management) {
   throw new Error('@qwen-code/channel-github declares no management metadata.');
 }
 
+// 【補足】本物の GitHub プラグインのフィールド定義から、デーモンが Web シェルに渡すのと同じ形の
+// チャネル型記述子（descriptor）を組み立てる。
 const descriptor: DaemonChannelTypeDescriptor = {
   type: 'github',
   displayName: 'GitHub',
