@@ -16,12 +16,21 @@ import {
   TOOL_SUCCESS_RATE_MEDIUM,
 } from '../utils/displayUtils.js';
 
+// 【補足】このファイルの役割: 現在のセッションでスキル（skill: SKILL.md で定義される
+// 再利用可能な手順パッケージ）が何回呼ばれ、何回成功/失敗したかを表形式で表示する。
+// `/stats skills` 系のコマンド結果として履歴に追加され、
+// packages/cli/src/ui/components/HistoryItemDisplay.tsx から描画される。
+// 集計値は useSessionStats()（SessionContext）が保持するセッションメトリクスの skills 部分。
+
+// 【補足】各列の固定幅（文字数）。Ink の Box に width を指定して簡易的な表組みを実現している。
 const SKILL_NAME_COL_WIDTH = 30;
 const CALLS_COL_WIDTH = 8;
 const SUCCESS_COL_WIDTH = 8;
 const FAIL_COL_WIDTH = 8;
 const SUCCESS_RATE_COL_WIDTH = 15;
 
+// 【補足】1 スキル分の行。成功率（%）を計算し、しきい値（HIGH / MEDIUM）に応じて
+// 緑・黄・赤に色分けする。呼び出し 0 回のときは 0 除算を避けて 0% とする。
 const StatRow: React.FC<{
   name: string;
   stats: SkillCallStats;
@@ -63,6 +72,9 @@ export const SkillStatsDisplay: React.FC<SkillStatsDisplayProps> = ({
   width,
 }) => {
   const { stats } = useSessionStats();
+  // 【補足】`??`（Null 合体演算子）: 左辺が null / undefined のときだけ右辺の既定値を使う。
+  // スキルメトリクスがまだ一度も記録されていない場合に備えた空の集計。
+  // その後、呼び出し回数 > 0 のスキルだけを「回数の多い順 → 同数なら名前順」に並べる。
   const skills = stats.metrics.skills ?? {
     totalCalls: 0,
     totalSuccess: 0,

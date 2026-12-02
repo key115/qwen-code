@@ -4,6 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Managed Runtime ワーカープロセスのエントリーポイント。
+// `qwen` CLI のルート 'managed-runtime-worker'（packages/cli/src/cli.ts）から
+// runManagedRuntimeAttestationWorker() が呼ばれ、次を行う:
+//   1. boot ペイロード（身元・トークン・ワークスペース情報）を stdin またはコンテナ用 boot ファイルから読む
+//   2. boot のバージョン（v1〜v6）に応じて、アテステーション/ツール実行/コンテキスト/CSI ストレージ/
+//      外部ストレージ公開などのルートを Express アプリに登録する
+//   3. 宣言済みルートだけを通すゲート付き HTTP サーバーを起動（通常は 127.0.0.1 の空きポート、
+//      コンテナモードでは 0.0.0.0:43190）
+//   4. 起動完了を表す ready JSON を stdout に 1 行書き、ホストに URL 等を知らせる
+//   5. SIGINT/SIGTERM や親プロセスとの IPC チャネル切断で安全に終了する
+// boot バージョンの概略: v1=単純なワークスペースワーカー、v2=managed-context/1（コンテキストワーカー）、
+// v3=CSI ディスク付きコンテキスト、v4〜v6=CSI ファイルワーカー（managed-csi-file-worker.ts へ委譲）。
+// managed-runtime-ssh-worker.ts も startManagedRuntimeAttestationWorker() を動的 import して使う。
+
 import { createServer } from 'node:http';
 import { createReadStream } from 'node:fs';
 import { mkdtemp } from 'node:fs/promises';
@@ -77,6 +91,8 @@ import {
   EXTERNAL_PUBLICATION_ROUTES,
 } from './managed-external-publication.js';
 
+// 【補足】boot ペイロードの上限（32 KiB）と読み取りタイムアウト（30 秒）。不正時のメッセージは
+// 詳細を漏らさないよう常に同じ文言にしている。BOOT_KEYS は boot v1 が「ちょうど」持つべきキー一覧。
 const MANAGED_RUNTIME_WORKER_BOOT_LIMIT_BYTES = 32 * 1024;
 const MANAGED_RUNTIME_WORKER_BOOT_TIMEOUT_MS = 30_000;
 const INVALID_BOOT_MESSAGE = 'Managed Runtime worker boot payload is invalid.';
@@ -97,12 +113,14 @@ const BOOT_KEYS = Object.freeze([
   'workspaceId',
 ] as const);
 
+// 【補足】boot v1 の形。アテステーション用の身元情報に type/version を足したもの。
 export interface ManagedRuntimeWorkerBoot
   extends ManagedRuntimeAttestationIdentity {
   readonly type: 'boot';
   readonly version: 1;
 }
 
+// 【補足】boot v1 ワーカーが起動完了時に stdout へ出す ready メッセージ。url がホストからの接続先。
 export interface ManagedRuntimeWorkerReady {
   readonly type: 'ready';
   readonly version: 1;
@@ -113,6 +131,8 @@ export interface ManagedRuntimeWorkerReady {
   readonly url: string;
 }
 
+// 【補足】起動したワーカーのハンドル。ready は stdout に出す内容、publication は外部ストレージ公開用の
+// 専用リスナー（あれば）の URL とパス、close() はワーカー全体の終了処理。
 export interface ManagedRuntimeAttestationWorkerHandle {
   readonly ready: (ManagedRuntimeWorkerReady | ManagedContextReady) & {
     readonly publication?: {
@@ -123,6 +143,8 @@ export interface ManagedRuntimeAttestationWorkerHandle {
   close(): Promise<void>;
 }
 
+// 【補足】boot v1 判定の型ガード。キー集合が BOOT_KEYS と完全一致し、type='boot'・version=1 であること。
+// 各値の妥当性は後で registerManagedRuntimeAttestationRoute() 内のスナップショット検証が見る。
 function isExactBoot(value: unknown): value is ManagedRuntimeWorkerBoot {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const keys = Object.keys(value).sort();
@@ -136,6 +158,8 @@ function isExactBoot(value: unknown): value is ManagedRuntimeWorkerBoot {
   return boot['type'] === 'boot' && boot['version'] === 1;
 }
 
+// 【補足】入力ストリームを上限付きで最後まで読み、1 つの Buffer にまとめる。
+// `for await (const chunk of input)` は Readable を非同期イテレーターとして読む構文。
 async function collectManagedRuntimeWorkerBoot(
   input: Readable,
 ): Promise<Buffer> {
@@ -152,6 +176,9 @@ async function collectManagedRuntimeWorkerBoot(
   return Buffer.concat(chunks);
 }
 
+// 【補足】boot 文書を解析する。v1 形式に完全一致すればそれを、そうでなければ v2
+// （managed-context/1）として parseManagedContextBoot() で検証する。CSI ファイル用の
+// ケイパビリティを持つ boot はこの経路では受け付けない（コンテナ boot 経由のみ）。
 function parseWorkerBoot(
   document: Buffer,
 ): ManagedRuntimeWorkerBoot | ManagedContextBoot {
@@ -168,6 +195,7 @@ function parseWorkerBoot(
   }
   try {
     // Boot v2 is UTF-8: bytes that are not are refused, never replaced.
+    // boot v2 は UTF-8: UTF-8 として不正なバイトは置換せず拒否する（fatal: true）。
     new TextDecoder('utf-8', { fatal: true }).decode(document);
     const boot = parseManagedContextBoot(parsed);
     if (isCsiFilesCapability(boot.capabilityDigest))
@@ -178,13 +206,16 @@ function parseWorkerBoot(
   }
 }
 
-/** Reads boot v1, or boot v2 of `managed-context/1`, from standard input. */
+/** Reads boot v1, or boot v2 of `managed-context/1`, from standard input. （標準入力から boot v1、または `managed-context/1` の boot v2 を読み取る） */
 export async function readManagedRuntimeWorkerBoot(
   input: Readable,
 ): Promise<ManagedRuntimeWorkerBoot | ManagedContextBoot> {
   return parseWorkerBoot(await readBootDocument(input));
 }
 
+// 【補足】タイムアウト付きの読み取り。Promise.race で「読み取り完了」と「30 秒タイマー」を競わせ、
+// タイマーが先なら入力を破棄して失敗させる。timeout.unref() でタイマーがプロセス終了を妨げないようにし、
+// finally で必ずタイマーを解除する。
 async function readBootDocument(input: Readable): Promise<Buffer> {
   let timeout: NodeJS.Timeout | undefined;
   const timedOut = new Promise<never>((_, reject) => {
@@ -204,6 +235,9 @@ async function readBootDocument(input: Readable): Promise<Buffer> {
   }
 }
 
+// 【補足】以下の 3 つはオーバーロード宣言（Java のメソッドオーバーロードに似るが、TS では
+// 実装は 1 つだけで、宣言は呼び出し側の型推論用）。CSI ファイル boot を渡すと
+// ManagedCsiFileWorkerHandle が返る、と型で区別できる。
 export function startManagedRuntimeAttestationWorker(
   bootDocument: ManagedCsiFileBoot,
   capturePublisher?: ManagedShellCapturePublisher,
@@ -240,6 +274,12 @@ export async function startManagedRuntimeAttestationWorker(
   containerMode = false,
   sshRuntime?: ManagedSshRuntime,
 ): Promise<ManagedRuntimeAttestationWorkerHandle | ManagedCsiFileWorkerHandle> {
+  // 【補足】実装本体。引数:
+  // - capturePublisher: Shell 出力キャプチャの公開先（任意）
+  // - remotePublishers: ワーカー所有のバックグラウンドキャプチャ（任意）
+  // - containerMode: コンテナ boot ファイルから起動したか（固定ポート・0.0.0.0 で待ち受け）
+  // - sshRuntime: SSH ワーカー経由で起動する場合のランタイム（managed-runtime-ssh-worker.ts）
+  // v4〜v6（CSI ファイル）はコンテナモード専用で、他の任意引数があれば拒否して専用ワーカーへ委譲。
   if (
     bootDocument.version === 4 ||
     bootDocument.version === 5 ||
@@ -249,6 +289,9 @@ export async function startManagedRuntimeAttestationWorker(
       throw new Error(INVALID_BOOT_MESSAGE);
     return startManagedCsiFileWorker(bootDocument);
   }
+  // 【補足】boot の正規化:
+  // - v3（CSI）は再検証し、その中の context（v2 boot）を実際の boot とする
+  // - v2 で storage を持つものは外部ストレージ boot。storage を除いた部分を v2 として再検証
   const resolved =
     bootDocument.version === 3
       ? parseManagedCsiBoot(bootDocument)
@@ -272,6 +315,8 @@ export async function startManagedRuntimeAttestationWorker(
     (!containerMode || capturePublisher || remotePublishers || sshRuntime)
   )
     throw new Error(INVALID_BOOT_MESSAGE);
+  // 【補足】組み合わせの妥当性チェック: CSI ファイル用ケイパビリティは不可、CSI はコンテナモード必須、
+  // コンテナモードで CSI 以外なら v1（または外部ストレージ boot）であることと分離単位の制約を満たすこと。
   if (
     isCsiFilesCapability(boot.capabilityDigest) ||
     (csiBoot !== undefined && !containerMode) ||
@@ -281,6 +326,8 @@ export async function startManagedRuntimeAttestationWorker(
         // A shared resident external Workspace boots workspace-isolated; admit
         // that on the external boot path only. Plain v1 boots keep the session
         // requirement.
+        // 共有の常駐型外部ワークスペースはワークスペース単位の分離で起動する。それを認めるのは
+        // 外部 boot の経路だけ。通常の v1 boot はセッション単位の要件を保つ。
         (externalBoot
           ? boot.isolationClass !== 'session' &&
             boot.isolationClass !== 'workspace'
@@ -288,6 +335,8 @@ export async function startManagedRuntimeAttestationWorker(
   ) {
     throw new Error(INVALID_BOOT_MESSAGE);
   }
+  // 【補足】外部ストレージ boot の場合: ストレージを有効化し、公開用の一時ディレクトリと
+  // マウント（検証関数付き）を用意する。マウントのルートが解決できなければ起動失敗。
   const externalStorage = externalBoot
     ? await activateManagedExternalStorage(externalBoot)
     : undefined;
@@ -308,6 +357,8 @@ export async function startManagedRuntimeAttestationWorker(
   const csiMount = csiBoot
     ? new ManagedCsiMount(csiBoot.context.mountRoot, csiBoot.storage.diskSerial)
     : undefined;
+  // 【補足】ツール実行器（ManagedToolExecutor）を作り、boot に応じたルートを登録する。
+  // 途中で失敗したら CSI マウントを閉じてから例外を投げ直す（closeCsiMountAfterError）。
   let executor: ManagedToolExecutor;
   try {
     if (csiBoot && csiMount) {
@@ -315,6 +366,9 @@ export async function startManagedRuntimeAttestationWorker(
       registerManagedCsiAttestationRoute(app, csiBoot, csiMount);
     }
     if (boot.version === 2) {
+      // 【補足】v2: 台帳（ledger。ワーカーが起動した子プロセス等の記録）を用意する。
+      // 外部公開ありなら公開ディレクトリ内に作成、なければ SSH ランタイムの台帳か環境変数で指定された台帳。
+      // その後コンテキストルート群を登録し、SSH ランタイムや外部公開のルートも追加する。
       const ledger = publication
         ? ManagedRuntimeLedger.create({
             workFile: path.join(publication.directory, 'worker-ledger.json'),
@@ -346,12 +400,18 @@ export async function startManagedRuntimeAttestationWorker(
       // The main listener mounts the same publication channels as the
       // dedicated listener; the route plan gates them from the same
       // `publication` flag (#15685's shared-channel contract).
+      // メインのリスナーにも専用リスナーと同じ公開チャネルを載せる。ルート計画は両者を同じ
+      // `publication` フラグで制御する（#15685 の共有チャネル契約）。
       publication?.register(app, executor);
     } else {
       registerManagedRuntimeAttestationRoute(app, boot);
       // A Managed session's host names one ledger per worker incarnation and
       // sweeps it if the worker dies; a worker that cannot keep it must not
       // answer a Shell, so a failure here fails the boot.
+      // Managed セッションのホストはワーカーのインカーネーションごとに 1 つの台帳を指定し、
+      // ワーカーが死んだらそれを掃除する。台帳を維持できないワーカーが Shell に応答しては
+      // ならないので、ここでの失敗は起動の失敗とする。
+      // 【補足】v1: アテステーション、ツール実行、プロバイダールートを登録する。
       const ledger = managedRuntimeLedgerFromEnvironment(
         boot.runtimeIncarnation,
       );
@@ -377,6 +437,9 @@ export async function startManagedRuntimeAttestationWorker(
   } catch (error) {
     return closeCsiMountAfterError(csiMount, error);
   }
+  // 【補足】ルート計画: boot の種類や有効な機能から「このワーカーが公開してよいルート一覧」を決め、
+  // ownedManagedRuntimeRouteGate() で HTTP サーバーの最外層に適用する（未宣言ルートは 404）。
+  // ヘッダー数・タイムアウトを小さく絞り、遅いクライアントによる資源占有を防ぐ。
   const routePlan = resolveManagedRuntimeWorkerRoutePlan({
     bootVersion: boot.version === 2 ? 2 : 1,
     capabilityDigest: boot.capabilityDigest,
@@ -395,6 +458,8 @@ export async function startManagedRuntimeAttestationWorker(
   server.headersTimeout = 5_000;
   server.requestTimeout = 5_000;
   server.keepAliveTimeout = 1_000;
+  // 【補足】端末（ターミナル）ケイパビリティを持つワーカーだけ、端末機能（WebSocket 等のアップグレード
+  // を扱うためサーバー自体にも登録）とその HTTP ルートを有効にする。
   const terminals =
     boot.capabilityDigest === MEASURED_WORKSPACE_TERMINAL_CAPABILITY_DIGEST
       ? new ManagedRuntimeTerminals(
@@ -408,6 +473,8 @@ export async function startManagedRuntimeAttestationWorker(
     registerManagedTerminalRoutes(app, boot, terminals);
   }
 
+  // 【補足】listen() の成功（'listening'）か失敗（'error'）のどちらか一方を待ち、もう一方の
+  // リスナーは外す。コンテナでは固定ポート 43190 を全インターフェースで、それ以外はループバックの空きポートで待ち受ける。
   try {
     await new Promise<void>((resolve, reject) => {
       const onError = (error: Error) => {
@@ -442,6 +509,8 @@ export async function startManagedRuntimeAttestationWorker(
       new Error('Managed Runtime worker listener is unavailable.'),
     );
   }
+  // 【補足】外部公開ありの場合、公開ルートだけを持つ専用 HTTP サーバーを 43191 番で起動する。
+  // 失敗したらメインサーバー・実行器・公開を片付けて起動失敗にする。
   const publicationServer = publication
     ? createServer(
         ownedManagedRuntimeRouteGate(
@@ -473,6 +542,7 @@ export async function startManagedRuntimeAttestationWorker(
       throw new Error(INVALID_BOOT_MESSAGE);
     }
   }
+  // 【補足】ready メッセージ: v2 は createManagedContextReady()、v1 はここで組み立てる。
   const ready =
     boot.version === 2
       ? createManagedContextReady(boot, address.port)
@@ -497,6 +567,9 @@ export async function startManagedRuntimeAttestationWorker(
           },
         }
       : ready,
+    // 【補足】close() は何度呼ばれても同じ Promise を返す（`??=` で初回だけ作成）。
+    // 端末破棄 → 実行器クローズ → サーバー/マウント/公開の並行クローズ（allSettled で全部待つ）。
+    // 失敗が 1 つならそのまま、複数なら AggregateError にまとめて投げる。
     close: () => {
       closing ??= (async () => {
         const errors: unknown[] = [];
@@ -541,6 +614,8 @@ export async function startManagedRuntimeAttestationWorker(
   };
 }
 
+// 【補足】起動失敗時の後始末。CSI マウントを閉じてから元のエラーを投げる。閉じるのにも
+// 失敗した場合は両方を AggregateError にまとめる。戻り値型 Promise<never> は「必ず例外で終わる」ことを表す。
 async function closeCsiMountAfterError(
   mount: ManagedCsiMount | undefined,
   error: unknown,
@@ -559,6 +634,9 @@ async function closeCsiMountAfterError(
   throw error;
 }
 
+// 【補足】コンテナモード用: 絶対パスの boot ファイルを読み、バージョンで振り分けて検証する。
+// v4〜v6 → CSI ファイル boot、v3 → CSI boot、v2 → 外部ストレージ boot、それ以外 → v1（セッション分離のみ）。
+// どの失敗も同じ INVALID_BOOT_MESSAGE に丸め、finally でストリームを必ず破棄する。
 export async function readManagedRuntimeContainerBoot(
   bootPath: string,
 ): Promise<
@@ -618,12 +696,18 @@ export async function readManagedRuntimeContainerBoot(
   }
 }
 
+// 【補足】ワーカープロセスのメイン関数。cli.ts から `--container-boot <path>` 付き（コンテナ）
+// または引数なし（stdin から boot）で呼ばれ、終了シグナルを受けるまで Promise を解決しない。
 export async function runManagedRuntimeAttestationWorker(
   containerBootPath?: string,
 ): Promise<void> {
   // A Managed session's host starts its worker over an IPC channel, with the
   // loader vars that only boot this process; the commands it runs must not
   // inherit them. Other launchers choose the worker's environment themselves.
+  // Managed セッションのホストは、このプロセスの起動にだけ必要なローダー変数を付けて
+  // IPC チャネル経由でワーカーを起動する。ワーカーが実行するコマンドにそれらを継承させてはならない。
+  // それ以外の起動元は、ワーカーの環境変数を自分で選ぶ。
+  // 【補足】process.send が関数として存在する ＝ IPC チャネル付きで fork された子プロセス。
   if (typeof process.send === 'function') {
     scrubAndReportInheritedLoaderEnv(
       process.env,
@@ -665,6 +749,9 @@ export async function runManagedRuntimeAttestationWorker(
           // Phase 3b: the worker-owned background capture is gated by the
           // worker capability, off by default until the registration chain
           // and characterization prove resident equivalence.
+          // フェーズ 3b: ワーカー所有のバックグラウンドキャプチャはワーカーのケイパビリティで制御する。
+          // 登録の連鎖と特性評価で常駐型と同等であることが証明されるまで、既定では無効。
+          // 【補足】環境変数 QWEN_MANAGED_RUNTIME_OBSERVATION=1 のときだけ有効になる。
           enabled: process.env['QWEN_MANAGED_RUNTIME_OBSERVATION'] === '1',
           workspaceId: (contextBoot as { workspaceId?: string }).workspaceId,
         })
@@ -675,6 +762,9 @@ export async function runManagedRuntimeAttestationWorker(
     throw error;
   });
 
+  // 【補足】終了待ち: SIGINT/SIGTERM、IPC 切断、stdout 書き込み失敗のいずれかで close() し、
+  // ワーカーの終了処理が完了したら Promise を解決してプロセスを自然終了させる。
+  // ready JSON を stdout に 1 行で書くのは、ホストがそれを読んで接続先を知るため。
   await new Promise<void>((resolve, reject) => {
     let closing = false;
     const close = () => {
@@ -682,6 +772,7 @@ export async function runManagedRuntimeAttestationWorker(
       closing = true;
       void worker.close().then(() => {
         // The parent's channel would otherwise keep this process alive.
+        // こうしないと、親との IPC チャネルがこのプロセスを生かし続けてしまう。
         if (process.connected) process.disconnect();
         resolve();
       }, reject);
@@ -695,6 +786,10 @@ export async function runManagedRuntimeAttestationWorker(
     // A parent that starts the worker with an IPC channel, such as a Managed
     // session's host, owns its lifetime: however the parent ends, the channel
     // closes and the worker stops its calls and exits.
+    // Managed セッションのホストのように IPC チャネル付きでワーカーを起動した親は、ワーカーの
+    // 生存期間を所有する: 親がどのように終わってもチャネルは閉じ、ワーカーは処理を止めて終了する。
+    // 【補足】channel.unref() でチャネル自体はイベントループを保持しないようにし、
+    // 'disconnect' イベントで終了する。起動時点で既に切断済みなら即座に close()。
     if (typeof process.send === 'function') {
       process.channel?.unref();
       process.once('disconnect', close);

@@ -1148,10 +1148,14 @@ function buildAcpLocalReadRoots(config: Config): string[] {
     Storage.getUserExtensionsDir(),
     // Saved plan files (see ReadFileTool.getDefaultPermission for why the
     // plans dir must be readable without a confirmation prompt).
+    // 日本語: 保存済みのプランファイル（plans ディレクトリが確認プロンプトなしで読める必要がある理由は
+    // ReadFileTool.getDefaultPermission を参照）。
     config.getPlansDir(),
     Storage.getUserWorkflowsDir(),
     // Workflow run artifacts: resume journals, run snapshots, and persisted
     // inline scripts named by workflow results and notifications.
+    // 日本語: ワークフロー実行の成果物（再開用ジャーナル、実行スナップショット、ワークフローの結果や
+    // 通知に名前が出てくる永続化済みインラインスクリプト）。
     config.storage.getWorkflowRunsDir(),
     ...defaultAcpOnlyLocalReadRoots(),
     ...parseAcpLocalReadRootsEnv(),
@@ -1278,6 +1282,12 @@ async function resolvePersistedSessionIdForRestore(
  * A paired Bridge names the engine it selected; a host executes only its own
  * engine, so any other selection is refused before session work. A Managed
  * host serves only its paired Bridge, which always names the engine.
+ *
+ * 日本語
+ * ペアになったブリッジ（Bridge）は自分が選んだ実行エンジンを名乗る。ホストは自身のエンジンしか
+ * 実行しないので、それ以外が選ばれていればセッション処理の前に拒否する。Managed ホストはペアの
+ * ブリッジにしか応答せず、そのブリッジは必ずエンジンを指定する。
+ * 【補足】エンジンは 'legacy'（従来のインプロセス実行）と 'managed'（Runtime ワーカーで実行）。
  */
 function requestedExecutionEngine(
   meta: Record<string, unknown> | null | undefined,
@@ -1378,6 +1388,12 @@ function mapSessionRestoreRequestError(
 // (`DAEMON_ACP_NDJSON_LIMITS.maxFrameBytes`). Keep only a small wrapper margin
 // here; the complete response (including artifactSnapshot and config data) is
 // checked against the same frame ceiling before it is returned.
+// 日本語
+// ページ分割しない一括の session/load エンベロープ（`replay.kind === 'all'`）にはページサイズが無く、
+// 従来は 64 MiB の NDJSON フレーム上限（`DAEMON_ACP_NDJSON_LIMITS.maxFrameBytes`）に頼っていた。
+// ここでは包み（wrapper）分の小さな余白だけを差し引く。レスポンス全体（artifactSnapshot や設定データを
+// 含む）は返却前に同じフレーム上限と照合される。
+// 【補足】NDJSON = 改行区切り JSON。1 メッセージ（1 フレーム）がこの上限を超えると接続側で受け取れない。
 const LOAD_RESPONSE_FRAME_MARGIN_BYTES = 4 * 1024;
 export const UNPAGED_BULK_LOAD_REPLAY_MAX_BYTES =
   DAEMON_ACP_NDJSON_LIMITS.maxFrameBytes - LOAD_RESPONSE_FRAME_MARGIN_BYTES;
@@ -1418,6 +1434,11 @@ function validateLoadReplayEnvelope(
  * that would take the page over the limits it was cut to. Returns whether
  * they were appended: a page already at a limit ships without them rather
  * than failing the load, and the caller delivers them another way.
+ *
+ * 日本語
+ * load（セッション読み込み）が再生ページの後に送るゴール（Goal）更新を追記する。ただし、ページを
+ * 切り出したときの上限を超える場合は追記しない。追記したかどうかを返す。既に上限に達したページは
+ * load を失敗させる代わりに更新なしで送り、呼び出し元が別の方法で更新を届ける。
  */
 function appendGoalUpdatesWithinLimits(
   sessionId: string,
@@ -1533,6 +1554,9 @@ export function selectVisibleHistoryRecords(
   );
   // A persisted side-task source boundary is authoritative for every replay;
   // callers cannot opt inherited parent history back into that child session.
+  // 日本語
+  // 永続化されたサイドタスク（side task）の起点境界は、どの再生でも絶対的に優先される。呼び出し元が
+  // 親から継承した履歴をその子セッションに戻して表示させることはできない。
   if (sourceBoundary >= 0) {
     return records
       .slice(sourceBoundary)
@@ -1649,6 +1673,20 @@ function hasFailedDisplayStatus(
  * paired test `AUTH_PREFLIGHT_AUDITED_AUTH_TYPES covers every AuthType`
  * walks the public enum and fails CI when core adds a new auth method
  * without a deliberate decision here.
+ *
+ * 日本語
+ * 認証方式ごとの環境変数候補。`buildAuthPreflightCell` が副作用なしで「設定されているか」を確認する
+ * ために使う。`core/src/models/constants.ts` の `AUTH_ENV_MAPPINGS`（パッケージ公開面に無い）を写した
+ * もので、そちらに新しいプロバイダーが追加されたら同期すること。ここに無い認証方式は、誤った
+ * `auth_env_error` ではなく `status: 'unknown'` として表示される（完全な検証はセッション開始時）。
+ *
+ * ずれ（drift）検出: 下の `AUTH_PREFLIGHT_AUDITED_AUTH_TYPES` が、このマップについて確認済みの
+ * `AuthType` 列挙値（ここにキーがあるか、qwen-oauth のような環境変数ベースでない認証として明示的に
+ * 免除されたもの）をすべて列挙する。対になるテストが公開列挙型を走査し、core が新しい認証方式を
+ * 追加したのにここで判断されていなければ CI を失敗させる。
+ * 【注意: 実装との差異】`AUTH_PREFLIGHT_AUDITED_AUTH_TYPES` という定数は存在しない。実際には
+ * 下の `AUTH_PREFLIGHT_WAIVED_AUTH_TYPES`（免除リスト）と本マップのキーの和で網羅性を判定しており、
+ * そのテストは packages/cli/src/acp-integration/authPreflight.test.ts にある。
  */
 export const AUTH_PREFLIGHT_ENV_KEYS: Readonly<
   Record<string, readonly string[]>
@@ -1664,6 +1702,10 @@ export const AUTH_PREFLIGHT_ENV_KEYS: Readonly<
  * Auth methods deliberately not env-keyed (e.g. OAuth-based, credential
  * file). Listed here so the drift test recognizes them as triaged-but-
  * waived rather than a missing entry.
+ *
+ * 日本語
+ * 意図的に環境変数と結び付けていない認証方式（OAuth ベースや認証情報ファイルなど）。ずれ検出テストが
+ * これらを「確認済みだが免除」と認識し、登録漏れと誤判定しないようにここに列挙する。
  */
 export const AUTH_PREFLIGHT_WAIVED_AUTH_TYPES: ReadonlySet<string> = new Set([
   'qwen-oauth',
@@ -2088,6 +2130,9 @@ function readExistingProviderConfig(
     baseUrl: sanitizeProviderBaseUrl(baseUrl),
     // Never serialize the raw secret over the ACP wire. Expose only whether a
     // key is stored; the client can omit `apiKey` on connect to keep it.
+    // 日本語
+    // 生の秘密情報（API キー）を ACP の通信路に絶対に載せない。キーが保存済みかどうかだけを公開し、
+    // クライアントは connect 時に `apiKey` を省略すれば既存のキーを維持できる。
     ...(apiKey ? { hasApiKey: true } : {}),
     ...(existing
       ? {
@@ -2107,6 +2152,10 @@ function readExistingProviderConfig(
 // Resolves the raw, stored API key for a provider for server-side use only
 // (never serialized to the client). Used so `qwen/providers/connect` can keep
 // the existing key when the client updates other fields without resubmitting it.
+// 日本語
+// プロバイダーの保存済み API キー（生の値）をサーバー側専用で解決する（クライアントには決して
+// シリアライズしない）。クライアントがキーを再送せずに他の項目だけ更新したとき、
+// `qwen/providers/connect` が既存キーを維持できるようにするために使う。
 function resolveExistingProviderApiKey(
   config: ProviderConfig,
   settings: LoadedSettings,
@@ -2131,6 +2180,8 @@ function resolveExistingProviderApiKey(
   );
   // Keep the first entry per model id (scan order) so this resolver agrees
   // with buildInstallPlan's first-wins identity match.
+  // 日本語: モデル ID ごとに（走査順で）最初のエントリだけを残す。buildInstallPlan の
+  // 「先勝ち」の同一性判定とこのリゾルバーの結果を一致させるため。
   const matched = candidates.filter(
     (model, index) =>
       candidates.findIndex((entry) => entry.id === model.id) === index,
@@ -2138,6 +2189,10 @@ function resolveExistingProviderApiKey(
   // Service-role models (imageOnly/voiceOnly) carry their own suffixed env key,
   // so a reconnect reads the key of the conversation model being connected and
   // only falls back to service entries when no conversation model matched.
+  // 日本語
+  // サービス用途のモデル（imageOnly/voiceOnly）は接尾辞付きの独自の環境変数キーを持つ。そのため
+  // 再接続では接続対象の会話用モデルのキーを読み、会話用モデルが一致しないときだけサービス用
+  // エントリにフォールバックする。
   const conversation = matched.filter(
     (model) => !model.imageOnly && !model.voiceOnly && !model.realtimeOnly,
   );
@@ -2237,6 +2292,10 @@ function readProviderSetupInputs(
     // Default to the EFFECTIVE route's endpoint: a Responses selection dials
     // the /v1-less default, so deriving from the raw bucket protocol would
     // persist the Chat Completions endpoint on the Responses wire.
+    // 日本語
+    // 既定値は「実際に使う経路」のエンドポイントにする。Responses API を選んだ場合は /v1 なしの
+    // 既定 URL に接続するので、生のバケットのプロトコルから導くと Responses 通信に Chat Completions
+    // 用のエンドポイントを保存してしまう。
     baseUrl = getDefaultBaseUrlForProtocol(effectiveProtocol);
   }
   if (!baseUrl) {
@@ -2258,6 +2317,10 @@ function readProviderSetupInputs(
 
   // `apiKey` is optional on update: when the client omits it (e.g. it only
   // received `hasApiKey` from the list response), fall back to the stored key.
+  // 日本語
+  // 更新時の `apiKey` は任意。クライアントが省略した場合（一覧レスポンスで `hasApiKey` しか受け取って
+  // いない等）は保存済みのキーにフォールバックする。
+  // 【補足】`??`（Null 合体演算子）は左辺が null/undefined のときだけ右辺を評価する。
   const apiKey =
     readOptionalString(params['apiKey'], 'apiKey') ??
     resolveExistingApiKey?.(effectiveProtocol, baseUrl, resolvedModelIds);
@@ -2322,6 +2385,9 @@ function readCoreSettingValues(
     if (value !== undefined) {
       // Aux-model selectors persist as `authType:id\0baseUrl`; the suffix
       // can embed userinfo credentials and must not reach the ACP client.
+      // 日本語
+      // 補助モデル（aux model）の選択値は `authType:id\0baseUrl` 形式で保存される。後半の baseUrl には
+      // userinfo（`user:pass@host` 形式）の認証情報が含まれ得るので、ACP クライアントに渡してはならない。
       values[key] =
         typeof value === 'string' && isAuxModelSelectorSettingKey(key)
           ? publicAuxModelSelectorValue(value)
@@ -2347,6 +2413,21 @@ function readCoreSettingValues(
  * live session; the reload loop keeps sessions on their current modes until
  * the file is corrected. Restricted (safe/bare) sessions ignore the file at
  * boot entirely; the reload loop converges them on DEFAULT separately.
+ *
+ * 日本語
+ * 設定ファイルの生の `tools.approvalMode` 値を、制限なしの稼働中セッションが収束すべき承認モードに
+ * 畳み込む（fold）。解析可能な値は起動時と全く同じ方法で正規化する（parseApprovalModeValue が
+ * 前後空白の除去・小文字化・旧エイリアス `auto_edit`/`autoedit` の変換を行う）ので、起動時に受理される
+ * あらゆる表記について、再読み込み時の収束結果が設定ファイルと一致する。
+ * キーが「無い」または falsy の場合は AUTO に畳み込む（loadCliConfig がどちらの場合も導く既定値と
+ * 同じ）。これにより、キーを削除したことが再読み込みで稼働中セッションに反映され、デーモン再起動まで
+ * 古い特権モードが残り続けることを防ぐ。
+ * キーが「有る」が解析できない値の場合は undefined を返す。起動時はそのファイルを丸ごと拒否する
+ * （loadCliConfig は parseApprovalModeValue を catch していない）ので、それを AUTO に畳み込むと
+ * すべての稼働中セッションの承認ゲートを黙って緩めてしまう。再読み込みループはファイルが直るまで
+ * 各セッションを現在のモードのままにする。制限付き（safe/bare）セッションは起動時にファイルを
+ * 完全に無視し、再読み込みループが別途 DEFAULT に収束させる。
+ * 【補足】承認モード（ApprovalMode）はツール実行前にユーザー確認を求めるかを決める権限設定。
  */
 function foldReloadApprovalMode(raw: unknown): ApprovalMode | undefined {
   if (!raw) {
@@ -2357,6 +2438,7 @@ function foldReloadApprovalMode(raw: unknown): ApprovalMode | undefined {
       return parseApprovalModeValue(raw);
     } catch {
       // Present but unparseable: boot would reject the file (see above).
+      // 日本語: 値はあるが解析不能。起動時ならこのファイルは拒否される（上記参照）。
     }
   }
   return undefined;
@@ -2366,6 +2448,13 @@ function foldReloadApprovalMode(raw: unknown): ApprovalMode | undefined {
  * True when a session's config derives from a restricted mode: safe/bare
  * sessions ignore `tools.approvalMode` at boot (loadCliConfig pins them to
  * DEFAULT), so reload must never converge them on a file-derived mode.
+ *
+ * 日本語
+ * セッションの設定が制限モード由来なら true。safe/bare セッションは起動時に `tools.approvalMode` を
+ * 無視する（loadCliConfig が DEFAULT に固定する）ので、再読み込みでファイル由来のモードに収束させては
+ * ならない。
+ * 【補足】`config.isSafeMode?.()` はオプショナルチェーンによるメソッド呼び出しで、メソッドが未定義
+ * （テスト用のモック等）なら呼ばずに undefined になる。
  */
 function isRestrictedApprovalModeConfig(config: Config): boolean {
   return config.isSafeMode?.() === true || config.getBareMode?.() === true;
@@ -2413,6 +2502,11 @@ export function normalizeCoreSettingValue(
       // general.outputLanguage is written into output-language.md, loaded as a
       // system instruction — where an embedded newline could forge a new
       // instruction line (persistent prompt injection).
+      // 日本語
+      // 文字列設定から制御文字（改行を含む）を除去する。一部の設定は指示ファイルやプロンプトに
+      // そのまま埋め込まれる（例: general.outputLanguage は output-language.md に書かれ、システム指示
+      // として読み込まれる）。そこに改行が入ると新しい指示行を偽造できてしまう（永続的な
+      // プロンプトインジェクション）。
       // eslint-disable-next-line no-control-regex
       const controlChars = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
       const sanitized = value.replace(controlChars, ' ').trim();
@@ -2420,6 +2514,10 @@ export function normalizeCoreSettingValue(
       // ''. For settings like model.name an empty string has different
       // semantics from undefined (a literal empty value vs. falling back to the
       // default), so collapse the empty result to undefined.
+      // 日本語
+      // 制御文字・空白だけの入力（例: '\n'）は trim すると '' になる。model.name のような設定では
+      // 空文字列と undefined の意味が異なる（文字どおり空の値か、既定値へのフォールバックか）ので、
+      // 空の結果は undefined にまとめる。
       return sanitized || undefined;
     }
     default:
@@ -2694,6 +2792,10 @@ function restoreSecretRecord(
 // Hooks carry the same secret classes as MCP servers — command-hook `env`
 // (tokens passed to scripts) and http-hook `headers` (auth). Mask them in the
 // settings response and restore them on write, mirroring the MCP scheme.
+// 日本語
+// フック（hooks）も MCP サーバーと同種の秘密情報を持つ。command フックの `env`（スクリプトに渡す
+// トークン）と http フックの `headers`（認証）。設定レスポンスではこれらをマスクし、書き込み時に
+// 元の値へ復元する（MCP の方式と同じ）。
 function redactHookSecrets(hook: QwenHookDefinition): QwenHookDefinition {
   return {
     ...hook,
@@ -2751,6 +2853,8 @@ function readMcpServers(
         const server = toMcpServerConfig(value);
         // Never expose stdio env or http/sse auth headers in plaintext in the
         // settings response — they routinely hold API keys / tokens.
+        // 日本語: stdio の env や http/sse の認証ヘッダーを設定レスポンスに平文で出さない。
+        // これらには API キーやトークンが入っていることが多い。
         return server
           ? { name, scope, server: redactMcpServerSecrets(server) }
           : undefined;
@@ -2917,6 +3021,7 @@ async function resolvePreferredMemoryFile(
       return filePath;
     } catch {
       // Try the next configured file name.
+      // 日本語: 次に設定されているファイル名を試す。
     }
   }
 
@@ -2941,6 +3046,11 @@ async function resolveQwenMemoryPaths(params: {
   // + fs.mkdir on every call, including against a client-controlled
   // projectRoot). Callers that write memory are responsible for ensuring the
   // target exists.
+  // 日本語
+  // 解決のみ: `getMemoryPaths` は読み取り系の問い合わせなので、副作用としてファイルやディレクトリを
+  // 作ってはならない（旧コードは呼ばれるたびに ensureMemoryFile と fs.mkdir を実行しており、
+  // クライアントが指定した projectRoot に対しても行っていた）。メモリを書き込む側の呼び出し元が
+  // 対象の存在を保証する責任を持つ。
   return {
     userMemoryFile,
     projectMemoryFile,
@@ -2961,8 +3071,21 @@ async function resolveQwenMemoryPaths(params: {
  * `connection` (frame arrived before the ACP connection was wired) or a missing
  * `payload` (contract break / older parent) surfaces as a transport error so
  * the agent's MCP client fails fast instead of hanging.
+ *
+ * 日本語
+ * 逆方向のツールチャネル（issue #5626, フェーズ 2）。クライアント側（拡張機能）でホストされている
+ * MCP サーバー宛ての JSON-RPC MCP フレームを 1 つ、ext メソッド `qwen/control/client_mcp/message`
+ * 経由で親の serve プロセスへ「上向きに」送り、そのサーバーからの対応する返信を返す。
+ * `runAcpAgent` 内のブートストラップ（ワークスペース単位）の送信器と、セッション単位の送信器
+ * （`buildClientMcpSender`）の両方から共有される。
+ *
+ * 親の `BridgeClient.extMethod` は返信を `{ payload }` で包む（通知の場合も同じ包みで合成の ack を
+ * 返す）。`connection` が無い（ACP 接続の配線前にフレームが届いた）場合や `payload` が無い（契約違反・
+ * 古い親）場合はトランスポートエラーとして表面化させ、エージェントの MCP クライアントがハングせず
+ * 即座に失敗するようにする。
  */
 // Exported for unit tests (error branches); not part of the public agent API.
+// 日本語: ユニットテスト（エラー分岐）のために export しているだけで、エージェントの公開 API ではない。
 export async function deliverClientMcpMessage(
   connection: AgentSideConnection | undefined,
   serverName: string,
@@ -2995,6 +3118,12 @@ export async function deliverClientMcpMessage(
  * Build the ACP child's side of the managed guard. It carries no provider
  * endpoint or credential; those remain in the daemon. The private parent
  * validates the session and active prompt before calling its provider.
+ *
+ * 日本語
+ * Managed ガード（外部ツールガード）の ACP 子プロセス側を構築する。ここにはプロバイダーの
+ * エンドポイントも認証情報も持たせず、それらはデーモン側に留まる。プライベートな親プロセスが、
+ * セッションと実行中プロンプトを検証してからプロバイダーを呼ぶ。
+ * 【補足】戻り値の ToolInvocationGuard は、ツール実行前に毎回呼ばれる非同期関数（許可/拒否を判定）。
  */
 export function createManagedExternalToolGuard(
   connection: AgentSideConnection,
@@ -3008,6 +3137,11 @@ export function createManagedExternalToolGuard(
     // so resolve locally instead of paying a serialized child-daemon-child
     // round trip on every tool call. The shell-executing tools still go to
     // the daemon because they are the only ones the built-in policy inspects.
+    // 日本語
+    // デーモン組み込みのポリシーしか付いていない場合、問い合わせるべき外部プロバイダーは無い。
+    // シェル以外のツールは構造上すべて許可なので、ツール呼び出しのたびに「子→デーモン→子」の
+    // 直列往復をするのではなくローカルで判定する。シェルを実行するツールだけは、組み込みポリシーが
+    // 検査する唯一の対象なので引き続きデーモンへ送る。
     if (
       !options.externalProviderAttached &&
       !SHELL_EXECUTING_TOOL_NAMES.has(context.toolName)
@@ -3025,6 +3159,11 @@ export function createManagedExternalToolGuard(
     // Under the built-in policy alone the daemon only needs the session
     // identity, so fall back to the scheduler-owned session id and skip the
     // prompt binding instead of denying every shell call those paths make.
+    // 日本語
+    // サブエージェントの推論ループ、cron のターン、バックグラウンド通知、再開されたバックグラウンド
+    // エージェントは、設計上「呼び出しコンテキスト」なしで動く。組み込みポリシーだけならデーモンが
+    // 必要とするのはセッションの識別情報だけなので、スケジューラ所有のセッション ID にフォールバック
+    // し、プロンプトとの紐付けは省略する（そうしないと、それらの経路のシェル呼び出しがすべて拒否される）。
     const sessionId = invocation?.sessionId ?? context.sessionId;
     if (typeof sessionId !== 'string' || sessionId.length === 0) {
       throw new Error(
@@ -3045,6 +3184,9 @@ export function createManagedExternalToolGuard(
     context.signal.addEventListener('abort', onAbort, { once: true });
     // Close the check-to-listener race: AbortSignal does not replay an abort
     // event to a listener added after the signal has already transitioned.
+    // 日本語
+    // 「確認してからリスナー登録」の間の競合を塞ぐ。AbortSignal は、既に中断状態になった後に
+    // 追加されたリスナーには abort イベントを再送しないため、登録直後に aborted を自分で確認する。
     if (context.signal.aborted) onAbort();
     try {
       const response = await Promise.race([
@@ -3061,6 +3203,8 @@ export function createManagedExternalToolGuard(
               : {}),
             // A sub-agent pinned to a worktree executes here, not in the
             // session's own directory; the host validates this before use.
+            // 日本語: worktree に固定されたサブエージェントはセッション自身のディレクトリではなく
+            // ここで実行される。ホストは使用前にこの値を検証する。
             ...(typeof context.cwd === 'string' && context.cwd.length > 0
               ? { invocationCwd: context.cwd }
               : {}),
@@ -3141,6 +3285,10 @@ function readRuntimeMcpAddRequest(
   }
   // Runtime callers cannot grant trust, inject credentials, change tool
   // filters, or choose a process working directory.
+  // 日本語
+  // ランタイム経由の呼び出し元は、信頼（trust）の付与、認証情報の注入、ツールフィルタの変更、
+  // プロセスの作業ディレクトリの選択をできない。
+  // 【補足】分割代入で `trust: _trust` のように取り出して捨てることで、残り（rest）から危険な項目を除外している。
   const {
     trust: _trust,
     authProviderType: _auth,
@@ -3209,6 +3357,14 @@ async function addRuntimeMcpServer(
   }
 }
 
+// 【補足】ACP モードのエントリポイント（packages/cli/src/llm.tsx から呼ばれる）。大まかな流れ:
+// 1. 起動時に固定すべきフラグ（書き込みリース方式、実行エンジン、プライベート親の能力）を同期的に確定し、
+//    機密の環境変数を process.env から消す。
+// 2. ブートストラップ用（ワークスペース単位）の Config を初期化する（LLM 初期化や MCP 検出は省略）。
+// 3. stdin/stdout を Web Streams に変換し、console 出力を stderr に逃がした上で `AgentSideConnection` を作り、
+//    そのコールバックで QwenAgent を生成する（以降の JSON-RPC 要求は QwenAgent のメソッドに振り分けられる）。
+// 4. SIGTERM/SIGINT や接続クローズ時に、SessionEnd フック → セッション破棄 → MCP プール排出 → runExitCleanup の順で
+//    後片付けしてプロセスを終了する。
 export async function runAcpAgent(
   config: Config,
   settings: LoadedSettings,
@@ -3216,9 +3372,9 @@ export async function runAcpAgent(
   options?: {
     privateParentCapability?: string;
     conversationsRuntimeProvenance?: boolean;
-    /** Accepted by the CLI entry point only from a private ACP parent. */
+    /** Accepted by the CLI entry point only from a private ACP parent. （CLI エントリポイントは、プライベートな ACP 親プロセスから起動された場合にのみ受け付ける） */
     executionEngine?: 'managed';
-    /** Where a Managed host's sessions execute their tools. */
+    /** Where a Managed host's sessions execute their tools. （Managed ホストのセッションがツールを実行する場所） */
     managedRuntimeEnvironment?: ConfigParameters['managedRuntimeEnvironment'];
     externalToolGuardRequired?: boolean;
     externalToolGuardProviderAttached?: boolean;
@@ -3232,6 +3388,10 @@ export async function runAcpAgent(
   // Conversations-runtime provenance, accepted by the CLI entry point only in
   // ACP mode with the private parent capability present. Frozen for the
   // process lifetime alongside the writer-lease snapshot.
+  // 日本語
+  // Conversations ランタイムの出自（provenance）フラグ。CLI エントリポイントは、ACP モードかつ
+  // プライベート親の能力（capability）がある場合にのみ受け付ける。書き込みリース（writer lease）の
+  // スナップショットと同様、プロセスの生存期間中は固定される。
   const conversationsRuntimeProvenance =
     options?.conversationsRuntimeProvenance === true;
   const hostExecutionEngine: SessionExecutionEngine =
@@ -3239,6 +3399,11 @@ export async function runAcpAgent(
   // Freeze the restart-required writer protocol before the first await.
   // Per-request settings reloads must not mix leased and legacy writers
   // within one ACP process lifetime. A Managed Session log requires the lease.
+  // 日本語
+  // 再起動が必要な書き込みプロトコルの選択を、最初の await より前に固定する。リクエスト単位の
+  // 設定再読み込みで、1 つの ACP プロセスの生存期間内にリース方式と従来方式の書き込み器が
+  // 混在してはならない。Managed セッションのログはリースを必須とする。
+  // 【補足】await の後だと他のリクエスト処理が割り込み得るため、同期的に読み取って確定させている。
   const sessionWriterLeaseEnabledAtStartup =
     conversationsRuntimeProvenance ||
     hostExecutionEngine === 'managed' ||
@@ -3278,6 +3443,14 @@ export async function runAcpAgent(
   // the sender is late-bound: it reads the connection lazily when the agent
   // first drives the client-hosted server. Filled synchronously by the
   // `AgentSideConnection` callback before any MCP frame can flow.
+  // 日本語
+  // 逆方向ツールチャネル（issue #5626, フェーズ 2）。ランタイムでの MCP 追加は、ブートストラップ
+  // （ワークスペース単位）設定の `McpClientManager`（`workspaceMcpRuntimeAdd` ハンドラ内の
+  // `this.config`）を対象とする。そのため、クライアントホスト型 MCP サーバーの SDK コールバックは
+  // セッション単位の設定だけでなく「ここ」でも結び付ける必要がある。ACP の `connection` は下の
+  // `new AgentSideConnection` が走るまで存在しないので、送信器は遅延束縛（late-bound）にして、
+  // エージェントが初めてそのサーバーを駆動する時点で接続を参照する。MCP フレームが流れる前に
+  // `AgentSideConnection` のコールバック内で同期的に代入される。
   let acpConnection: AgentSideConnection | undefined;
   const bootstrapClientMcpSender: SendSdkMcpMessage = (serverName, message) =>
     deliverClientMcpMessage(acpConnection, serverName, message);
@@ -3290,10 +3463,14 @@ export async function runAcpAgent(
       // Bootstrap skips MCP discovery — each session runs its own
       // pool-routed discovery, so bootstrap-level spawns would be
       // redundant subprocess leaks (W119).
+      // 日本語: ブートストラップでは MCP の検出（discovery）を省く。各セッションがプール経由の
+      // 独自の検出を行うので、ブートストラップ段階での起動は冗長なサブプロセスのリークになる（W119）。
       skipMcpDiscovery: true,
       disableBundledGeneratedUi: true,
       // Bind the workspace-level manager's SDK callback so a runtime-added
       // client-hosted MCP server (#5626) round-trips over the parent WS.
+      // 日本語: ワークスペース単位のマネージャーに SDK コールバックを結び付け、ランタイムで追加された
+      // クライアントホスト型 MCP サーバー（#5626）が親の WebSocket 経由で往復できるようにする。
       sendSdkMcpMessage: bootstrapClientMcpSender,
     });
   } finally {
@@ -3304,6 +3481,11 @@ export async function runAcpAgent(
   // enablement notice) would otherwise vanish. stderr lands in the client's
   // logs without interfering with the ACP protocol on stdout.
   // Defensive `typeof` for tests that stub Config without getWarnings.
+  // 日本語
+  // ACP 経路は llm.tsx の起動時警告の表示処理より前に抜けるため、設定の警告（WebSearch 有効化の
+  // 通知など初期化時のものを含む）がそのままでは消えてしまう。stderr に出せば ACP プロトコルが
+  // 使う stdout を邪魔せずにクライアントのログへ残る。
+  // `typeof` チェックは、getWarnings を持たない Config スタブを使うテストへの防御。
   const startupWarnings =
     typeof config.getWarnings === 'function' ? config.getWarnings() : [];
   for (const warning of startupWarnings) {
@@ -3326,6 +3508,10 @@ export async function runAcpAgent(
 
     // Stdout is used to send messages to the client, so console.log/console.info
     // messages to stderr so that they don't interfere with ACP.
+    // 日本語
+    // stdout はクライアントへのメッセージ送信に使うので、console.log/console.info 等の出力は
+    // ACP を妨げないよう stderr に回す。
+    // 【補足】stdout に余計な文字が混ざると JSON-RPC（NDJSON）のフレームが壊れるため必須の処置。
     console.log = console.error;
     console.info = console.error;
     console.debug = console.error;
@@ -3423,6 +3609,11 @@ export async function runAcpAgent(
     // inbox is bound by the first hosted session, but it has to be closed
     // on every path out — including a bare signal, which reaches neither
     // `disposeSessions` nor `finishManagedShutdown`.
+    // 日本語
+    // 値はキャプチャせず呼び出し時に読む。接続はエージェント構築時に `agentInstance` を設定するが、
+    // この行の方が先に実行されるため。受信箱（inbox）は最初にホストされたセッションが結び付けるが、
+    // あらゆる終了経路で閉じる必要がある（`disposeSessions` にも `finishManagedShutdown` にも
+    // 到達しない素のシグナル終了も含む）。
     registerCleanup(() => agentInstance?.closePeerMessaging());
   } catch (err) {
     eventLoopMonitor.dispose();
@@ -3432,6 +3623,9 @@ export async function runAcpAgent(
   // Both the SIGTERM handler and the IDE-initiated close path need
   // to drain the MCP pool before runExitCleanup. Single helper
   // closure keeps the timeout + log labels consistent.
+  // 日本語
+  // SIGTERM ハンドラと IDE 起点のクローズ経路の両方が、runExitCleanup の前に MCP プールを
+  // 排出（drain）する必要がある。1 つのヘルパークロージャにまとめてタイムアウトとログのラベルを揃える。
   let drainPoolPromise: Promise<void> | undefined;
   const drainPoolBeforeExit = async (
     label: string,
@@ -3458,12 +3652,18 @@ export async function runAcpAgent(
   // Without this, signal handlers registered elsewhere in the CLI
   // (e.g., stdin raw mode restoration) override the default exit behavior,
   // causing the ACP process to ignore termination signals.
+  // 日本語
+  // SIGTERM/SIGINT を処理して正常終了（graceful shutdown）する。これが無いと、CLI の他所で登録された
+  // シグナルハンドラ（stdin の raw モード復元など）が既定の終了動作を上書きし、ACP プロセスが
+  // 終了シグナルを無視してしまう。
   let shuttingDown = false;
   let managedShutdownPromise: Promise<void> | undefined;
   let sessionEndPromise: Promise<void> | undefined;
 
   // Helper to fire SessionEnd hook once, preventing double-fire from both
   // shutdown handler path and connection.closed path.
+  // 日本語: SessionEnd フックを一度だけ発火させるヘルパー。シャットダウンハンドラ経路と
+  // connection.closed 経路の両方から二重に発火するのを防ぐ（Promise を保持して再利用する）。
   const fireSessionEndOnce = (
     reason: SessionEndReason,
     managedConfigs?: Config[],
@@ -3522,6 +3722,14 @@ export async function runAcpAgent(
         // caller: the throw below is gated on `managedConfigs`, so a managed
         // shutdown turns it into a non-zero exit while an unmanaged one gets
         // the warning line only.
+        // 日本語
+        // 30 秒の予算を超えた SessionEnd フックは reject ではなく「キャンセル」になる。
+        // `fireSessionEndEvent` はキャンセルされたフックに対して `undefined` で resolve する
+        // （`{ success: false, outcome: 'cancelled' }` は reject しない）ので、`Promise.allSettled` では
+        // 検知できず上の `failures` は空のままになる。そこで中断を直接検出し、全フックが実行されたかの
+        // ように CLI が終了コード 0 で終わるのではなく、キャンセルを記録する。記録の効果は呼び出し元次第で、
+        // 下の throw は `managedConfigs` がある場合に限るため、managed のシャットダウンでは非ゼロ終了に
+        // なり、非 managed では警告行が出るだけになる。
         if (controller.signal.aborted) {
           failures.push(
             new Error(
@@ -3637,6 +3845,7 @@ export async function runAcpAgent(
         process.stdout.destroy();
       } catch {
         // streams may already be closed
+        // 日本語: ストリームは既に閉じている可能性がある
       }
       process.exit(exitCode);
       return;
@@ -3644,6 +3853,7 @@ export async function runAcpAgent(
 
     try {
       // Fire SessionEnd hook for all active sessions (aligned with core path)
+      // 日本語: すべての稼働中セッションに対して SessionEnd フックを発火する（core 側の経路と揃える）
       await fireSessionEndOnce(SessionEndReason.Other);
       await disposeSessionsOnce();
 
@@ -3651,14 +3861,18 @@ export async function runAcpAgent(
         process.stdin.destroy();
       } catch {
         // stdin may already be closed
+        // 日本語: stdin は既に閉じている可能性がある
       }
       try {
         process.stdout.destroy();
       } catch {
         // stdout may already be closed
+        // 日本語: stdout は既に閉じている可能性がある
       }
       // Drain the workspace MCP pool BEFORE runExitCleanup so the
       // descendant pid sweep can SIGTERM wrapper grandchildren.
+      // 日本語: runExitCleanup の「前に」ワークスペースの MCP プールを排出し、子孫 PID の掃除で
+      // ラッパーの孫プロセスに SIGTERM を送れるようにする。
       await drainPoolBeforeExit('signal');
     } catch (err) {
       debugLogger.error('[ACP] Shutdown error:', err);
@@ -3668,6 +3882,9 @@ export async function runAcpAgent(
     // Clean up child processes (MCP servers, etc.) and force exit.
     // Without this, orphan subprocesses keep the Node.js event loop alive
     // and the CLI process never terminates after the IDE disconnects.
+    // 日本語
+    // 子プロセス（MCP サーバーなど）を片付けて強制終了する。これが無いと孤児サブプロセスが
+    // Node.js のイベントループを生かし続け、IDE 切断後も CLI プロセスが終了しない。
     runExitCleanup()
       .catch((err) => {
         debugLogger.error('[ACP] Cleanup error:', err);
@@ -3695,9 +3912,12 @@ export async function runAcpAgent(
       }
     } else {
       // Connection closed by IDE - fire SessionEnd hook (aligned with core path)
+      // 日本語: IDE 側が接続を閉じた場合も SessionEnd フックを発火する（core 側の経路と揃える）
       await fireSessionEndOnce(SessionEndReason.PromptInputExit);
       // Mirror the SIGTERM handler's pool drain on the IDE-initiated
       // normal close path to avoid leaking shared MCP entries.
+      // 日本語: IDE 起点の通常クローズ経路でも SIGTERM ハンドラと同じプール排出を行い、
+      // 共有 MCP エントリのリークを防ぐ。
       await drainPoolBeforeExit('ide_close');
       await disposeSessionsOnce();
     }
@@ -3748,6 +3968,12 @@ export function toHttpServer(
  * Parse `QWEN_SERVE_MCP_POOL_TRANSPORTS` env var. Comma-separated list
  * e.g. "stdio,websocket,http". Falls back to `POOLED_TRANSPORTS_DEFAULT`
  * on missing / malformed input. Unknown transport names are silently dropped.
+ *
+ * 日本語
+ * 環境変数 `QWEN_SERVE_MCP_POOL_TRANSPORTS` を解析する。カンマ区切りのリスト（例: "stdio,websocket,http"）。
+ * 未設定・不正な入力では `POOLED_TRANSPORTS_DEFAULT` にフォールバックする。未知のトランスポート名は
+ * 黙って無視する。
+ * 【補足】ここで列挙されたトランスポートの MCP サーバーだけが、セッション間で共有するプールの対象になる。
  */
 function parsePooledTransports(
   envValue: string | undefined,
@@ -3768,17 +3994,25 @@ function parsePooledTransports(
   }
   // Empty after parsing (all unknown) → fall back to defaults so an
   // operator typo doesn't silently disable the pool entirely.
+  // 日本語: 解析後に空（すべて未知）なら既定値に戻す。運用者のタイプミスでプール全体が
+  // 黙って無効化されるのを防ぐ。
   return out.size > 0 ? out : POOLED_TRANSPORTS_DEFAULT;
 }
 
 /**
  * Parse `QWEN_SERVE_MCP_POOL_DRAIN_MS` env var. Default 30000ms.
  * Bounded to [1000, 600000] (1s-10min).
+ *
+ * 日本語
+ * 環境変数 `QWEN_SERVE_MCP_POOL_DRAIN_MS` を解析する。既定値は 30000ms。
+ * 範囲は [1000, 600000]（1 秒〜10 分）に制限する。
  */
 function parsePoolDrainMs(envValue: string | undefined): number {
   if (!envValue) return 30_000;
   // Reject input that contains anything other than digits. A unit
   // suffix or typo would silently truncate; strict regex prevents this.
+  // 日本語: 数字以外を含む入力は拒否する。単位の接尾辞（"30s" 等）やタイプミスが黙って
+  // 切り捨てられる（parseInt の挙動）のを、厳密な正規表現で防ぐ。
   const trimmed = envValue.trim();
   if (!/^\d+$/.test(trimmed)) {
     process.stderr.write(
@@ -3797,6 +4031,12 @@ function parsePoolDrainMs(envValue: string | undefined): number {
  * Returns `undefined` when budget is unset or `off` mode. The pool
  * invokes `tryReserve`/`release`; this helper produces the controller
  * and wires the event callback.
+ *
+ * 日本語
+ * 環境変数から、ワークスペース単位の MCP 予算（budget）コントローラーを構築する。予算が未設定、
+ * またはモードが `off` の場合は `undefined` を返す。プールが `tryReserve`/`release` を呼び、
+ * このヘルパーはコントローラーの生成とイベントコールバックの配線を行う。
+ * 【補足】予算 = 同時に起動できる MCP クライアント（サブプロセス）数の上限。
  */
 export function createWorkspaceMcpBudget(
   onEvent: (event: McpBudgetEvent) => void,
@@ -3808,6 +4048,11 @@ export function createWorkspaceMcpBudget(
   // `0x10`=16, `1e2`=100, and `1.0`=1 (all pass `isInteger`); the strict
   // `/^\d+$/` + `isSafeInteger` check rejects them so the pool and the manager
   // honor the same env values.
+  // 日本語
+  // `McpClientManager.readBudgetFromEnv` の解析と完全に一致させる。素の 10 進数字だけが予算を設定
+  // する。緩い `Number(...)` だと `0x10`=16、`1e2`=100、`1.0`=1（いずれも `isInteger` を通る）を黙って
+  // 受け入れてしまうので、厳密な `/^\d+$/` と `isSafeInteger` で弾き、プールとマネージャーが同じ
+  // 環境変数値を同じように解釈するようにする。
   let budget: number | undefined;
   if (rawBudget !== undefined && rawBudget !== '') {
     const trimmed = rawBudget.trim();
@@ -3856,6 +4101,10 @@ function parseAcpSessionListCursor(
   // Composite cursors ("<mtime>|<name>") are minted by listSessions when a page
   // ends inside a group of files sharing an mtime; they must survive the round
   // trip or the client cannot fetch page 2.
+  // 日本語
+  // 複合カーソル（"<mtime>|<name>"）は、同じ更新時刻（mtime）を持つファイル群の途中でページが
+  // 終わったときに listSessions が発行する。往復で壊れずに残らないと、クライアントは 2 ページ目を
+  // 取得できない。
   const separator = trimmed.indexOf('|');
   if (separator > 0 && separator < trimmed.length - 1) {
     const mtime = Number(trimmed.slice(0, separator));
@@ -3902,6 +4151,11 @@ function isOwnerOnlyDirectory(stats: Stats): boolean {
     // on the structural checks around this predicate — symlink rejection and
     // dev/ino identity across the realpath round trip — the same trade-off
     // serve/live/discovery.ts already makes on this platform.
+    // 日本語
+    // Windows では Node の fs.Stats に所有者やパーミッションのビットが無いので、POSIX の mode/uid
+    // チェックに相当するものが無い。その場合の封じ込めは、この判定の周囲にある構造的チェック
+    // （シンボリックリンクの拒否と、realpath 往復前後での dev/ino の一致）に依存する。
+    // serve/live/discovery.ts がこのプラットフォームで既に採っているのと同じトレードオフ。
     return true;
   }
   if (typeof process.getuid === 'function' && stats.uid !== process.getuid()) {
@@ -3917,6 +4171,13 @@ function isOwnerOnlyDirectory(stats: Stats): boolean {
  * (the parser admits only safe integers >= 0, so the two derivations
  * coincide). The comparison itself must stay in lockstep with
  * `hasRootIdentity` in utils/conversation-directory-identity.ts.
+ *
+ * 日本語
+ * あえてモジュール側の `hasRootIdentity` を使わずローカルに実装している。通信で届く期待値ペイロード
+ * `{ device, inode }` には `inodeVerifiable` フィールドが無いので、検証可能かどうかはここでは引き続き
+ * `inode !== 0` から導く必要がある（パーサーは 0 以上の安全な整数しか受け付けないので、2 つの導出は
+ * 一致する）。比較処理そのものは utils/conversation-directory-identity.ts の `hasRootIdentity` と
+ * 歩調を合わせて保つこと。
  */
 function hasExpectedManagedDirectoryIdentity(
   stats: Stats,
@@ -4076,6 +4337,13 @@ async function assertManagedConversationDirectoryIdentity(
   }
 }
 
+// 【補足】QwenAgent: ACP SDK の `Agent` インターフェース（initialize / newSession / loadSession /
+// prompt / cancel / setSessionMode / extMethod など）を実装する中心クラス。runAcpAgent() 内の
+// `new AgentSideConnection(...)` のコールバックで 1 プロセスにつき 1 つ生成される。
+// - `sessions` に sessionId → Session を保持し、プロンプト実行などは Session に委譲する。
+// - `extMethod` / `extNotification` で `qwen/...` 系の独自メソッド（設定・MCP・ワークフロー・
+//   メモリ・ゴール等）を振り分ける。
+// - Java でいえば「全 RPC を受けるサービス層のファサード＋セッションレジストリ」に相当する。
 class QwenAgent implements Agent {
   private readonly workspaceSettings: LoadedSettings;
   private readonly turnSkillLeases = new TurnSkillLeases();
@@ -4090,10 +4358,21 @@ class QwenAgent implements Agent {
    *
    * Inbound messages the gate would hold are refused immediately. ACP
    * clients have no hold list to present to the user.
+   *
+   * 日本語
+   * このプロセスがホストするすべてのセッションのためのセッション間メッセージング。
+   *
+   * 受信箱はセッションごとではなく 1 つだけ。宛先はソケットであり、各セッションは送信者がフレームに
+   * 付ける `toSessionId` で区別される。セッションごとにソケットを張るとファイルディスクリプタが
+   * セッション数倍に増えるだけで、到達範囲は何も広がらない。
+   *
+   * ゲートが保留するはずの受信メッセージは即座に拒否する。ACP クライアントにはユーザーへ提示する
+   * 保留リストが無いため。
    */
   private peerMessagingStart: Promise<PeerMessaging | null> | null = null;
   // Set by closePeerMessaging: a retry must not resurrect an inbox after
   // teardown ran.
+  // 日本語: closePeerMessaging が設定する。後片付けが済んだ後に、再試行で受信箱を復活させてはならない。
   private peerMessagingClosed = false;
   private peerMessagingClose: Promise<void> | undefined;
   private readonly pendingPeerExpiries = new Set<Promise<void>>();
@@ -4101,6 +4380,10 @@ class QwenAgent implements Agent {
    * Sessions already given a record. A session is published once, but a
    * reload can hand the same id back through the same path, and two
    * records for one session would be two names for it in every listing.
+   *
+   * 日本語
+   * 既にレコードを発行したセッション。セッションの公開は 1 回だが、再読み込みで同じ ID が同じ経路から
+   * 戻ってくることがあり、1 セッションに 2 つのレコードがあると、どの一覧でも 2 つの名前を持つことになる。
    */
   private readonly registeredSessions = new Set<string>();
   private inboxAddress: { ipcPath: string; ipcToken: string } | null = null;
@@ -4112,6 +4395,11 @@ class QwenAgent implements Agent {
    * `this.sessions` whose runs have not finished settling. Consulted by
    * `isWorkflowRunLiveOutsideSession` so a delete-history cannot delete
    * an orphaned live run out from under itself. Pruned as they drain.
+   *
+   * 日本語
+   * R7-10: 既に `this.sessions` から外されたが、実行（run）がまだ決着していないセッションの
+   * ワークフローレジストリ。`isWorkflowRunLiveOutsideSession` が参照し、履歴削除（delete-history）が
+   * 孤立した実行中の run を足元から削除してしまわないようにする。排出が終わったものから取り除かれる。
    */
   private readonly detachedWorkflowRegistries = new Set<WorkflowRunRegistry>();
   private readonly workflowRecoveryCompleted = new WeakSet<Session>();
@@ -4167,6 +4455,20 @@ class QwenAgent implements Agent {
    * only when that session successfully converges, so skipped sessions and
    * failed applies retry on the next reload, and an unparseable file value
    * (undefined fold) is never recorded.
+   *
+   * 日本語
+   * 稼働中の各セッションが実際に収束した「ファイル由来の」承認モードの最新値。セッション公開時に、
+   * 起動時に導かれたモードで初期化される。`workspaceReload` は再読み込みしたディスク上の値を、各セッションの
+   * 現在のモードではなく「これ」と比較する。承認モードには、ワークスペース設定を更新しない書き込み元
+   * （`ExitPlanModeTool` によるプラン承認後の離脱、ACP の `session/set_mode`、`sessionApprovalMode` ext）が
+   * あり、稼働中セッションがワークフロー途中でファイルと正当に食い違うことがあるため、ファイルが変わって
+   * いないのにそれらの遷移を上書きしてはならない。
+   * この記録はデーモン側に持たせることで `this.settings` のキャッシュ差し替えを越えて残り、またセッション
+   * ごとに持つ。デーモン全体で 1 つの基準値では「部分的に適用された収束」を表現できないため
+   * （切り替え途中でスキップされたセッションがまだ値を待っている間に、ファイルが元の基準値へ戻ると、
+   * 既に切り替わったセッションが中間のモードに取り残される）。エントリはそのセッションの収束が成功した
+   * ときだけ進むので、スキップされたセッションや適用失敗は次回の再読み込みで再試行され、解析不能な
+   * ファイル値（fold 結果が undefined）は決して記録されない。
    */
   private readonly sessionApprovalModeConverged = new Map<
     string,
@@ -4181,12 +4483,21 @@ class QwenAgent implements Agent {
   /**
    * A workspace change is being applied. New prompts wait for it, so no turn
    * is admitted under the revision the change replaces.
+   *
+   * 日本語
+   * ワークスペースの変更を適用中であることを示すカウンタ。新しいプロンプトはこれを待つので、
+   * 置き換えられる前のリビジョンのままターンが受け付けられることはない。
    */
   private workspaceChangeInFlight = 0;
   /**
    * The reasons this Managed engine admits no new work: one per Runtime
    * worker stop nobody could prove, lifted by the same reason once the
    * group's death is proven.
+   *
+   * 日本語
+   * この Managed エンジンが新しい仕事を受け付けない理由の集合。誰も停止を証明できなかった Runtime
+   * ワーカーごとに 1 つ入り、そのプロセスグループの終了が証明されたら同じ理由オブジェクトで解除される。
+   * 【補足】集合が空でなければ隔離（quarantine）状態。
    */
   private readonly managedEngineQuarantineReasons = new Set<Error>();
 
@@ -4207,7 +4518,7 @@ class QwenAgent implements Agent {
     }
   }
   private clientCapabilities: ClientCapabilities | undefined;
-  /** Set once the daemon negotiates active-work reporting; one per channel. */
+  /** Set once the daemon negotiates active-work reporting; one per channel. （デーモンが稼働中作業の報告をネゴシエートした時点で設定される。チャネルごとに 1 つ） */
   private activeWorkReporter: ActiveWorkReporter | undefined;
   private privateParentState:
     | 'uninitialized'
@@ -4219,6 +4530,11 @@ class QwenAgent implements Agent {
   // cadence, so successive calls form a clean delta window independent of tool
   // activity. Init is guarded — `process.cpuUsage()` can throw in restricted
   // containers.
+  // 日本語
+  // デーモンの `workspaceResource` ext メソッド（デーモン状態画面の子プロセス資源グラフ）用の
+  // CPU 使用量差分の基準値。デーモンは一定間隔でポーリングするので、連続する呼び出しがツールの
+  // 活動とは無関係なきれいな差分区間を作る。制限付きコンテナでは `process.cpuUsage()` が throw し得るため
+  // 初期化は try で守っている。
   private readonly childCpuCoreCount =
     os.availableParallelism?.() ?? os.cpus().length ?? 1;
   private prevChildCpu: NodeJS.CpuUsage | null = (() => {
@@ -4228,6 +4544,8 @@ class QwenAgent implements Agent {
       // null (not {0,0}) so the first successful poll skips the delta instead
       // of billing the since-start total as one window — mirrors the daemon's
       // own safeCpuUsage() null-on-failure contract.
+      // 日本語: {0,0} ではなく null にする。こうすると最初に成功したポーリングは差分計算を飛ばし、
+      // 起動以来の合計を 1 区間分として計上しない（デーモン側 safeCpuUsage() の「失敗時 null」契約と同じ）。
       return null;
     }
   })();
@@ -4239,6 +4557,13 @@ class QwenAgent implements Agent {
    *
    * Started at construction rather than on the first poll: the peaks that
    * matter include the ones reached before anyone asks.
+   *
+   * 日本語
+   * デーモンの `workspaceResource` ポーリング用の、プロセス生存期間中の old 世代ヒープの最高水位。
+   * デーモンが起動した子プロセス以外では `undefined`（その判定場所の理由は {@link shouldProbeChildHeap} 参照）。
+   *
+   * 最初のポーリング時ではなくコンストラクト時に開始する。重要なピークには、誰かが問い合わせる前に
+   * 達したものも含まれるため。
    */
   private readonly childHeapProbe: ChildHeapProbe | undefined =
     shouldProbeChildHeap(process.env) ? startChildHeapProbe() : undefined;
@@ -4249,6 +4574,13 @@ class QwenAgent implements Agent {
    *
    * `undefined` when `QWEN_SERVE_NO_MCP_POOL=1` (kill switch); sessions
    * then fall back to per-session McpClient spawn.
+   *
+   * 日本語
+   * ワークスペース共有の MCP トランスポートプール。インスタンスは即座に作るが、実際の MCP 処理に対しては
+   * 遅延的で、`pool.acquire` されるまで何も起動しない。
+   *
+   * `QWEN_SERVE_NO_MCP_POOL=1`（緊急停止スイッチ）のときは `undefined` で、各セッションは
+   * セッションごとに McpClient を起動する方式にフォールバックする。
    */
   private readonly mcpPool?: McpTransportPool;
 
@@ -4256,6 +4588,10 @@ class QwenAgent implements Agent {
    * Workspace-scoped MCP budget controller. Constructed alongside
    * `mcpPool` when `--mcp-client-budget=N` is configured. `undefined`
    * when no budget is configured or pool kill switch is on.
+   *
+   * 日本語
+   * ワークスペース単位の MCP 予算コントローラー。`--mcp-client-budget=N` が設定されているとき
+   * `mcpPool` と一緒に構築される。予算未設定、またはプールの緊急停止スイッチが有効なら `undefined`。
    */
   private readonly workspaceMcpBudget?: WorkspaceMcpBudget;
 
@@ -4401,6 +4737,8 @@ class QwenAgent implements Agent {
     for (const config of configList) {
       // A Managed session's Runtime worker stops before its log is handed
       // off, so no call outlives the log; other writers close at once.
+      // 日本語: Managed セッションの Runtime ワーカーはログを引き渡す前に停止するので、ログより長生き
+      // する呼び出しは無い。それ以外の書き込み器は即座に閉じる。
       if (config.getSessionExecutionEngine?.() === 'managed') {
         writerTerminals.push(
           Promise.resolve()
@@ -4442,6 +4780,9 @@ class QwenAgent implements Agent {
     // Ahead of the session teardown below: the expiry receipts an inbox
     // owes its senders travel over the socket, and its own record clear
     // is a patch the records must still be there for.
+    // 日本語
+    // 下のセッション後片付けより先に行う。受信箱が送信者に返すべき期限切れ通知（receipt）はソケット経由で
+    // 届けられ、受信箱自身のレコード消去もレコードがまだ存在していることを前提とするパッチだから。
     await this.closePeerMessaging();
     for (const [sessionId, session] of [...this.sessions]) {
       await this.removeStoredSessionEntry(sessionId, session, failures, {
@@ -4673,6 +5014,7 @@ class QwenAgent implements Agent {
           await config.getToolRegistry()?.stop();
         } catch {
           // Preserve the initialization failure that made this config unusable.
+          // 日本語: この config を使用不能にした初期化失敗の方を（後片付けのエラーで上書きせず）保持する。
         }
         throw error;
       }
@@ -4714,6 +5056,8 @@ class QwenAgent implements Agent {
         try {
           // MCP settings and approvals belong to the workspace that admitted
           // the session. A session/cd only moves its working directory.
+          // 日本語: MCP 設定と承認は、そのセッションを受け入れたワークスペースに属する。
+          // session/cd は作業ディレクトリを移動するだけ。
           const workspaceRoot = sessionConfigs.has(config)
             ? this.sessionWorkspaceRoot(config)
             : config.getTargetDir();
@@ -4728,6 +5072,14 @@ class QwenAgent implements Agent {
           // the loadCliConfig (boot) and registerMcpHotReload (settings-file
           // watcher) fixes earlier in this PR, found here in the third
           // reload path.
+          // 日本語
+          // registerMcpHotReload（config/hot-reload.ts）と同じ bare/safe ガード。この Set 内の各 Config は
+          // それぞれ独立に bare/safe であり得るので、判定はループの外に出さず config ごとに行う。これが
+          // 無いと、この制御エンドポイント経由の再読み込み経路（workspaceMcpReload）が、safe/bare モードでは
+          // 信用しないはずのローカル状態（settings.merged.mcpServers / mcp.allowed / excluded）を、既に稼働中の
+          // safe/bare セッションに戻し入れてしまい、呼び出し元自身の最上位サーバーが黙って取り残されたり
+          // 除外されたりする。この PR で先に直した loadCliConfig（起動時）と registerMcpHotReload
+          // （設定ファイル監視）と同じ種類のバグで、3 つ目の再読み込み経路で見つかったもの。
           const isBareOrSafe = config.getBareMode() || config.isSafeMode();
           const mcpServers = isBareOrSafe
             ? { ...config.getTopTierMcpServers() }
@@ -4758,6 +5110,7 @@ class QwenAgent implements Agent {
           syncErrors.push(error);
         } finally {
           // Policy can change even when reconnecting fails.
+          // 日本語: 再接続に失敗してもポリシーは変わり得るので、finally で必ず変更通知を送る。
           for (const session of sessions) {
             if (session.getConfig() !== config) continue;
             void this.connection
@@ -4856,6 +5209,10 @@ class QwenAgent implements Agent {
    * Drain the workspace MCP transport pool. Called on shutdown so all
    * pool entries get a coordinated SIGTERM before process.exit. No-op
    * when pool is undefined (kill-switch mode).
+   *
+   * 日本語
+   * ワークスペースの MCP トランスポートプールを排出する。シャットダウン時に呼ばれ、process.exit の前に
+   * 全プールエントリへ協調的に SIGTERM を送る。プールが undefined（緊急停止スイッチのモード）なら何もしない。
    */
   async shutdownMcpPool(timeoutMs = 10_000): Promise<void> {
     if (!this.mcpPool) return;
@@ -4932,6 +5289,7 @@ class QwenAgent implements Agent {
       cleanupErrors.push(error);
     }
     // The Mods' session.end runs while the Config still answers.
+    // 日本語: Mods（拡張）の session.end は、Config がまだ応答できる間に実行させる。
     try {
       await session.modsClosed;
     } catch (error) {
@@ -4940,6 +5298,9 @@ class QwenAgent implements Agent {
     // Before the Config shuts down, which does not touch the registry:
     // a record left behind advertises a session that is gone, and peers
     // would keep addressing it until this process exits.
+    // 日本語
+    // Config のシャットダウン（レジストリには触れない）より前に行う。レコードが残ると既に存在しない
+    // セッションを宣伝し続けることになり、他のピアはこのプロセスが終了するまでそこ宛てに送り続けてしまう。
     this.registeredSessions.delete(sessionId);
     this.expireHostedPeerDeliveries(unreadPeerMessages);
     try {
@@ -4971,10 +5332,16 @@ class QwenAgent implements Agent {
     // settle. Keep it reachable so the liveness gate still sees them.
     // Retention is bookkeeping, not cleanup: a Config that cannot answer
     // must not turn a successful close into a shutdown failure.
+    // 日本語
+    // R7-10: 実行（run）が決着するまで、レジストリはセッションマップのエントリより長く生きる。生存判定
+    // ゲートが引き続き run を見られるよう参照可能に保つ。この保持は後片付けではなく記帳なので、応答できない
+    // Config があっても、成功したクローズをシャットダウン失敗に変えてはならない（だから try で囲む）。
     try {
       // Prune here as well as on the delete-history path: a daemon that
       // closes sessions mid-run but never deletes history would otherwise
       // retain every one of their registries for its whole lifetime.
+      // 日本語: 履歴削除の経路だけでなくここでも刈り込む。実行中にセッションを閉じるが履歴は削除しない
+      // デーモンだと、そうしないと全セッションのレジストリを生存期間中ずっと保持してしまう。
       this.pruneDrainedWorkflowRegistries();
       const registry = session.getConfig().getWorkflowRunRegistry?.();
       if (registry && QwenAgent.isWorkflowRegistryDraining(registry)) {
@@ -4988,6 +5355,8 @@ class QwenAgent implements Agent {
     }
     // A Session missing from the next snapshot is how the daemon learns the
     // child released it — including when it never saw our close response.
+    // 日本語: 次のスナップショットにセッションが無いことが、子プロセスがそれを解放したとデーモンが
+    // 知る手段になる（デーモンがこちらのクローズ応答を受け取れなかった場合も含む）。
     this.activeWorkReporter?.notifyChanged();
     if (cleanupErrors.length > 0) {
       debugLogger.warn(
@@ -5184,6 +5553,10 @@ class QwenAgent implements Agent {
        * Close only if the Session holds no active work — the daemon's
        * automatic-cleanup path. Explicit close, kill, and shutdown leave this
        * unset and keep their force semantics.
+       *
+       * 日本語
+       * セッションが稼働中の作業を何も保持していない場合だけ閉じる（デーモンの自動クリーンアップ経路）。
+       * 明示的なクローズ・kill・シャットダウンはこれを未設定のままにし、強制的な意味を保つ。
        */
       onlyIfUnheld?: boolean;
       /**
@@ -5191,6 +5564,11 @@ class QwenAgent implements Agent {
        * record already counts skipped turns as lost. The generation aborts
        * below make the gate and drain return at once, so the flush would
        * otherwise spend almost the whole drain budget and hold exit open for it.
+       *
+       * 日本語
+       * #13004 のメモリフラッシュを省略する（プロセス終了時用。設計記録では省略されたターンは失われるものと
+       * 既に扱っている）。下の生成中断によりゲートと排出は即座に戻るので、そうしないとフラッシュが排出予算の
+       * ほぼ全部を使い、その間ずっと終了を引き止めてしまう。
        */
       skipMemoryFlush?: boolean;
       cancelReason?: 'user';
@@ -5206,6 +5584,7 @@ class QwenAgent implements Agent {
         throw new Error('Retirement requires a live native session');
       this.mcpPool?.releaseSession(sessionId);
       // Already gone is the outcome the caller wanted, not a refusal.
+      // 日本語: 既に存在しないのは呼び出し元が望んだ結果そのものであり、拒否ではない。
       return { closed: true, holds: [] };
     }
 
@@ -5228,6 +5607,8 @@ class QwenAgent implements Agent {
     const drainTimeoutMs = opts?.drainTimeoutMs ?? SESSION_DRAIN_TIMEOUT_MS;
     // The memory flush below spends only what the close budget has left: the
     // bridge sizes drainTimeoutMs under its own outer wait.
+    // 日本語: 下のメモリフラッシュはクローズ予算の残りしか使わない。ブリッジは自分の外側の待ち時間より
+    // 小さくなるよう drainTimeoutMs を決めている。
     const closeDeadline = Date.now() + drainTimeoutMs;
     const cancelClose = opts?.waitForCloseGate
       ? await beginSessionCloseAfterCurrentGate(session, drainTimeoutMs)
@@ -5241,6 +5622,10 @@ class QwenAgent implements Agent {
     // prevents new turns, but a turn that was already running can still settle
     // into a new hold while the drain below is in progress, so this early read
     // is an optimization rather than the final authorization.
+    // 日本語
+    // 実行中のターンを乱す前に、既知の作業があれば拒否する。クローズゲートは新しいターンを防ぐが、既に
+    // 走っていたターンは下の排出中に新しい保持（hold）へ落ち着くことがあるので、この早期チェックは
+    // 最終的な許可判定ではなく最適化にすぎない。
     if (opts?.onlyIfUnheld) {
       const holds = session.collectActiveWorkHolds({
         includeScheduledTasks: true,
@@ -5256,6 +5641,9 @@ class QwenAgent implements Agent {
         // Let the turn that already owned the gate settle without cancelling
         // queues or stopping schedulers. It may create a hold while settling;
         // a refusal must leave the retained Session untouched.
+        // 日本語: 既にゲートを持っていたターンは、キューの取り消しやスケジューラ停止をせずに決着させる。
+        // 決着中に保持（hold）が生まれることがあり、その場合の拒否では保持中の Session に一切手を
+        // 付けてはならない。
         await waitForSessionDrain(
           session.waitForActiveTurnsToSettle(),
           drainTimeoutMs,
@@ -5301,12 +5689,17 @@ class QwenAgent implements Agent {
         // Report the shared budget, not the phase-2 residue — a residue like
         // "1ms" hides that the settle phase consumed the budget and sends
         // oncall grepping for a timeout setting that does not exist.
+        // 日本語: フェーズ 2 の残り時間ではなく共有予算の値を報告する。"1ms" のような残りを出すと、
+        // 決着フェーズが予算を使い切ったことが隠れ、当番担当者が存在しないタイムアウト設定を探し回ることになる。
         drainTimeoutMs,
       );
 
       // Turns are settled; extract any the #13004 cadence skipped before the
       // session (and its cache-safe params) goes away, within what remains of
       // the close budget. No-op unless pending.
+      // 日本語: ターンは決着済み。セッション（とそのキャッシュ安全なパラメータ）が消える前に、#13004 の
+      // 実行間隔によりスキップされていたターンのメモリ抽出を、クローズ予算の残りの範囲で行う。
+      // 保留が無ければ何もしない。
       const flushBudgetMs = closeDeadline - Date.now();
       if (!opts?.skipMemoryFlush) {
         const closingConfig = session.getConfig();
@@ -5321,6 +5714,8 @@ class QwenAgent implements Agent {
           // A close has no later boundary to retry at, so parked turns are
           // lost here. Report the drop with its owed count instead of letting
           // it vanish behind an exhausted budget.
+          // 日本語: クローズには後で再試行できる区切りが無いので、保留中のターンはここで失われる。
+          // 予算切れの陰で黙って消えるのではなく、失われた件数とともに報告する。
           const owedTurns =
             memoryManager?.pendingExtractTurns?.(closingSessionId) ?? 0;
           if (owedTurns > 0) {
@@ -5351,6 +5746,9 @@ class QwenAgent implements Agent {
           // registered a background shell while it drained. Re-check after
           // every active turn has settled, while both the close gate and the
           // history-mutation gate still block destructive races.
+          // 日本語: cron のターンなど対象外の既存作業が、排出中にバックグラウンドシェルを登録した
+          // かもしれない。すべての実行中ターンが決着した後、クローズゲートと履歴変更ゲートの両方が
+          // 破壊的な競合をまだ防いでいる間に再確認する。
           if (opts?.onlyIfUnheld) {
             const holds = session.collectActiveWorkHolds({
               includeScheduledTasks: true,
@@ -5362,6 +5760,8 @@ class QwenAgent implements Agent {
 
           // A Managed session's Runtime worker stops before its log is
           // finished, so nothing it runs outlives the log.
+          // 日本語: Managed セッションの Runtime ワーカーはログが完了する前に停止するので、
+          // そこで実行されるものがログより長生きすることはない。
           try {
             await session.getConfig().closeManagedRuntime?.();
           } catch (error) {
@@ -5372,6 +5772,8 @@ class QwenAgent implements Agent {
           }
           // Session multi-agent records deferred behind the turn that just
           // settled land now, while the recorder still accepts writes.
+          // 日本語: 決着したばかりのターンの後ろに先送りされていたマルチエージェント記録を、
+          // レコーダーがまだ書き込みを受け付けている今のうちに書き込む。
           await session.flushDeferredExternalRecords?.();
           recorder?.finalize();
           let flushError: unknown;
@@ -5414,6 +5816,9 @@ class QwenAgent implements Agent {
         // coupling the drain budget exists to keep. The mutation body
         // itself stays untimed, so the guarantee remains approximate. The
         // message reports the shared budget, not the residue.
+        // 日本語: 履歴変更の待ちも条件付きクローズと予算を共有する。そうしないと往復全体がデーモンの
+        // 外側の待ち時間を超え得る（排出予算はまさにこの結合を保つためにある）。変更処理の本体自体は
+        // 時間制限しないので、保証はあくまで近似。メッセージには残りではなく共有予算を出す。
         conditionalDrainDeadline === undefined
           ? drainTimeoutMs
           : Math.max(1, conditionalDrainDeadline - Date.now()),
@@ -5449,11 +5854,19 @@ class QwenAgent implements Agent {
    * Not awaited: binding a socket must not delay the first prompt, and a
    * session published before it resolves still registers — the address
    * is patched into every record when it arrives (`publishInboxAddress`).
+   *
+   * 日本語
+   * このプロセスがホストする全セッションで共有する 1 つの受信箱をバインドする。
+   *
+   * await しない: ソケットのバインドが最初のプロンプトを遅らせてはならない。完了前に公開された
+   * セッションも登録はされ、アドレスが届いた時点で全レコードに書き込まれる（`publishInboxAddress`）。
    */
   private startPeerMessaging(): void {
     if (this.peerMessagingStart) return;
     // A closed inbox stays closed: teardown runs on every exit path, and
     // a session registered after it must not resurrect the socket.
+    // 日本語: 閉じた受信箱は閉じたまま。後片付けはあらゆる終了経路で走り、その後に登録された
+    // セッションがソケットを復活させてはならない。
     if (this.peerMessagingClosed) return;
     // Imported statically on purpose. The transport's own imports are all
     // inside this file's existing static closure, so lazy-loading it buys
@@ -5461,11 +5874,18 @@ class QwenAgent implements Agent {
     // code-splitting entry, which re-partitions the shared chunks and can
     // land modules the ACP fast path must not load (iconv-lite's tables)
     // in a chunk this file then imports statically.
+    // 日本語
+    // 意図的に静的 import している。トランスポート自身の import はすべてこのファイルの既存の静的な依存閉包に
+    // 含まれるので、遅延ロードしても得るものが無い。さらに core のバレル（index）を動的 import すると
+    // それがコード分割のエントリになり、共有チャンクが再分割されて、ACP の高速経路で読み込んではならない
+    // モジュール（iconv-lite のテーブル）が、このファイルが静的に import するチャンクに入り込みかねない。
     this.peerMessagingStart = (async () => {
       try {
         const messaging = await PeerMessaging.start({
           // Every reader answers for the session the message is addressed
           // to: one process can host sessions from several workspaces.
+          // 日本語: 各読み取り関数は、メッセージの宛先セッションについて答える。1 プロセスが複数の
+          // ワークスペースのセッションをホストし得るため。
           getApprovalMode: (id) =>
             this.peerAddressedSession(id)?.getConfig().getApprovalMode() ??
             null,
@@ -5474,6 +5894,8 @@ class QwenAgent implements Agent {
               ?.crossSessionInbound as InboundPolicy | undefined,
           // Nobody watches a hold list for a session a program drives, so
           // a message that would wait for a review is refused instead.
+          // 日本語: プログラムが駆動するセッションの保留リストを見る人はいないので、レビュー待ちに
+          // なるはずのメッセージは代わりに拒否する。
           presentsHolds: false,
           updateSessionRegistryIpcPath: (ipcPath, ipcToken) =>
             this.publishInboxAddress(ipcPath, ipcToken),
@@ -5492,6 +5914,11 @@ class QwenAgent implements Agent {
         // decided before any filesystem call and holds for every candidate
         // path, so no later session in this process can succeed; keep the
         // settled null so the attempt, and its log line, happen once.
+        // 日本語
+        // 開始できなかったバインドは「開始済み」ではない。プロセスが終了まで沈黙し続けるのではなく、
+        // 次にホストされるセッションが再試行する。ただし受信箱のトランスポートが無いプラットフォームは例外。
+        // その拒否はファイルシステム呼び出しより前に決まり、どの候補パスでも同じなので、このプロセスの
+        // 後のセッションが成功することはない。決着済みの null を保持して、試行とそのログ行を 1 回で済ませる。
         if (
           messaging === null &&
           getLastPeerInboxFailure()?.cause !== 'unsupported_platform'
@@ -5518,6 +5945,13 @@ class QwenAgent implements Agent {
    * a running session — so either spelling finds it. Only a session that
    * registered counts: one whose settings leave messaging off has no
    * record and is not addressable.
+   *
+   * 日本語
+   * `id` 宛てのセッション間メッセージが対象とする、ホスト中のセッションを返す。
+   *
+   * マップのキーはセッション公開時に固定されるが、送信者が読むレコードは Config の現在の ID に追従する
+   * （/clear は実行中セッションの下で ID を差し替える）ので、どちらの表記でも見つかるようにする。
+   * 登録済みのセッションだけが対象で、設定でメッセージングを無効にしているセッションはレコードが無く宛先にできない。
    */
   private peerAddressedSession(id: string | undefined): Session | undefined {
     if (id === undefined) return undefined;
@@ -5537,7 +5971,9 @@ class QwenAgent implements Agent {
     return addressed;
   }
 
-  /** Close the inbox and stop advertising it. Safe to call more than once. */
+  // 【補足】下の `??=` は左辺が null/undefined のときだけ代入する演算子。最初の呼び出しの Promise を保存し、
+  // 2 回目以降は同じ Promise を返すことで後片付けを 1 回に限定している。
+  /** Close the inbox and stop advertising it. Safe to call more than once. （受信箱を閉じて宣伝をやめる。複数回呼んでも安全） */
   closePeerMessaging(): Promise<void> {
     return (this.peerMessagingClose ??= this.finishPeerMessagingClose());
   }
@@ -5561,6 +5997,8 @@ class QwenAgent implements Agent {
     if (!pending) return;
     // Detach before the first await. An active turn can finish while the
     // socket closes, and nothing we expire should still be runnable.
+    // 日本語: 最初の await より前に切り離す。ソケットを閉じている間に実行中のターンが終わることがあり、
+    // 期限切れにするものがまだ実行可能であってはならない。
     const unread = [...this.sessions.values()].flatMap((session) =>
       session.takeQueuedPeerDeliveries(),
     );
@@ -5586,6 +6024,14 @@ class QwenAgent implements Agent {
    * appearing at all — the interactive UI registers unconditionally
    * because its record also answers "what is running right now", a
    * question nobody asks of a session a daemon is driving.
+   *
+   * 日本語
+   * 新しく公開されたセッションに、そのセッション専用のレジストリレコードを与える。
+   *
+   * ただしそのセッション自身がメッセージングに参加する場合に限る。背後に受信箱が無いレコードは、
+   * 宛先指定はできるのに決して応答しない名前をすべてのピアの一覧に載せることになり、載らないより悪い。
+   * 対話型 UI が無条件に登録するのは、そのレコードが「今何が動いているか」にも答えるからで、
+   * デーモンが駆動するセッションについてはそれを問う者はいない。
    */
   private registerHostedSession(
     sessionId: string,
@@ -5600,10 +6046,19 @@ class QwenAgent implements Agent {
     // safe-mode or bare session binds an inbox and publishes its `ipcPath`,
     // advertising itself as reachable from the mode that exists to close
     // that surface — and, having an `ipcPath`, is also allowed to send.
+    // 日本語
+    // 各セッションが自分で判断する。1 プロセスが複数ワークスペースのセッションをホストし得て、レコードは
+    // 宛先にされるために存在するので、そのセッションが参加する場合にのみ書き込む。判定はプロセス起動時の
+    // ものではなく、このセッション自身の `config` から読む。抑止条件は対話型 UI と全く同じに数える。
+    // それが無いと、ホストされた safe モードや bare のセッションが受信箱をバインドして `ipcPath` を公開し、
+    // その窓口を閉じるために存在するモードなのに到達可能だと宣伝し、さらに `ipcPath` を持つことで送信まで
+    // 許されてしまう。
     if (!isCrossSessionMessagingActive(settings.merged, config)) return;
     // Bound by the first session that needs it rather than at startup: an
     // ACP process with no session has nothing to advertise and nobody to
     // receive for, and this is also the first moment the agent exists.
+    // 日本語: 起動時ではなく、それを必要とする最初のセッションでバインドする。セッションの無い ACP
+    // プロセスには宣伝するものも受信する相手も無く、またここはエージェントが存在する最初の時点でもある。
     this.startPeerMessaging();
     if (this.registeredSessions.has(sessionId)) return;
     this.registeredSessions.add(sessionId);
@@ -5615,9 +6070,12 @@ class QwenAgent implements Agent {
         // What spawned this process, as far as it can tell: the daemon
         // marks the children it starts, and anything else running
         // `qwen --acp` is a client driving it directly.
+        // 日本語: このプロセスを起動したものが（分かる範囲で）何か。デーモンは自分が起動した子プロセスに
+        // 印を付けており、それ以外で `qwen --acp` を実行しているのはクライアントが直接駆動している場合。
         kind: process.env[QWEN_CODE_SERVE_ENV] === '1' ? 'serve' : 'headless',
         // One record per session rather than one per process: they have
         // separate ids, names and working directories.
+        // 日本語: レコードはプロセスごとではなくセッションごとに 1 つ。ID・名前・作業ディレクトリが別々だから。
         slot: 'own',
       }),
     );
@@ -5635,6 +6093,12 @@ class QwenAgent implements Agent {
    * They share one address, so this runs once per bind rather than once
    * per session, and again with `undefined` at close so no record
    * advertises a socket that is gone.
+   *
+   * 日本語
+   * 受信箱のアドレスを、ホスト中の全セッションのレコードに書き込む。
+   *
+   * 全セッションが 1 つのアドレスを共有するので、セッションごとではなくバインドごとに 1 回実行し、
+   * クローズ時には `undefined` で再度実行して、もう存在しないソケットを宣伝するレコードが残らないようにする。
    */
   private async publishInboxAddress(
     ipcPath: string | undefined,
@@ -5667,6 +6131,9 @@ class QwenAgent implements Agent {
     // teardown below, because the close's address clear is a patch the
     // records must still be there for (the ordering
     // finishManagedShutdown states).
+    // 日本語: 中断（abort）の後に行う。遅い受信箱の排出のせいで、クライアントが去った後も実行中の
+    // ターンがツールを実行し続けることがないように。また下のレコード後片付けより前に行う。クローズ時の
+    // アドレス消去はレコードがまだ存在することを前提としたパッチだから（finishManagedShutdown と同じ順序）。
     await this.closePeerMessaging();
     await Promise.allSettled(
       [...this.sessions.entries()].map(([sessionId, session]) =>
@@ -5674,6 +6141,8 @@ class QwenAgent implements Agent {
           waitForCloseGate: true,
           // SIGTERM/SIGINT and IDE disconnect both land here: no outer bridge
           // timeout bounds this drain, so the flush must not size it.
+          // 日本語: SIGTERM/SIGINT と IDE 切断はどちらもここに来る。この排出を制限する外側のブリッジの
+          // タイムアウトが無いので、メモリフラッシュに排出時間を左右させてはならない。
           skipMemoryFlush: true,
         }),
       ),
@@ -5681,11 +6150,16 @@ class QwenAgent implements Agent {
     // Any session whose budgeted close/drain threw before reaching
     // removeStoredSessionEntry is still in `this.sessions`; sweep its live
     // telemetry bucket per session so its delta is not lost on process exit.
+    // 日本語: 予算付きのクローズ/排出が removeStoredSessionEntry に到達する前に throw したセッションは
+    // まだ `this.sessions` に残っている。プロセス終了時に差分が失われないよう、セッションごとに
+    // 稼働中のテレメトリ集計を確定させる。
     for (const [sessionId, session] of [...this.sessions.entries()]) {
       this.finalizeSessionUsageOnTeardown(sessionId, session);
     }
     // Turn admission can return a peer item to the queue after the inbox's
     // first snapshot. Session disposal detaches those items as well.
+    // 日本語: ターンの受け入れ処理が、受信箱の最初のスナップショットの後にピアの項目をキューへ戻すことが
+    // ある。セッションの破棄はそれらの項目も切り離す。
     await Promise.all(this.pendingPeerExpiries);
     await Promise.allSettled(
       [...this.pendingConfigCleanup.values()]
@@ -5714,6 +6188,8 @@ class QwenAgent implements Agent {
         this.workflowAncestorTrustConnected = false;
       };
       // ACP initializes the connection after its agent factory returns.
+      // 日本語: ACP はエージェントのファクトリが返った後に接続を初期化するので、`Promise.resolve().then`
+      // で 1 ティック遅らせてから `connection.closed` を参照する。
       void Promise.resolve()
         .then(() => connection.closed)
         .then(onClosed, onClosed);
@@ -5726,6 +6202,8 @@ class QwenAgent implements Agent {
     // Pool kill switch via env var so operators can A/B compare or
     // roll back without rebuilding. `run-qwen-serve.ts` sets this when
     // `--no-mcp-pool` is passed at daemon startup.
+    // 日本語: 運用者が再ビルドなしで A/B 比較やロールバックできるよう、環境変数でプールを停止できる。
+    // デーモン起動時に `--no-mcp-pool` が渡されると `run-qwen-serve.ts` がこれを設定する。
     if (process.env['QWEN_SERVE_NO_MCP_POOL'] === '1') {
       this.mcpPool = undefined;
       this.workspaceMcpBudget = undefined;
@@ -5733,6 +6211,8 @@ class QwenAgent implements Agent {
       // Construct the workspace-scoped budget controller when
       // `--mcp-client-budget=N` was set at boot. With the pool active,
       // this controller's accounting REPLACES per-session copies.
+      // 日本語: 起動時に `--mcp-client-budget=N` が設定されていれば、ワークスペース単位の予算コントローラーを
+      // 構築する。プールが有効な間は、このコントローラーの集計がセッションごとの集計を「置き換える」。
       this.workspaceMcpBudget = createWorkspaceMcpBudget((event) => {
         this.broadcastBudgetEvent(event);
       });
@@ -5745,6 +6225,10 @@ class QwenAgent implements Agent {
         // McpClientManager path retains its own per-session SDK
         // wiring; pool-mode discoverAllMcpToolsViaPool delegates SDK
         // MCP to that bypass.
+        // 日本語: sendSdkMcpMessage はあえて未指定。SDK MCP サーバーは常に createUnpooledConnection で
+        // プールを迂回する（ACP 制御プレーン経由のセッション単位ルーティング）。従来の McpClientManager 経路は
+        // 独自のセッション単位 SDK 配線を持ち、プールモードの discoverAllMcpToolsViaPool は SDK MCP を
+        // その迂回経路に委ねる。
         pooledTransports: parsePooledTransports(
           process.env['QWEN_SERVE_MCP_POOL_TRANSPORTS'],
         ),
@@ -5771,6 +6255,18 @@ class QwenAgent implements Agent {
    * resume resolve the request's settings at the call site deliberately,
    * under profiler instrumentation, because they adopt those settings for
    * the session afterwards.
+   *
+   * 日本語
+   * 処理のランタイムルートを、ある設定オブジェクトと cwd に固定（pin）するための唯一の関所。このクラスの
+   * 呼び出し元はすべて `runWithAcpRuntimeOutputDir` を直接呼ばずにここを通るので、ルーティングの組み立ては
+   * 1 箇所だけで行われる。どの設定で固定するかは、この層では依然として呼び出し元が決める。意図的に
+   * スコープを絞った設定を既に持つ呼び出し元（ワークスペース MCP の検出、稼働中セッションのスコープ確認、
+   * セッション作成）はそれを渡す。リクエスト単位のセッション管理ハンドラ（一覧・削除・改名・トランスクリプト
+   * のページ、ターン索引、決着済みターン状態、loadUpdates の非稼働分岐）は自分で判断してはならず、下の
+   * `runWithPinnedRuntimeBaseDirForRequest` を使う。セッションの load と resume は、後でその設定をセッションに
+   * 採用するため、プロファイラ計測下の呼び出し箇所で意図的にリクエストの設定を解決する。
+   * 【補足】「ランタイムルート」はセッションの一時ファイルや出力の置き場所。ワークスペースごとに異なるため、
+   * 別ワークスペースの設定で固定すると他のワークスペースに書き込んでしまう。
    */
   private runWithPinnedRuntimeBaseDir<T>(
     settings: LoadedSettings,
@@ -5789,6 +6285,13 @@ class QwenAgent implements Agent {
    * routing by hand and pinned another workspace's runtime root). The
    * operation receives the resolved settings for handlers that also need
    * them inside the pinned scope.
+   *
+   * 日本語
+   * 呼び出し元が指定した cwd に対して動くハンドラ向けの、`runWithPinnedRuntimeBaseDir` のリクエスト単位版。
+   * その cwd 用の設定を自分で解決するので、「どの設定でこの処理を固定するか」の判断はここで 1 回だけ行われ、
+   * ハンドラがプロセス全体の `this.settings` キャッシュで固定してしまうことはない（#10095 で直したバグの種類:
+   * 3 つのハンドラが手作業でルーティングを組み立て、別ワークスペースのランタイムルートで固定していた）。
+   * 固定したスコープ内でも設定を必要とするハンドラのために、処理関数には解決済みの設定が渡される。
    */
   private runWithPinnedRuntimeBaseDirForRequest<T>(
     cwd: string,
@@ -5812,6 +6315,16 @@ class QwenAgent implements Agent {
    * turns, blocks new ones, and reports closing=true — so isTurnIdle()
    * there is structurally false and would keep genuinely abandoned calls
    * pending forever.
+   *
+   * 日本語
+   * ゲートを通さない復元再生（qwen/session/loadUpdates）が、宙ぶらりんのツール呼び出し（結果の無い呼び出し）を
+   * 確定させてよいかどうか。実行中のターン（クライアントのプロンプト、または自律的なゴール/cron/通知の
+   * ターン）があるセッションは、末尾の呼び出しの結果をまだ返す途中かもしれないので、再生ではそれを
+   * 保留のままにし、ライブストリームに届けさせる（#9704）。トランスクリプト読み込みの前と再生時の 2 回
+   * ターン状態を採取し、読み込み中に開始・決着したターンも見逃さない。
+   * 稼働中の loadSession 経路には使わない。そちらの復元はクローズゲートの下で行われ、実行中ターンを排出し、
+   * 新規ターンを阻止し、closing=true を報告する。そのため isTurnIdle() は構造的に false になり、本当に
+   * 放棄された呼び出しを永久に保留のままにしてしまう。
    */
   private finalizeDanglingForRestore(
     session: Session | undefined,
@@ -5821,6 +6334,8 @@ class QwenAgent implements Agent {
     const finalize = turnIdleBeforeRead && idleAtReplay;
     // Template literal, not printf-style placeholders: createDebugLogger's
     // formatArgs does no util.format substitution, it space-joins the args.
+    // 日本語: printf 形式のプレースホルダ（%s 等）ではなくテンプレートリテラルを使う。createDebugLogger の
+    // formatArgs は util.format の置換をせず、引数を空白で連結するだけだから。
     debugLogger.debug(
       `[ACP] restore replay finalizeDangling=${finalize} (idleBeforeRead=${turnIdleBeforeRead}, idleAtReplay=${idleAtReplay}) session=${session?.getId() ?? '(non-live)'}`,
     );
@@ -5851,7 +6366,7 @@ class QwenAgent implements Agent {
     }
   }
 
-  /** Expose the pool's workspace-scoped budget controller for snapshot builders. */
+  /** Expose the pool's workspace-scoped budget controller for snapshot builders. （スナップショット構築処理向けに、プールのワークスペース単位予算コントローラーを公開する） */
   getWorkspaceMcpBudget(): WorkspaceMcpBudget | undefined {
     return this.workspaceMcpBudget;
   }
@@ -5860,6 +6375,10 @@ class QwenAgent implements Agent {
    * Fan-out a workspace-scoped MCP budget event to every active
    * session's SSE bus. Each notification is independently
    * fire-and-forget.
+   *
+   * 日本語
+   * ワークスペース単位の MCP 予算イベントを、稼働中の全セッションの SSE バスへ一斉配信（fan-out）する。
+   * 各通知は独立した「投げっぱなし（fire-and-forget）」。
    */
   private broadcastBudgetEvent(event: McpBudgetEvent): void {
     // The QwenAgent's `this.connection` is the single ACP channel to
@@ -5872,6 +6391,16 @@ class QwenAgent implements Agent {
     //
     // Snapshot the session id list before the async fan-out so a
     // concurrent `killSession` can't corrupt the iterator.
+    //
+    // 日本語
+    // QwenAgent の `this.connection` はデーモンへの唯一の ACP チャネル。デーモン側ブリッジの
+    // `bridgeClient.extNotification` は各通知の `sessionId` フィールドからセッションごとの SSE バスを
+    // 解決するので、同じ接続上で N 個（稼働中セッション ID ごとに 1 つ）の通知を送る。各通知は独立に
+    // 投げっぱなしで、途中で ACP が切断されても他のセッションへの配信を巻き込まない。
+    //
+    // 非同期の一斉配信の前にセッション ID の一覧をスナップショットし、並行する `killSession` が
+    // イテレータを壊せないようにする。
+    // 【補足】`void promise` は「戻り値の Promise を意図的に待たない」ことを示す書き方（lint 対策も兼ねる）。
     const sessionIds = Array.from(this.sessions.keys());
     for (const sid of sessionIds) {
       void this.connection
@@ -5879,6 +6408,8 @@ class QwenAgent implements Agent {
           v: 1,
           sessionId: sid,
           // Tag workspace-scoped events so SDK reducers can branch.
+          // 日本語: SDK のリデューサーが分岐できるよう、ワークスペース単位のイベントであることを示すタグを付ける。
+          // 【補足】`as const` はリテラル型 'workspace' に固定する（string に広げない）TypeScript の構文。
           scope: 'workspace' as const,
           ...event,
         })
@@ -5891,6 +6422,9 @@ class QwenAgent implements Agent {
     }
   }
 
+  // 【補足】ACP の `initialize` 要求（接続直後に 1 回）。クライアントの能力（clientCapabilities）を受け取り、
+  // プライベート親（デーモン）かどうかの信頼判定、稼働中作業報告（active-work）のネゴシエーションなどを行って、
+  // エージェント側の能力・認証方式を返す。
   async initialize(args: InitializeRequest): Promise<InitializeResponse> {
     markAcpStartup('initializeHandlerStart');
     if (this.privateParentState === 'rejected') {
@@ -5986,6 +6520,9 @@ class QwenAgent implements Agent {
     // use, clamped into the range both sides agree on. The daemon clamps the
     // echo again — neither side trusts the other to pick a sane number, and a
     // flood or a multi-hour interval would each break freshness in its own way.
+    // 日本語: デーモンが通知間隔を提案し、こちらは実際に使う値を双方合意の範囲に丸めて返す。デーモンも
+    // 返された値を再度丸める。どちらも相手が妥当な数値を選ぶとは信用していない。通知の洪水も数時間間隔も、
+    // それぞれ別の形で情報の鮮度を損なうから。
     const activeWorkIntervalMs = activeWorkRequested
       ? clampActiveWorkIntervalMs(
           (requestedActiveWork as Record<string, unknown>)['intervalMs'],
@@ -6062,6 +6599,11 @@ class QwenAgent implements Agent {
     // failure instead of rejecting it outright. The fallback must preserve
     // the wire the session is actually on — falling back to the requested
     // method could re-authenticate onto a wire that holds no models.
+    // 日本語
+    // ワイヤ（通信方式）リゾルバーは、modelProviders 内のどこかに手編集された不正な `wireApi` があると throw
+    // する。再認証こそがその修復手段なので、ここで即座に拒否せず失敗を許容する。フォールバックはセッションが
+    // 実際に使っているワイヤを保たなければならない。要求された方式にフォールバックすると、モデルを 1 つも
+    // 持たないワイヤへ再認証してしまう可能性がある。
     let authType = method;
     if (method === AuthType.USE_OPENAI) {
       const seeded =
@@ -6200,6 +6742,9 @@ class QwenAgent implements Agent {
     };
   }
 
+  // 【補足】ACP の `session/new` 要求。cwd 用の設定をリクエスト単位で読み込み、newSessionConfig() でセッション専用の
+  // Config を作って初期化し、Session を生成して `this.sessions` に公開する。応答にはセッション ID と、利用可能な
+  // モード/モデル/設定オプションが入る。
   async newSession(params: NewSessionRequest): Promise<NewSessionResponse> {
     const { cwd, mcpServers } = params;
     const parsedSessionId = parseCallerSuppliedSessionId(
@@ -6275,6 +6820,11 @@ class QwenAgent implements Agent {
           // creation from picking up whichever workspace loaded last — Session
           // persists model changes through this instance, so a mix-up writes to
           // another workspace's settings.json.
+          // 日本語
+          // リクエスト単位の設定: セッションのハンドラは並行に走り、`this.settings` はエージェント全体の読み取り用の
+          // 「最後に読み込んだもの」キャッシュにすぎない。インスタンスを明示的に引き回すことで、時間のかかる
+          // セッション作成が最後に読み込まれた別ワークスペースの設定を拾うのを防ぐ。Session はこのインスタンス
+          // 経由でモデル変更を永続化するので、取り違えると別ワークスペースの settings.json に書き込んでしまう。
           const settings = profiler.timeSync('settings_load', () =>
             loadSettingsCached(cwd),
           );
@@ -6395,6 +6945,10 @@ class QwenAgent implements Agent {
     }
   }
 
+  // 【補足】ACP の `session/load` 要求。既存セッションの履歴を読み込み、クライアントへ再生（replay）する。
+  // 既にこのプロセスで稼働中なら稼働中セッションを使い（ライブ load）、そうでなければディスク上のトランスクリプトから
+  // 復元する（コールド load）。再生はストリーミング（session/update 通知）または一括エンベロープ（NDJSON の
+  // 1 フレーム上限に注意）で返す。
   async loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
     const sessionId = normalizeSessionIdForLookup(params.sessionId);
     const executionEngine = requestedExecutionEngine(
@@ -6468,6 +7022,10 @@ class QwenAgent implements Agent {
     // client, fork restore): emit no hint and don't skip finalizing the
     // trailing ask_user_question during replay, so skip and re-hang stay
     // in lockstep.
+    // 日本語
+    // デーモンが再提示（re-hang）を断ると既に分かっている場合（接続中のクライアントが無い、フォーク復元）は、
+    // ヒントを出さず、再生中に末尾の ask_user_question を確定させるのも省略しない。こうして「省略」と
+    // 「再提示」の判断を常に一致させる。
     const suppressRestoreAskUserQuestion =
       (params._meta as Record<string, unknown> | null | undefined)?.[
         DAEMON_SUPPRESS_RESTORE_ASK_USER_QUESTION_META_KEY
@@ -6552,6 +7110,10 @@ class QwenAgent implements Agent {
                 // finalize it. The turn-activity guard cannot be sampled
                 // under the gate: isTurnIdle() is structurally false while
                 // the close gate is held (#9704).
+                // 日本語: 復元ゲートが既に実行中ターンを排出して新規ターンを阻止している（排出タイムアウトなら
+                // 再生前に reject される）ので、ここで末尾に対応の無い呼び出しがあれば本当に放棄されたもの。
+                // 確定させる。ターン活動ガードはゲート下では採取できない（クローズゲート保持中は
+                // isTurnIdle() が構造的に false になる。#9704）。
                 finalizeDangling: true,
                 ...(bulkReplay
                   ? {
@@ -6577,6 +7139,13 @@ class QwenAgent implements Agent {
             // failing to render it is logged, never a failed load. Rendered
             // once the page is delivered, so it reads the Goal as it stands
             // then, not as it stood before the replay's awaits.
+            // 日本語
+            // コールド load（未稼働セッションの読み込み）は再生の後に復元したゴールを公開する。稼働中セッションの
+            // ゴールは既に公開済みなので、追記すべきなのは、ページの最後にある実行中の旧形式カードを置き換える
+            // カードだけ。このビルドが書いたトランスクリプトなら何も無い。部分再生にも何も付けない（ページが
+            // トランスクリプトの終わりで終わっていないため）。カードは表示上のものなので、描画失敗はログに残すだけで
+            // load の失敗にはしない。ページ配信後に描画するので、再生中の await より前ではなく、その時点の
+            // ゴール状態を読む。
             const renderGoalUpdates = (): SessionUpdate[] => {
               if (replay.replayError !== undefined) return [];
               try {
@@ -6604,6 +7173,10 @@ class QwenAgent implements Agent {
                 // even if delivery fails part-way. The bulk path keeps a live
                 // binding on purpose: it hands the updates to the client
                 // instead of replaying them through this session.
+                // 日本語: 再生されたプラン更新は sendUpdate 経由でリビジョンを付け直す。それを破棄して、再生された
+                // スナップショットが後の承認に結び付かないようにする（Session.replayHistory がコールド load に
+                // 適用するのと同じ規則）。配信が途中で失敗しても同様。一括（bulk）経路は意図的に稼働中の
+                // 結び付きを残す。更新をこのセッション経由で再生せず、クライアントに直接渡すから。
                 liveSession.clearActiveTodoPlanRevision();
               }
               if (replay.replayError !== undefined) {
@@ -6624,6 +7197,9 @@ class QwenAgent implements Agent {
               // this response carries only bounded modes/models/configOptions
               // plus the statically capped artifactSnapshot, so it cannot
               // exceed the frame ceiling and must not throw after streaming.
+              // 日本語: ページ分割された稼働中 load は再生更新を既にストリーミング済み。このレスポンスは上限付きの
+              // modes/models/configOptions と、静的に上限のある artifactSnapshot しか含まないので、フレーム上限を
+              // 超えることはなく、ストリーミング後に throw してはならない。
               return withRestoreHint(liveSession, response);
             }
 
@@ -6631,6 +7207,9 @@ class QwenAgent implements Agent {
             // that the bridge validates against LOAD_REPLAY_MAX_UPDATES and
             // DAEMON_ACP_NDJSON_LIMITS.maxFrameBytes, so enforce envelope limits
             // even when the caller omitted `historyPageSize`.
+            // 日本語: 一括 load の再生はすべて 1 つの NDJSON レスポンスフレームで運ばれ、ブリッジがそれを
+            // LOAD_REPLAY_MAX_UPDATES と DAEMON_ACP_NDJSON_LIMITS.maxFrameBytes で検証する。そのため
+            // 呼び出し元が `historyPageSize` を省略していてもエンベロープの上限を強制する。
             const envelope: BridgeLoadReplayEnvelope = {
               v: LOAD_REPLAY_VERSION,
               updates: replay.updates,
@@ -6648,6 +7227,7 @@ class QwenAgent implements Agent {
             degradeReplayEnvelopeAppHtml(envelope, maxReplayBytes);
             validateLoadReplayEnvelope(sessionId, envelope, maxReplayBytes);
             // The card is presentation: a full page simply goes without it.
+            // 日本語: カードは表示用。満杯のページは単にカード無しで送る。
             appendGoalUpdatesWithinLimits(
               sessionId,
               envelope,
@@ -6670,6 +7250,8 @@ class QwenAgent implements Agent {
     try {
       // Load per-request settings only after reserving a non-live id. The check
       // must resolve `advanced.runtimeOutputDir` from this request's cwd.
+      // 日本語: 稼働中でない ID を予約してから、リクエスト単位の設定を読み込む。このチェックは
+      // `advanced.runtimeOutputDir` をこのリクエストの cwd から解決しなければならない。
       const settings = profiler.timeSync('settings_load', () =>
         loadSettingsCached(params.cwd),
       );
@@ -6692,6 +7274,8 @@ class QwenAgent implements Agent {
       // Adopt into the "latest loaded" cache only once the session is
       // confirmed — a failed probe for a stale id must not repoint
       // agent-level readers at this request's workspace.
+      // 日本語: セッションが確認できてから「最後に読み込んだもの」キャッシュに採用する。古い ID に対する
+      // 失敗した探索で、エージェント全体の読み取り側がこのリクエストのワークスペースを指してはならない。
       this.settings = settings;
 
       const configProviderRevision = this.modelProviderReloadRevision;
@@ -6702,12 +7286,16 @@ class QwenAgent implements Agent {
           // schema, but mirror `unstable_resumeSession` and tolerate a
           // future loosening — `newSessionConfig` iterates the list, so
           // a `null`/`undefined` would otherwise throw `TypeError`.
+          // 日本語: 現行の ACP スキーマでは `LoadSessionRequest.mcpServers` は必須だが、`unstable_resumeSession`
+          // に合わせて将来の緩和にも耐えるようにする。`newSessionConfig` は一覧を走査するので、
+          // `null`/`undefined` だと `TypeError` になってしまう。
           params.mcpServers ?? [],
           settings,
           sessionSource,
           sessionId,
           true,
           // Restore token counts only after the model route is authenticated.
+          // 日本語: トークン数の復元は、モデル経路の認証が済んでから行う（ここでは LLM 初期化を省略）。
           { skipLlmInitialization: true },
           undefined,
           restoreOptions,
@@ -6897,6 +7485,9 @@ class QwenAgent implements Agent {
                 // live updates once the session is up, as a streamed load
                 // sends it. The publication key is primed either way, so
                 // the subscription does not publish the same state twice.
+                // 日本語: 満杯のページに載せられないのは復元したゴール状態で、これはクライアントに必ず届ける
+                // 必要がある。ストリーミング型 load と同様、セッション起動後にライブ更新として送る。公開キーは
+                // どちらの場合も事前に設定されるので、購読が同じ状態を 2 回公開することはない。
                 if (!appended) streamGoalUpdates = rendered.updates;
               }
             },
@@ -7074,6 +7665,8 @@ class QwenAgent implements Agent {
     }
     // Same daemon-decline suppression as loadSessionWithProfiler: no hint,
     // and the replay finalize-skip stays aligned with the re-hang decision.
+    // 日本語: loadSessionWithProfiler と同じ、デーモンが断る場合の抑止。ヒントは出さず、再生時の
+    // 確定スキップは再提示の判断と一致させたままにする。
     const suppressRestoreAskUserQuestion =
       (params._meta as Record<string, unknown> | null | undefined)?.[
         DAEMON_SUPPRESS_RESTORE_ASK_USER_QUESTION_META_KEY
@@ -7133,6 +7726,7 @@ class QwenAgent implements Agent {
     const releaseStartingSessionId = this.reserveStartingSessionId(sessionId);
     try {
       // Same per-request settings discipline as `loadSession`.
+      // 日本語: `loadSession` と同じ、リクエスト単位の設定の扱い。
       const settings = profiler.timeSync('settings_load', () =>
         loadSettingsCached(params.cwd),
       );
@@ -7164,6 +7758,7 @@ class QwenAgent implements Agent {
           sessionId,
           true,
           // Restore token counts only after the model route is authenticated.
+          // 日本語: トークン数の復元は、モデル経路の認証が済んでから行う。
           { skipLlmInitialization: true },
           undefined,
           RESUME_RESTORE_OPTIONS,
@@ -7283,6 +7878,13 @@ class QwenAgent implements Agent {
    * `unstable_resumeSession`). Best-effort: failures don't block session
    * load — worktree context is a hint to the model, not a correctness
    * requirement.
+   *
+   * 日本語
+   * 2 つの ACP エントリポイント（`loadSession` と `unstable_resumeSession`）で共有する worktree の復元。
+   * ベストエフォート: 失敗してもセッションの読み込みは止めない。worktree の文脈はモデルへのヒントであって、
+   * 正しさの要件ではないため。
+   * 【補足】`#` で始まるメソッド名は JavaScript の真のプライベートメンバー（Java の private に近く、実行時にも
+   * 外部から参照できない）。TypeScript の `private` 修飾子はコンパイル時だけのチェック。
    */
   async #restoreWorktreeOnResume(
     config: Config,
@@ -7342,12 +7944,18 @@ class QwenAgent implements Agent {
     // so the SDK's zod validator strips any top-level `size` the client sends
     // before it reaches this handler. Carry page size through `_meta.size`
     // (same pattern filesystem.ts uses for `_meta.bom` / `_meta.encoding`).
+    // 日本語: ACP 仕様の ListSessionsRequest にはページサイズの項目が無く、SDK の zod バリデータは
+    // クライアントが送ったトップレベルの `size` をこのハンドラに届く前に取り除いてしまう。そこでページ
+    // サイズは `_meta.size` で運ぶ（filesystem.ts が `_meta.bom` / `_meta.encoding` で使うのと同じ方式）。
     const size = normalizeAcpSessionListSize(params._meta?.['size']);
 
     // Per-request settings: `this.settings` is a "latest loaded" cache, so in
     // a multi-workspace daemon it may hold another workspace's
     // advanced.runtimeOutputDir and this listing would scan the wrong runtime
     // root (returning an empty/foreign list for this cwd).
+    // 日本語: リクエスト単位の設定: `this.settings` は「最後に読み込んだもの」キャッシュなので、複数
+    // ワークスペースを扱うデーモンでは別ワークスペースの advanced.runtimeOutputDir を持っている可能性があり、
+    // この一覧が誤ったランタイムルートを走査する（この cwd に対して空や他人の一覧を返す）ことになる。
     const result = await this.runWithPinnedRuntimeBaseDirForRequest(
       cwd,
       (requestSettings) => {
@@ -7630,6 +8238,10 @@ class QwenAgent implements Agent {
     });
   }
 
+  // 【補足】ACP の `session/prompt` 要求（ユーザーの 1 ターン）。`_meta` の独自キーのうち、信頼された親
+  // （privateParentState === 'trusted'）から来たものだけを採用し、それ以外は削除してから Session.prompt() に委譲する。
+  // LLM とのストリーミング通信やツール呼び出しは Session 側で行われ、途中経過は session/update 通知で送られる。
+  // 応答（stopReason など）はターン終了時に返る。
   async prompt(params: PromptRequest): Promise<PromptResponse> {
     if (this.workspaceChangeInFlight > 0) {
       throw new RequestError(
@@ -7705,6 +8317,9 @@ class QwenAgent implements Agent {
     // The user-facing display projection is caller-controlled metadata; honor
     // it only for trusted parents (the daemon bridge re-injects the trusted
     // channel-worker value here). A plain delete would drop that re-injection.
+    // 日本語: ユーザー向けの表示用テキストは呼び出し元が制御するメタデータなので、信頼された親の場合だけ
+    // 受け入れる（デーモンのブリッジは信頼済みのチャネルワーカーの値をここに再注入する）。単純に delete すると
+    // その再注入まで落としてしまう。
     if (
       this.privateParentState === 'trusted' &&
       typeof suppliedPromptDisplayText === 'string'
@@ -7716,6 +8331,9 @@ class QwenAgent implements Agent {
     // untrusted caller must not be able to mark its own prompt as a channel
     // turn — that opts the turn out of loop-detected rejection and the
     // repeated-failure guard.
+    // 日本語: チャネル分類は信頼された親のメタデータ。プライベート親の能力を持つのはチャネルブリッジと
+    // デーモンのブリッジだけ。信頼されない呼び出し元が自分のプロンプトをチャネルのターンと偽れてはならない
+    // （そうするとループ検出による拒否や、繰り返し失敗ガードの対象外になってしまう）。
     if (
       this.privateParentState === 'trusted' &&
       suppliedChannelPrompt === true
@@ -7731,6 +8349,8 @@ class QwenAgent implements Agent {
     // Channel delivery is a daemon-managed side effect (the prompt route
     // injects it from the trusted context); an untrusted direct-ACP caller
     // must not self-schedule its own response delivery through the key.
+    // 日本語: チャネル配信はデーモンが管理する副作用（プロンプトのルートが信頼済みコンテキストから注入する）。
+    // 信頼されない直接 ACP の呼び出し元が、このキーで自分の応答配信を勝手に予約できてはならない。
     if (
       this.privateParentState === 'trusted' &&
       suppliedChannelDelivery !== undefined
@@ -7849,10 +8469,15 @@ class QwenAgent implements Agent {
       // started, a background shell, or a terminal notification — has to
       // already be on the wire or the daemon sees an idle Session for as long
       // as the next report takes.
+      // 日本語: 同じストリーム上で、このレスポンスより先に最新のスナップショットを送る。デーモンはレスポンスが
+      // 届いた瞬間に保留プロンプト数を減らすので、このプロンプトが残した保持（起動したバックグラウンド
+      // エージェント、バックグラウンドシェル、ターミナル通知）は既に送信済みでなければならない。そうでないと
+      // 次の報告までの間、デーモンからはセッションがアイドルに見えてしまう。
       await this.activeWorkReporter?.flush();
     }
   }
 
+  // 【補足】ACP の `session/cancel` 通知。実行中のプロンプトと、受け入れ待ちのプロンプトの両方を AbortController で中断する。
   async cancel(params: CancelNotification): Promise<void> {
     const sessionId = normalizeSessionIdForLookup(params.sessionId);
     const session = this.sessions.get(sessionId);
@@ -7872,6 +8497,9 @@ class QwenAgent implements Agent {
       // activePromptCalls but have no session pendingPrompt yet, so
       // cancelPendingPrompt cannot see them. Abort their controllers too, or a
       // cancelled prompt would run in full once admission frees.
+      // 日本語: セッションの受け入れ待ちのプロンプト呼び出しは activePromptCalls で追跡されているが、まだ
+      // セッションの pendingPrompt を持たないので cancelPendingPrompt からは見えない。それらのコントローラーも
+      // 中断する。そうしないと、キャンセルされたプロンプトが受け入れ枠が空いた時点で最後まで実行されてしまう。
       for (const call of this.activePromptCalls.get(sessionId) ?? []) {
         session.cancelPromptAdmission(call.controller, abortReason);
       }
@@ -7892,6 +8520,15 @@ class QwenAgent implements Agent {
    * stay request-local, or that workspace's settings, approval mode, MCP
    * servers, hooks and permission rules would bleed into every other live
    * session. The load still returns the caller's instance either way.
+   *
+   * 日本語
+   * 新たに読み込んだ `LoadedSettings` を、デーモン自身のワークスペース用に読み込まれた場合に限って
+   * プロセス全体の `this.settings` キャッシュに公開する。`this.settings` はデーモン全体の制御ハンドラ
+   * （`workspaceReload`、`workspaceModelProvidersReload`、`qwen/settings/getPath`、ワークスペース状態）が
+   * 読む「最後に読み込んだもの」キャッシュである。別ワークスペース（worktree）のためのセッション単位の
+   * 読み込みはリクエスト内に留めなければならない。そうしないと、そのワークスペースの設定・承認モード・
+   * MCP サーバー・フック・権限ルールが、他のすべての稼働中セッションに漏れ出す。いずれの場合も、
+   * 読み込み自体は呼び出し元のインスタンスを返す。
    */
   private adoptRequestSettings(
     settings: LoadedSettings,
@@ -7917,6 +8554,16 @@ class QwenAgent implements Agent {
    * Windows — and deliberately does NOT fold case itself: on a case-sensitive
    * volume `proj` and `PROJ` are genuinely different workspaces, and folding
    * would silently authorise one under a rule written for the other.
+   *
+   * 日本語
+   * ワークスペースの位置を比較するための正規化された表記。セッションの受け入れルートとリクエストの設定 cwd は、
+   * シンボリックリンク（macOS の `/tmp` と `/private/tmp`）や大文字小文字を区別しないボリューム上の別表記で
+   * 同じディレクトリを指すことがある。単純な文字列比較だと、ワークスペースの許可の「取り消し」が稼働中
+   * セッションでは何も起きず、呼び出し元には保存できたと伝わってしまう（fail-open：安全でない側に倒れる）。
+   * `realpathSync.native()` はファイルシステムを通じて両方を解決し（macOS と Windows ではディスク上の
+   * 大文字小文字も含む）、意図的に自前で大文字小文字を畳み込まない。大文字小文字を区別するボリュームでは
+   * `proj` と `PROJ` は本当に別のワークスペースであり、畳み込むと一方のために書いたルールでもう一方を
+   * 黙って許可してしまうから。
    */
   private canonicalWorkspacePath(workspacePath: string): string {
     const resolved = path.resolve(workspacePath);
@@ -7924,6 +8571,7 @@ class QwenAgent implements Agent {
       return realpathSync.native(resolved);
     } catch {
       // The path does not exist (yet); compare the resolved spelling.
+      // 日本語: パスが（まだ）存在しない。path.resolve した表記で比較する。
       return resolved;
     }
   }
@@ -7977,6 +8625,14 @@ class QwenAgent implements Agent {
    * `reloadEnvironment` deliberately. `consumeCorruptionEnvVars` is stated
    * explicitly because passing an options object replaces `loadSettings`'s
    * `= true` default.
+   *
+   * 日本語
+   * 1 件の `qwen/settings/*` / `qwen/permissions/*` リクエスト用に設定を読み込む。`skipLoadEnvironment` を
+   * 設定するのは、リクエスト単位の読み込み（セッション単位の呼び出しでは別ワークスペースの読み込みにも
+   * なる）が、そのワークスペースの `.env` をデーモンのプロセス全体の `process.env` に注入してはならない
+   * ため。環境変数の適用は、意図的に `reloadEnvironment` を呼ぶデーモン全体の再読み込みハンドラに任せる。
+   * `consumeCorruptionEnvVars` を明示しているのは、オプションオブジェクトを渡すと `loadSettings` の
+   * `= true` という既定値が置き換わってしまうから。
    */
   private loadRequestSettings(settingsCwd: string): LoadedSettings {
     return loadSettings(settingsCwd, {
@@ -8006,6 +8662,22 @@ class QwenAgent implements Agent {
    * is rejected rather than silently retargeting the read/write to the
    * bootstrap workspace, whose trust decision and settings the caller never
    * selected.
+   *
+   * 日本語
+   * セッションを考慮する `qwen/settings/*` と `qwen/permissions/*` のハンドラ（書き込みと読み戻しが同じ解決済み
+   * 位置を共有するもの）向けに、ワークスペースルートを解決する。状態取得や適用のルートがワークスペース
+   * 全体であるハンドラ（`setMcpServer`、`removeMcpServer`、`setHook`、`removeHook`、`setExtensionSetting`）は
+   * 意図的に `sessionId` を解決しない。そうすると書き込みはセッションの worktree に入るのに、状態や
+   * 再読み込みのルートはブートストラップのワークスペースを読み続けるので、どのルートにも一覧・適用されない
+   * サーバーについて「保存した」と答えてしまうから。この 5 つは代わりに `requestedCwd || this.config.getTargetDir()`
+   * を使う（`??` ではなく `||`：存在するが空の `cwd` はワークスペースではないので、未指定と同様に
+   * ブートストラップのディレクトリにフォールバックする）。
+   *
+   * `sessionId` は要求元セッションを指し、その Config は worktree に移されている。指定が無ければデーモンの
+   * ブートストラップ用 `this.config` を使う。エージェント全体の Config は誰も移動しないので、それは起動時の
+   * ワークスペースであり、そこで `process.cwd()` を `this.config.getTargetDir()` に替えても何も変わらない。
+   * 解決できない `sessionId` は拒否する。呼び出し元が選んでいないブートストラップのワークスペース（その
+   * 信頼判断や設定）に黙って読み書き先を切り替えないため。
    */
   private settingsCwdFor(
     requestedCwd: string | undefined,
@@ -8015,6 +8687,9 @@ class QwenAgent implements Agent {
     // below only exists to resolve the session's own workspace root when the
     // caller did not name one, so a well-targeted request must not be rejected
     // over a field the resolver will not use.
+    // 日本語: リクエストで明示された `cwd` が無条件に優先される。下の `sessionId` の検索は、呼び出し元が
+    // 指定しなかった場合にセッション自身のワークスペースルートを解決するためだけにあるので、正しく対象を
+    // 指定したリクエストを、使われない項目を理由に拒否してはならない。
     if (requestedCwd) {
       return requestedCwd;
     }
@@ -8025,6 +8700,8 @@ class QwenAgent implements Agent {
         // string) is a caller error, not "absent": falling through would
         // silently read/write the bootstrap workspace the caller never
         // selected.
+        // 日本語: 存在するが不正な `sessionId`（数値、オブジェクト、空文字列）は「未指定」ではなく呼び出し元の
+        // 誤り。素通りさせると、呼び出し元が選んでいないブートストラップのワークスペースを黙って読み書きしてしまう。
         throw RequestError.invalidParams(
           undefined,
           'Invalid sessionId: expected a non-empty string',
@@ -8044,6 +8721,11 @@ class QwenAgent implements Agent {
       // `skipArtifactMigration: true`, so it never replaces `storage`). The
       // live cwd would make all twelve handlers read/write a stray
       // `<subdir>/.qwen/settings.json` after a single cd.
+      // 日本語: セッションの現在の cwd ではなく、安定したワークスペースルートを解決する。`session/cd` は
+      // `config.targetDir` を `.qwen/settings.json` を持たないサブディレクトリへ移すが、`storage` は受け入れ時の
+      // ワークスペースに結び付いたまま（`relocateWorkingDirectory` は `skipArtifactMigration: true` で動くので
+      // `storage` を置き換えない）。現在の cwd を使うと、1 回 cd しただけで 12 個のハンドラすべてが迷子の
+      // `<subdir>/.qwen/settings.json` を読み書きしてしまう。
       return this.sessionWorkspaceRoot(session.getConfig());
     }
     return this.config.getTargetDir();
@@ -8158,6 +8840,11 @@ class QwenAgent implements Agent {
     // servers/hooks. MCP servers are keyed by name, so dedupe with workspace
     // overriding user (matching the merged/effective semantics); hooks stack
     // across scopes, so they are concatenated.
+    // 日本語: 各エントリが本当のスコープのラベルを保てるよう、MCP/フックの統合一覧はユーザー設定と
+    // ワークスペース設定から別々に組み立てる。mergedSettings を 'workspace' という 1 つのラベルで読むと、
+    // ユーザースコープのサーバーやフックに誤ったラベルが付いていた。MCP サーバーは名前がキーなので、
+    // ワークスペースがユーザーを上書きする形で重複排除する（統合後＝実効値の意味と同じ）。フックは
+    // スコープをまたいで積み重なるので連結する。
     const mergedMcpByName = new Map<
       string,
       ReturnType<typeof readMcpServers>[number]
@@ -8220,6 +8907,10 @@ class QwenAgent implements Agent {
           // stable workspace root; skip sessions in other workspaces so a
           // worktree's grant/deny doesn't fan out to every live session with
           // no record in their own settings files.
+          // 日本語: ワークスペーススコープの書き込みは、それが書かれたワークスペースに結び付いたセッションにだけ
+          // 適用する。`settingsCwd` は要求元セッションの安定したワークスペースルート。他のワークスペースの
+          // セッションは飛ばし、worktree での許可/拒否が、自分の設定ファイルに記録の無い全稼働中セッションへ
+          // 広がらないようにする。
           const sessionWorkspace = this.sessionWorkspaceRoot(
             session.getConfig(),
           );
@@ -8235,6 +8926,8 @@ class QwenAgent implements Agent {
         // Isolate per-session failures: a stale/broken permission manager for
         // one session must not abort syncing the rest (settings are already
         // persisted, so the in-memory sync is best-effort).
+        // 日本語: セッションごとの失敗を隔離する。あるセッションの古い/壊れた権限マネージャーが、残りの同期を
+        // 中断させてはならない（設定は既に永続化済みなので、メモリ上の同期はベストエフォート）。
         try {
           for (const rule of removed) {
             pm.removePersistentRule(rule, ruleType);
@@ -8268,6 +8961,14 @@ class QwenAgent implements Agent {
    * workspace-scoped permission fan-out on this root — rather than the live
    * cwd — is what keeps a post-`cd` request from reading/writing a stray
    * `<subdir>/.qwen/settings.json`.
+   *
+   * 日本語
+   * セッションが受け入れられたときの安定したワークスペースルート。`workspaceCwd`（現在の `getTargetDir()`）や
+   * `Config.getProjectRoot()`（これも現在の `targetDir`）と異なり、受け入れ時に結び付いた `storage` を読む。
+   * `session/cd` でセッションがサブディレクトリへ移っても、`relocateWorkingDirectory` は `storage` に触れない
+   * （`skipArtifactMigration: true`）。12 個の `qwen/settings/*` / `qwen/permissions/*` ハンドラと、ワークスペース
+   * スコープの権限の一斉適用を、現在の cwd ではなくこのルートで判定することが、cd 後のリクエストが迷子の
+   * `<subdir>/.qwen/settings.json` を読み書きしないための要となる。
    */
   private sessionWorkspaceRoot(config: Config): string {
     return config.storage.getProjectRoot();
@@ -8334,6 +9035,7 @@ class QwenAgent implements Agent {
         state;
     } catch {
       // A discovery Config can still be constructing its tool registry.
+      // 日本語: 検出用の Config はまだツールレジストリを構築中の場合がある（その間の例外は無視する）。
     }
     switch (state) {
       case MCPDiscoveryState.IN_PROGRESS:
@@ -8364,6 +9066,9 @@ class QwenAgent implements Agent {
       // Captured once outside the per-server loop. Absent when the
       // pool is disabled. Session snapshots intentionally omit these
       // workspace aggregates so another session cannot affect the result.
+      // 日本語: サーバーごとの `entryCount` と `entrySummary` のためのプールのスナップショット。サーバーごとの
+      // ループの外で 1 回だけ取得する。プール無効時は無い。セッション単位のスナップショットでは、他のセッションが
+      // 結果に影響しないよう、これらのワークスペース集計を意図的に省く。
       let poolByName: Record<
         string,
         {
@@ -8384,6 +9089,8 @@ class QwenAgent implements Agent {
           // surface to stderr so silent regressions are visible without
           // depending on `debugLogger.debug` operator opt-in (matches
           // the budget-accounting fail-loud pattern below).
+          // 日本語: プールのスナップショット失敗で状態全体を壊してはならない。運用者が `debugLogger.debug` を
+          // 有効にしなくても黙った退行が見えるよう、stderr に出す（下の予算集計の「失敗を大きく知らせる」方式と同じ）。
           process.stderr.write(
             `qwen serve: pool snapshot for workspace MCP status failed: ` +
               `${err instanceof Error ? err.message : String(err)}\n`,
@@ -8395,6 +9102,9 @@ class QwenAgent implements Agent {
       // budget controller is active, prefer its accounting. Manager
       // fall-back keeps the legacy per-session cell shape. Session snapshots
       // always use their Config's manager rather than workspace accounting.
+      // 日本語: 稼働中の集計と予算設定を取得する。ワークスペース単位の予算コントローラーが有効ならその集計を
+      // 優先し、マネージャーへのフォールバックは従来のセッション単位のセル形状を保つ。セッション単位の
+      // スナップショットは、ワークスペースの集計ではなく常にその Config のマネージャーを使う。
       let clientCount: number | undefined;
       let clientBudget: number | undefined;
       let budgetMode: ServeMcpBudgetMode | undefined;
@@ -8420,6 +9130,8 @@ class QwenAgent implements Agent {
         } catch (err) {
           // Accounting failure must not crash the snapshot — the per-
           // server data is still useful even without budget overlay.
+          // 日本語: 集計の失敗でスナップショットを壊してはならない。予算情報を重ねなくても、サーバーごとの
+          // データはそれだけで有用。
           process.stderr.write(
             `qwen serve: getMcpClientAccounting failed: ` +
               `${err instanceof Error ? err.message : String(err)}\n`,
@@ -8447,6 +9159,7 @@ class QwenAgent implements Agent {
                 hasOAuthTokens = credentials !== null;
               } catch {
                 // Match CLI: token lookup errors should not break /mcp status.
+                // 日本語: CLI と同じく、トークン検索のエラーで /mcp の状態表示を壊さない。
               }
             }
             const poolRow = poolByName[name];
@@ -8468,6 +9181,7 @@ class QwenAgent implements Agent {
                 (server.oauth?.enabled === true && !hasOAuthTokens));
             const refusedByBudget = refusedSet.has(name);
             // Config-disable takes precedence over budget-refusal.
+            // 日本語: 設定による無効化は、予算による拒否より優先される。
             const effectivelyRefused = refusedByBudget && !disabled;
             const out: ServeWorkspaceMcpServerStatus = {
               kind: 'mcp_server',
@@ -8475,6 +9189,8 @@ class QwenAgent implements Agent {
               // is `DISCONNECTED` (we never tried to connect), but the
               // operator-facing severity is `error` with an explanatory
               // errorKind rather than the generic disconnected `error`.
+              // 日本語: 予算による拒否は生の状態を覆い隠す。rawStatus は `DISCONNECTED`（接続を試みていない）だが、
+              // 運用者向けの深刻度は、一般的な切断の `error` ではなく、説明的な errorKind を伴う `error` にする。
               status: effectivelyRefused
                 ? 'error'
                 : this.mcpCellStatus(rawStatus, disabled),
@@ -8601,6 +9317,7 @@ class QwenAgent implements Agent {
               }
             }
             // Pool entries enrichment.
+            // 日本語: プールエントリの情報を付け足す。
             if (poolRow) {
               out.entryCount = poolRow.entryCount;
               out.entrySummary = poolRow.entrySummary.map((e) => ({
@@ -8614,6 +9331,9 @@ class QwenAgent implements Agent {
             // resource-browser affordance without a separate round-trip.
             // Disabled servers are not discovered, so leave their counts
             // absent — mirrors the TUI ServerDetailStep gating.
+            // 日本語: リソース数/プロンプト数を基本の状態に載せ、/mcp ダイアログが別の往復なしに "Resources: N" /
+            // "Prompts: N" を描画し、リソースブラウザの表示可否を判断できるようにする。無効なサーバーは検出され
+            // ないので件数は付けない（TUI の ServerDetailStep の判定と同じ）。
             if (!disabled) {
               out.resourceCount = this.resolveServerMcpResources(
                 config,
@@ -8636,6 +9356,8 @@ class QwenAgent implements Agent {
           ? {
               // Filter out config-disabled servers so the workspace
               // cell matches the per-server cell precedence.
+              // 日本語: 設定で無効化されたサーバーを除外し、ワークスペースのセルがサーバーごとのセルの
+              // 優先順位と一致するようにする。
               budgets: this.buildBudgetCells(
                 clientCount ?? 0,
                 clientBudget,
@@ -8813,6 +9535,14 @@ class QwenAgent implements Agent {
    * workspace registry empty. Workspace snapshots may fall back to the first
    * active session that has this server's resources; exact session snapshots
    * disable that fallback.
+   *
+   * 日本語
+   * 1 つのサーバーについて検出されたリソースを解決する。ツールについて `buildWorkspaceMcpToolsStatus` が使うのと
+   * 同じプールモード用フォールバックを持つ。単一セッションモードではワークスペースの `Config` の
+   * `ResourceRegistry` が正だが、プールモードではリソースはセッション単位のレジストリに登録され
+   * （`SessionMcpView.applyResources`）、ワークスペースのレジストリは空のままになる。ワークスペースの
+   * スナップショットは、このサーバーのリソースを持つ最初の稼働中セッションにフォールバックしてよいが、
+   * 特定セッションのスナップショットではそのフォールバックを無効にする。
    */
   private resolveServerMcpResources(
     config: Config,
@@ -8823,6 +9553,9 @@ class QwenAgent implements Agent {
     // (older snapshot or a test stub) may not expose the registry accessor,
     // and a missing registry must degrade to "no resources" rather than
     // throwing and collapsing the whole /mcp status into an error cell.
+    // 日本語: 防御的なオプショナル呼び出しは useAtCompletion.ts と同じ。部分的な Config（古いスナップショットや
+    // テスト用スタブ）はレジストリのアクセサを持たない場合があり、レジストリが無ければ throw して /mcp 状態全体を
+    // エラーセルにするのではなく、「リソース無し」に縮退させる。
     const resources =
       config.getResourceRegistry?.()?.getResourcesByServer(serverName) ?? [];
     if (resources.length > 0) {
@@ -8845,6 +9578,8 @@ class QwenAgent implements Agent {
         // A degraded session must not collapse the base /workspace/mcp
         // status — skip it and keep scanning. (The counts ride that status,
         // so one bad session shouldn't blank out every server's row.)
+        // 日本語: 劣化したセッションのせいで基本の /workspace/mcp 状態を崩してはならない。そのセッションは飛ばして
+        // 走査を続ける（件数はその状態に載るので、1 つの不良セッションで全サーバーの行を空にすべきではない）。
       }
     }
     return resources;
@@ -8855,6 +9590,11 @@ class QwenAgent implements Agent {
    * {@link resolveServerMcpResources}. Used only for the per-server
    * `promptCount` on the base status — prompts have no drill-down
    * endpoint (they surface as slash commands).
+   *
+   * 日本語
+   * 1 つのサーバーについて検出されたプロンプトを解決する（{@link resolveServerMcpResources} と同じ方式）。
+   * 基本の状態に載せるサーバーごとの `promptCount` にだけ使う。プロンプトには詳細表示のエンドポイントが無い
+   * （スラッシュコマンドとして現れる）。
    */
   private resolveServerMcpPrompts(
     config: Config,
@@ -8862,6 +9602,7 @@ class QwenAgent implements Agent {
     allowSessionFallback = true,
   ): DiscoveredMCPPrompt[] {
     // Defensive optional-call — see resolveServerMcpResources.
+    // 日本語: 防御的なオプショナル呼び出し（resolveServerMcpResources を参照）。
     const prompts =
       config.getPromptRegistry?.()?.getPromptsByServer(serverName) ?? [];
     if (prompts.length > 0) {
@@ -8882,6 +9623,7 @@ class QwenAgent implements Agent {
         }
       } catch {
         // See resolveServerMcpResources — skip a degraded session.
+        // 日本語: resolveServerMcpResources と同様、劣化したセッションは飛ばす。
       }
     }
     return prompts;
@@ -8960,6 +9702,17 @@ class QwenAgent implements Agent {
    * `liveCount` is the connected-client count (for operator
    * observability), while enforcement uses `reservedSlots.size` to
    * prevent capacity races.
+   *
+   * 日本語
+   * `GET /workspace/mcp` で公開する MCP 予算の状態セルを組み立てる。
+   *
+   * セルの `status` の意味:
+   *   - `error`   — 今回の処理で拒否が発生した（enforce モードのみ）
+   *   - `warning` — 稼働数が予算の 75% を超えた
+   *   - `ok`      — しきい値未満（または `off` モード）
+   *
+   * `liveCount` は接続中クライアント数（運用者の観測用）で、強制判定のほうは容量の競合を防ぐため
+   * `reservedSlots.size`（予約済み枠数）を使う。
    */
   private buildBudgetCells(
     liveCount: number,
@@ -8969,6 +9722,7 @@ class QwenAgent implements Agent {
     scope: 'workspace' | 'session' = 'session',
   ): ServeMcpBudgetStatusCell[] {
     // When mode is 'off', return empty — no budget surface to show.
+    // 日本語: モードが 'off' なら空を返す（表示すべき予算情報が無い）。
     if (mode === 'off') return [];
     let status: ServeStatus = 'ok';
     let errorKind: ServeErrorKind | undefined;
@@ -8992,6 +9746,8 @@ class QwenAgent implements Agent {
       kind: 'mcp_budget',
       // `scope` is 'workspace' when the workspace budget controller is
       // active, otherwise 'session' for legacy per-session caps.
+      // 日本語: ワークスペース予算コントローラーが有効なら `scope` は 'workspace'、そうでなければ従来の
+      // セッション単位上限を表す 'session'。
       scope,
       status,
       liveCount,
@@ -9004,7 +9760,7 @@ class QwenAgent implements Agent {
     return [cell];
   }
 
-  /** Map core `McpBudgetMode` to protocol `ServeMcpBudgetMode`. */
+  /** Map core `McpBudgetMode` to protocol `ServeMcpBudgetMode`. （core の `McpBudgetMode` をプロトコルの `ServeMcpBudgetMode` に対応付ける） */
   private coerceBudgetMode(mode: McpBudgetMode): ServeMcpBudgetMode {
     return mode;
   }
@@ -9040,10 +9796,27 @@ class QwenAgent implements Agent {
    * extension cache (`Config.initialize` omits the refresh), and the snapshot
    * derives extension skills from `getExtensions()` — so revalidating here
    * would load the extensions those modes exist to exclude.
+   *
+   * 日本語
+   * スキルのスナップショットのうち、拡張機能（extension）由来の部分を自己修復させ続ける。
+   *
+   * スキルには監視機構（`SkillManager.startWatching`）があるが、拡張機能には無い。これが無いと、デーモンの
+   * 外で拡張機能がインストール・削除・有効化・無効化されても子プロセスは気付かない。拡張機能レベルの
+   * スキルはその集合から導かれるので、スキル監視の通知だけでは回復できない。
+   *
+   * チェックは `readdir` 1 回と上限付きの `stat` 数回で、ソースが実際に変わった場合にだけ再読み込みするので、
+   * 定常状態の読み取りではマニフェストも `SKILL.md` も解析しない。失敗はログに残して握りつぶす。再検証が
+   * 動かなかったことを理由に状態取得を失敗させてはならない。
+   *
+   * safe モードと bare モードでは省略する。これらのモードは意図的に拡張機能キャッシュを一切埋めず
+   * （`Config.initialize` が再読み込みを省く）、スナップショットは拡張スキルを `getExtensions()` から導くので、
+   * ここで再検証すると、それらのモードが除外するために存在する拡張機能を読み込んでしまう。
    */
   private async revalidateExtensionSources(config: Config): Promise<void> {
     // Everything here is inside the boundary, mode check included: this must not
     // be able to fail a status read no matter which accessor misbehaves.
+    // 日本語: モード判定も含め、ここではすべてを try の境界内に置く。どのアクセサが異常動作しても、
+    // 状態取得を失敗させられないようにするため。
     try {
       if (config.isSafeMode() || config.getBareMode()) return;
       const changed = await config
@@ -9066,6 +9839,9 @@ class QwenAgent implements Agent {
       // on this config — report that rather than an empty "initialized" list,
       // which the daemon would latch as a valid snapshot and then keep serving
       // in preference to its own local enumeration.
+      // 日本語: マネージャーが無いのは、この config では何も列挙されておらず今後もされないということ。空の
+      // 「初期化済み」一覧ではなくそれを報告する。空一覧を返すと、デーモンはそれを有効なスナップショットとして
+      // 保持し、自身のローカル列挙より優先して返し続けてしまう。
       return {
         v: STATUS_SCHEMA_VERSION,
         workspaceCwd: this.workspaceCwd(config),
@@ -9115,6 +9891,9 @@ class QwenAgent implements Agent {
           // still holds the authored spelling. Qualify it here or the two keys
           // never meet, and a stale registry row plus its manifest entry emit
           // the same skill twice under two names.
+          // 日本語: 上のレジストリ行は修飾名（qualified name）をキーにしているが、マニフェストは作者が書いた表記の
+          // まま。ここで修飾しないと 2 つのキーが一致せず、古いレジストリ行とそのマニフェストのエントリが、
+          // 同じスキルを 2 つの名前で 2 回出力してしまう。
           const key = `extension:${extensionName}:${qualifySkillName(
             extensionName,
             skill.name,
@@ -9129,6 +9908,8 @@ class QwenAgent implements Agent {
                 // surface that persists this row's name verbatim (the web
                 // shell's Enable toggle) would otherwise write a bare entry
                 // that can never grant once the extension activates.
+                // 日本語: レジストリ行と同じく修飾名を持たせる。この行の名前をそのまま保存する画面（Web シェルの
+                // 有効化トグル）が、拡張機能が有効になっても決して許可に結び付かない素の名前を書いてしまうのを防ぐ。
                 name: qualifySkillName(extensionName, skill.name),
                 authoredName: skill.name,
                 level: 'extension',
@@ -9305,6 +10086,8 @@ class QwenAgent implements Agent {
                   : {}),
                 // The persisted selector can carry a userinfo-bearing
                 // baseUrl suffix; publish the credential-stripped form.
+                // 日本語: 永続化された選択値は userinfo 付きの baseUrl を末尾に含み得るので、認証情報を
+                // 取り除いた形で公開する。
                 ...(fastModelId
                   ? { fastModelId: publicAuxModelSelectorValue(fastModelId) }
                   : {}),
@@ -9334,6 +10117,11 @@ class QwenAgent implements Agent {
     // adding a new ACP kind in the constant flags any builder dispatch
     // gap as a TS exhaustiveness error in the switch below, instead of
     // silently dropping the cell from one path or the other.
+    // 日本語: 出力順は共有定数 `ACP_PREFLIGHT_KINDS`（`@qwen-code/acp-bridge/status` の
+    // `createIdleAcpPreflightCells` も使う）で決める。これでアイドル時のプレースホルダ一覧と実際の構築処理が
+    // ずれない。定数に新しい ACP 種別を足すと、下の switch で TypeScript の網羅性エラーとして構築処理の
+    // 抜けが検出され、どちらかの経路からセルが黙って消えることを防ぐ。
+    // 【補足】`Record<AcpPreflightKind, ...>` 型により、全種別のキーが揃っていないとコンパイルエラーになる。
     const builders: Record<
       AcpPreflightKind,
       () => ServePreflightCell | Promise<ServePreflightCell>
@@ -9376,6 +10164,17 @@ class QwenAgent implements Agent {
    * Vertex auth) which would let a read-only `GET /workspace/preflight`
    * mutate daemon state and produce torn snapshots when racing
    * `GET /workspace/env`. Full validation still happens at session start.
+   *
+   * 日本語
+   * 副作用の無い認証の事前チェック（preflight）。まず設定された認証方式に対応する既知の環境変数キーを調べ、
+   * 次に生成設定へ既に解決済みの API キー（settings.security.auth.apiKey、settings.env 由来のプロバイダー
+   * envKey、CLI フラグを 1 つの値にまとめたもの）にフォールバックする。
+   *
+   * `cli/config/auth.ts` の `validateAuthMethod` は意図的に呼ばない。そのヘルパーには副作用がある
+   * （`loadEnvironment` でディスクから `.env` を再読み込みし、Vertex 認証では
+   * `process.env['GOOGLE_GENAI_USE_VERTEXAI']` を書き込む）ので、読み取り専用の `GET /workspace/preflight` が
+   * デーモンの状態を変更し、`GET /workspace/env` と競合したときに不整合なスナップショットを生んでしまう。
+   * 完全な検証はセッション開始時に行われる。
    */
   private buildAuthPreflightCell(config: Config): ServePreflightCell {
     try {
@@ -9409,6 +10208,9 @@ class QwenAgent implements Agent {
       // routing configuration, not evidence that a usable credential exists.
       // Report indeterminate rather than a confirmed token and let the session
       // boot settle it.
+      // 日本語: キー無しの Vertex: プロジェクトが設定されていれば ADC（Application Default Credentials）経路が
+      // 選ばれるが、それはルーティング設定であって、使える認証情報が存在する証拠ではない。確定したトークンとは
+      // せず「判定不能」と報告し、セッション起動時に決着させる。
       if (
         !hasToken &&
         authType === AuthType.USE_VERTEX_AI &&
@@ -9429,6 +10231,9 @@ class QwenAgent implements Agent {
       // env. If the resolved generation config already contains an apiKey
       // we can report 'ok'; otherwise surface 'unknown' so the SDK
       // consumer defers to the `/session` boot for definitive validation.
+      // 日本語: 環境変数の登録が無い → OAuth 型の認証（qwen-oauth）か、キーを環境変数ではなく設定から得る
+      // カスタムプロバイダー。解決済みの生成設定に apiKey が既にあれば 'ok' を報告でき、無ければ 'unknown' を
+      // 返して、SDK 利用側が確定的な検証を `/session` の起動に委ねるようにする。
       if (apiKeyVars.length === 0) {
         return this.acpCell('auth', {
           status: hasToken ? 'ok' : 'unknown',
@@ -9481,6 +10286,10 @@ class QwenAgent implements Agent {
       // between "credential failed" and "idle, will spawn on demand".
       // Track an explicit `unknown` count so unrecognized states surface in
       // the cell `detail` rather than disappearing.
+      // 日本語: 現在 `MCPServerStatus` は `{CONNECTED, CONNECTING, DISCONNECTED}` だが、将来の状態（`ERROR`、
+      // `NEEDS_AUTH` など）が追加され得る。それを `disconnected` に入れると「認証失敗」と「アイドル（必要時に
+      // 起動）」の区別が黙って失われる。明示的な `unknown` 件数を数え、未知の状態が消えずにセルの `detail` に
+      // 現れるようにする。
       const counts = {
         connected: 0,
         connecting: 0,
@@ -9537,6 +10346,11 @@ class QwenAgent implements Agent {
         // correct user action is simply "wait or retry shortly". A real
         // timeout surfaces via `BridgeTimeoutError` from the bridge's
         // `withTimeout`, mapped through `mapDomainErrorToErrorKind`.
+        // 日本語: `errorKind` は付けない。これは通常の過渡状態（起動直後の MCP サーバーがまだハンドシェイクを
+        // 終えていない）であって `init_timeout` ではない。後者を付けると SDK 利用側がタイムアウト専用の対処
+        // （「初期化タイムアウトを延ばす」）を表示してしまうが、正しい対処は「待つか少し後で再試行」。本当の
+        // タイムアウトはブリッジの `withTimeout` から `BridgeTimeoutError` として現れ、
+        // `mapDomainErrorToErrorKind` で対応付けられる。
         return this.acpCell('mcp_discovery', {
           status: 'warning',
           error: `${counts.connecting}/${total} MCP server(s) still connecting.`,
@@ -9560,6 +10374,8 @@ class QwenAgent implements Agent {
     // Whole body wrapped in try so a Config getter that throws
     // synchronously (mock-style or future Config refactor) doesn't escape
     // out of `buildAcpPreflightCells` and 500 the whole envelope.
+    // 日本語: 本体全体を try で包む。Config のゲッターが同期的に throw しても（モック風の実装や将来の Config
+    // リファクタ）、`buildAcpPreflightCells` の外へ漏れてエンベロープ全体を 500 エラーにしないため。
     try {
       const skillManager = config.getSkillManager();
       if (!skillManager) {
@@ -9571,6 +10387,9 @@ class QwenAgent implements Agent {
           // distinguish the two without settings introspection. Hint
           // surfaces the ambiguity so operators investigate when
           // unexpected.
+          // 日本語: ここでの `disabled` は構造上の状態（Config に SkillManager が付いていない）。ユーザーが
+          // 無効にした場合も、設定ミスで黙ってマネージャーが落ちた場合もあり得るが、事前チェックでは設定を
+          // 調べない限り両者を区別できない。予期しない場合に運用者が調べられるよう、ヒントでその曖昧さを示す。
           hint: 'No SkillManager attached to Config; verify settings if you expected skills to load.',
           detail: { configured: false },
         });
@@ -9600,6 +10419,8 @@ class QwenAgent implements Agent {
         // `authType` set but zero models = the next `POST /session` will
         // fail. Report `error`, not `warning`: the daemon literally cannot
         // serve a prompt in this state.
+        // 日本語: `authType` は設定済みなのにモデルが 0 個 = 次の `POST /session` は失敗する。`warning` ではなく
+        // `error` を報告する。この状態のデーモンは文字どおりプロンプトを処理できない。
         return this.acpCell('providers', {
           status: authType ? 'error' : 'disabled',
           ...(authType ? { errorKind: 'auth_env_error' } : {}),
@@ -9933,6 +10754,11 @@ class QwenAgent implements Agent {
    * because both parts cost more than a snapshot read: the output tail reads
    * the captured file, and the memory number spawns a platform process probe.
    * Only an open detail panel asks for it, and only while it is visible.
+   *
+   * 日本語
+   * 1 つのシェルタスクの詳細をオンデマンドで返す。タスク一覧とは分けている。どちらの情報もスナップショットの
+   * 読み取りより高くつくため（出力末尾は記録ファイルを読み、メモリ量はプラットフォーム依存のプロセス調査を
+   * 起動する）。開いている詳細パネルだけが、表示されている間に限って要求する。
    */
   private async buildSessionTaskRuntimeStatus(
     sessionId: string,
@@ -9964,6 +10790,8 @@ class QwenAgent implements Agent {
     } catch (error) {
       // A missing file is the normal state before the first write; anything
       // else is worth surfacing instead of pretending there is no output.
+      // 日本語: ファイルが無いのは最初の書き込み前の正常な状態（ENOENT）。それ以外のエラーは、出力が無いふりを
+      // せずに表面化させる価値がある。
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         runtime.outputError =
           error instanceof Error ? error.message : String(error);
@@ -10018,6 +10846,11 @@ class QwenAgent implements Agent {
    * on every miss — unknown name, illegal name, unreadable file, or Workflow
    * controls unavailable — so the daemon never has to distinguish them and
    * cannot be used to probe the filesystem by name.
+   *
+   * 日本語
+   * 保存済みワークフローを 1 つ、表示用に解決する。名前が未知・不正、ファイルが読めない、ワークフロー操作が
+   * 使えない、のいずれでも安全側に倒して `workflow: null` を返す。デーモンはこれらを区別する必要が無く、
+   * 名前を使ってファイルシステムを探る手段にもならない。
    */
   private async buildSessionSavedWorkflowStatus(
     sessionId: string,
@@ -10101,6 +10934,9 @@ class QwenAgent implements Agent {
     // Per-instance subagent token totals (keyed by unique invocation id), so
     // repeated calls of the same agent type stay distinguishable. Output as a
     // structured array with readable type/name labels from sourceMeta.
+    // 日本語: サブエージェントのトークン合計を（一意な呼び出し ID をキーとして）インスタンスごとに集計し、同じ
+    // 種類のエージェントを繰り返し呼んでも区別できるようにする。sourceMeta から読みやすい種類/名前のラベルを
+    // 付けた構造化配列として出力する。
     for (const [name, rawMetrics] of Object.entries(metrics.models)) {
       const statsModel = metrics.statsModels?.[name];
       const m = statsModel ?? rawMetrics;
@@ -10302,6 +11138,9 @@ class QwenAgent implements Agent {
       // own per-session status method. Entries a subagent attached while it
       // runs sit in the registry too, but they are not workspace
       // configuration.
+      // 日本語: ワークスペースの表示ではレジストリだけを列挙する。セッションのフックにはセッション単位の状態
+      // メソッドが別にある。サブエージェントが実行中に付けたエントリもレジストリにあるが、それらは
+      // ワークスペースの設定ではない。
       const hooks: ServeHookEntry[] = listing.rows
         .filter(
           (row) => row.origin === 'registry' && row.agentScope === undefined,
@@ -10337,6 +11176,7 @@ class QwenAgent implements Agent {
         disabled = config.getDisableAllHooks();
       } catch {
         // config may be in a broken state; fall back to false
+        // 日本語: config が壊れた状態の可能性がある。false にフォールバックする
       }
       return {
         v: STATUS_SCHEMA_VERSION,
@@ -10356,6 +11196,14 @@ class QwenAgent implements Agent {
    * a decision made elsewhere) reports the same truth the gate will apply.
    * Falls back to the raw workspace block when the trust gate withheld the
    * whole workspace scope; approving there does not bypass folder trust.
+   *
+   * 日本語
+   * デーモンのクライアント向けに、保留中のプロジェクトフック承認の判断状態を返す。保存された判断を毎回
+   * 読み直すので、起動直後の ACP 子プロセス（あるいはメモリ上のフラグが他所でなされた判断より古いもの）も、
+   * ゲートが実際に適用するのと同じ事実を報告する。信頼ゲートがワークスペーススコープ全体を差し止めている
+   * 場合は生のワークスペースのブロックにフォールバックする。そこで承認してもフォルダ信頼は迂回しない。
+   * 【補足】プロジェクトフック = ワークスペースの .qwen/settings.json に書かれたフック。任意コマンドを実行
+   * できるため、ユーザーの明示的な承認があるまで実行しない。
    */
   private projectHooksApprovalCell(): {
     pendingApproval?: boolean;
@@ -10367,6 +11215,9 @@ class QwenAgent implements Agent {
       // the execution accessor serves (stored approval, or explicit folder
       // trust) must not render a card claiming it stays disabled — and a
       // "keep disabled" click there would stop hooks that are running.
+      // 日本語: 承認プロンプトは、ゲートが実際に差し止めているフックのためにある。実行用アクセサが提供している
+      // ブロック（保存済みの承認、または明示的なフォルダ信頼）について「無効のまま」と主張するカードを出しては
+      // ならず、そこで「無効のままにする」を押すと実行中のフックを止めてしまう。
       if (
         this.config.isExplicitlyTrustedFolder() ||
         this.config.getProjectHooks() !== undefined
@@ -10389,6 +11240,7 @@ class QwenAgent implements Agent {
       };
     } catch {
       // A settings read failure must not take the whole status cell down.
+      // 日本語: 設定の読み取り失敗で状態セル全体を落としてはならない。
       return {};
     }
   }
@@ -10440,6 +11292,7 @@ class QwenAgent implements Agent {
         disabled = config.getDisableAllHooks();
       } catch {
         // config may be in a broken state; fall back to false
+        // 日本語: config が壊れた状態の可能性がある。false にフォールバックする
       }
       return {
         v: STATUS_SCHEMA_VERSION,
@@ -10538,6 +11391,10 @@ class QwenAgent implements Agent {
     // Use the Config's session id spelling (not the lowercased lookup form
     // stored on the Session object) so the context matches the binding in
     // Session.ts and the debug log filename on disk.
+    // 日本語: Session オブジェクトに保存された小文字化済みの検索用表記ではなく、Config のセッション ID 表記を
+    // 使う。こうするとコンテキストが Session.ts での紐付けやディスク上のデバッグログのファイル名と一致する。
+    // 【補足】sessionIdContext は AsyncLocalStorage 系の仕組みで、fn 内の非同期処理全体に「現在のセッション ID」を
+    // 暗黙に伝播させる（Java の ThreadLocal に近いが、async/await をまたいで引き継がれる）。
     return sessionIdContext.run(session.getConfig().getSessionId(), fn);
   }
 
@@ -10556,6 +11413,10 @@ class QwenAgent implements Agent {
     );
   }
 
+  // 【補足】ACP の拡張メソッド（ext method）の入口。`qwen/...` 系の独自 RPC（設定・権限・MCP・ワークフロー・ゴール・
+  // 状態取得など）はすべてここに届く。sessionId を正規化し、信頼された親専用の操作を検査した上で、セッション単位の
+  // メソッドなら sessionIdContext（AsyncLocalStorage）にセッション ID を載せて extMethodInternal() の巨大な
+  // switch 文へ振り分ける。
   async extMethod(
     method: string,
     params: Record<string, unknown>,
@@ -10760,6 +11621,8 @@ class QwenAgent implements Agent {
                   });
                   // Check the material actually reserved by this admission. Trust
                   // can change while a turn waits for permission.
+                  // 日本語: この受け入れ処理で実際に予約した内容を確認する。ターンが権限待ちの間に信頼状態が
+                  // 変わり得るため。
                   sessionSkillEffectsCompatible = lease.snapshot.skills.every(
                     (skill) =>
                       !skill.allowedTools?.length &&
@@ -10983,6 +11846,8 @@ class QwenAgent implements Agent {
         // Mutate a freshly loaded settings object and adopt it, mirroring the
         // other settings mutation handlers, instead of writing through the
         // possibly-stale cached `this.settings` and reading it back.
+        // 日本語: 古いかもしれないキャッシュ `this.settings` 経由で書いて読み戻すのではなく、新たに読み込んだ
+        // 設定オブジェクトを変更して採用する（他の設定変更ハンドラと同じ方式）。
         const settingsCwd = this.settingsCwdFor(requestedCwd, params);
         const settings = this.loadRequestSettings(settingsCwd);
         for (const key of QWEN_MEMORY_SETTING_KEYS) {
@@ -11089,6 +11954,8 @@ class QwenAgent implements Agent {
         // child-resource chart. cpuPercent is a delta since the previous poll
         // (mirrors the daemon's own self-sampler), normalized by core count and
         // clamped to [0,100].
+        // 日本語: デーモン状態画面の子プロセス資源グラフ用の、この ACP 子プロセス全体の rss/cpu。cpuPercent は
+        // 前回ポーリングからの差分（デーモン自身の自己サンプラーと同じ）で、コア数で正規化し [0,100] に丸める。
         const now = Date.now();
         let cpu: NodeJS.CpuUsage | null = null;
         try {
@@ -11096,9 +11963,12 @@ class QwenAgent implements Agent {
         } catch {
           /* keep prev baseline on failure → this window reads 0, and the next
              successful poll still measures a correct delta window */
+          // 日本語: 失敗時は前回の基準値を保つ → この区間は 0 となり、次に成功したポーリングでも正しい差分区間を測れる
         }
         // Shared delta math: returns 0 when either sample is null (init-time or
         // read failure) or the window is non-positive, so no phantom spike.
+        // 日本語: 共通の差分計算。どちらかのサンプルが null（初期化時または読み取り失敗）か、区間が正でなければ
+        // 0 を返すので、見せかけの急上昇（phantom spike）は生じない。
         const cpuPercent = computeCpuPercent(
           this.prevChildCpu,
           cpu,
@@ -11109,6 +11979,9 @@ class QwenAgent implements Agent {
         // after an init-time null). Advancing prevAt after a throw would pair a
         // full since-last-success cpuUs with a short since-last-failure
         // elapsedMs on the next poll → a ~2x phantom spike.
+        // 日本語: 基準値は読み取りに成功したときだけ進める（初期化時に null だった場合の初期値設定も兼ねる）。
+        // throw の後に prevAt を進めると、次回のポーリングで「前回成功以降の cpuUs 全量」と「前回失敗以降の短い
+        // elapsedMs」が組み合わさり、約 2 倍の見せかけの急上昇になる。
         if (cpu) {
           this.prevChildCpu = cpu;
           this.prevChildCpuAt = now;
@@ -11116,11 +11989,14 @@ class QwenAgent implements Agent {
         // Guard memoryUsage too (same restricted-container risk as cpuUsage): on
         // failure report 0 rss but keep the already-computed cpuPercent rather
         // than throwing the whole handler.
+        // 日本語: memoryUsage も保護する（cpuUsage と同じく制限付きコンテナで失敗し得る）。失敗時はハンドラ全体を
+        // throw させず、rss を 0 と報告し、計算済みの cpuPercent は保つ。
         let rssBytes = 0;
         try {
           rssBytes = process.memoryUsage().rss;
         } catch {
           /* restricted container — report 0 rss */
+          // 日本語: 制限付きコンテナ — rss は 0 と報告する
         }
         // Spread rather than always-present fields: a child without the probe
         // (no daemon marker) omits them entirely, so the daemon can tell "not
@@ -11129,6 +12005,11 @@ class QwenAgent implements Agent {
         // itself returns undefined until its first successful read, so a child
         // whose every V8 call throws (restricted container) omits heap the
         // same way instead of publishing a zeroed, coverage-complete report.
+        // 日本語: 常に存在するフィールドではなくスプレッド構文で付ける。プローブの無い子プロセス（デーモンの印が
+        // 無い）はこれらを完全に省くので、デーモンは「未計測」と「計測して 0」を区別できる。ここで 0 を報告すると
+        // 「この子プロセスはヒープを必要としない」と読まれ、それこそが唯一の誤答になる。プローブ自体も最初の読み取りに
+        // 成功するまで undefined を返すので、V8 の呼び出しがすべて throw する子プロセス（制限付きコンテナ）も、
+        // ゼロ埋めの「網羅済み」報告を出さず同じようにヒープ情報を省く。
         const childHeap = this.childHeapProbe?.snapshot();
         return {
           rssBytes,
@@ -11753,6 +12634,11 @@ class QwenAgent implements Agent {
         // a workspace file that changed since the decision keeps its
         // in-memory hooks pending instead of running a block nobody
         // reviewed.
+        // 日本語: session/request_permission ではなく専用の承認ルートを使う。権限リクエストは自動化クライアントが
+        // 自動応答してしまうが、信頼の判断はユーザーの明示的な行為でなければならない。デーモンはユーザーが確認した
+        // ブロックそのものについて、ハッシュに結び付いた判断を既に永続化している。この子プロセスはそれを適用する
+        // だけで、しかもデーモンが永続化したブロックにのみ適用する。判断の後にワークスペースのファイルが変わって
+        // いれば、誰も確認していないブロックを実行するのではなく、メモリ上のフックを保留のままにする。
         const decision = params['decision'];
         if (decision !== 'approve' && decision !== 'reject') {
           throw RequestError.invalidParams(
@@ -11773,6 +12659,10 @@ class QwenAgent implements Agent {
         // session/cd moves getTargetDir() into subdirectories (or out of
         // the workspace), and the decision belongs to the workspace the
         // daemon recorded it for.
+        // 日本語: ブートストラップの config だけでなく全稼働中 config に適用する。各セッションが自分の Config を持ち、
+        // レジストリはそのフラグを読むため。範囲は現在の cwd ではなく受け入れ時のワークスペースルートで決める。
+        // session/cd は getTargetDir() をサブディレクトリ（またはワークスペース外）へ動かすが、判断はデーモンが
+        // 記録したワークスペースに属する。
         const decisionRoot = normalizeProjectRoot(cwd);
         const configs = new Set(
           [
@@ -11787,12 +12677,16 @@ class QwenAgent implements Agent {
         // Fail closed when the persisted hash names a different block than
         // the one this child holds: the decision was made for hooks that are
         // no longer current, so the card stays up for the new block.
+        // 日本語: 永続化されたハッシュがこの子プロセスの持つブロックと違うブロックを指すなら安全側に倒す。判断は
+        // もう最新でないフックに対してなされたものなので、新しいブロックのためにカードを表示したままにする。
         for (const config of configs) {
           const subject = config.getProjectHooksApprovalSubject();
           if (decisionHash !== undefined) {
             // A hash-bound decision applies only to a config holding the
             // exact block it names; anything else stays pending for the
             // block it actually has.
+            // 日本語: ハッシュに結び付いた判断は、それが指すブロックそのものを持つ config にだけ適用する。それ以外は
+            // 実際に持っているブロックについて保留のままにする。
             if (
               subject === undefined ||
               hashProjectHooks(subject) !== decisionHash
@@ -11865,6 +12759,8 @@ class QwenAgent implements Agent {
         try {
           // A tightening change asks a turn that cannot be revalidated to
           // cancel, so the idle-only reload paths below reach it.
+          // 日本語: 制限を強める変更は、再検証できないターンにキャンセルを求める。そうすれば、アイドル時にしか
+          // 動かない下の再読み込み経路がそのセッションにも届く。
           if (
             params['tightening'] === true &&
             params['subscriptionSignedOut'] !== true
@@ -11881,6 +12777,9 @@ class QwenAgent implements Agent {
               // provenance, so diff the effective set: a rule another scope
               // still provides must never be removed. The workspace filter
               // stays on the apply.
+              // 日本語: 稼働中のマネージャーは各スコープのルールを出所情報なしで統合して持っているので、実効的な
+              // 集合で差分を取る。別のスコープがまだ提供しているルールを削除してはならない。ワークスペースの
+              // フィルタは適用時に掛ける。
               const before = readPermissionRuleSet(this.settings.merged);
               if (
                 !this.settings.reloadScopesFromDiskAtomically([
@@ -11913,6 +12812,8 @@ class QwenAgent implements Agent {
               // A tightening change that skipped a live session has not
               // reached it: acknowledge nothing, so the Bridge keeps the
               // channel quarantined instead of lifting the fence.
+              // 日本語: 稼働中セッションを飛ばした「制限を強める変更」はまだそこに届いていない。何も確認応答
+              // しないことで、ブリッジは柵を外さずにチャネルを隔離したままにする。
               const skipped = reloaded['sessionsSkipped'];
               if (
                 params['tightening'] === true &&
@@ -12280,6 +13181,8 @@ class QwenAgent implements Agent {
         // Single-server MCP restart with budget pre-check. Soft skips
         // return structured 200 responses; hard errors propagate as
         // JSON-RPC errors. Pool-mode routing when available.
+        // 日本語: 予算の事前チェック付きで単一の MCP サーバーを再起動する。軽微なスキップは構造化された 200 応答を
+        // 返し、深刻なエラーは JSON-RPC エラーとして伝播する。可能ならプールモードのルーティングを使う。
         const serverName = params['serverName'];
         if (typeof serverName !== 'string' || serverName.length === 0) {
           throw RequestError.invalidParams(
@@ -12289,6 +13192,7 @@ class QwenAgent implements Agent {
         }
         const config = this.getWorkspaceMcpConfig(serverName);
         // Optional `entryIndex` selector for pool-mode targeted restarts.
+        // 日本語: プールモードで特定のエントリだけ再起動するための、任意の `entryIndex` 指定。
         let entryIndex: number | undefined;
         const rawEntryIndex = params['entryIndex'];
         if (rawEntryIndex !== undefined && rawEntryIndex !== '*') {
@@ -12308,6 +13212,8 @@ class QwenAgent implements Agent {
         if (!Object.prototype.hasOwnProperty.call(servers, serverName)) {
           // Structured payload so the bridge can map to a typed
           // `McpServerNotFoundError` and HTTP 404.
+          // 日本語: ブリッジが型付きの `McpServerNotFoundError` と HTTP 404 に対応付けられるよう、構造化した
+          // ペイロード（独自エラーコード -32004）で返す。
           throw new RequestError(
             -32004,
             `MCP server not configured: ${JSON.stringify(serverName)}`,
@@ -12332,6 +13238,8 @@ class QwenAgent implements Agent {
           } catch {
             // A token-storage read failure is not proof that authentication is
             // required; let reconnect surface the underlying connection error.
+            // 日本語: トークン保存領域の読み取り失敗は、認証が必要だという証拠ではない。再接続に根本の接続エラーを
+            // 表面化させる。
           }
         }
         if (
@@ -12366,6 +13274,7 @@ class QwenAgent implements Agent {
         const mode = manager.getMcpBudgetMode();
         // Check `reservedSlots.length` (not `total`) to mirror the
         // manager's enforce-mode capacity policy.
+        // 日本語: マネージャーの enforce モードの容量方針に合わせ、`total` ではなく `reservedSlots.length` を確認する。
         if (
           mode === 'enforce' &&
           budget !== undefined &&
@@ -12382,11 +13291,15 @@ class QwenAgent implements Agent {
         // Re-read MERGED settings to pick up any `tools.disabled`
         // toggles applied since this ACP child booted. Reads need the
         // union (User + System + Workspace); writes target Workspace only.
+        // 日本語: この ACP 子プロセス起動後に適用された `tools.disabled` の切り替えを拾うため、統合（MERGED）設定を
+        // 読み直す。読み取りは和集合（User + System + Workspace）が必要で、書き込みは Workspace のみが対象。
         try {
           const fresh = loadSettings(config.getTargetDir());
           const mergedDisabled = fresh.merged.tools?.disabled;
           // Detect and stderr-log malformed `tools.disabled` before
           // clearing so a misconfigured settings file is loud.
+          // 日本語: クリアする前に不正な形式の `tools.disabled` を検出して stderr に記録し、設定ファイルの誤りを
+          // 目立たせる。
           if (mergedDisabled !== undefined && !Array.isArray(mergedDisabled)) {
             process.stderr.write(
               `qwen serve: MCP restart for ${JSON.stringify(serverName)}: ` +
@@ -12397,11 +13310,13 @@ class QwenAgent implements Agent {
           }
           // Use the shared `normalizeDisabledToolList` helper so
           // boot and restart paths agree on what counts as "disabled".
+          // 日本語: 共通ヘルパー `normalizeDisabledToolList` を使い、起動時と再起動時で「無効」の判定を一致させる。
           const disabledList = normalizeDisabledToolList(mergedDisabled);
           config.setDisabledTools(new Set(disabledList));
         } catch (err) {
           // Settings load failures are non-fatal — fall through with
           // the existing in-memory snapshot.
+          // 日本語: 設定読み込みの失敗は致命的ではない。既存のメモリ上のスナップショットのまま続行する。
           process.stderr.write(
             `qwen serve: MCP restart for ${JSON.stringify(serverName)} ` +
               `could not refresh disabledTools from merged settings ` +
@@ -12412,6 +13327,8 @@ class QwenAgent implements Agent {
         }
         // Pool-mode routing: when the pool holds entries for this name,
         // route through the pool. Legacy path stays as fallback.
+        // 日本語: プールモードのルーティング: プールがこの名前のエントリを持っていればプール経由で再起動する。
+        // 従来の経路はフォールバックとして残す。
         const poolSnapshot = this.mcpPool?.getSnapshot();
         const poolHasEntries =
           poolSnapshot !== undefined &&
@@ -12430,6 +13347,7 @@ class QwenAgent implements Agent {
           );
           // When `entryIndex` doesn't match any current pool entry,
           // return an empty `entries` array (soft signal).
+          // 日本語: `entryIndex` が現在のどのプールエントリとも一致しない場合は、空の `entries` 配列を返す（軽い合図）。
           return {
             serverName,
             entries: restartResults,
@@ -12440,6 +13358,9 @@ class QwenAgent implements Agent {
         // rediscovery — ensures toggle-disable-then-restart works.
         // An explicit `entryIndex` against the legacy (no-pool) path
         // is invalid unless it's 0.
+        // 日本語: マネージャーを直接ではなく `ToolRegistry.discoverToolsForServer` 経由で呼び、再検出の前に既存の
+        // ツールを消去する（無効化を切り替えてから再起動する操作が正しく効くようにする）。従来（プール無し）の経路に
+        // 対する明示的な `entryIndex` は 0 以外なら不正。
         if (entryIndex !== undefined && entryIndex !== 0) {
           throw RequestError.invalidParams(
             undefined,
@@ -12859,6 +13780,10 @@ class QwenAgent implements Agent {
         // rejects the caller — this generator keeps running until it
         // finishes naturally. A real fix requires wiring an abort
         // signal through the ext-method protocol.
+        // 日本語: ブリッジの ext メソッドからはまだ端から端までの AbortSignal が無い。ブリッジは Promise.race で
+        // タイムアウトし得るが、それは呼び出し元を reject するだけで、このジェネレーターは自然に終わるまで走り続ける。
+        // 本当の修正には、ext メソッドのプロトコルを通して中断シグナルを配線する必要がある。
+        // 【補足】既知の制限（TODO 相当）を述べたコメント。
         return (await subagentGenerator(
           description.trim(),
           this.config,
@@ -13208,6 +14133,8 @@ class QwenAgent implements Agent {
           // Awaited: `recordParentSession` resolves only once the record is
           // durably written, so `persisted` never claims success for a write
           // that silently failed.
+          // 日本語: await する。`recordParentSession` は記録が確実に書き込まれた時点でのみ resolve するので、
+          // `persisted` が黙って失敗した書き込みについて成功を主張することはない。
           ok = await recording.recordParentSession(parentSessionId);
         }
         return { sessionId, parentSessionId, persisted: ok };
@@ -13537,6 +14464,8 @@ class QwenAgent implements Agent {
           // A Managed session's log has no mapping for these records
           // (`ManagedSessionRecordSink.canCarry`); say so in a form the
           // daemon can branch on instead of an opaque internal error.
+          // 日本語: Managed セッションのログにはこれらの記録の対応付けが無い（`ManagedSessionRecordSink.canCarry`）。
+          // 不透明な内部エラーではなく、デーモンが分岐できる形でそれを伝える。
           if (
             error instanceof Error &&
             (error as { code?: unknown }).code ===
@@ -13602,6 +14531,7 @@ class QwenAgent implements Agent {
         });
         // `holds` rides along only on a refusal, so the response every existing
         // caller already parses keeps its exact shape.
+        // 日本語: `holds` は拒否時にだけ付けるので、既存の呼び出し元が解析しているレスポンスの形はそのまま保たれる。
         return {
           sessionId,
           closed: outcome.closed,
@@ -13663,6 +14593,8 @@ class QwenAgent implements Agent {
         const config = session.getConfig();
         // A Managed session's Runtime worker is bound to the directory the
         // session was admitted in, where M3 judged it.
+        // 日本語: Managed セッションの Runtime ワーカーは、セッションが受け入れられたディレクトリ（M3 が判定した
+        // 場所）に結び付いているので、cd は未対応として拒否する。
         if (config.getSessionExecutionEngine?.() === 'managed') {
           throw RequestError.invalidParams(
             { errorKind: 'unsupported_operation' },
@@ -13707,6 +14639,7 @@ class QwenAgent implements Agent {
         }
 
         // Restrictive sandbox check
+        // 日本語: 制限付きサンドボックスかどうかの確認
         if (config.isRestrictiveSandbox()) {
           throw new RequestError(-32003, 'Restrictive sandbox mode active', {
             errorKind: 'restrictive_sandbox',
@@ -13714,6 +14647,7 @@ class QwenAgent implements Agent {
         }
 
         // Verify directory exists
+        // 日本語: ディレクトリが存在するか確認する
         let stats;
         try {
           stats = await fs.stat(targetPath);
@@ -13737,6 +14671,7 @@ class QwenAgent implements Agent {
         }
 
         // Canonicalize path
+        // 日本語: パスを正規化する（シンボリックリンクを解決した実パスにする）
         let canonicalPath: string;
         try {
           canonicalPath = await fs.realpath(targetPath);
@@ -13897,6 +14832,8 @@ class QwenAgent implements Agent {
         // Server-controlled containment check (worktree create/restore).
         // Must run BEFORE the no-op check: a no-op cd to a directory
         // outside the allowed roots must still be rejected.
+        // 日本語: サーバー側が制御する封じ込めチェック（worktree の作成/復元時）。何もしない cd の判定より「前に」
+        // 実行する必要がある。許可されたルートの外への無操作 cd も拒否しなければならないため。
         if (Array.isArray(containmentRoots) && containmentRoots.length > 0) {
           const contained = containmentRoots.some((root: unknown) => {
             if (typeof root !== 'string') return false;
@@ -13932,6 +14869,14 @@ class QwenAgent implements Agent {
             // disabled after the first cd and disarms the gate for the rest of
             // the session. `security.folderTrust.enabled` is `requiresRestart`,
             // so binding it at admission matches its declared semantics.
+            // 日本語: フォルダ信頼の有効/無効は、このセッションが受け入れられたワークスペースに結び付く。
+            // `config.getFolderTrust()` はそのワークスペースの `security.folderTrust.enabled` で、構築時に 1 回
+            // 設定され、`relocateWorkingDirectory` でも変わらない。意図的にプロセス全体の `this.settings` キャッシュ
+            // （複数ワークスペースのデーモンでは別ワークスペースの値を持つ — これが直したバグ）は使わず、また現在の
+            // cwd をキーに読み直すこともしない。cd は `targetDir` を `.qwen/settings.json` の無いサブディレクトリへ
+            // 移すので、cwd キーの読み取りは最初の cd の後に「無効」と解決され、セッションの残りの間ゲートを
+            // 無力化してしまう。`security.folderTrust.enabled` は `requiresRestart`（再起動が必要な設定）なので、
+            // 受け入れ時に結び付けるのは宣言された意味と一致する。
             !config.getFolderTrust()
           ) {
             trustValidated = true;
@@ -13995,6 +14940,9 @@ class QwenAgent implements Agent {
           // Relocate working directory (skip process.chdir and artifact
           // migration for ACP — storage stays at the bound workspace so
           // branch/load/lifecycle paths remain consistent).
+          // 日本語: 作業ディレクトリを移動する（ACP では process.chdir と成果物の移行は省く。storage は結び付いた
+          // ワークスペースのまま残り、branch/load/ライフサイクルの各経路の整合が保たれる）。
+          // 【補足】1 プロセスに複数セッションがあるため、プロセス全体の cwd（process.chdir）は変えない。
           const warnings: string[] = [];
           const relocation = await config.relocateWorkingDirectory(
             canonicalPath,
@@ -14147,6 +15095,10 @@ class QwenAgent implements Agent {
           // bridge looks for to reconstruct a typed `TrustGateError` on
           // the daemon side (JSON-RPC strips the class name across the
           // wire). Other errors propagate unchanged.
+          // 日本語: `TrustGateError` は「信頼されていないフォルダ＋特権モード」に対する core の構造化された拒否。
+          // JSON-RPC はクラス名を通信路の向こうへ運べないので、ブリッジがデーモン側で型付きの `TrustGateError` を
+          // 復元するために探すリテラルを `data.errorKind` に入れた JSON-RPC エラーとして投げ直す。他のエラーは
+          // そのまま伝播させる。
           if (err instanceof Error && err.name === 'TrustGateError') {
             throw new RequestError(-32003, err.message, {
               errorKind: 'trust_gate',
@@ -14193,6 +15145,13 @@ class QwenAgent implements Agent {
         // inside applySessionWorkflowOverrideToLiveSessions catches a first
         // write whose pushed value matches what live sessions already derive
         // from settings.
+        // 日本語: 同値ガード: 設定の POST ルートは書き込み後の「実効」値を送ってくるが、システムスコープの設定
+        // ファイルがワークスペースの書き込みを覆い隠すことがあるので、実効値がここで既に固定済みの上書き値と等しい
+        // 場合がある。再適用すると、ゲートが変わっていないのに全稼働中セッションの実行中プランのリビジョンを
+        // 消してしまう（上の workspaceReload の対になる処理も、無操作の場合を同じ方法でガードしている）。これが
+        // 扱うのは既に固定済みの場合だけ。最初の書き込みでは上書き値はまだ `undefined` なので、送られた値が
+        // 稼働中セッションが設定から導く値と同じ最初の書き込みは、applySessionWorkflowOverrideToLiveSessions 内の
+        // セッションごとの無操作判定が捕まえる。
         if (this.sessionWorkflowEnabledOverride === enabled) {
           return { enabled, sessionsUpdated: 0 };
         }
@@ -14328,6 +15287,11 @@ class QwenAgent implements Agent {
         // would race the daemon and sibling runtimes on the shared user
         // settings file. Project-bound output-language files are left
         // alone: those sessions keep their override.
+        // 日本語: `sessionLanguage` のセッション無し版。デーモンプロセスは一斉通知の前に `general.language` /
+        // `general.outputLanguage` とグローバルの output-language.md を既に永続化しているので、このハンドラは設定や
+        // ファイルの書き込みを一切しない（ここで書くと、共有のユーザー設定ファイルをめぐってデーモンや兄弟の
+        // ランタイムと競合する）。プロジェクトに結び付いた output-language ファイルには触れず、それらのセッションは
+        // 自分の上書き値を保つ。
         const language = params['language'];
         const syncOutputLanguage = params['syncOutputLanguage'] === true;
 
@@ -14359,6 +15323,7 @@ class QwenAgent implements Agent {
 
         // Pick up what the daemon just persisted so this process stops
         // serving a stale merged view.
+        // 日本語: デーモンが今永続化した内容を取り込み、このプロセスが古い統合ビューを返し続けないようにする。
         this.settings.reloadScopeFromDisk(SettingScope.User);
         if (params['scope'] === 'workspace') {
           this.settings.reloadScopeFromDisk(SettingScope.Workspace);
@@ -14366,6 +15331,7 @@ class QwenAgent implements Agent {
 
         // UI-language-only switches do not change the system instruction;
         // refresh sessions only when the output language moved.
+        // 日本語: UI 言語だけの切り替えはシステム指示を変えないので、出力言語が変わったときだけセッションを更新する。
         let sessions = 0;
         let failed = 0;
         if (syncOutputLanguage) {
@@ -14391,6 +15357,8 @@ class QwenAgent implements Agent {
       case SERVE_CONTROL_EXT_METHODS.sessionRecap: {
         // Generate a one-sentence "where did I leave off" summary.
         // Best-effort: returns `null` on short history or model failure.
+        // 日本語: 「どこまでやったか」を 1 文で要約する（リキャップ）。ベストエフォートで、履歴が短いか
+        // モデルが失敗したら `null` を返す。
         const sessionId = params['sessionId'];
         if (typeof sessionId !== 'string' || sessionId.length === 0) {
           throw RequestError.invalidParams(
@@ -14411,6 +15379,11 @@ class QwenAgent implements Agent {
         // (single-attempt side-query, `maxOutputTokens: 300`). A future
         // request-id-based cancel ext-method can plumb a real signal
         // end-to-end if the bandwidth cost ever becomes an issue.
+        // 日本語: v1: プロセスをまたぐ中断の配線は無い。ブリッジは HTTP クライアントの切断を監視せず、ext メソッドにも
+        // AbortSignal が通っていないので、この子プロセスでの LLM 呼び出しは必ず最後まで走る。上限はブリッジの 60 秒の
+        // `SESSION_RECAP_TIMEOUT_MS` という最終防衛と、ACP チャネル終了に伴う「トランスポート切断」との競合だけ。
+        // リキャップは短い（1 回限りのサイドクエリ、`maxOutputTokens: 300`）ので許容できる。帯域のコストが問題に
+        // なれば、将来リクエスト ID ベースのキャンセル用 ext メソッドで本物のシグナルを端から端まで通せる。
         const recap = await generateSessionRecap(
           config,
           new AbortController().signal,
@@ -14794,6 +15767,11 @@ class QwenAgent implements Agent {
             // old terminal entry is still there — a live reservation
             // shadowed by a terminal entry is the same starting run, not
             // a "not_running" one.
+            // 日本語: 予約済みだが未登録の実行にはまだエントリが無い（ランナーがスクリプトを読み込み中か、ジャーナルを
+            // 再生中）。生存判定ゲートはその期間を既に「生存中」と扱っているので、キャンセルも同様に扱う必要がある。
+            // そうしないとクライアントは開始しつつあるのが見えている実行について "not_found" と言われ、登録されるまで
+            // 止められない。retry は runId を再利用するので、その開始期間中は古い終了済みエントリがまだ残っている。
+            // 終了済みエントリに隠れた生存中の予約は、同じ開始中の実行であって "not_running" ではない。
             if (
               (!task || isTerminalWorkflowStatus(task.status)) &&
               registry.isStarting?.(taskId)
@@ -14909,8 +15887,12 @@ class QwenAgent implements Agent {
         // What the two start actions run with. A retry or rerun replays the
         // original run's own args and `sourceRef` — that is what keeps it the
         // same run — so anything sent alongside those actions is ignored.
+        // 日本語: 2 つの開始アクション（run-saved / run-script）が使う入力。retry と rerun は元の実行自身の args と
+        // `sourceRef` を再利用する（それが「同じ実行」であり続ける理由）ので、それらのアクションと一緒に送られた値は無視する。
         const startInput: Omit<WorkflowParams, 'run_in_background'> = {
           // `args` is any JSON value, `null` included, so presence decides.
+          // 日本語: `args` は `null` を含む任意の JSON 値なので、キーの有無で判定する。
+          // 【補足】`Omit<T, K>` は型 T からプロパティ K を除いた型を作るユーティリティ型。
           ...(Object.hasOwn(params, 'args') ? { args: params['args'] } : {}),
           ...(params['sourceRef'] !== undefined
             ? { sourceRef: params['sourceRef'] as WorkflowSourceRef }
@@ -14925,6 +15907,8 @@ class QwenAgent implements Agent {
         // `run-saved` and the caller's own start key for `run-script`. Each
         // namespace claims separately, so one cannot block another; within a
         // namespace, a second concurrent start of the same key is refused.
+        // 日本語: `taskId` は、制御アクションでは実行 ID、`run-saved` では定義名、`run-script` では呼び出し元自身の開始キー。
+        // 名前空間ごとに別々に排他権を取るので互いをブロックせず、同じ名前空間内では同じキーの並行した 2 回目の開始を拒否する。
         const mutationClaim =
           action === 'run-saved'
             ? getWorkflowTaskMutationKey(config, taskId, 'saved')
@@ -14933,6 +15917,7 @@ class QwenAgent implements Agent {
               : getWorkflowTaskMutationKey(config, taskId);
         if (action === 'delete-history') {
           // Recovery treats a held mutation lock as a live run.
+          // 日本語: 復旧処理は、保持中の変更ロックを生存中の実行とみなす。
           await claimInterruptedWorkflowRun(config, taskId);
           const attempt = await tryWithWorkflowTaskMutation(
             mutationClaim,
@@ -14945,6 +15930,10 @@ class QwenAgent implements Agent {
                 // deletion in each sibling's history, or a sibling refresh
                 // that began reading the directory before this delete
                 // landed merges the stale listing and republishes the run.
+                // 日本語: 全セッションが 1 つのストアを共有している。兄弟セッションのレジストリの終了済みエントリも消す
+                // （そうしないと兄弟からの retry が削除したばかりの実行を再び永続化する）。さらに各兄弟の履歴に削除を
+                // 記録する（そうしないと、この削除の前にディレクトリを読み始めた兄弟の再読み込みが古い一覧を統合し、
+                // 実行を再公開してしまう）。
                 for (const [siblingId, sibling] of this.sessions) {
                   if (siblingId === sessionId) continue;
                   sibling
@@ -15034,6 +16023,8 @@ class QwenAgent implements Agent {
                 // No definition name: a caller-supplied script is named by its
                 // own `export const meta`, which is where the run's label
                 // comes from when no saved workflow backs it.
+                // 日本語: 定義名は渡さない。呼び出し元が渡したスクリプトは自身の `export const meta` で名前が付き、
+                // 保存済みワークフローが背後に無い場合の実行ラベルはそこから取られる。
                 undefined,
               );
               const startedTask = result.workflowRunId
@@ -15074,6 +16065,13 @@ class QwenAgent implements Agent {
           // journal and race the snapshot write. Checked synchronously
           // beside canStart — no await precedes the claim — so the answer
           // cannot go stale before the claim is taken.
+          // 日本語: retry は全セッションが共有する 1 つのジャーナル/スナップショットのストア上で runId を再利用する。
+          // だから「このセッションのレジストリでハンドル無しで失敗」だけでは不十分で、兄弟セッションが既に retry して
+          // 今まさに実行中かもしれない（タスク全体の排他権はバックグラウンド開始が返った時点で解放されるが、実行は
+          // まだ生きている）。1 つの runId に 2 つのランナーが走るとジャーナルが混ざり、スナップショットの書き込みが
+          // 競合する。canStart の隣で同期的に確認する（排他権の取得前に await が無い）ので、権利を取る前に答えが
+          // 古くなることはない。
+          // 【補足】JavaScript はシングルスレッドで、await を挟まない限り他の処理が割り込まないことを利用している。
           const liveElsewhere =
             action === 'retry' &&
             (registry.isStarting?.(taskId) === true ||
@@ -15129,6 +16127,9 @@ class QwenAgent implements Agent {
           // failing the request: `general.chatRecording: false` is a config
           // choice, and a sticky `recoveryError` from a malformed transcript
           // record would otherwise break clear for this session forever.
+          // 日本語: 永続化が無ければ消すべきゴールも無い。リクエストを失敗させるより正直に答える方がよい。
+          // `general.chatRecording: false` は設定上の選択であり、壊れたトランスクリプト記録による消えない
+          // `recoveryError` があると、そうしなければこのセッションのクリアが永久に失敗し続けてしまう。
           debugLogger.info(
             `sessionGoalClear sessionId=${sessionId} cleared=false (goal persistence unavailable)`,
           );
@@ -15198,6 +16199,9 @@ class QwenAgent implements Agent {
           // perfectly describable state. Rejecting instead would make
           // `GET /goals` drop this session on every poll and report it as
           // unreachable, which reads as a wedged child rather than a config.
+          // 日本語: ゴールを永続化できないセッションはゴールを持たない、というのは十分に説明可能な状態。代わりに拒否すると、
+          // `GET /goals` がポーリングのたびにこのセッションを落として到達不能と報告し、設定の問題ではなく子プロセスが
+          // 固まったように見えてしまう。
           snapshot = emptyGoalSnapshot();
         }
         const activeGoal =
@@ -15240,6 +16244,7 @@ class QwenAgent implements Agent {
             await session.getConfig().getChatRecordingService()?.flush();
           } catch {
             // Read the last durable snapshot after a best-effort flush.
+            // 日本語: ベストエフォートでフラッシュした後、最後に永続化されたスナップショットを読む。
           }
           let reader: SessionTranscriptReader | undefined;
           try {
@@ -15260,6 +16265,8 @@ class QwenAgent implements Agent {
               // Transcript file not written yet (no settled turn
               // persisted). Scoped to the read so an unrelated ENOENT
               // (settings/runtime resolution) still surfaces.
+              // 日本語: トランスクリプトファイルがまだ書かれていない（決着したターンが永続化されていない）。判定は
+              // 読み取り処理に限定しているので、無関係な ENOENT（設定/ランタイムの解決）は引き続き表面化する。
               return { v: 1, sessionId, turnResult: null };
             }
             if (
@@ -15354,6 +16361,10 @@ class QwenAgent implements Agent {
         // Explicit enum mapping: the TUI dialog casts its option ordinals
         // (GOOD:1, BAD:2, FINE:3) straight into this BAD=1/FINE=2/GOOD=3
         // enum, rotating every rating. Never reuse that cast here.
+        // 日本語: 列挙値は明示的に対応付ける。TUI のダイアログは選択肢の序数（GOOD:1, BAD:2, FINE:3）をそのまま
+        // BAD=1/FINE=2/GOOD=3 の列挙型にキャストしており、評価がすべてずれている。ここでそのキャストを流用してはならない。
+        // 【注意: 実装との差異】【推測】このコメントは TUI 側の既存バグ（序数キャストによる評価のずれ）を指摘しており、
+        // 本ファイルではなく TUI のダイアログ側の実装に問題があることを示唆している。
         const mappedRating =
           rating === 'up' ? UserFeedbackRating.GOOD : UserFeedbackRating.BAD;
         logUserFeedback(
@@ -15433,6 +16444,10 @@ class QwenAgent implements Agent {
         // after the extension is gone. Best-effort + additive: per-session
         // failures are logged, never failing the deregistration; no active
         // sessions ⇒ no-op.
+        // 日本語: 追加時の一斉適用（#5626）の対になる処理。ランタイムサーバーは稼働中の各セッションのマネージャーにも
+        // 登録されたので、登録解除時もそこで停止させる必要がある。そうしないと、拡張機能が消えた後も稼働中セッションが
+        // 古いクライアントホスト型サーバー（と WebSocket に結び付いた SDK トランスポート）を生かし続ける。ベストエフォート
+        // かつ追加的: セッションごとの失敗はログに残すだけで登録解除は失敗させず、稼働中セッションが無ければ何もしない。
         await Promise.all(
           this.getActiveSessions().map(async (session) => {
             const sessionManager = session
@@ -15588,6 +16603,9 @@ class QwenAgent implements Agent {
         // destructive lookup at the wrong runtime root — silently returning
         // success:false for a session that exists, or deleting a stale
         // same-id copy under the wrong root.
+        // 日本語: 「最後に読み込んだもの」キャッシュの this.settings ではなく、リクエスト単位の設定を使う。別ワークスペースの
+        // advanced.runtimeOutputDir だと、この破壊的な検索が誤ったランタイムルートを指し、存在するセッションに対して黙って
+        // success:false を返したり、誤ったルート下の同じ ID の古いコピーを削除したりしてしまう。
         const success = await this.runWithPinnedRuntimeBaseDirForRequest(
           cwd,
           async (requestSettings) => {
@@ -15633,6 +16651,11 @@ class QwenAgent implements Agent {
         // old title and silently revert the rename. The disk-only path
         // remains for the dead-session case (e.g., another client renaming
         // a session that isn't active in this process).
+        // 日本語: 対象セッションがこのプロセスで稼働中なら、その ChatRecordingService 経由で処理し、メモリ上の
+        // `currentCustomTitle` を同期させる。ここで SessionService から直接ディスクに書くと稼働中の記録のキャッシュが
+        // 古いまま残り、次のタイトル再固定（書き込み 32KB ごと）や finalize() が古いタイトルを再出力して、改名を黙って
+        // 元に戻してしまう。ディスクのみの経路は、稼働していないセッションの場合（別のクライアントが、このプロセスで
+        // 稼働中でないセッションを改名するなど）のために残す。
         const liveRecording = this.sessions
           .get(sessionId)
           ?.getConfig()
@@ -15642,6 +16665,7 @@ class QwenAgent implements Agent {
           return { success: ok };
         }
         // Per-request settings for the same reason as deleteSession above.
+        // 日本語: 上の deleteSession と同じ理由でリクエスト単位の設定を使う。
         const success = await this.runWithPinnedRuntimeBaseDirForRequest(
           cwd,
           async (requestSettings) => {
@@ -15734,6 +16758,9 @@ class QwenAgent implements Agent {
         // admitted behind an active turn would still truncate history after
         // the client was told it failed. rewindToTurn re-checks inside the
         // gate.
+        // 日本語: ブランチの受け入れと同様に即座に失敗させる。ブリッジはこの RPC をタイムアウトで制限するが、それは
+        // 競争するだけでキューに入った処理を取り消せない。実行中ターンの後ろに受け入れられた巻き戻し（rewind）は、
+        // クライアントに失敗と伝えた後でも履歴を切り詰めてしまう。rewindToTurn はゲート内で再確認する。
         if (!session.isTurnIdle()) {
           throw new RequestError(
             -32602,
@@ -15749,6 +16776,9 @@ class QwenAgent implements Agent {
         // queueing behind an active mutation and surfacing as a bridge
         // timeout (which for a destructive op means "may have executed").
         // Only the snapshot-index resolution needs the gate.
+        // 日本語: リクエストの「形式」は RPC の入口で同期的に検証する。不正な巻き戻しが実行中の変更処理の後ろに並んで
+        // ブリッジのタイムアウト（破壊的操作では「実行されたかもしれない」を意味する）として表面化するのではなく、
+        // 決定的な invalid_rewind_target で失敗するようにするため。ゲートが必要なのはスナップショット索引の解決だけ。
         const rawPromptId = params['promptId'];
         if (rawPromptId !== undefined && typeof rawPromptId !== 'string') {
           throw new RequestError(-32602, 'Invalid promptId format', {
@@ -15791,6 +16821,9 @@ class QwenAgent implements Agent {
             // NOT from the promptId suffix. Session.turn is monotonic and
             // does not reset on rewind, so after a rewind cycle the suffix
             // no longer matches the turn's position in the current history.
+            // 日本語: turnIndex は promptId の接尾辞ではなく、配列中のスナップショットの位置から導く。Session.turn は
+            // 単調増加で巻き戻しでもリセットされないので、巻き戻しを一度経ると、接尾辞は現在の履歴内でのターン位置と
+            // 一致しなくなる。
             const fhs = session.getConfig().getFileHistoryService();
             const snapshots = fhs.getSnapshots();
             const snapshotIdx = snapshots.findIndex(
@@ -15876,6 +16909,8 @@ class QwenAgent implements Agent {
               } else {
                 // A successful reload with no artifact records is a valid empty
                 // artifact timeline, distinct from an unavailable reload.
+                // 日本語: アーティファクト記録の無い再読み込み成功は、有効な「空の」アーティファクト時系列であり、
+                // 再読み込みできなかった場合とは区別する。
                 artifactSnapshot = {
                   v: SESSION_ARTIFACT_PERSISTENCE_VERSION,
                   sessionId,
@@ -15964,10 +16999,14 @@ class QwenAgent implements Agent {
           logger: debugLogger,
           // Read-only history dump never re-hangs the question. Skip
           // finalize only on load/resume that will actually restore.
+          // 日本語: 読み取り専用の履歴ダンプが質問を再提示することは無い。確定（finalize）の省略は、実際に復元する
+          // load/resume のときだけ行う。
           suppressRestoreAskUserQuestion: true,
           // Ungated read: unlike the live loadSession restore (whose gate
           // drains turns), a turn may still be running here, so guard on
           // turn activity instead of finalizing unconditionally (#9704).
+          // 日本語: ゲートを通さない読み取り: ゲートがターンを排出する稼働中の loadSession の復元と違い、ここでは
+          // ターンがまだ走っているかもしれないので、無条件に確定させずターンの活動状態で判定する（#9704）。
           finalizeDangling: this.finalizeDanglingForRestore(
             liveSession,
             turnIdleBeforeRead,
@@ -15980,6 +17019,7 @@ class QwenAgent implements Agent {
           lastUpdated: sessionData.conversation.lastUpdated,
           // Signal to the client that replay aborted partway so it doesn't
           // render a truncated replay as the full conversation.
+          // 日本語: 再生が途中で中断したことをクライアントに知らせ、切り詰められた再生を会話全体として描画しないようにする。
           ...(replay.replayError !== undefined
             ? { partial: true, replayError: replay.replayError }
             : {}),
@@ -16111,6 +17151,10 @@ class QwenAgent implements Agent {
                   // the first prompt. Deliberate: no picker name survives to
                   // anchor the family to, and one shared fallback would need
                   // a prompt-only display-name read on this route.
+                  // 日本語: 空、空白のみ、またはちょうど旧形式の `(Branch)`/`(Branch N)` トークンだけの元名は、ここでは
+                  // セッション ID の先頭部分にフォールバックする（CLI の /branch は最初のプロンプトにフォールバックする）。
+                  // 意図的: 系統を結び付けるピッカー上の名前が残っておらず、共通のフォールバックにするとこのルートで
+                  // プロンプト専用の表示名読み取りが必要になるため。
                   const baseName =
                     requestedName ??
                     (derivedBaseName?.trim() || undefined) ??
@@ -16214,6 +17258,9 @@ class QwenAgent implements Agent {
           // share that id, so clear the paired baseUrl disambiguator left by a
           // previous model-picker selection. Empty-string tombstone overrides a
           // lower-scope value on merge (undefined would be dropped from JSON).
+          // 日本語: ここで ID によりモデルを選んでも、同じ ID を持つプロバイダー同士を区別できないので、以前のモデル
+          // ピッカー選択が残した対の baseUrl 識別子を消す。空文字列の「墓標（tombstone）」は統合時に下位スコープの値を
+          // 上書きする（undefined だと JSON から落ちて上書きにならない）。
           settings.setValue(scope, 'model.baseUrl', '');
         }
         if (
@@ -16229,6 +17276,11 @@ class QwenAgent implements Agent {
           // The rule file is a best-effort mirror of the setting that
           // `setValue` already persisted above, so a filesystem failure here
           // must not fail the route and discard a change that did land.
+          // 日本語: output-language.md はグローバルな単一の指示ファイル。書き換えてよいのはユーザースコープの変更だけで、
+          // ワークスペーススコープの変更はワークスペースの設定ファイルに永続化され、グローバルファイルを上書きしては
+          // ならない（他のすべてのワークスペースとセッションに黙って影響してしまう）。
+          // このルールファイルは上の `setValue` が既に永続化した設定のベストエフォートな写しなので、ここでの
+          // ファイルシステムの失敗でルートを失敗させ、実際に反映された変更を捨ててはならない。
           try {
             updateOutputLanguageFile(normalizedValue);
           } catch (err) {
@@ -16237,6 +17289,8 @@ class QwenAgent implements Agent {
         }
         // `setValue` already persisted to disk and recomputed the in-memory
         // merged view, so reloading from disk here is redundant I/O.
+        // 日本語: `setValue` が既にディスクへ永続化し、メモリ上の統合ビューも再計算済みなので、ここでディスクから
+        // 再読み込みするのは冗長な I/O になる。
         this.adoptRequestSettings(settings, settingsCwd);
         return this.buildCoreSettings(settings, settingsCwd);
       }
@@ -16253,6 +17307,10 @@ class QwenAgent implements Agent {
         // resolve only the bootstrap workspace, so a session-scoped write
         // here would be listed nowhere and applied never. Session-aware
         // resolution returns only once those routes share the coordinate.
+        // 日本語: ワークスペース全体への書き込み: MCP の状態/適用ルート（`buildManagedWorkspaceMcpStatus`、
+        // `reloadWorkspaceMcpDiscovery`）はブートストラップのワークスペースしか解決しないので、ここでセッション単位に
+        // 書くとどこにも一覧されず、決して適用されない。それらのルートが同じ位置を共有するようになって初めて、
+        // セッションを考慮した解決に戻す。
         const settingsCwd = requestedCwd || this.config.getTargetDir();
         const settings = this.loadRequestSettings(settingsCwd);
         const settingScope = toSettingsScope(params['scope']);
@@ -16272,6 +17330,8 @@ class QwenAgent implements Agent {
         settings.setValue(settingScope, 'mcpServers', mcpServers);
         // `setValue` already persisted to disk and recomputed the in-memory
         // merged view, so reloading from disk here is redundant I/O.
+        // 日本語: `setValue` が既にディスクへ永続化し、メモリ上の統合ビューも再計算済みなので、ここでディスクから
+        // 再読み込みするのは冗長な I/O になる。
         this.adoptRequestSettings(settings, settingsCwd);
         return this.buildCoreSettings(settings, settingsCwd);
       }
@@ -16284,6 +17344,7 @@ class QwenAgent implements Agent {
           );
         }
         // Workspace-global write, same contract as setMcpServer above.
+        // 日本語: ワークスペース全体への書き込み。上の setMcpServer と同じ取り決め。
         const settingsCwd = requestedCwd || this.config.getTargetDir();
         const settings = this.loadRequestSettings(settingsCwd);
         const settingScope = toSettingsScope(params['scope']);
@@ -16295,6 +17356,8 @@ class QwenAgent implements Agent {
         settings.setValue(settingScope, 'mcpServers', mcpServers);
         // `setValue` already persisted to disk and recomputed the in-memory
         // merged view, so reloading from disk here is redundant I/O.
+        // 日本語: `setValue` が既にディスクへ永続化し、メモリ上の統合ビューも再計算済みなので、ここでディスクから
+        // 再読み込みするのは冗長な I/O になる。
         this.adoptRequestSettings(settings, settingsCwd);
         return this.buildCoreSettings(settings, settingsCwd);
       }
@@ -16306,6 +17369,8 @@ class QwenAgent implements Agent {
         // Workspace-global write: the workspaceHooks status route reports the
         // bootstrap Config's live hook registry, so a session-scoped write
         // would diverge from what is reported and applied.
+        // 日本語: ワークスペース全体への書き込み: workspaceHooks の状態ルートはブートストラップの Config の稼働中
+        // フックレジストリを報告するので、セッション単位に書くと報告・適用される内容と食い違ってしまう。
         const settingsCwd = requestedCwd || this.config.getTargetDir();
         const settings = this.loadRequestSettings(settingsCwd);
         const settingScope = toSettingsScope(params['scope']);
@@ -16322,6 +17387,9 @@ class QwenAgent implements Agent {
         // out-of-range index would create sparse-array holes that serialize to
         // `null` in settings.json and corrupt hook loading, so treat it (and a
         // missing/negative index) as an append.
+        // 日本語: インデックスが既存のエントリを指す場合だけ置き換える。範囲外のインデックスは配列に穴（sparse）を作り、
+        // settings.json では `null` としてシリアライズされてフックの読み込みを壊すので、それ（と未指定/負のインデックス）は
+        // 追加として扱う。
         const isReplace =
           typeof index === 'number' &&
           Number.isInteger(index) &&
@@ -16330,6 +17398,8 @@ class QwenAgent implements Agent {
         // Restore any `__redacted__` env/header values the client echoed back
         // from getCore against the hook being replaced, so masking on read
         // never persists the sentinel over a real secret.
+        // 日本語: クライアントが getCore から受け取ってそのまま送り返した `__redacted__` の env/header 値を、置き換え対象の
+        // フックの値から復元する。こうして読み取り時のマスクが、本物の秘密情報の上に番兵値（sentinel）を保存してしまうことを防ぐ。
         const hook = restoreRedactedHookSecrets(
           incomingHook,
           isReplace ? toRecord(eventHooks[index as number]) : {},
@@ -16340,12 +17410,16 @@ class QwenAgent implements Agent {
           // Missing/negative/non-integer index → append. (A non-integer like
           // 1.5 would otherwise create a sparse, non-integer array property
           // that JSON.stringify silently drops, corrupting the hook list.)
+          // 日本語: 未指定/負/非整数のインデックス → 追加。（1.5 のような非整数だと、JSON.stringify が黙って落とす
+          // 非整数の配列プロパティができ、フック一覧が壊れてしまう。）
           eventHooks.push(hook);
         }
         hooksRoot[event] = eventHooks;
         settings.setValue(settingScope, 'hooks', hooksRoot);
         // `setValue` already persisted to disk and recomputed the in-memory
         // merged view, so reloading from disk here is redundant I/O.
+        // 日本語: `setValue` が既にディスクへ永続化し、メモリ上の統合ビューも再計算済みなので、ここでディスクから
+        // 再読み込みするのは冗長な I/O になる。
         this.adoptRequestSettings(settings, settingsCwd);
         return this.buildCoreSettings(settings, settingsCwd);
       }
@@ -16363,6 +17437,7 @@ class QwenAgent implements Agent {
           throw RequestError.invalidParams(undefined, 'Invalid hook index');
         }
         // Workspace-global write, same contract as setHook above.
+        // 日本語: ワークスペース全体への書き込み。上の setHook と同じ取り決め。
         const settingsCwd = requestedCwd || this.config.getTargetDir();
         const settings = this.loadRequestSettings(settingsCwd);
         const settingScope = toSettingsScope(params['scope']);
@@ -16384,6 +17459,8 @@ class QwenAgent implements Agent {
         settings.setValue(settingScope, 'hooks', hooksRoot);
         // `setValue` already persisted to disk and recomputed the in-memory
         // merged view, so reloading from disk here is redundant I/O.
+        // 日本語: `setValue` が既にディスクへ永続化し、メモリ上の統合ビューも再計算済みなので、ここでディスクから
+        // 再読み込みするのは冗長な I/O になる。
         this.adoptRequestSettings(settings, settingsCwd);
         return this.buildCoreSettings(settings, settingsCwd);
       }
@@ -16405,6 +17482,8 @@ class QwenAgent implements Agent {
         }
         // Workspace-global write: the workspaceExtensions status route
         // reports the bootstrap workspace, same contract as setMcpServer.
+        // 日本語: ワークスペース全体への書き込み: workspaceExtensions の状態ルートはブートストラップのワークスペースを
+        // 報告する。setMcpServer と同じ取り決め。
         const settingsCwd = requestedCwd || this.config.getTargetDir();
         const settings = this.loadRequestSettings(settingsCwd);
         const extensionManager = new ExtensionManager({
@@ -16435,6 +17514,8 @@ class QwenAgent implements Agent {
         // `updateSetting` (extension settings store), not `settings.setValue`,
         // so `settings` here is just the snapshot loaded above and is reused to
         // build the response.
+        // 日本語: 兄弟のコア設定ハンドラと違い、これは `settings.setValue` ではなく `updateSetting`（拡張機能の設定ストア）で
+        // 永続化する。そのためここでの `settings` は上で読み込んだスナップショットにすぎず、レスポンスの構築に再利用する。
         this.adoptRequestSettings(settings, settingsCwd);
         return this.buildCoreSettings(settings, settingsCwd);
       }
@@ -16489,6 +17570,8 @@ class QwenAgent implements Agent {
         // "after" state from the same instance instead of reloading from disk
         // (avoids redundant I/O and a concurrency window where another handler
         // could mutate settings between the two loads).
+        // 日本語: `setValue` がメモリ上の統合ビューを再計算済みなので、「変更後」の状態はディスクから再読み込みせず同じ
+        // インスタンスから読む（冗長な I/O と、2 回の読み込みの間に別のハンドラが設定を変更し得る並行性の隙を避ける）。
         const after = readPermissionRuleSet(settings.merged);
         this.syncLivePermissionManagers(
           before,
@@ -16673,6 +17756,9 @@ class QwenAgent implements Agent {
         // sessions too. The UI ext method pins every Session's provider to the
         // daemon-held override, so without re-deriving it here a disk change
         // (hand edit, dotfile sync) would stay masked until daemon restart.
+        // 日本語: Session Workflow ゲートに対する設定ファイルの編集も稼働中セッションに届ける必要がある。UI の ext メソッドは
+        // 全セッションのプロバイダーをデーモンが持つ上書き値に固定するので、ここで導き直さないと、ディスク上の変更
+        // （手編集、dotfile の同期）がデーモン再起動まで覆い隠されたままになる。
         const readSessionWorkflow = (merged: Record<string, unknown>) =>
           (merged as { experimental?: { sessionWorkflow?: unknown } })
             .experimental?.sessionWorkflow === true;
@@ -16690,6 +17776,13 @@ class QwenAgent implements Agent {
         // change, and keeps the daemon-held override equal to the disk
         // truth (which also covers a disk state that contradicts a
         // UI-pinned override).
+        // 日本語: 再読み込みしたゲートを稼働中セッションに無条件で適用する。`oldMerged` との統合ビュー同士の差分は
+        // ここでは信頼できない。`this.settings` は差し替え可能な「最後に読み込んだもの」キャッシュで、多くのハンドラが
+        // 新しい loadSettings のインスタンスと入れ替えるため、入れ替え後の差分は同じディスク状態の新しいビュー 2 つを
+        // 比べることになり、稼働中セッション（自分の古い LoadedSettings を持ったまま）が見ていない切り替えを見逃す。
+        // ヘルパーは稼働中セッションごとに無操作かを判断する（再読み込みしたディスク値と各セッションの実効ゲートを比較）
+        // ので、毎回の再読み込みで呼んでも冪等で、実際に変わるセッションだけを再固定し、デーモンが持つ上書き値をディスクの
+        // 真実と等しく保つ（UI で固定された上書き値とディスク状態が矛盾する場合もこれで扱える）。
         this.applySessionWorkflowOverrideToLiveSessions(
           reloadedSessionWorkflow,
         );
@@ -16701,6 +17794,10 @@ class QwenAgent implements Agent {
         // that file, so reload must not converge live sessions on it either
         // (folding it to AUTO would silently escalate the approval gate),
         // and the undefined is never recorded as converged.
+        // 日本語: キーが無ければ新規セッションの既定値（制限なしセッションは AUTO。制限付きセッションは下でセッションごとに
+        // DEFAULT へ収束）に畳み込み、キーの削除も稼働中セッションに届くようにする。値はあるが不正な場合は undefined に
+        // 畳み込む。起動時はそのファイルを拒否するので、再読み込みでも稼働中セッションをそれに収束させてはならない
+        // （AUTO に畳み込むと承認ゲートを黙って緩めてしまう）。undefined が「収束済み」として記録されることはない。
         const reloadedApprovalMode = foldReloadApprovalMode(
           newMerged.tools?.approvalMode,
         );
@@ -16719,6 +17816,7 @@ class QwenAgent implements Agent {
             const config = session.getConfig();
             // Workflow admission and controls follow the live flag even
             // while a turn or a detached workflow is running.
+            // 日本語: ワークフローの受け入れと操作は、ターンや切り離されたワークフローの実行中でも、稼働中のフラグに従う。
             const workflowsWereEnabled = config.isWorkflowsEnabled();
             config.applyWorkflowsEnabledSetting(
               newMerged.tools?.workflowsEnabled,
@@ -16728,6 +17826,8 @@ class QwenAgent implements Agent {
                 // With the controls off, the tasks view hides a background
                 // run and cancel answers `disabled`; one admitted before
                 // the reload would keep running unseen, so end it here.
+                // 日本語: 操作が無効になると、タスク一覧はバックグラウンド実行を隠し、キャンセルは `disabled` を返す。
+                // 再読み込み前に受け入れられた実行は見えないまま走り続けてしまうので、ここで終了させる。
                 const cancelled = config
                   .getWorkflowRunRegistry()
                   .cancelBackgroundRuns(Date.now());
@@ -16776,6 +17876,9 @@ class QwenAgent implements Agent {
             // changes here too (its requiresRestart only gates the TUI path) and
             // always pass the current map so a modelProviders-only reload doesn't
             // re-register against a stale protocol mapping.
+            // 日本語: 長寿命の ACP セッションは再起動しないので、providerProtocol の変更もここで反映する（その
+            // requiresRestart は TUI 経路にしか効かない）。常に現在のマップを渡し、modelProviders だけの再読み込みが
+            // 古いプロトコル対応表で再登録しないようにする。
             if (sessionProvidersChanged) {
               try {
                 config.reloadModelProvidersConfig(
@@ -16857,6 +17960,16 @@ class QwenAgent implements Agent {
             // strip its approval restriction.
             // Session-agent sessions are pinned to DEFAULT too: every write
             // they make asks in the chat session (Config refuses other modes).
+            // 日本語
+            // 再読み込みした承認モードは、このセッションが最後に収束した値（上のレコードの導出を参照）と異なる場合だけ
+            // 適用する。`!== previousMode` のガードにより、既にディスクの値になっているセッションへの適用は冪等のまま
+            // レコードだけが進むので、後でファイルが往復したときに、実際に動いたセッションだけがちょうど再収束する。
+            // undefined への畳み込み（値はあるが不正なファイル値）は適用も記録もしないので、起動時なら拒否される値に
+            // 収束するセッションは無い。制限付きセッションは起動時にファイルを無視する（loadCliConfig が DEFAULT に固定）
+            // ので、再読み込みでも DEFAULT に収束させる必要がある。safe モードのセッションにファイルの値（あるいはキーが
+            // 無い場合の AUTO）を押し込むと、承認の制限を黙って外してしまう。
+            // セッションエージェントのセッションも DEFAULT に固定する。それらの書き込みはすべてチャットセッションで確認を
+            // 求める（Config は他のモードを拒否する）。
             const reloadedSessionMode =
               isRestrictedApprovalModeConfig(config) ||
               config.isSessionAgentSession?.() === true
@@ -17112,6 +18225,9 @@ class QwenAgent implements Agent {
         // (whose `~/.qwen/settings.json` must not be read twice). Only the
         // first is a trust failure; telling a home-rooted workspace it is
         // untrusted points at a grant that cannot fix it.
+        // 日本語: `workspaceSettingsActive` が false になるのは無関係な 2 つの状態: 信頼されていないワークスペースと、
+        // `$HOME` をルートとする信頼済みワークスペース（`~/.qwen/settings.json` を 2 回読んではならない）。信頼の失敗は
+        // 前者だけで、ホスト直下のワークスペースに「信頼されていない」と伝えると、それを直せない許可操作を案内してしまう。
         if (!this.config.isTrustedFolder()) {
           throw new RequestError(-32005, 'Workspace is not trusted.', {
             errorKind: 'untrusted_workspace',
@@ -17129,6 +18245,8 @@ class QwenAgent implements Agent {
         // `~`, resolve relative entries against the workspace root, then
         // canonicalize. A missing path keeps its resolved absolute form so a
         // stale entry can still be matched and removed.
+        // 日本語: エントリはランタイム設定と同じ方法で解決する。`~` を展開し、相対エントリはワークスペースルート基準で
+        // 解決してから正規化する。存在しないパスは解決済みの絶対パスのまま保ち、古いエントリでも照合・削除できるようにする。
         const resolveDirectoryEntry = async (
           entry: string,
         ): Promise<string> => {
@@ -17161,6 +18279,8 @@ class QwenAgent implements Agent {
           // Removal must still work for relative or `~` entries and after the
           // directory disappears from disk; otherwise a supported entry could
           // never leave the workspace list.
+          // 日本語: 削除は、相対や `~` のエントリでも、ディレクトリがディスクから消えた後でも動く必要がある。そうでないと
+          // サポートされているエントリなのにワークスペース一覧から永久に外せなくなる。
           canonicalPath = await resolveDirectoryEntry(rawPath);
         }
 
@@ -17194,6 +18314,9 @@ class QwenAgent implements Agent {
         // owner (for example a session's `/directory add`). Re-read the
         // workspace layer before deriving the next list so an add or remove
         // does not overwrite or miss entries already saved on disk.
+        // 日本語: 子プロセスの LoadedSettings スナップショットは、別の所有者による書き込み（例: セッションの
+        // `/directory add`）より遅れていることがある。次の一覧を導く前にワークスペース層を読み直し、追加や削除が
+        // ディスクに保存済みのエントリを上書きしたり見落としたりしないようにする。
         if (
           !this.workspaceSettings.reloadScopeFromDisk(SettingScope.Workspace)
         ) {
@@ -17217,6 +18340,10 @@ class QwenAgent implements Agent {
         // the two arrays by index would therefore resolve a workspace entry
         // with an unrelated user entry. Position them instead by removing this
         // layer's own leading entries and taking the next `existing.length`.
+        // 日本語: `workspaceFile.settings` は統合済み（MERGED）の層で、`context.includeDirectories` は
+        // `MergeStrategy.CONCAT`（連結）で統合されるので、ユーザースコープの値がワークスペースのエントリより前に来る。
+        // 2 つの配列をインデックスで対応させると、ワークスペースのエントリを無関係なユーザーのエントリで解決してしまう。
+        // 代わりにこの層自身の先頭エントリを除き、続く `existing.length` 個を取ることで位置を合わせる。
         const resolvedConfigured =
           workspaceFile.settings.context?.includeDirectories;
         const mergedResolved = Array.isArray(resolvedConfigured)
@@ -17228,6 +18355,9 @@ class QwenAgent implements Agent {
         // merged array, after every other scope's entries. Locate that tail by
         // its unresolved spelling: an entry resolved from another scope cannot
         // equal a workspace spelling unless it is that same entry.
+        // 日本語: `existing`（未解決、ワークスペーススコープ）は統合配列の「末尾」、他のすべてのスコープのエントリの後ろに
+        // ある。その末尾部分を未解決の表記で特定する。別スコープから解決されたエントリは、同じエントリでない限り
+        // ワークスペースの表記と等しくなり得ない。
         const resolvedForExisting =
           mergedResolved.length === existing.length
             ? mergedResolved
@@ -17236,6 +18366,8 @@ class QwenAgent implements Agent {
         // variables, be non-canonical, or already be deleted. Resolve the
         // runtime value for matching and display while persisting the original
         // spelling.
+        // 日本語: 既存のエントリは相対パス、`~` 使用、環境変数を含む、正規化されていない、既に削除済み、のいずれも
+        // あり得る。照合と表示にはランタイムで解決した値を使い、永続化には元の表記を保つ。
         const entries = await Promise.all(
           existing.map(async (entry, index) => {
             const resolved = resolvedForExisting[index] ?? entry;
@@ -17292,6 +18424,8 @@ class QwenAgent implements Agent {
             // directory. The workspace list still drops it; this session keeps
             // it as its root, so report that instead of failing the whole
             // workspace-level removal.
+            // 日本語: このディレクトリに /cd したセッションは、そこを作業ディレクトリとして使っている。ワークスペース一覧からは
+            // 外すが、このセッションはそれをルートとして保持し続けるので、ワークスペース単位の削除全体を失敗させず、その旨を報告する。
             warnings.push(
               `A session keeps ${canonicalPath} as its working directory`,
             );
@@ -17339,6 +18473,7 @@ class QwenAgent implements Agent {
   }
 
   // --- private helpers ---
+  // 日本語: --- 以下、private のヘルパー ---
 
   /**
    * Reverse tool channel (issue #5626, Phase 2). Build the session
@@ -17351,6 +18486,15 @@ class QwenAgent implements Agent {
    * and returns the correlated response (the `payload` field). All SDK-type
    * servers in this session share one callback — the `serverName` argument
    * routes to the right client-hosted server in the parent.
+   *
+   * 日本語
+   * 逆方向ツールチャネル（issue #5626, フェーズ 2）。セッションの `McpClientManager` 用の `sendSdkMcpMessage`
+   * コールバックを作る。クライアントホスト型（拡張機能）の MCP サーバーは SDK 型として登録されるので、マネージャーは
+   * その JSON-RPC をこのコールバック経由で送る。各フレームは `qwen/control/client_mcp/message` ext メソッドで親の
+   * serve プロセスへ「上向きに」転送され、親の `BridgeClient.extMethod` が WebSocket 接続ごとの
+   * `ClientMcpRegistrar` に渡し、それがデーモンの WebSocket を下って拡張機能へ届け、対応する応答（`payload`
+   * フィールド）を返す。このセッションの SDK 型サーバーはすべて 1 つのコールバックを共有し、`serverName` 引数で
+   * 親側の正しいクライアントホスト型サーバーへ振り分ける。
    */
   private buildClientMcpSender(sessionId?: string): SendSdkMcpMessage {
     return (serverName: string, message: JSONRPCMessage) =>
@@ -17418,6 +18562,9 @@ class QwenAgent implements Agent {
         // subsystems skipped above (e.g. SkillTool needs the SkillManager). The
         // registry is only consulted for optional tool_call metadata during
         // replay, and ToolCallEmitter falls back to the recorded tool name.
+        // 日本語: 読み取り専用の再生: 上で省いたサブシステム無しでは構築できないツール（例: SkillTool は SkillManager が
+        // 必要）を許容する。再生中、レジストリは任意の tool_call メタデータのためにしか参照されず、ToolCallEmitter は
+        // 記録されたツール名にフォールバックする。
         lenientToolWarmup: true,
       },
       false,
@@ -17465,6 +18612,8 @@ class QwenAgent implements Agent {
   ): Promise<Config> {
     // Transcript replay is the only recording-disabled Config and must remain
     // id-less; it borrows the validated target session context from extMethod.
+    // 日本語: 記録無効の Config はトランスクリプト再生用だけで、ID 無しのままでなければならない。検証済みの対象
+    // セッションのコンテキストは extMethod から借りる。
     const preserveIdlessSession =
       sessionId === undefined && chatRecording === false;
     const inheritedSessionId = preserveIdlessSession
@@ -17473,6 +18622,9 @@ class QwenAgent implements Agent {
     // A generated id exists only to bind the debug-log context before Config
     // construction; loadCliConfig must not treat it as caller-supplied (the
     // occupancy check is for caller-chosen ids that may have a case-twin).
+    // 日本語: 生成した ID は Config 構築前にデバッグログのコンテキストを結び付けるためだけのもの。loadCliConfig は
+    // これを呼び出し元指定の ID として扱ってはならない（使用中チェックは、大文字小文字違いの双子があり得る
+    // 呼び出し元指定 ID のためのもの）。
     const sessionIdGenerated =
       sessionId === undefined && !preserveIdlessSession;
     const effectiveSessionId =
@@ -17521,6 +18673,8 @@ class QwenAgent implements Agent {
       }
       // A session the host's engine cannot record or own, such as a Managed
       // one without chat recording, is refused rather than degraded.
+      // 日本語: ホストのエンジンが記録・所有できないセッション（チャット記録の無い Managed セッションなど）は、
+      // 機能を落として続行せず拒否する。
       if (error instanceof SessionExecutionEngineError) {
         throw mapSessionExecutionEngineRequestError(error, sessionId);
       }
@@ -17560,6 +18714,9 @@ class QwenAgent implements Agent {
     // `sessionMcpServers` (top precedence tier) rather than merging into
     // `settings.mcpServers`, where `assembleMcpServers` would demote them below
     // `.mcp.json` (#4615).
+    // 日本語: ACP/IDE から注入されたサーバーはセッションレベル。プロジェクトの `.mcp.json` より優先され、ゲートを
+    // 通さない必要がある。`settings.mcpServers` に統合すると `assembleMcpServers` が `.mcp.json` より下位に格下げして
+    // しまうので、別に集めて `sessionMcpServers`（最上位の優先層）として渡す（#4615）。
     const sessionMcpServers: Record<string, MCPServerConfig> = {};
 
     for (const server of agentHostReadOnly ? [] : mcpServers) {
@@ -17649,6 +18806,9 @@ class QwenAgent implements Agent {
       // the ACP process argv. Without clearing it, every newSession()
       // inherits the same ID and the second session collides with the
       // first's writer lease (#7435).
+      // 日本語: Docker サンドボックスでの再起動は、ACP プロセスの argv に固定の --sandbox-session-id を注入する。
+      // これをクリアしないと、すべての newSession() が同じ ID を継承し、2 つ目のセッションが 1 つ目の書き込みリースと
+      // 衝突する（#7435）。
       sandboxSessionId: undefined,
       ...sessionArg,
       continue: false,
@@ -17696,8 +18856,12 @@ class QwenAgent implements Agent {
       cwd,
       // Ordinary ACP sessions preserve normal extension behavior. Agent Host
       // sessions pass [] because their workspace is a read-only capability.
+      // 日本語: 通常の ACP セッションは拡張機能の通常動作を保つ。Agent Host のセッションはワークスペースが読み取り専用の
+      // 能力なので [] を渡す。
+      // 【補足】以下は loadCliConfig への位置引数の並び。各引数の意味は直前のコメントで示されている。
       agentHostReadOnly ? [] : undefined,
       // Pass separated hooks for proper source attribution
+      // 日本語: 出所を正しく帰属させるため、スコープごとに分けたフック設定を渡す
       agentHostReadOnly ? {} : getSeparatedHookSettings(settings),
       // CRITICAL: close over the per-request `settings` (LoadedSettings
       // instance), NOT over the `mergedSettings` snapshot built above.
@@ -17705,13 +18869,21 @@ class QwenAgent implements Agent {
       // snapshot would never see workspace toggles applied during the
       // session. ACP/Zed sessions otherwise leak persisted disabled skills
       // into the first <available_skills> at cold start.
+      // 日本語: 重要: 上で作った `mergedSettings` のスナップショットではなく、リクエスト単位の `settings`
+      // （LoadedSettings インスタンス）をクロージャで捕捉すること。`LoadedSettings.setValue` は `_merged` を置き換えるので、
+      // スナップショットを捕捉するとセッション中に適用されたワークスペースの切り替えが見えない。そうでなければ
+      // ACP/Zed セッションは、コールドスタート時の最初の <available_skills> に永続化済みの無効スキルを漏らしてしまう。
       agentHostReadOnly ? undefined : buildDisabledSkillNamesProvider(settings),
       agentHostReadOnly ? undefined : sessionMcpServers,
       // The daemon owns the settings watcher lifecycle.
+      // 日本語: 設定ファイル監視のライフサイクルはデーモンが持つ（ここでは渡さない）。
       undefined,
       // A duplicate caller-supplied session id must fail this one request,
       // not process.exit(1) the shared ACP child and every session on its
       // channel. newSessionConfig maps the throw to a RequestError.
+      // 日本語: 呼び出し元指定のセッション ID が重複したら、このリクエストだけを失敗させるべきで、共有の ACP 子プロセスと
+      // そのチャネル上の全セッションを process.exit(1) で落としてはならない。newSessionConfig がその throw を
+      // RequestError に変換する。
       true,
       this.managedToolInvocationGuard ||
         restoreOptions ||
@@ -17739,6 +18911,7 @@ class QwenAgent implements Agent {
             ...(agentHostReadOnly ? { agentHostReadOnly: true as const } : {}),
             // Only the Managed host accepts `managed`: its tools run in the
             // session's Runtime worker.
+            // 日本語: `managed` を受け付けるのは Managed ホストだけ。そのツールはセッションの Runtime ワーカーで実行される。
             ...(executionEngine === 'managed' && this.managedRuntimeEnvironment
               ? {
                   managedRuntimeEnvironment: this.managedRuntimeEnvironment,
@@ -17772,6 +18945,8 @@ class QwenAgent implements Agent {
       agentHostReadOnly ? undefined : buildEnabledSkillNamesProvider(settings),
       // Live per-request settings, for the same reason as the skill provider
       // above: the YOLO-exit re-gate reads the block the session holds now.
+      // 日本語: 上のスキルのプロバイダーと同じ理由で、稼働中のリクエスト単位設定を使う。YOLO モード離脱時の再ゲートは、
+      // セッションが「今」保持しているブロックを読む。
       agentHostReadOnly
         ? undefined
         : () => getProjectHooksForApproval(settings),
@@ -17788,6 +18963,7 @@ class QwenAgent implements Agent {
     }
     workflowAncestorTrustSession.config = config;
     // /clear rotates the recording ID while the ACP transport keeps its ID.
+    // 日本語: /clear は記録用 ID を入れ替えるが、ACP トランスポート側は元の ID のまま保つ。
     workflowAncestorTrustSession.sessionId = normalizeSessionIdForLookup(
       config.getSessionId(),
     );
@@ -17805,6 +18981,8 @@ class QwenAgent implements Agent {
     }
     // Only the daemon bridge, whose Web Shell renders MCP Apps, declares this;
     // TUI, headless, editor and channel clients never receive Generated UI.
+    // 日本語: これを宣言するのは MCP Apps を描画できる Web Shell を持つデーモンのブリッジだけ。TUI、ヘッドレス、エディタ、
+    // チャネルのクライアントが Generated UI を受け取ることはない。
     if (this.clientCapabilities?._meta?.['qwen.mcpAppHost'] === true) {
       config.setMcpAppHostSupported(true);
     }
@@ -17818,6 +18996,9 @@ class QwenAgent implements Agent {
         // the mandatory session writer lease and may reclaim a provably dead
         // same-domain writer; ordinary managed children keep the container
         // contract.
+        // 日本語: Conversations の出自マーカーを持つ子プロセスは、必須のセッション書き込みリースを通じて書き込み、
+        // 確実に死んでいる同一ドメインの書き込み器を回収（reclaim）できる。通常の managed 子プロセスはコンテナの
+        // 取り決めを保つ（回収しない）。
         config.setSessionWriterReclaimPolicy(
           this.conversationsRuntimeProvenance ? 'local' : 'never',
         );
@@ -17830,6 +19011,8 @@ class QwenAgent implements Agent {
     }
     // Ordinary ACP sessions explicitly enable checkpoints so /rewind works
     // across daemon resume. Agent Host sessions must remain workspace-read-only.
+    // 日本語: 通常の ACP セッションはデーモンの再開をまたいで /rewind が動くよう、チェックポイントを明示的に有効にする。
+    // Agent Host のセッションはワークスペースを読み取り専用のまま保つ必要がある。
     const effectiveInitializeOptions: ConfigInitializeOptions =
       agentHostReadOnly
         ? {
@@ -17860,6 +19043,15 @@ class QwenAgent implements Agent {
     // `sendSdkMcpMessage` (SDK servers route through the per-session callback).
     // Guarded + additive: no runtime servers ⇒ no-op, and settings-based MCP
     // servers (already re-read by `loadCliConfig`) are untouched.
+    // 日本語: 逆方向ツールチャネル（issue #5626, フェーズ 2）。ランタイムで追加された MCP サーバー（特に
+    // `workspaceMcpRuntimeAdd` で登録されたクライアントホスト型/拡張機能の SDK サーバー）は、Config ごとの非公開マップに
+    // あり、`loadCliConfig` はそれを読み直さない（設定層だけを再読み込みする）。そのため、クライアント MCP サーバーの
+    // 登録「後」に作られたセッションは空のランタイム上書き層で始まってクライアントホスト型ツールを検出できず、モデルが
+    // それらを `tools/call` すると "not found in registry" で失敗してしまう。そこで `config.initialize()` の「前に」
+    // ブートストラップ/ワークスペースの Config のランタイムサーバーを新しいセッションの Config へコピーし、検出処理が
+    // それらを拾ってこのセッションの `sendSdkMcpMessage` を結び付けるようにする（SDK サーバーはセッション単位の
+    // コールバックを通る）。ガード付きかつ追加的: ランタイムサーバーが無ければ何もせず、設定ベースの MCP サーバー
+    // （`loadCliConfig` が既に読み直している）には触れない。
     if (
       !agentHostReadOnly &&
       typeof this.config.getRuntimeMcpServers === 'function' &&
@@ -17874,6 +19066,8 @@ class QwenAgent implements Agent {
     }
     // Inject the workspace-shared MCP transport pool BEFORE
     // `config.initialize()` so the ToolRegistry picks it up.
+    // 日本語: ワークスペース共有の MCP トランスポートプールを `config.initialize()` の「前に」注入し、
+    // ToolRegistry がそれを使うようにする。
     if (
       !agentHostReadOnly &&
       this.mcpPool !== undefined &&
@@ -17883,6 +19077,8 @@ class QwenAgent implements Agent {
     }
     // Register the MCP budget-event callback BEFORE `config.initialize()`
     // so it catches events from both synchronous and background discovery.
+    // 日本語: MCP 予算イベントのコールバックを `config.initialize()` の「前に」登録し、同期的な検出とバックグラウンドの
+    // 検出の両方のイベントを捕まえる。
     const wiredSessionId =
       typeof config.getSessionId === 'function'
         ? config.getSessionId()
@@ -17890,6 +19086,8 @@ class QwenAgent implements Agent {
     // When the workspace-scoped budget controller is active, skip the
     // per-session callback to prevent double-firing. Daemons without
     // a configured budget keep the per-session callback.
+    // 日本語: ワークスペース単位の予算コントローラーが有効なら、二重発火を防ぐためセッション単位のコールバックは省く。
+    // 予算が設定されていないデーモンはセッション単位のコールバックを維持する。
     const skipPerSessionBudgetCallback = this.workspaceMcpBudget !== undefined;
     if (
       !agentHostReadOnly &&
@@ -17902,6 +19100,7 @@ class QwenAgent implements Agent {
         sessionIdContext.run(config.getSessionId(), () => {
           // Fire-and-forget. `.catch` suppresses unhandled rejections
           // and logs at debug level for operator visibility.
+          // 日本語: 投げっぱなし。`.catch` で未処理の reject を抑え、運用者が見られるよう debug レベルでログに残す。
           void this.connection
             .extNotification('qwen/notify/session/mcp-budget-event', {
               v: 1,
@@ -17926,6 +19125,9 @@ class QwenAgent implements Agent {
     // up before `initialize()` so the session is marked before its tools are
     // built (see Config.markSessionAgentSession). A plain read of
     // daemon-written state; the claim itself is still only `sourceType`.
+    // 日本語: session-agents のオーケストレーターが計画した隠しエージェントセッション。ツールが構築される前に
+    // セッションへ印を付けるため、`initialize()` の前に検索する（Config.markSessionAgentSession を参照）。デーモンが
+    // 書いた状態を素直に読むだけで、主張そのものは依然として `sourceType` だけ。
     let sessionAgentBinding: SessionAgentNativeBinding | undefined;
     try {
       if (
@@ -17951,12 +19153,18 @@ class QwenAgent implements Agent {
         // client-hosted (extension) MCP server added at runtime reaches the
         // daemon WS. Servers that aren't client-hosted never use this callback
         // (the daemon only adds SDK-type runtime servers for client MCP).
+        // 日本語: 逆方向ツールチャネル（issue #5626, フェーズ 2）: セッションのマネージャーの SDK MCP コールバックを
+        // `client_mcp/message` ext メソッドに結び付け、ランタイムで追加されたクライアントホスト型（拡張機能）の MCP
+        // サーバーがデーモンの WebSocket に届くようにする。クライアントホスト型でないサーバーはこのコールバックを使わない
+        // （デーモンはクライアント MCP 用にしか SDK 型のランタイムサーバーを追加しない）。
         sendSdkMcpMessage: agentHostReadOnly
           ? undefined
           : this.buildClientMcpSender(wiredSessionId),
       });
       // initialize() creates the definition manager. Resolve the identity
       // afterwards, but before publishing or prompting this session.
+      // 日本語: initialize() が定義マネージャーを作る。識別情報の解決はその後、ただしこのセッションを公開したり
+      // プロンプトを処理したりする前に行う。
       if (sessionSource?.sourceType === AGENT_SESSION_SOURCE_TYPE) {
         if (!sessionSource.sourceId) {
           throw RequestError.invalidParams(
@@ -17975,6 +19183,16 @@ class QwenAgent implements Agent {
         // A remote Host runs a coordinator's turn under a binding its daemon
         // wrote for that turn (`remotePersona`); being a runtime does not
         // require this workspace to run collaboration itself (session-multi-agent design §8-5).
+        // 日本語
+        // 普通のセッションとして黙って続行せず拒否する。格下げすると、クライアントはエージェントのセッションだと
+        // 信じているセッションを受け取る。それはエージェントの名前を持ち、後でそのエージェントとして再開されるのに、
+        // その主張を真にするペルソナもツールも持たない。
+        // このファイルの他の任意の Config 読み取りと同様にガードする。存在しなければ「無効」を意味し拒否する。これは
+        // ここでは安全な方向で、もう一方は運用者がオプトインしたかを答えられない Config にエージェントのペルソナを
+        // 与えることになるから。
+        // リモートホストは、コーディネーターのターンを、そのデーモンがそのターン用に書いた結び付け（`remotePersona`）の
+        // 下で実行する。ランタイムであることは、このワークスペース自身が協調機能を実行することを要求しない
+        // （session-multi-agent 設計 §8-5）。
         const remotePersona = sessionAgentBinding?.remotePersona;
         const collaborationEnabled =
           remotePersona !== undefined ||
@@ -17994,6 +19212,12 @@ class QwenAgent implements Agent {
         // for a live run of that agent (looked up above). Deliberately not
         // gated on the opt-in: with collaboration on is exactly when the
         // check has to hold.
+        // 日本語: サーバー側の結び付け確認。`sourceType` と `sourceId` はどちらもクライアントから届くので、それだけでは
+        // 主張であって資格情報ではない。このチェックが無いと、デーモンにアクセスできる誰もがエージェントのペルソナを
+        // 要求できてしまう。主張を真にするのは、オーケストレーターが永続化した session-agents の結び付けで、そのエージェントの
+        // 稼働中の実行のためにまさにこのセッション ID を計画したもの（上で検索済み）。意図的にオプトインの有無では
+        // ゲートしない。協調機能が有効なときこそ、このチェックが成り立たなければならないから。
+        // 【補足】認可（authorization）の要点: クライアント申告値を信用せず、サーバー側に保存された記録で裏付ける。
         if (!sessionAgentBinding) {
           throw RequestError.invalidParams(
             undefined,
@@ -18005,6 +19229,8 @@ class QwenAgent implements Agent {
           // Not in this Host's roster: the coordinator sent the persona. No
           // tool allowlist — every tool stays behind approval, which round-
           // trips to the coordinator's session.
+          // 日本語: このホストの名簿（roster）には無く、コーディネーターがペルソナを送ってきた。ツールの許可リストは無い。
+          // すべてのツールは承認の後ろに置かれ、承認はコーディネーターのセッションへ往復する。
           config.applyWorkspaceAgentPersona(
             buildRemoteSessionAgentSystemPrompt(remotePersona),
             remotePersona.name,
@@ -18056,6 +19282,8 @@ class QwenAgent implements Agent {
     // ACP sessions served to browser clients are interactive: MCP tools can
     // arrive progressively, but session creation/loading must not wait for a
     // slow or wedged server discovery.
+    // 日本語: ブラウザクライアントに提供される ACP セッションは対話型。MCP ツールは段階的に届いてよいが、セッションの
+    // 作成/読み込みが遅い・固まったサーバー検出を待ってはならない（だから `void` で待たずに走らせる）。
     if (!provisionalWorkspace && !agentHostReadOnly) {
       void this.surfaceMcpFailuresWhenReady(config);
     }
@@ -18229,6 +19457,8 @@ class QwenAgent implements Agent {
 
       // A signed-out workspace subscription can shadow a saved user model.
       // Only recover with that selection if the workspace can still use its route.
+      // 日本語: サインアウトしたワークスペースのサブスクリプションが、保存済みのユーザーモデルを覆い隠すことがある。
+      // その選択で回復するのは、ワークスペースがまだその経路を使える場合だけ。
       const user = settings.user.settings;
       const selectedType = user.security?.auth?.selectedType;
       const modelId = user.model?.name;
@@ -18332,6 +19562,16 @@ class QwenAgent implements Agent {
    * a value so a later re-derivation (a settings-file reload) reaches
    * sessions that were pinned earlier. Returns the number of sessions whose
    * gate changed.
+   *
+   * 日本語
+   * 実効ゲートが実際に `enabled` へ変わる稼働中の各 Session についてワークフローゲートを固定し、それらのセッションの
+   * 結び付いたプランのリビジョンを破棄した後、`enabled` をデーモンが持つ上書き値として記録する。無操作かどうかの判断は
+   * セッションごとに行う。どちらの呼び出し元の状態でも答えられないから: UI からの最初の書き込みでは上書き値はまだ
+   * `undefined` だが、セッションは既に送られた値を設定から導いている（覆い隠されたワークスペースの書き込み）ことがあり、
+   * 再読み込みの差分は UI の書き込み経路が更新しなかった古い設定ビューに対して発火し得る。各セッションの現在値は下の
+   * フィールド再代入の「前に」読むので、固定済みのプロバイダーが新しい値を「変更前」として報告することはない。
+   * プロバイダーは値を捕捉せずフィールドを読むので、後の再導出（設定ファイルの再読み込み）が以前に固定された
+   * セッションにも届く。ゲートが変わったセッション数を返す。
    */
   private applySessionWorkflowOverrideToLiveSessions(enabled: boolean): number {
     let sessionsUpdated = 0;
@@ -18373,6 +19613,10 @@ class QwenAgent implements Agent {
    * `retry` or `rerun` of a run no registry here holds: one a previous daemon
    * process ran, or one this session's registry has evicted. Its snapshot is
    * the only record left of what it ran and with what.
+   *
+   * 日本語
+   * ここのどのレジストリにも無い実行（以前のデーモンプロセスが実行したもの、またはこのセッションのレジストリから
+   * 追い出されたもの）の `retry` または `rerun`。何を何の引数で実行したかの記録は、そのスナップショットしか残っていない。
    */
   private async restartWorkflowRunFromHistory(
     sessionId: string,
@@ -18383,11 +19627,15 @@ class QwenAgent implements Agent {
   ): Promise<WorkflowActionResult> {
     // The id is joined into paths under the runs directory. A live registry
     // entry vouched for it until now; a client's `taskId` does not.
+    // 日本語: この ID は runs ディレクトリ配下のパスに連結される。これまでは稼働中のレジストリエントリがその正当性を
+    // 保証していたが、クライアントの `taskId` は保証しない（パストラバーサル対策として形式を検証する）。
     if (!isWorkflowRunId(runId)) return { changed: false };
     const registry = config.getWorkflowRunRegistry();
     // A run whose process exited mid-run has only the snapshot of an earlier
     // attempt until its checkpoint is claimed. Claimed before the lock below,
     // which the claim takes too.
+    // 日本語: 実行途中でプロセスが終了した実行は、そのチェックポイントが回収されるまで以前の試行のスナップショットしか
+    // 持たない。下のロックより前に回収する（回収処理自体も同じロックを取る）。
     await claimInterruptedWorkflowRun(config, runId);
     const attempt = await tryWithWorkflowTaskMutation(
       mutationClaim,
@@ -18395,6 +19643,8 @@ class QwenAgent implements Agent {
         // Under this lock no start of the run can begin in this process —
         // the runner takes the same lock to resume — so nothing read below
         // goes stale before the retry registers.
+        // 日本語: このロックの下では、このプロセス内でこの実行の開始は始まり得ない（ランナーは再開時に同じロックを取る）ので、
+        // 下で読むものは retry の登録前に古くならない。
         const current = registry.get(runId);
         if (current) return { changed: false, status: current.status };
         // A run that is live is not history, whatever its snapshot says:
@@ -18404,6 +19654,10 @@ class QwenAgent implements Agent {
         // the live run, but it would spend a second run's worth of tokens
         // on work already in flight — and the live path refuses it too,
         // because a live entry is not in a terminal state.
+        // 日本語: 稼働中の実行は、スナップショットが何と言おうと履歴ではない（ここで開始中、追い出されたエントリでは
+        // もう見えないハンドルの下でここで決着中（終了済みエントリは件数上限がある）、または兄弟セッションで実行中）。
+        // rerun は新しい run ID を取るので稼働中の実行を壊すことはないが、既に進行中の作業に 2 回分のトークンを使うことになり、
+        // 稼働中エントリは終了状態ではないので稼働中の経路もそれを拒否する。
         if (
           QwenAgent.isWorkflowRunLiveInRegistry(registry, runId) ||
           this.isWorkflowRunLiveOutsideSession(sessionId, runId)
@@ -18427,6 +19681,11 @@ class QwenAgent implements Agent {
         // client cannot tell this from an unknown run id, and because the
         // way forward is a rerun, which takes a new run id and leaves this
         // journal alone.
+        // 日本語: 上の回収で残されたチェックポイントは、終了が確認されていないプロセスを記録している（ここでまだ実行中、
+        // 別マシン上（生存を観測できないので回収されない）、または PID がその後別の生存プロセスに再利用された）。その
+        // run ID のまま再開すると 1 つのジャーナルに 2 つ目のランナーが乗るので retry は拒否する。しかも理由を明示する。
+        // 実行の履歴だけではクライアントはこれを未知の run ID と区別できず、進む道は新しい run ID を取ってこのジャーナルに
+        // 触れない rerun だから。
         const checkpoint =
           action === 'retry'
             ? await readWorkflowCheckpoint(config, runId)
@@ -18447,6 +19706,12 @@ class QwenAgent implements Agent {
         // legacy run that truly had none, which a relaunch covers.
         // The same answer the task projection reports as `argsUnavailable`,
         // so a client is never offered an action this refuses.
+        // 日本語: 誤った args で履歴から実行を開始するのは、拒否するより悪い。ジャーナルのキー連鎖は args のハッシュを
+        // 起点にしているので、args を渡さない retry は何も再生せず、古い run ID の下で全エージェントを再ディスパッチし、
+        // しかもスクリプトは `args` を undefined として読む。args を保存する前に書かれたスナップショットは、実行に args が
+        // あったかどうか分からないので、args が大きすぎた場合と同じ理由で拒否する。その代償は本当に args が無かった旧来の
+        // 実行だが、それは再起動（relaunch）で対応できる。タスクの投影（projection）が `argsUnavailable` として報告するのと
+        // 同じ答えなので、クライアントにここで拒否される操作が提示されることはない。
         const unavailable = snapshotArgsUnavailable(snapshot);
         const startedWith =
           unavailable === 'omitted'
@@ -18480,6 +19745,10 @@ class QwenAgent implements Agent {
    * Start a `retry` (same run id, resuming its journal) or `rerun` (new run
    * id) of `source`. The caller holds the run's mutation lock and has
    * checked that the action applies.
+   *
+   * 日本語
+   * `source` の `retry`（同じ run ID でジャーナルから再開）または `rerun`（新しい run ID）を開始する。呼び出し元は
+   * その実行の変更ロックを保持し、操作が適用可能であることを確認済み。
    */
   private async startWorkflowRestart(
     config: Config,
@@ -18542,6 +19811,9 @@ class QwenAgent implements Agent {
     // session dispose — by omitting `workflowRunId`, the same shape the
     // rerun and run-saved branches gate on. Answering `changed: true` there
     // tells the client a run exists that nothing will ever progress.
+    // 日本語: 登録されなかった開始（retry の開始期間中に `cancelStarting` やセッション破棄によるキャンセルが入った）を、
+    // `execute()` は `workflowRunId` を省くことで報告する。rerun と run-saved の分岐が判定に使うのと同じ形。そこで
+    // `changed: true` と答えると、決して進まない実行が存在するとクライアントに伝えてしまう。
     return result.workflowRunId
       ? {
           changed: true,
@@ -18575,6 +19847,25 @@ class QwenAgent implements Agent {
    * session stays reachable here until its runs drain, so the gate keeps
    * answering for the settlement window that abort cannot compress to
    * zero (the handle is released only after the snapshot write lands).
+   *
+   * 日本語
+   * この子プロセスの全セッションは 1 つのワークフロースナップショットストアを共有するが、実行レジストリは
+   * セッションごとに非公開で持つ。そのため、あるセッションの履歴削除はすべての兄弟レジストリを見る必要があり、
+   * そうしないと別のセッションがまだ実行中・決着中の実行を削除してしまう。ハンドルは終了状態への遷移後も
+   * スナップショットの書き込みが終わるまで残るので、それも削除をブロックする。
+   *
+   * R7-10: `this.sessions` だけを走査すると、実行 1 つ分の幅の死角が残っていた。ワークフローは所有セッションの
+   * 削除より長生きし得る（明示的な close/kill/shutdown は強制の意味を持ち、バックグラウンド実行は切り離された
+   * コントローラーを持つ）。そのため `removeStoredSessionEntry` がセッションを消すと、まだ決着中の実行はここから
+   * 見えなくなり、削除ハンドラの兄弟 `removeTerminal` ループからも届かなくなった。すると兄弟の `delete-history` が
+   * すべてのチェックを通過し、「稼働中」の実行のジャーナルディレクトリとスナップショットを削除して
+   * `{changed: true}` を返し、孤児の実行は走り続けて決着時の `writeWorkflowSnapshot` がファイルを再作成した。
+   * つまり削除したものの復活と、足元でジャーナルを rm された実行が生まれた。
+   *
+   * 修正は 2 つ。`Session.dispose()` がエージェントレジストリと同様にワークフローレジストリも中断するようになり、
+   * 孤児は走り続けずに決着する。そして削除されたセッションのレジストリは実行が排出されるまでここから参照可能に
+   * 保たれ、中断ではゼロにできない決着期間（ハンドルはスナップショット書き込み後にしか解放されない）の間も、
+   * ゲートが答え続ける。
    */
   private isWorkflowRunLiveOutsideSession(
     excludeSessionId: string,
@@ -18613,6 +19904,10 @@ class QwenAgent implements Agent {
    * hold work — an aborted run keeps its handle until settlement releases
    * it. Dropping drained ones keeps this from becoming a leak that grows
    * with every closed session.
+   *
+   * 日本語
+   * 削除されたセッションのレジストリは、まだ作業を保持している間だけ保持する（中断された実行は決着で解放されるまで
+   * ハンドルを持つ）。排出し終えたものを捨てることで、閉じたセッションごとに増え続けるリークになるのを防ぐ。
    */
   private pruneDrainedWorkflowRegistries(): void {
     for (const registry of this.detachedWorkflowRegistries) {
@@ -18622,7 +19917,7 @@ class QwenAgent implements Agent {
     }
   }
 
-  /** Still holding work: an active entry, or a handle awaiting settlement. */
+  /** Still holding work: an active entry, or a handle awaiting settlement. （まだ作業を保持している: 稼働中のエントリか、決着待ちのハンドルがある） */
   private static isWorkflowRegistryDraining(
     registry: WorkflowRunRegistry,
   ): boolean {
@@ -18760,6 +20055,8 @@ class QwenAgent implements Agent {
       // After `new Session` (which wires the spawner the tool needs) and before
       // the session is published: the permission check is async, and the tool
       // must be declared before the first prompt can be served.
+      // 日本語: `new Session`（ツールが必要とする生成器を配線する）の後、かつセッション公開の前に行う。権限チェックは
+      // 非同期で、ツールは最初のプロンプトを処理できるようになる前に宣言されていなければならない。
       await registerCreateSubSessionTool(config);
       options.signal?.throwIfAborted();
       let forceAuthenticationRefresh =
@@ -18828,6 +20125,10 @@ class QwenAgent implements Agent {
       // onward concurrent writes reach the session through that loop. No
       // await sits between the pin and the publication, so no write can land
       // in between.
+      // 日本語: ワークフローゲートを、公開と同期的に隣接して固定する。`registerCreateSubSessionTool` が中断（await）している
+      // 間に届いた書き込みは、構築時のビューにも ext ハンドラの稼働中セッションループにも（まだ `this.sessions` に無いので）
+      // このセッションを見つけられない。そのため記録済みの上書き値をここで適用する必要がある。`sessions.set` 以降の並行
+      // 書き込みはそのループ経由でセッションに届く。固定と公開の間に await は無いので、その間に書き込みが割り込むことはない。
       if (this.sessionWorkflowEnabledOverride !== undefined) {
         config.setSessionWorkflowEnabledProvider?.(
           () => this.sessionWorkflowEnabledOverride === true,
@@ -18849,6 +20150,8 @@ class QwenAgent implements Agent {
       this.registerHostedSession(sessionId, config, settings);
       // Track the file-derived mode, not a mode restored from the transcript.
       // An unchanged settings reload must not overwrite session-local state.
+      // 日本語: トランスクリプトから復元したモードではなく、ファイル由来のモードを追跡する。変化の無い設定再読み込みが
+      // セッション固有の状態を上書きしてはならない。
       this.sessionApprovalModeConverged.set(
         sessionId,
         options.fileDerivedApprovalMode ?? config.getApprovalMode(),
@@ -18856,6 +20159,7 @@ class QwenAgent implements Agent {
       published = true;
       // The Session set itself is part of the snapshot: publish so the daemon
       // learns about this Session from a report rather than inferring it.
+      // 日本語: Session の集合自体がスナップショットの一部。通知して、デーモンがこの Session を推測ではなく報告から知るようにする。
       this.activeWorkReporter?.notifyChanged();
       this.initializingConfigs.delete(config);
       if (options.enableLiveScreenContext) {
@@ -18889,6 +20193,14 @@ class QwenAgent implements Agent {
       // full Config — derived configs, shims and test doubles among them — and
       // an unguarded call turns a missing method into a failed session
       // creation rather than a session with no agent title.
+      // 日本語: エージェントのセッションは普通のセッション一覧に載るので、そこで読める必要がある。放置すると表示名は最初の
+      // プロンプト＝ターンの封筒（誰も読みたくない機械向けテキスト）になってしまう。代わりにエージェント自身の名前を 1 回だけ、
+      // まだ誰もこのセッションに名前を付けていない場合に限って書く。人による `/rename` が優先され、以前の接続（attach）が
+      // 書いたタイトルも優先される（だから attach ではこれを繰り返さない）。`manual` ではなく `auto` にすることで、
+      // `/rename` が自由に置き換えられる。上の `getWarnings`、`getSessionId`、`getFailedMcpServerNames` と同様にガードする。
+      // この層には完全な Config とは限らない Config 風のオブジェクト（派生 config、シム、テストダブルなど）が渡され、
+      // ガードしない呼び出しはメソッドの欠落を「エージェントのタイトルが無いセッション」ではなく「セッション作成失敗」に
+      // してしまうから。
       const agentSessionTitle =
         typeof config.getWorkspaceAgentName === 'function'
           ? config.getWorkspaceAgentName()
@@ -18909,6 +20221,7 @@ class QwenAgent implements Agent {
       }
 
       // Install Mods AFTER history replay so they do not hear historical messages
+      // 日本語: Mods は履歴の再生「後」にインストールし、過去のメッセージを受け取らないようにする
       if (options.deferWorkspaceActivation !== true) {
         session.installMods();
       }
@@ -18919,10 +20232,13 @@ class QwenAgent implements Agent {
 
       // After replay and resume-state restoration so a durable cron fire can't
       // interleave with either.
+      // 日本語: 再生と再開状態の復元の後に行い、永続的な cron の発火がそのどちらとも入り混じらないようにする。
       if (this.conversationsRuntimeProvenance) {
         // A Conversations session never fires an unbound durable task; the
         // daemon keepalive commits exactly one controller binding through the
         // cross-process task-file transaction first.
+        // 日本語: Conversations セッションは、結び付け先の無い永続タスクを決して発火しない。デーモンのキープアライブが
+        // プロセス間のタスクファイルのトランザクションを通じて、ちょうど 1 つのコントローラーの結び付けを先に確定させる。
         config
           .getCronScheduler()
           .setSkipDurableFire((job) => job.boundSessionId === undefined);
@@ -19303,6 +20619,8 @@ class QwenAgent implements Agent {
       // Keep an already-resolved declaration; the new tiered Qwen families
       // fall back to their manifest only when nothing resolved, so routed
       // selectors neither hide the controls nor replace a declaration.
+      // 日本語: 既に解決済みの宣言はそのまま使う。新しい段階型 Qwen ファミリーは何も解決されなかった場合だけマニフェストに
+      // フォールバックするので、ルーティングされたセレクターが操作 UI を隠すことも、宣言を置き換えることもない。
       if (reasoning) return reasoning;
       const wireModel = getRequestModel(generation ?? {});
       return hasTieredManifestReasoning(wireModel)

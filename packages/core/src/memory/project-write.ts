@@ -26,11 +26,25 @@ import {
 } from './project-commit.js';
 import { resolveTrustedMemoryRoot } from './trusted-memory-filesystem.js';
 
+// 【補足】このファイルの役割: write_file / edit ツール（packages/core/src/tools/write-file.ts、
+// edit.ts）や worktree-migration.ts が、プロジェクト層メモリ（トピックファイル *.md）へ安全に
+// 書き込むための入口。
+// - MEMORY.md（インデックス）は自動生成なので、モデルによる直接書き込みを拒否する。
+// - 書き込み対象がメモリディレクトリ内に実体解決されること、シンボリックリンクでないこと、
+//   読み込み時点からファイルが変わっていないこと（楽観的並行性制御: SandboxFileVersion）を検証する。
+// - project-commit.ts の withProjectMemoryCommit() でロックを取り、「インデックス再構築保留」を
+//   記録 → 原子的書き込み → MEMORY.md 再構築、の順で実行する。
+
 const debugLogger = createDebugLogger('PROJECT_MEMORY_WRITE');
 
+// 【補足】MEMORY.md へ書こうとしたモデルに返すエラーメッセージ（「インデックスは自動生成なので
+// トピックファイルに書け」）。ツール結果としてモデルに見える文言なので変更しない。
 const INDEX_WRITE_ERROR =
   'The project MEMORY.md index is generated automatically. Write a topic file.';
 
+// 【補足】filePath が root（メモリルート）の中にあれば root を、無ければ undefined を返す。
+// followAliases=true のときは、字面上は外でもシンボリックリンク等を実体解決して内側なら内側とみなす。
+// write-file.ts / edit.ts が「この書き込みはプロジェクトメモリ向けか」を判定するのに使う。
 export function getProjectMemoryWriteRoot(
   root: string,
   filePath: string,
@@ -49,6 +63,8 @@ export function getProjectMemoryWriteRoot(
   return undefined;
 }
 
+// 【補足】書き込み先がメモリルート直下の MEMORY.md なら INDEX_WRITE_ERROR を、そうでなければ
+// undefined を返す。write-file.ts / edit.ts の validateToolParamValues()（ツール入力検証段階）で使われる。
 export function projectMemoryIndexWriteError(
   memoryRoot: string,
   filePath: string,
@@ -65,6 +81,9 @@ export function projectMemoryIndexWriteError(
     : undefined;
 }
 
+// 【補足】candidate が indexPath（MEMORY.md）と同一かを判定する。大文字小文字を無視して比較する
+// のは、macOS / Windows の大文字小文字を区別しないファイルシステムで `memory.md` などの別表記に
+// よる回避を防ぐため【推測】。followAliases なら実体パスでも比較する。
 function isIndex(
   indexPath: string,
   candidate: string,
@@ -80,6 +99,12 @@ function isIndex(
   );
 }
 
+// 【補足】トピックファイル書き込み前の検証。違反なら例外を投げる:
+//   1. 実体パスがメモリルート（resolvedRoot）の内側であること（ルートそのものも不可）
+//   2. MEMORY.md ではないこと
+//   3. 対象自体がシンボリックリンクではないこと
+//   4. assertSandboxFileVersion: ファイルの現在のバージョンが expected と一致すること
+//      （expected=null は「まだ存在しないはず」の意味。モデルが読んだ後に誰かが変更していたら失敗する）
 function assertTopicVersion(
   root: string,
   resolvedRoot: string,
@@ -101,6 +126,8 @@ function assertTopicVersion(
   assertSandboxFileVersion(filePath, expected);
 }
 
+// 【補足】メモリルートを信頼アンカー内で検証済みの実体パスに解決する。ルートがまだ存在しない
+// 場合は最も近い既存パスで代用する。
 async function resolveWriteRoot(
   root: string,
   owner?: ProjectMemoryOwner,
@@ -113,6 +140,13 @@ async function resolveWriteRoot(
   );
 }
 
+// 【補足】単一ファイルの書き込みコミット。write-file.ts / edit.ts の実行時に呼ばれる。
+// expected が undefined（バージョン情報が無い＝事前にファイル状態を確認していない）なら拒否する。
+// ロック内の手順:
+//   1. 検証 → 2. .md ならインデックス保留を記録 → 3. 親ディレクトリ作成 → 4. 再検証
+//   （mkdir の間に状態が変わっていないか。TOCTOU 対策）→ 5. 原子的書き込み（シンボリックリンク非追従）
+//   → 6. .md なら MEMORY.md を再構築（失敗しても書き込み自体は成功扱いで警告ログのみ。
+//   保留フラグが残るので後で再構築される）。
 export async function commitProjectMemoryWrite(
   root: string,
   filePath: string,
@@ -146,6 +180,13 @@ export async function commitProjectMemoryWrite(
   );
 }
 
+// 【補足】複数トピックファイルの一括書き込みコミット。worktree-migration.ts（worktree 間の
+// メモリ移行）から呼ばれる。単一版との違い:
+// - 全ファイルを先に検証（.md であること、絶対パス、root からの相対位置が実体でも一致すること、
+//   大文字小文字を無視した重複が無いこと）してから書き込みを始める。
+// - options.signal（AbortSignal）による中断と、options.assertTarget による呼び出し側の
+//   前提条件チェックを、各ステップの前に繰り返し行う。
+// - インデックス再構築の失敗は握りつぶさず、そのまま例外として伝播する。
 export async function commitProjectMemoryWrites(
   root: string,
   changes: ReadonlyArray<{

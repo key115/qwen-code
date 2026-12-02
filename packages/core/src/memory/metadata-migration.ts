@@ -60,13 +60,29 @@ import {
   withProjectMemoryCommit,
 } from './project-commit.js';
 
+// 【補足】このファイルの役割: 自動メモリのトピックファイル（*.md）のうち、構造化メタデータ
+// （YAML frontmatter の name / description / type / category / keywords / usage_scenarios）が
+// 欠けている・不正な「旧形式（legacy）」ファイルを、LLM エージェント（runForkedAgent）に
+// メタデータを生成させて補完し、構造化形式へ移行する。
+// - scanMemoryMetadataCorpusStatus(): 全層（project / user / team）を走査し、旧形式が残っているか
+//   （ready）を報告する。packages/core/src/config/config.ts から呼ばれ、リコールを構造化モードへ
+//   切り替えてよいかの判定に使われる。
+// - runMemoryMetadataMigration(): 1 回の実行で最大 10 ファイル / 本文 40,000 文字まで移行する。
+//   packages/core/src/memory/manager.ts のバックグラウンドタスクから呼ばれる。
+// 書き込みは、生成時点から内容が変わっていないこと（sha256 ハッシュ比較）を確認してから行い、
+// ユーザーが手で書いた YAML のコメント・アンカー・キー順などを壊さないよう CST 単位で差し込む。
+
 const debugLogger = createDebugLogger('AUTO_MEMORY_MIGRATION');
 
+// 【補足】1 回の移行実行あたりの上限（LLM 呼び出し回数とトークン消費を抑えるため）。
 const MAX_FILES_PER_RUN = 10;
 const MAX_BODY_CHARS_PER_RUN = 40_000;
 
 export type MetadataMigrationScope = AutoMemoryScope;
 
+// 【補足】移行対象のファイル 1 件。sourceHash は走査時点の内容の sha256 で、コミット直前に
+// 内容が変わっていないか（他の書き込みと競合していないか）を確かめるのに使う。
+// bodyChars は frontmatter を除いた本文の文字数（実行あたりの上限計算用）。
 export interface MemoryMetadataMigrationCandidate {
   scope: AutoMemoryScope;
   root: string;
@@ -77,6 +93,8 @@ export interface MemoryMetadataMigrationCandidate {
   bodyChars: number;
 }
 
+// 【補足】コーパス（全メモリファイル）の移行状況。ready=true は旧形式が 0 件かつ全ディレクトリを
+// 読めたこと。revision は全ファイルの内容ハッシュから作る版数で、内容が変われば変わる。
 export interface MemoryMetadataCorpusStatus {
   ready: boolean;
   revision: string;
@@ -85,6 +103,8 @@ export interface MemoryMetadataCorpusStatus {
   legacyByScope: Record<AutoMemoryScope, number>;
 }
 
+// 【補足】エージェントが返す（べき）メタデータの JSON 形。relativePath / sourceHash は
+// どのファイルのどの版に対する回答かを照合するためにエコーバックさせる。
 export interface GeneratedMemoryMetadata {
   relativePath: string;
   sourceHash: string;
@@ -96,6 +116,7 @@ export interface GeneratedMemoryMetadata {
   usage_scenarios: string[];
 }
 
+// 【補足】移行 1 回分の集計結果（テレメトリやログ用）。
 interface MemoryMetadataMigrationResult {
   filesScanned: number;
   legacyFiles: number;
@@ -121,12 +142,14 @@ interface GeneratedMemoryMetadataWithUsage {
   };
 }
 
+// 【補足】メタデータ生成関数の型。既定は generateMemoryMetadataWithAgent だが、テストでは
+// params.generateMetadata で差し替えられる（依存注入）。戻り値は使用量付き/無しのユニオン型。
 type GenerateMetadata = (
   config: Config,
   candidate: MemoryMetadataMigrationCandidate,
   vocabulary: string,
   abortSignal?: AbortSignal,
-  /** Frontmatter fields whose previous generated values failed validation. */
+  /** Frontmatter fields whose previous generated values failed validation. （前回生成した値が検証に失敗した frontmatter フィールド） */
   validationFeedback?: readonly string[],
 ) => Promise<GeneratedMemoryMetadata | GeneratedMemoryMetadataWithUsage>;
 
@@ -140,6 +163,9 @@ function hash(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
+// 【補足】ファイル内容を frontmatter（`---` と `---` の間の YAML 文字列）と、それ以降（suffix）に
+// 分割する。改行コード（LF / CRLF）も保持する。frontmatter として扱える形でなければ、frontmatter=''、
+// suffix=「改行 + 内容全体」として返す（後で新しい frontmatter を先頭に付けるため）。
 function splitFrontmatter(filePath: string, content: string): FrontmatterParts {
   const match = content.match(/^---(\r?\n)([\s\S]*?)(\r?\n---)([\s\S]*)$/);
   const document = match ? parseDocument(match[2], { schema: 'core' }) : null;
@@ -151,6 +177,10 @@ function splitFrontmatter(filePath: string, content: string): FrontmatterParts {
       // (scan.ts): the two must agree exactly, or a candidate whose keys all
       // parse to null is spliced as if it had no frontmatter and the
       // original block lands inside the body.
+      // （validateStructuredAutoMemoryDocument が、先頭ブロックを「frontmatter 不正」ではなく
+      // 「差し込み可能」と分類する際に使うのと同じ判定（scan.ts）。両者は厳密に一致しなければ
+      // ならない。さもないと、キーがすべて null にパースされる候補が frontmatter 無しとして
+      // 差し込まれ、元のブロックが本文の中に残ってしまう。）
       (document?.errors.length === 0 && isMap(document.contents)))
   ) {
     return {
@@ -167,6 +197,8 @@ function splitFrontmatter(filePath: string, content: string): FrontmatterParts {
   };
 }
 
+// 【補足】メモリルート配下の Markdown ファイルを信頼境界内で列挙する（MEMORY.md を除く）。
+// pinned/ 配下（ユーザーが固定したメモリ）は移行対象外なので除外する（大文字小文字は無視）。
 async function listMemoryFiles(
   root: string,
   onUnreadableDir?: (relativeDir: string) => void,
@@ -186,6 +218,8 @@ async function listMemoryFiles(
   );
 }
 
+// 【補足】1 つのルートを走査し、移行候補（構造化検証に失敗し、かつ frontmatter 自体は壊れていない
+// ファイル）を返す。既に有効なファイルと、frontmatter が壊れていて移行できないファイルは除外。
 export async function scanMemoryMetadataMigrationCandidates(
   root: string,
   scope: AutoMemoryScope,
@@ -199,6 +233,8 @@ export async function scanMemoryMetadataMigrationCandidates(
   } of await listMemoryFiles(root, undefined, owner)) {
     // The scan reads every file in the corpus; let a shutdown cancel it
     // instead of holding the exit window hostage.
+    // （走査はコーパス内の全ファイルを読むので、シャットダウン時には中断できるようにし、
+    // 終了までの猶予時間を人質に取らないようにする。）
     abortSignal?.throwIfAborted();
     const filePath = path.join(root, relativePath);
     let content: string;
@@ -229,6 +265,7 @@ export async function scanMemoryMetadataMigrationCandidates(
   return candidates;
 }
 
+// 【補足】移行対象となるプロジェクト層ルートの一覧（paths.ts の getProjectAutoMemoryRoots の薄いラッパー）。
 export function getProjectMetadataMigrationRoots(
   projectRoot: string,
   trustedProject = true,
@@ -237,6 +274,8 @@ export function getProjectMetadataMigrationRoots(
   return getProjectAutoMemoryRoots(projectRoot, trustedProject, owner);
 }
 
+// 【補足】project（＋信頼済みならリポジトリ内・インポート分）、user、team（有効かつ信頼済みのとき）の
+// 全ルートを並列に走査し、旧形式ファイルの件数と revision を返す。
 export async function scanMemoryMetadataCorpusStatus(params: {
   projectRoot: string;
   projectMemoryOwner?: ProjectMemoryOwner;
@@ -261,6 +300,9 @@ export async function scanMemoryMetadataCorpusStatus(params: {
   // legacy files are invisible here — the corpus must not report ready
   // (which would trigger the one-way legacy -> structured switch) while
   // part of it could not be scanned.
+  // （読めない（EACCES）サブディレクトリは走査でスキップされるので、その中の旧形式ファイルは
+  // ここからは見えない。一部を走査できなかったのに、コーパスが ready だと報告してはならない
+  // （ready は旧形式 -> 構造化形式への一方向の切り替えを引き起こすため）。）
   let unreadableDirs = 0;
   const scannedRoots = await Promise.all(
     roots.map(async ({ root, scope }) => {
@@ -287,6 +329,9 @@ export async function scanMemoryMetadataCorpusStatus(params: {
           // A frontmatter-malformed file is unmigratable (the candidate scan
           // excludes it) and invisible to recall either way; counting it as
           // legacy would pin the corpus to legacy mode forever.
+          // （frontmatter が壊れたファイルは移行不能（候補の走査で除外される）で、いずれにせよ
+          // リコールからも見えない。これを旧形式として数えると、コーパスが永遠に旧形式モードに
+          // 固定されてしまう。）
           legacy:
             !validation.valid &&
             !validation.missingOrInvalidFields.includes(
@@ -322,6 +367,9 @@ export async function scanMemoryMetadataCorpusStatus(params: {
   };
 }
 
+// 【補足】移行処理が「所有する」（生成・上書きしてよい）frontmatter のキー。これ以外のキーは
+// ユーザーのものとしてそのまま残す。`as const` で読み取り専用のリテラル型タプルにしている
+// （要素の型が string ではなく 'name' | 'description' | ... になる）。
 const OWNED_FRONTMATTER_KEYS = [
   'name',
   'description',
@@ -336,6 +384,9 @@ interface MergedMetadata {
   validation: StructuredAutoMemoryValidation;
 }
 
+// 【補足】YAML のアンカー（`&name`）を持つノードが、文書内のどこかのエイリアス（`*name`）から
+// 参照されているかを調べる。参照されているノードを置き換えるとエイリアス側の値も変わってしまう
+// ため、その場合は移行を拒否する。visit はノードを巡回し、visit.BREAK で探索を打ち切る。
 function isAnchorReferenced(document: Document, node: Node): boolean {
   let referenced = false;
   visit(document, {
@@ -350,6 +401,13 @@ function isAnchorReferenced(document: Document, node: Node): boolean {
   return referenced;
 }
 
+// 【補足】生成されたメタデータを元ファイルに合成した新しい内容を作る（書き込みはしない）。
+// - relativePath / sourceHash が候補と一致しなければ null（別ファイル/別版への回答）。
+// - 既存 frontmatter が厳密な YAML として読めるなら、欠落・不正なキーだけを CST 上で差し替える。
+//   参照されているアンカーを持つキーなら null。
+// - frontmatter が無ければ、所有キーだけで新しい frontmatter を作る。
+// - 緩いパーサーでしか読めない frontmatter なら null（ユーザーデータを書き換えないため）。
+// 戻り値には合成結果と、その検証結果を含める。
 function mergeMetadata(
   candidate: MemoryMetadataMigrationCandidate,
   metadata: GeneratedMemoryMetadata,
@@ -366,6 +424,9 @@ function mergeMetadata(
     // Splice the owned keys through the YAML CST so hand-maintained comments,
     // anchors, quoting, key order, and unknown fields survive untouched;
     // a parse -> stringify round-trip would rewrite the whole document.
+    // （所有キーは YAML の CST（具象構文木）を通じて差し込み、手で管理されているコメント、アンカー、
+    // 引用符の付け方、キーの順序、未知のフィールドを手付かずのまま残す。parse -> stringify の
+    // 往復だと文書全体が書き換わってしまう。）
     const document = parseDocument(parts.frontmatter, { schema: 'core' });
     if (document.errors.length === 0) {
       try {
@@ -398,6 +459,10 @@ function mergeMetadata(
       // comments, anchors, block scalars, and other non-owned fields into
       // wrong values. Refuse — the file stays byte-identical and is counted
       // as failed, never silently committed with rewritten user data.
+      // （緩いパーサーだけが受け付ける frontmatter（例: タブによるインデント）。parseYaml の
+      // ベストエフォートな結果から作り直すと、コメント、アンカー、ブロックスカラー、その他の
+      // 所有外フィールドが誤った値に書き換わってしまう。拒否する — ファイルはバイト単位で同一のまま
+      // 残り、失敗として数えられる。書き換えたユーザーデータを黙ってコミットすることは決してない。）
       return null;
     }
     const frontmatter: Record<string, unknown> = {};
@@ -416,8 +481,17 @@ function mergeMetadata(
   };
 }
 
+// 【補足】原子的書き込みの直前チェックで競合を検出したことを示す内部用の例外。
 class MigrationConflictError extends Error {}
 
+// 【補足】合成したメタデータをファイルにコミットする。戻り値:
+//   'invalid'  : 合成できない、または合成結果が検証に通らない
+//   'conflict' : canCommit() が false（フォルダ信頼が外れた等）、ファイルの実体が想定と違う、
+//                あるいは走査後に内容が変わっていた（ハッシュ不一致）
+//   'committed': 書き込み成功
+// project スコープではコミットロック内で実行し、書き込み前にインデックス再構築保留を記録、
+// 書き込み後に MEMORY.md を再構築する。atomicWriteFile の assertCanCommit で、rename 直前にも
+// 同じ検証を行う（TOCTOU（チェックと使用の間の競合）対策）。
 export async function commitMigratedMemoryMetadata(
   candidate: MemoryMetadataMigrationCandidate,
   metadata: GeneratedMemoryMetadata,
@@ -485,6 +559,9 @@ export async function commitMigratedMemoryMetadata(
     : commit();
 }
 
+// 【補足】エージェントの最終応答テキストを JSON として解釈する。```json ... ``` のコードフェンスで
+// 囲まれていれば剥がしてからパースする。形の検証はせず型アサーション（as）のみなので、
+// 実際の検証は後段の mergeMetadata / validateStructuredAutoMemoryDocument が担う。
 function parseAgentMetadata(text: string | undefined): GeneratedMemoryMetadata {
   const trimmed = text?.trim() ?? '';
   const json = trimmed.startsWith('```')
@@ -493,6 +570,14 @@ function parseAgentMetadata(text: string | undefined): GeneratedMemoryMetadata {
   return JSON.parse(json) as GeneratedMemoryMetadata;
 }
 
+// 【補足】フォークしたエージェント（runForkedAgent、ツール無し・1 ターン）に、1 ファイル分の
+// メタデータを JSON で生成させる。
+// - システムプロンプト: 「JSON 1 つだけ返す」「既存の有効な値は変えず、欠落/不正なものだけ埋める」
+//   「type / category は列挙値から選ぶ」「keywords は 2〜6 個、usage_scenarios は 1〜3 個」等。
+// - タスクプロンプト: 対象ファイルのパス・ハッシュ、既存キーワードの語彙（vocabulary）、
+//   前回の検証失敗フィールド（あれば）、そして <memory-file> タグで囲んだファイル内容。
+// - deriveConfig で自動メモリ用プロンプトとユーザーメモリを空にし、余計な文脈を入れない。
+// - suppressChatRecording でチャット記録（セッション履歴）には残さない。
 async function generateMemoryMetadataWithAgent(
   config: Config,
   candidate: MemoryMetadataMigrationCandidate,
@@ -545,6 +630,9 @@ async function generateMemoryMetadataWithAgent(
     // No cancelled arm: the caller only rethrows this on an aborted
     // signal, and the manager then logs a cancelled event without the
     // message, so the text would never reach anyone.
+    // （キャンセル用の分岐は無い: 呼び出し側はシグナルが中断済みのときにしかこれを再送出せず、
+    // その場合 manager はメッセージ無しでキャンセルイベントをログに残すので、この文言が誰かに
+    // 届くことはない。）
     throw new Error(
       terminateReasonMessage(
         result.terminateReason,
@@ -563,6 +651,18 @@ async function generateMemoryMetadataWithAgent(
   };
 }
 
+// 【補足】移行の本体。手順:
+//   1. 各ルートの MEMORY.md がシンボリックリンクなら拒否（例外）。
+//   2. 全ファイル数と移行候補を走査する。
+//   3. 候補があれば、キーワード語彙を作るために同じスコープのコーパスを走査する（無ければ省略）。
+//   4. 候補ごとに（最大 10 件・本文 40,000 文字まで）:
+//      a. 生成メタデータでは直せない拒否条件（YAML エラー、参照されたアンカー）なら failed。
+//      b. エージェントでメタデータを生成。合成結果が検証に失敗したら、失敗フィールドを伝えて 1 回だけ再生成。
+//      c. commitMigratedMemoryMetadata でコミット。成功したら語彙コーパスに反映する。
+//      中断（AbortSignal）時は、それまでにコミットしたルートのインデックスを再構築してから例外を投げる。
+//   5. 全ルートのインデックスを再構築し、残りの旧形式ファイル数を再計測して返す。
+// canCommit: project / team スコープでは、開始時に信頼済みだったフォルダが途中で未信頼に
+// なったらコミットを止める。
 export async function runMemoryMetadataMigration(params: {
   config: Config;
   projectRoot: string;
@@ -630,6 +730,8 @@ export async function runMemoryMetadataMigration(params: {
   // The vocabulary corpus is only rendered inside the candidate loop; a
   // no-op run (the steady state once a corpus is migrated) must not pay
   // for a full-corpus scan.
+  // （語彙コーパスは候補のループ内でしか描画されない。何もしない実行（コーパスの移行が済んだ後の
+  // 定常状態）で、コーパス全体の走査コストを払ってはならない。）
   const docs: ScannedAutoMemoryDocument[] =
     candidates.length === 0
       ? []
@@ -695,6 +797,8 @@ export async function runMemoryMetadataMigration(params: {
       );
       // These refusals cannot be repaired by generated metadata; do not spend
       // model calls or starve later candidates on them.
+      // （これらの拒否理由は生成メタデータでは修復できない。モデル呼び出しを費やしたり、
+      // 後続の候補の処理枠を食いつぶしたりしないようにする。）
       if (
         document.errors.length ||
         OWNED_FRONTMATTER_KEYS.some((key) => {
@@ -760,6 +864,8 @@ export async function runMemoryMetadataMigration(params: {
         // Tell the writer which fields failed instead of silently counting the
         // file as failed; one informed retry fixes bound violations the prompt
         // contract could not prevent.
+        // （ファイルを黙って失敗扱いにする代わりに、どのフィールドが失敗したかを書き手（エージェント）に
+        // 伝える。情報付きの 1 回の再試行で、プロンプト上の約束では防げなかった上限違反を直せる。）
         metadata = await generate(merged.validation.missingOrInvalidFields);
       }
       const status = await commitMigratedMemoryMetadata(
@@ -776,6 +882,9 @@ export async function runMemoryMetadataMigration(params: {
           // The committed doc re-enters the vocabulary corpus: give it its
           // real mtime so the recency-sorted budget keeps the term it just
           // established instead of ranking the newest file as the oldest.
+          // （コミットした文書は語彙コーパスに再投入される: 実際の mtime を与えることで、
+          // 新しさ順に並べた予算内で、今確立したばかりの用語が残るようにする（最新のファイルを
+          // 最古として扱ってしまわないように）。）
           const stats = await fs.stat(candidate.filePath);
           const migratedDoc = parseAutoMemoryTopicDocument(
             candidate.filePath,
@@ -798,6 +907,8 @@ export async function runMemoryMetadataMigration(params: {
           // The commit already succeeded; a file deleted or replaced in the
           // instant before this re-read skips the vocabulary re-entry and
           // must not be double-counted as a failure.
+          // （コミットは既に成功している。この再読み込みの直前にファイルが削除・置換された場合は、
+          // 語彙への再投入をスキップするだけで、失敗として二重に数えてはならない。）
           debugLogger.error('Post-commit vocabulary re-entry failed:', error);
         }
       } else if (status === 'conflict') {
@@ -814,6 +925,8 @@ export async function runMemoryMetadataMigration(params: {
     }
   }
   // A previous run may have committed metadata before its index write failed.
+  // （以前の実行が、インデックスの書き込みに失敗する前にメタデータをコミットしていた可能性がある。）
+  // 【補足】そのため今回コミットが無くても、全ルートのインデックス再構築を試みる。
   try {
     await rebuildIndexes(roots);
   } catch (error) {

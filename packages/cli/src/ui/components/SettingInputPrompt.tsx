@@ -12,6 +12,15 @@ import { t } from '../../i18n/index.js';
 import { useKeypress, type Key } from '../hooks/useKeypress.js';
 import { renderSoftwareCursor } from '../utils/software-cursor.js';
 
+// 【補足】このファイルの役割: 拡張機能（extension）などが必要とする設定値（API キーや
+// 環境変数など）を、1 項目ずつユーザーに入力してもらうプロンプト。
+// sensitive（機密）な値なら入力をアスタリスクで隠す PasswordInput、そうでなければ
+// 共通の TextInput を使う。
+// 主な呼び出し元: packages/cli/src/ui/components/DialogManager.tsx（uiState.settingInputRequests の
+// 先頭要求を表示）と packages/cli/src/ui/components/extensions/ExtensionsManagerDialog.tsx。
+
+// 【補足】sensitive: true ならパスワード入力のように値を伏せ字にする。
+// onSubmit / onCancel: 確定・キャンセル時に呼び出し元へ結果を返すコールバック。
 type SettingInputPromptProps = {
   settingName: string;
   settingDescription: string;
@@ -21,6 +30,8 @@ type SettingInputPromptProps = {
   terminalWidth: number;
 };
 
+// 【補足】文字コード 32（空白）〜126（~）の印字可能な ASCII 文字かを判定する。
+// 制御文字やエスケープシーケンスが機密値に混入しないようにするためのフィルター。
 const isPrintableAscii = (character: string) => {
   const charCode = character.charCodeAt(0);
   return charCode >= 32 && charCode <= 126;
@@ -28,6 +39,11 @@ const isPrintableAscii = (character: string) => {
 
 /**
  * A simple password input component that masks the input with asterisks.
+ *
+ * 日本語
+ * 入力をアスタリスク（*）で伏せ字にする簡易パスワード入力コンポーネント。
+ * 【補足】TextInput を使わず useKeypress で 1 キーずつ自前処理している。表示は伏せ字だが、
+ * value 自体は平文のまま親（SettingInputPrompt）の state に保持される。
  */
 const PasswordInput = ({
   value,
@@ -42,6 +58,8 @@ const PasswordInput = ({
 }) => {
   useKeypress(
     (key: Key) => {
+      // 【補足】ペースト（bracketed paste）時は sequence に貼り付け文字列全体が入るので、
+      // 印字可能文字だけを残して末尾に追加する。
       if (key.paste) {
         const pastedValue = key.sequence
           .split('')
@@ -54,24 +72,28 @@ const PasswordInput = ({
       }
 
       // Handle submit
+      // 確定（Enter）の処理
       if (key.name === 'return') {
         onSubmit();
         return;
       }
 
       // Handle backspace
+      // バックスペースの処理（カーソル移動は無いので常に末尾 1 文字を削除）
       if (key.name === 'backspace' || key.name === 'delete') {
         onChange(value.slice(0, -1));
         return;
       }
 
       // Handle clear (Ctrl+U)
+      // 全消去（Ctrl+U）の処理
       if (key.ctrl && key.name === 'u') {
         onChange('');
         return;
       }
 
       // Handle printable characters
+      // 印字可能文字の処理（Ctrl/Meta 修飾なしの 1 文字入力のみ受け付ける）
       if (key.sequence && !key.ctrl && !key.meta && key.sequence.length === 1) {
         if (isPrintableAscii(key.sequence)) {
           onChange(value + key.sequence);
@@ -115,6 +137,8 @@ export const SettingInputPrompt = (props: SettingInputPromptProps) => {
 
   const [value, setValue] = useState('');
 
+  // 【補足】Esc でキャンセル。PasswordInput / TextInput 側のキーハンドラーとは別に登録しており、
+  // どちらの入力モードでも Esc が効くようにしている。
   useKeypress(
     (key) => {
       if (key.name === 'escape') {
@@ -124,6 +148,7 @@ export const SettingInputPrompt = (props: SettingInputPromptProps) => {
     { isActive: true },
   );
 
+  // 【補足】空白だけの値は送信しない（Enter を押しても何も起きない）。送信値自体は trim しない。
   const handleSubmit = () => {
     if (value.trim()) {
       onSubmit(value);

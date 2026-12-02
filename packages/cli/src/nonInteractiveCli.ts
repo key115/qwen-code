@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 非対話（ヘッドレス）モードで 1 つのユーザー入力を処理する中核。
+// `qwen -p "..."` のようなワンショット実行や、SDK 向け stream-json セッションの各ターンで
+// runNonInteractive() が呼ばれ、プロンプト前処理（スラッシュコマンド・@参照・画像の vision bridge）→
+// LLM へのストリーミング送信 → ツール呼び出し（Tool Calling）の実行 → 結果の再送信、というエージェントループを回し、
+// 出力を TEXT / JSON / STREAM_JSON の各形式でアダプター経由で書き出す。
+// 加えて Goal（自律継続ゴール）、cron/loop のスケジュール実行、バックグラウンドタスク・エージェント、
+// structured_output（構造化出力）契約、実行予算（RunBudget）、Mod フックなどの終了処理もここで扱う。
+// 主な呼び出し元: packages/cli/src/llm.tsx（ワンショット実行）、
+// packages/cli/src/nonInteractive/session.ts（stream-json セッションの各ユーザーメッセージ処理）。
+// スラッシュコマンドは nonInteractiveCliCommands.ts、補助関数は nonInteractive/nonInteractiveHelpers.ts にある。
+
 import { t } from './i18n/index.js';
 import { isWrappedSystemReminderPart } from '@qwen-code/qwen-code-core/core/environmentContext.js';
 import { getLastApiPromptCancellation } from '@qwen-code/qwen-code-core/services/session-api-history.js';
@@ -132,6 +143,8 @@ import { cleanupReviewWorktreeLeases } from './services/review-worktree-lease.js
 
 const debugLogger = createDebugLogger('NON_INTERACTIVE_CLI');
 
+// 【補足】ターンが中断（Ctrl+C 相当の AbortSignal、SDK からの interrupt など）されたことを表す例外。
+// nonInteractive/session.ts が instanceof で判定し、セッション全体を落とさずに次の入力を待つために使う。
 export class TurnInterruptedError extends Error {
   constructor() {
     super('Operation cancelled.');
@@ -139,7 +152,8 @@ export class TurnInterruptedError extends Error {
   }
 }
 
-/** `$.turn.abort` ends the turn as an interrupt does, in every mode. */
+/** `$.turn.abort` ends the turn as an interrupt does, in every mode. （Mod から `$.turn.abort` が呼ばれた場合、どのモードでも割り込みと同じようにターンを終了させる） */
+// 【補足】TurnInterruptedError を継承しているので、呼び出し側は通常の中断と同じ経路で処理できる。メッセージだけ差し替えている。
 class ModTurnAbortedError extends TurnInterruptedError {
   constructor() {
     super();
@@ -147,6 +161,9 @@ class ModTurnAbortedError extends TurnInterruptedError {
   }
 }
 
+// 【補足】Config ごとに「バックグラウンドエージェントを復元済みのセッション ID」を記録する。
+// WeakMap（キーが GC されるとエントリも消える Map。Java の WeakHashMap 相当）なので Config 破棄時にリークしない。
+// 同じセッションで runNonInteractive() が複数回呼ばれても復元処理を 1 回に抑えるため。
 const restoredBackgroundAgentSessions = new WeakMap<Config, Set<string>>();
 
 /**
@@ -157,6 +174,13 @@ const restoredBackgroundAgentSessions = new WeakMap<Config, Set<string>>();
  * notification on a later microtask — without a brief holdback the
  * structured-output run would silently drop those events. Capped so a
  * slow agent can't block exit indefinitely.
+ *
+ * 日本語
+ * structured_output（構造化出力）の成功経路で `abortAll()` を呼んだ後、実行中のバックグラウンドタスクが
+ * 終端の `task_notification` を出すのを待つ最大時間（ミリ秒）。タスクは `abortAll` で同期的に
+ * キャンセル済みとマークされるが、通知自体はタスクハンドラーが後のマイクロタスクで発行する。
+ * 少し待たないと structured-output の実行はそのイベントを黙って取りこぼす。
+ * 遅いエージェントが終了を無期限に妨げないよう上限を設けている。
  */
 const STRUCTURED_SHUTDOWN_HOLDBACK_MS = 500;
 
@@ -164,9 +188,16 @@ const STRUCTURED_SHUTDOWN_HOLDBACK_MS = 500;
  * The memory-wait window for a one-shot run whose caller supplied no stop
  * signal (the `llm.tsx` shape). Mirrors the stream-JSON session's
  * `EOF_MEMORY_WAIT_TIMEOUT_MS`; each drain arms its own window.
+ *
+ * 日本語
+ * 呼び出し元が停止シグナルを渡さないワンショット実行（`llm.tsx` からの呼び出し形）で、
+ * メモリ処理（バックグラウンドのメモリ抽出など）の完了を待つ時間枠。stream-JSON セッション側の
+ * `EOF_MEMORY_WAIT_TIMEOUT_MS` と揃えている。待機（drain）のたびに個別の時間枠を設定する。
  */
 const ONE_SHOT_MEMORY_WAIT_TIMEOUT_MS = 5_000;
 
+// 【補足】プロンプトが loop.md 用のセンチネル（/loop で登録された特殊な目印文字列）か、
+// autonomous（自律実行）用センチネルかを判定する。どちらもヘッドレスでは展開できないのでスキップ対象。
 function isHeadlessLoopSentinel(prompt: string): boolean {
   return (
     detectLoopSentinel(prompt) !== null ||
@@ -188,6 +219,18 @@ function isHeadlessLoopSentinel(prompt: string): boolean {
  *
  * Shared between the main-turn and drain-turn synthesis sites so a
  * future wording change can't desync them.
+ *
+ * 日本語
+ * 同じターン内で兄弟の `structured_output` 呼び出しが終端出力として優先されたため実行を抑止された
+ * `tool_use` ブロックに対して、合成する `tool_result` の本文。
+ *
+ * 2 種類ある。成功経路の本文は末尾の「必要なら別ターンで再発行してください」という一文を省く。
+ * 合成直後にセッションが終了するため、モデルも SDK 利用者もその助言に従えないからである。
+ * リトライ経路の本文はその一文を残す。structured 呼び出しが検証に失敗した場合、モデルは次のターンで
+ * これらのパーツを受け取り、抑止された呼び出しを正当に再発行し得るためである。
+ *
+ * メインターンとドレインターン（キューに溜まった入力を処理するターン）の両方の合成箇所で共有し、
+ * 将来文言を変えても両者がずれないようにしている。
  */
 const SUPPRESSED_OUTPUT_SUCCESS =
   "Skipped: this turn's structured_output contract took precedence as the terminal output.";
@@ -212,6 +255,11 @@ import { LoopReason } from '@qwen-code/qwen-code-core/telemetry/types.js';
 import { formatLoopDetectedMessage } from './utils/loop-detected-message.js';
 import type { LoopStop } from './utils/loop-detected-message.js';
 
+// 【補足】ヘッドレス実行中の Goal ターン 1 回分の状態。
+// permit: GoalRuntime から得たターン実行許可（goalId/revision/turnId の組）。
+// controller: このターンだけを中断するための AbortController。
+// origin: 'runtime' は Goal ランタイムが自動継続で起こしたターン、'user' はユーザー入力起点のターン。
+// `'runtime' | 'user'` は文字列リテラルのユニオン型（Java の enum に近いが、実体はただの文字列）。
 interface HeadlessGoalTurn extends GoalContinuationTurn {
   permit: GoalTurnPermit;
   turnKey: string;
@@ -219,6 +267,8 @@ interface HeadlessGoalTurn extends GoalContinuationTurn {
   origin: 'runtime' | 'user';
 }
 
+// 【補足】2 つの Goal ターン許可が同一か（goalId・revision・turnId がすべて一致するか）を比較する。
+// left が undefined のときは `left?.goalId` が undefined となり false になる（オプショナルチェーン）。
 function sameGoalPermit(
   left: GoalTurnPermit | undefined,
   right: GoalTurnPermit,
@@ -236,6 +286,18 @@ function sameGoalPermit(
  * Exported so its shape can be pinned directly: the states worth checking --
  * a Goal mid-run, one with no budget, one that has billed nothing -- are far
  * cheaper to construct as snapshots than to drive a headless run into.
+ *
+ * 日本語
+ * Goal 操作の結果を TEXT 形式で表現したもの。
+ *
+ * 出力の形を直接テストで固定できるよう export している。確認したい状態（実行途中の Goal、予算なしの Goal、
+ * まだ何も消費していない Goal など）は、ヘッドレス実行を実際に回して作るよりスナップショットとして
+ * 組み立てる方がずっと安価だからである。
+ *
+ * 【補足】出力例:
+ *   Goal active: テストを全部通す
+ *   Usage: 3 of 10 turns · 1,234 tokens
+ *   （非 active なら）Reason: ...
  */
 export function formatGoalState(
   snapshot: GoalSnapshotV2,
@@ -250,6 +312,8 @@ export function formatGoalState(
   const summary = `Goal ${status}: ${goal.objective}`;
   // Spelled out rather than abbreviated: this output is read in a terminal
   // scrollback and piped into scripts, neither of which is helped by `1.2k`.
+  // 省略表記ではなく完全な数値で書く。この出力はターミナルのスクロールバックで読まれたり
+  // スクリプトにパイプされたりするが、どちらにとっても `1.2k` のような表記は役に立たない。
   const usage: string[] = [];
   if (goal.turnCount > 0) {
     const turns = goal.turnBudget ?? goal.turnCount;
@@ -277,12 +341,26 @@ export function formatGoalState(
   // ships it -- and the user doc promises every pause states why.
   // Written to stdout as it is, so it is sanitized: a pause reason can embed
   // a raw provider error.
+  //
+  // 日本語
+  // active 以外のステータスはすべて理由を持つようになったので、2 種類のステータスだけに絞って表示すると、
+  // STREAM_JSON では送られる一時停止中 Goal の理由が TEXT 出力からは落ちてしまう。しかもユーザー向け
+  // ドキュメントは「一時停止には必ず理由が示される」と約束している。
+  // stdout にそのまま書き出すのでサニタイズ（制御文字の除去）する。一時停止理由には
+  // プロバイダーの生のエラーメッセージが含まれ得るためである。
   if (goal.status !== 'active' && goal.lastReason) {
     lines.push(`Reason: ${sanitizeTerminalText(goal.lastReason)}`);
   }
   return lines.join('\n');
 }
 
+// 【補足】ユーザー入力起点のターンについて、Goal ランタイムからターン実行許可（permit）を取得する。
+// 手順:
+//   1. 既に turnKey 用の許可があればそれを、なければ beginTurn() で即時に取得を試みる。
+//   2. 取得できた、または Goal が active でなければ（許可不要）すぐ返す。
+//   3. それ以外（別のターンが実行中で許可が空いていない）は runtime.subscribe() で状態変化を監視し、
+//      許可が出るか Goal が非 active になった時点で resolve する。AbortSignal で中断されたら undefined で resolve。
+// settled フラグで resolve/reject の二重呼び出しを防ぎ、終了時に購読とリスナーを必ず解除する。
 async function claimUserGoalTurn(
   runtime: GoalRuntime,
   turnKey: string,
@@ -342,6 +420,23 @@ async function claimUserGoalTurn(
  * because `setSkipDurableFire` filters it at the scheduler before any fire or
  * lastFiredAt persist (otherwise the tick would be marked fired while the work
  * is skipped — silent loss). This guard's durable branch is kept defensive.
+ *
+ * 日本語
+ * 発火したループ用センチネルのヘッドレスでの扱い。loop.md と autonomous センチネルの展開は現状
+ * 対話モード専用なので、ここでは素のセンチネルを実際のプロンプトに変換できない。空の内容としてモデルに
+ * 送る代わりに、そのティックはスキップ（何もしない）する。`job` がセンチネルだった場合は true を返し、
+ * 呼び出し側はキューへの投入を行わない。
+ *
+ * 繰り返し実行される SESSION（非永続）の loop.md ジョブは、そのままだと `scheduler.sessionSize` に残り続けて
+ * 間隔ごとに再発火し、ヘッドレス実行を永遠に開いたままにしてしまう（実行の保持は sessionSize が 0 に
+ * なったときにだけ解除される）。そのため削除して実行が終了できるようにする。永続（durable）ジョブは
+ * ここでは触らない。将来それを所有するセッションのために保存され、sessionSize にも数えられないからである。
+ * 一回限り（one-shot）のジョブは発火前に既に削除されている。
+ *
+ * 注意: 永続の loop.md センチネルは、ヘッドレスではそもそもこのコールバックに到達しない。
+ * `setSkipDurableFire` がスケジューラー側で、発火や lastFiredAt の保存より前に除外するためである
+ * （そうしないとティックが発火済みと記録される一方で処理はスキップされ、黙って失われる）。
+ * このガードの durable 分岐は防御的に残しているもの。
  */
 export function skipHeadlessLoopSentinel(
   scheduler: CronScheduler,
@@ -354,6 +449,9 @@ export function skipHeadlessLoopSentinel(
     // A user created this recurring loop.md cron via /loop in interactive mode;
     // deleting it here is otherwise silent, so leave a trace of why it vanished
     // from `cron list` when the same workspace is later run headless.
+    // この繰り返し loop.md cron はユーザーが対話モードの /loop で作成したもの。ここで削除すると
+    // 他には何の痕跡も残らないので、後で同じワークスペースをヘッドレスで実行したときに
+    // `cron list` から消えた理由が分かるようログを残す。
     debugLogger.debug(
       'skipHeadlessLoopSentinel: cleaning up recurring session loop.md cron in headless mode',
       { jobId: job.id },
@@ -363,13 +461,21 @@ export function skipHeadlessLoopSentinel(
     // has no on-disk work for a session job. Fire-and-forget, but swallow a
     // rejection so a future async delete() can't surface as an unhandled
     // rejection (fatal under Node's --unhandled-rejections=throw).
+    // delete() は await より前にメモリ上のジョブを同期的に削除するので、この呼び出しの直後に行われる
+    // sessionSize のチェックからは既に消えて見える。セッションジョブなので返される Promise に
+    // ディスク上の処理はない。投げっぱなし（fire-and-forget）にするが、将来 delete() が非同期化しても
+    // 未処理の Promise 拒否（unhandled rejection。Node の --unhandled-rejections=throw では致命的）
+    // にならないよう、拒否は握りつぶす。
     void scheduler.delete(job.id).catch(() => {
       /* session job: nothing to clean up on a delete failure */
+      /* （セッションジョブなので削除失敗時に後始末するものはない） */
     });
   }
   return true;
 }
 
+// 【補足】プロバイダー（LLM API）が同じツール呼び出し ID を重複して返し続けた場合に、
+// ループ検出としてターンを止めるときの停止理由。
 const PROVIDER_DUPLICATE_ID_LOOP_STOP: LoopStop = {
   loopType: LoopType.GLOBAL_TOOL_CALL_DUPLICATE,
   loopReason: LoopReason.PROVIDER_DUPLICATE_ID,
@@ -382,6 +488,8 @@ function emitLoopDetectedMessage(
   const message = formatLoopDetectedMessage(stop);
   // In TEXT mode the adapter swallows LoopDetected, so we print here. In
   // JSON modes the adapter emits a structured result, which is enough.
+  // TEXT モードではアダプターが LoopDetected イベントを捨てるので、ここで stderr に表示する。
+  // JSON 系モードではアダプターが構造化された結果を出すので、それで十分。
   if (config.getOutputFormat() !== OutputFormat.TEXT) {
     return message;
   }
@@ -389,7 +497,9 @@ function emitLoopDetectedMessage(
   return message;
 }
 
-/** Emits a slash command's reply as an assistant message. */
+/** Emits a slash command's reply as an assistant message. （スラッシュコマンドの応答をアシスタントメッセージとして出力する） */
+// 【補足】`as unknown as ...` は二段キャストで型チェックを迂回している（Java の強制キャストに近い）。
+// アダプターの processEvent が受け取る LLM ストリームイベントの形を最小限だけ作って流し込むため。
 function emitNonInteractiveAssistantText(
   adapter: JsonOutputAdapterInterface,
   message: string,
@@ -405,6 +515,13 @@ function emitNonInteractiveAssistantText(
 /**
  * Emits a final message for slash command results.
  * Note: systemMessage should already be emitted before calling this function.
+ *
+ * 日本語
+ * スラッシュコマンドの結果について最終メッセージを出力する。
+ * 注意: この関数を呼ぶ前に systemMessage は出力済みである必要がある。
+ *
+ * 【補足】beforeEmit は result を出す直前に呼ばれるフック（メモリタスク待ちなどの後始末用）。
+ * LLM 呼び出しを伴わないため apiDurationMs / numTurns は 0 で固定。
  */
 async function emitNonInteractiveFinalMessage(params: {
   message: string;
@@ -418,6 +535,8 @@ async function emitNonInteractiveFinalMessage(params: {
 
   // JSON output mode: emit assistant message and result
   // (systemMessage should already be emitted by caller)
+  // JSON 出力モード: アシスタントメッセージと result を出力する
+  // （systemMessage は呼び出し元が出力済みのはず）
   emitNonInteractiveAssistantText(adapter, message);
 
   const metrics = uiTelemetryService.getMetrics();
@@ -448,18 +567,38 @@ async function emitNonInteractiveFinalMessage(params: {
  * @param adapter - Optional JSON output adapter for structured output formats.
  * @param userMessage - Optional CLI user message payload for preformatted input.
  * @param controlService - Optional control service for future permission handling.
+ *
+ * 日本語
+ * `runNonInteractive` の実行を上書きするための任意オプション。
+ * （各 @param の訳）abortController: キャンセル用の AbortController / adapter: 構造化出力形式用の
+ * JSON 出力アダプター / userMessage: 整形済み入力として渡す CLI ユーザーメッセージ /
+ * controlService: 将来の権限処理用の制御サービス。
+ *
+ * 【補足】ワンショット実行（llm.tsx）はほぼ空のまま渡し、stream-json セッション（nonInteractive/session.ts）は
+ * adapter・abortController・controlService・recoverableCancellation などを渡してセッションを使い回す。
+ * 全プロパティが `?:`（オプショナル）なので、Java のビルダーの代わりにオブジェクトリテラルで必要な分だけ指定する。
  */
 export interface RunNonInteractiveOptions {
+  // 【補足】人間が入力したプロンプトの元情報（ワークフロー意図の判定などに使う）。
   humanInput?: HumanPromptInput;
   /**
    * A structured SDK message whose `input` also carries blocks that are not
    * text: its text blocks, which the Mods' prompt.submit hooks hear, and its
    * other blocks as `input` serializes them, which follow a rewritten text.
+   *
+   * 日本語
+   * `input` にテキスト以外のブロックも含む構造化 SDK メッセージ。text は Mod の prompt.submit フックが
+   * 受け取るテキストブロック、blocks は `input` がシリアライズした形のその他ブロックで、
+   * （フックで）書き換えられたテキストの後ろに続けられる。
    */
   promptParts?: { text: string; blocks: string[] };
   /**
    * An SDK message no person typed: it carries tool blocks or answers a tool
    * call. The Mods' prompt.submit hooks do not hear it.
+   *
+   * 日本語
+   * 人間が入力したのではない SDK メッセージであることを示す。ツールブロックを含むか、
+   * ツール呼び出しへの応答である。Mod の prompt.submit フックはこれを受け取らない。
    */
   fromTool?: boolean;
   modSession?: ModSession;
@@ -471,14 +610,22 @@ export interface RunNonInteractiveOptions {
   notificationDisplayText?: string;
   captureMonitorNotifications?: boolean;
   captureMonitorRegistrations?: boolean;
+  // 【補足】result を出力し終えた直後に呼ばれるコールバック。session.ts の continue 処理が
+  // 「結果は送達済み」と記録するのに使う（後述の emitResult を参照）。
   onResultEmitted?: () => void;
-  /** Stop memory waiting at the session EOF deadline without cancelling a turn. */
+  /** Stop memory waiting at the session EOF deadline without cancelling a turn. （ターンをキャンセルせずに、セッション EOF の期限でメモリ待ちを打ち切るためのシグナル） */
   memoryWaitStopSignal?: AbortSignal;
   /**
    * Emit a terminal result and return from this turn when its controller is
    * aborted with {@link TurnInterruptedError}, instead of exiting the process.
    * Reusable stream-json sessions use this so a protocol interrupt does not
    * tear down the session; one-shot callers retain the process-level default.
+   *
+   * 日本語
+   * コントローラーが {@link TurnInterruptedError} で中断されたとき、プロセスを終了させる代わりに
+   * 終端の result を出力してこのターンから戻る。使い回し可能な stream-json セッションはこれを使い、
+   * プロトコル上の割り込みでセッションが壊れないようにする。ワンショット呼び出しはプロセス単位の
+   * 既定動作（終了）のままにする。
    */
   recoverableCancellation?: boolean;
   /**
@@ -488,6 +635,13 @@ export interface RunNonInteractiveOptions {
    * semantics, and dangling tool calls are closed with synthesized error
    * functionResponses sent as a ToolResult. When the last turn ended
    * cleanly the run emits a no-op result and exits 0.
+   *
+   * 日本語
+   * `input` を送信する代わりに（`input` は無視される）、チャット履歴上で最後に未完了だったターンを
+   * 再開する。新しいユーザーメッセージは記録に入らない。末尾に取り残されたユーザーエントリは
+   * Retry の意味で再送信され、応答のないツール呼び出しは合成したエラー functionResponse を
+   * ToolResult として送ることで閉じられる。最後のターンが正常に終わっていた場合は、何もしない
+   * result を出して終了コード 0 で終わる。
    */
   continueInterrupted?: boolean;
 }
@@ -509,6 +663,23 @@ export interface RunNonInteractiveOptions {
  * differently from the TUI. A valid ToolCall envelope uses its hidden target's
  * identity for the same reason. An unregistered tool resolves to `undefined`,
  * which {@link isToolCallConcurrencySafe} treats as unsafe.
+ *
+ * 日本語
+ * ヘッドレスのツール呼び出し要求を、並行実行の安全性（concurrency safety）に基づいて連続したバッチに
+ * 分割する。対話モードのスケジューラー（CoreToolScheduler）と同じ動作。連続する並行安全な呼び出し
+ * （独立したサブエージェント、読み取り専用のシェル、純粋な読み取り）は 1 つの並列バッチにまとめ、
+ * 安全でない呼び出し（編集、書き込み、状態を変えるシェル）はそれぞれ単独の逐次バッチになる。
+ * 要求の順序は保たれる。
+ *
+ * core の `partitionByConcurrencySafety` を再利用し、ヘッドレスと対話の両ランタイムが同じ分割
+ * アルゴリズムを共有して、どのツールを並列化するかで食い違わないようにしている。Kind（ツール種別）は
+ * ツールの正規名（実行時や対話スケジューラーと同様に `canonicalToolName` で求める）でレジストリから
+ * 解決するので、旧エイリアス（例: `grep` に対する `search_file_content`）も同じ安全性で分類され、
+ * TUI と異なる並列化にはならない。同じ理由で、有効な ToolCall エンベロープは隠れた対象ツールの
+ * 識別情報を使う。未登録のツールは `undefined` に解決され、{@link isToolCallConcurrencySafe} は
+ * それを安全でないものとして扱う。
+ *
+ * 【補足】例: [read_file, read_file, edit, glob] → [[read_file, read_file], [edit], [glob]]
  */
 function partitionHeadlessToolCalls(
   requests: ToolCallRequestInfo[],
@@ -517,6 +688,11 @@ function partitionHeadlessToolCalls(
   // A PreToolUse or PermissionRequest hook can replace a read-only command
   // after this check, so such a shell call runs alone. A skill earlier in
   // the batch may register those hooks before the call runs.
+  //
+  // 日本語
+  // PreToolUse / PermissionRequest フックはこの判定の後で読み取り専用コマンドを別のコマンドに
+  // 差し替えられるので、そうしたシェル呼び出しは単独で実行する。またバッチ内で先に呼ばれた skill が
+  // 実行前にそれらのフックを登録する可能性もある（skillBefore はそれを追跡するフラグ）。
   let skillBefore = false;
   return partitionByConcurrencySafety(requests, (request) => {
     const executionRequest = getHeadlessExecutionRequest(request, config);
@@ -540,6 +716,11 @@ function partitionHeadlessToolCalls(
   });
 }
 
+// 【補足】`tool_call` という汎用ラッパーツール（遅延ロードされ隠れているツールを名前指定で呼ぶためのもの）
+// 経由の要求を、実際に実行される対象ツールの要求に展開する。
+// args.name が対象ツール名、args.arguments がその引数（JSON 文字列の場合はパースする）。
+// 形式が不正、または対象が「遅延かつ非表示」のツールでなければ元の要求をそのまま返す。
+// 並行安全性の判定（partitionHeadlessToolCalls）で、ラッパーではなく中身のツールの種別を見るために使う。
 function getHeadlessExecutionRequest(
   request: ToolCallRequestInfo,
   config: Config,
@@ -581,6 +762,21 @@ function getHeadlessExecutionRequest(
 
 /**
  * Executes the non-interactive CLI flow for a single request.
+ *
+ * 日本語
+ * 1 件のリクエストについて非対話 CLI の処理フローを実行する。
+ *
+ * 【補足】引数: config（セッション全体の設定・各種サービスへの入口）、settings（ユーザー/ワークスペース設定）、
+ * input（ユーザーのプロンプト文字列）、prompt_id（このリクエストの ID。テレメトリやログの紐付けに使う）、
+ * options（RunNonInteractiveOptions）。戻り値は終了コード（0 = 成功）。
+ * 主な呼び出し元: packages/cli/src/llm.tsx（`qwen -p` などのワンショット）、
+ * packages/cli/src/nonInteractive/session.ts（stream-json セッションの各ターン）。
+ * 大まかな流れ:
+ *   1. 出力アダプター・Mod セッション・各種状態（ターン数、Goal、バックグラウンドタスク等）を準備
+ *   2. スラッシュコマンド / @参照 / 画像を処理して最初のメッセージを組み立てる
+ *   3. LLM へ送信 → ストリームを処理 → ツール呼び出しを実行 → 結果を再送信、を終了まで繰り返す
+ *   4. キューされた通知・cron・Goal 継続ターンを処理（drain）
+ *   5. result を出力し、後始末（テレメトリ停止、ワークツリー掃除など）をして終了コードを返す
  */
 export async function runNonInteractive(
   config: Config,
@@ -589,8 +785,13 @@ export async function runNonInteractive(
   prompt_id: string,
   options: RunNonInteractiveOptions = {},
 ): Promise<number> {
+  // 【補足】promptIdContext は AsyncLocalStorage（非同期処理をまたいで値を引き継ぐ仕組み。
+  // Java の ThreadLocal に近い）で、この中で起きる全処理から現在の prompt_id を参照できるようにする。
   return promptIdContext.run(prompt_id, async (): Promise<number> => {
     // Create output adapter based on format
+    // 出力形式に応じて出力アダプターを作る
+    // 【補足】呼び出し元がアダプターを渡していればそれを使う（セッションで共有）。なければ
+    // STREAM_JSON なら StreamJsonOutputAdapter、それ以外（TEXT / JSON）は JsonOutputAdapter を作る。
     let adapter: JsonOutputAdapterInterface;
     const outputFormat = config.getOutputFormat();
 
@@ -609,15 +810,23 @@ export async function runNonInteractive(
       options.modSession ?? ModSession.create(config, settings, adapter);
     const ownsModSession = options.modSession === undefined;
     // The prompt's turn, from its admission to its answer or its exit.
+    // このプロンプトのターン（受理されてから、応答するか終了するまで）。Mod へ通知するためのもの。
+    // 【補足】ownsAdapter / ownsModSession は「この関数内で生成したか」を示し、true のときだけ
+    // この関数が最後に close/finalize の責任を持つ（共有物は呼び出し元が片付ける）。
     let modTurn: ModTurn | undefined;
     const unsubscribeRecordingFailure = ownsAdapter
       ? subscribeToHeadlessChatRecordingFailures(config, adapter)
       : undefined;
     let chatRecordingSettlement: Promise<void> | undefined;
+    // 【補足】終端出力（result）を書く前に 1 回だけ行う後始末。Mod ターンの完了通知、Mod セッションのクローズ、
+    // チャット記録（会話履歴ファイル）の書き込み完了待ちを行う。`??=` は「未設定のときだけ代入」で、
+    // 何度呼ばれても同じ Promise を返す（初回だけ実行されるメモ化）。
     const settleBeforeTerminalOutput = (): Promise<void> => {
       chatRecordingSettlement ??= (async () => {
         // An exit that did not reach the answer ended the turn on its way. A
         // tripped run budget aborts the same controller, but is an error.
+        // 応答に到達せずに終了した場合は、その途中でターンが終わったことになる。実行予算の超過も
+        // 同じコントローラーを中断させるが、こちらはエラー扱いとする。
         await modTurn?.complete(
           abortController.signal.aborted && !budgetEnforcer.getExceeded()
             ? 'aborted'
@@ -636,6 +845,15 @@ export async function runNonInteractive(
     // for the memory writes the same turn started, bounded only by the run's
     // own abort — the base behavior, so a success path never introduces a
     // wait deadline the base did not have.
+    //
+    // 日本語
+    // ワンショット実行にはセッション EOF の瞬間がない。失敗・キャンセルの終端でも、待機（drain）ごとに
+    // 上限付きの時間枠を設ける。これがないと、メモリ抽出が進行中の `qwen -p` が失敗した場合、エラーの
+    // エンベロープを既に送出した後もプロセスが生き続けてしまう。一方、成功の終端では同じターンが開始した
+    // メモリ書き込みを待ち、その上限は実行自体の中断（abort）だけとする。これは元々の動作であり、
+    // 成功経路で元々なかった待ち期限を新たに持ち込まないためである。
+    // 【補足】優先順位: (1) 呼び出し元の停止シグナルがあればそれで打ち切る、(2) 成功時は無期限、
+    // (3) 失敗時は ONE_SHOT_MEMORY_WAIT_TIMEOUT_MS（5 秒）のタイマーで打ち切る。
     const drainPendingMemoryTasks = (
       successTerminal: boolean = false,
     ): Promise<void> => {
@@ -671,6 +889,9 @@ export async function runNonInteractive(
         // (session.ts) uses it to mark the result as delivered and swallow any
         // later error; if emitResult itself throws, the flag must stay unset so
         // the error still surfaces instead of losing both result and error.
+        // コールバックは出力が成功した後でのみ呼ぶ。continue の呼び出し元（session.ts）はこれで
+        // 結果を送達済みとマークし、以降のエラーを握りつぶす。emitResult 自体が例外を投げた場合は
+        // フラグを未設定のままにして、結果とエラーの両方が失われる代わりにエラーが表に出るようにする。
         adapter.emitResult(result);
         resultEmitted = true;
         options.onResultEmitted?.();
@@ -679,15 +900,21 @@ export async function runNonInteractive(
         // Write the result first, but keep the invocation alive for memory
         // writes — unbounded on a success terminal, as in the base; an
         // error terminal keeps the bounded failure window below.
+        // result は先に書き出すが、メモリ書き込みのためにこの呼び出しは生かしておく。成功の終端では
+        // 元々の動作どおり無期限、エラーの終端では上記の上限付きの失敗用時間枠を使う。
         await drainPendingMemoryTasks(!result.isError);
       }
     };
 
     // Get readonly values once at the start
+    // 読み取り専用の値を最初に一度だけ取得する
     const sessionId = config.getSessionId();
     const permissionMode = config.getApprovalMode() as PermissionMode;
+    // 【補足】/review などが作った一時的な git worktree のリース（借用記録）を片付ける。
+    // registerCleanup でプロセス終了時にも実行されるよう登録する（終了時は git を 1 秒で打ち切る）。
     const cleanupReviewWorktrees = (gitTimeout?: number) => {
       // Review leases live in the tool-writable workspace in this mode.
+      // このモード（シェルのサンドボックス実行）ではレビューのリースはツールが書き込めるワークスペース内にあるので、ここでは扱わない。
       if (config.getShellExecutionSandbox?.()) return;
       cleanupReviewWorktreeLeases({
         sessionId,
@@ -700,10 +927,14 @@ export async function runNonInteractive(
       cleanupReviewWorktrees(1_000),
     );
 
+    // 【補足】turnCount は LLM へ送信したターンの総数、limitedTurnCount は maxSessionTurns の対象になる
+    // ターン数（Goal ランタイムが自動で起こしたターンは数えない）。
     let turnCount = 0;
     let limitedTurnCount = 0;
     let totalApiDurationMs = 0;
     const startTime = Date.now();
+    // 【補足】以下はテレメトリの「インタラクション span」（ユーザー操作 1 回分の計測区間）を追跡する。
+    // 現在どの prompt_id の span を扱っているかを覚えておき、終了時に自分が所有する span だけを閉じる。
     let activeInteractionPromptId = prompt_id;
     let activeInteractionOwner: ReturnType<typeof getActiveInteractionSpan>;
     const selectActiveInteraction = (
@@ -743,6 +974,9 @@ export async function runNonInteractive(
 
     const llmClient = config.getLlmClient();
     const abortController = options.abortController ?? new AbortController();
+    // 【補足】Goal 関連の状態。queuedGoalTurns は Goal ランタイムが要求した継続ターンの待ち行列、
+    // activeGoalTurn は現在実行中の Goal ターン。goalHost は core 側の GoalRuntime に対してこの CLI が
+    // 「ターンを開始・中断できるホスト」として振る舞うためのコールバック実装。
     const queuedGoalTurns: HeadlessGoalTurn[] = [];
     let activeGoalTurn: HeadlessGoalTurn | undefined;
     let goalRuntimeUnsubscribe: (() => void) | undefined;
@@ -800,10 +1034,15 @@ export async function runNonInteractive(
         config.getGoalRuntime().markTurnDelivered(turn.turnKey);
       } catch {
         // Goal runtime is optional during early initialization.
+        // 初期化の早い段階では Goal ランタイムが存在しないこともある。
       }
     };
     let settlingGoalTurn: HeadlessGoalTurn | undefined;
     let goalTurnSettlement: Promise<void> | undefined;
+    // 【補足】エラー・中断・上限到達などで実行を打ち切るとき、実行中の Goal ターンを「安全側に倒して（fail-closed）」閉じる。
+    // 手順: (1) ターンの controller を中断 → (2) 許可がまだ自分のものなら、Goal が active の場合は
+    // 理由付きで pause → (3) チャット記録を flush → (4) finishTurn で許可を返却。
+    // 同じターンに対して複数箇所から呼ばれても、進行中の Promise（goalTurnSettlement）を共有して 1 回だけ実行する。
     const failClosedActiveGoalTurn = (
       reason: string,
       pauseReason?: string,
@@ -867,6 +1106,8 @@ export async function runNonInteractive(
       })();
       return goalTurnSettlement;
     };
+    // 【補足】Goal ターンが正常に終わったときに許可を返却する（finishTurn）。返却処理中に
+    // 実行全体が中断された場合は、予算超過かユーザー割り込みかに応じた理由で Goal を pause する。
     const finishGoalTurn = async (turn: HeadlessGoalTurn): Promise<void> => {
       const runtime = await config.getGoalRuntimeReady();
       if (!sameGoalPermit(runtime.permitForTurn(turn.turnKey), turn.permit)) {
@@ -878,6 +1119,10 @@ export async function runNonInteractive(
         // Read the enforcer here rather than above: `budgetEnforcer` is
         // declared after `finishGoalTurn`, and this listener only ever runs
         // from call sites that follow its `start()`.
+        // 実行予算の判定器はここ（上ではなく）で読む。`budgetEnforcer` は `finishGoalTurn` より後で
+        // 宣言されているが、このリスナーはその `start()` より後の呼び出し箇所からしか実行されない。
+        // 【補足】const は宣言前に参照すると TDZ（一時的デッドゾーン）エラーになるが、
+        // 実行時点で初期化済みなので問題ない、という意味。
         const exceeded = budgetEnforcer.getExceeded();
         abortSettlement ??= runtime
           .dispatch({
@@ -889,6 +1134,10 @@ export async function runNonInteractive(
             // `routeAbort` names a user interrupt. Naming it anything else
             // here would make the recorded reason depend on which side of
             // `finishTurn`'s persistence window the same Ctrl+C landed on.
+            // 予算超過以外でこのコントローラーを中断するのは、シグナルか埋め込み側（embedder）による
+            // 実行キャンセルだけで、`routeAbort` はそれをユーザー割り込みと呼んでいる。ここで別の名前を
+            // 付けると、同じ Ctrl+C が `finishTurn` の永続化処理の前後どちらに当たったかで、
+            // 記録される理由が変わってしまう。
             reason: exceeded
               ? goalPauseReasonForRunBudget(exceeded.kind)
               : GOAL_PAUSE_REASON_USER_INTERRUPT,
@@ -920,6 +1169,14 @@ export async function runNonInteractive(
     // SIGINT so the existing cancellation plumbing carries the abort;
     // `routeAbort` below interprets the reason so the user sees
     // "budget exceeded" instead of a generic "cancelled" envelope.
+    //
+    // 日本語
+    // ヘッドレス / 無人実行のための実行単位の予算制御（issue #4103）。リクエストごとに明示された安全上限は
+    // Goal ターンにも適用され、汎用のセッションターン上限だけがランタイムによる Goal 継続ターンを除外する。
+    // ユーザー起点の SIGINT と同じ abortController に結び付け、既存のキャンセル経路で中断を伝える。
+    // 下の `routeAbort` が中断理由を解釈するので、ユーザーには汎用の「cancelled」ではなく
+    // 「budget exceeded」が表示される。
+    // 【補足】上限は壁時計時間（maxWallTimeSeconds）とツール呼び出し回数（maxToolCalls）。
     const budgetEnforcer = new RunBudgetEnforcer(
       {
         maxWallTimeSeconds: config.getMaxWallTimeSeconds(),
@@ -947,6 +1204,16 @@ export async function runNonInteractive(
      * SIGINT / user-cancel path (exit 130) so existing behavior is
      * preserved. Both branches call into `process.exit(...)` so the
      * `unreachable` throw is only present to keep the type-checker honest.
+     *
+     * 日本語
+     * 中断を検知するすべての箇所で、`handleCancellationError` を直接呼ぶ代わりに呼ばれる。予算超過で
+     * あれば構造化された予算エラー（終了コード 55）を出し、そうでなければ SIGINT / ユーザーキャンセルの
+     * 経路（終了コード 130）に進んで既存の動作を保つ。どちらの分岐も `process.exit(...)` を呼ぶので、
+     * 末尾の「到達不能」の throw は型チェッカーを満足させるためだけにある。
+     *
+     * 【補足】このコメントは下の routeAbort() の説明。abortExitCommitted は「中断による終了処理に入った」
+     * ことを記録し、後続の後始末で二重に終了処理をしないためのフラグ。戻り値型 `Promise<never>` は
+     * 「正常には返らない」ことを型で表す（Java には直接の対応がない）。
      */
     let abortExitCommitted = false;
     const markAbortExitCommitted = (): void => {
@@ -962,6 +1229,9 @@ export async function runNonInteractive(
       await settleBeforeTerminalOutput();
       return handleMaxTurnsExceededError(config);
     };
+    // 【補足】recoverable（回復可能）とは、予算超過ではなく TurnInterruptedError による中断で、
+    // かつ呼び出し元がセッション継続を望む（recoverableCancellation）か Mod による中断の場合。
+    // そのときはワークフロー実行を止めず、理由の例外をそのまま投げて呼び出し元（session.ts）に処理させる。
     const routeAbort = async (): Promise<never> => {
       const exceeded = budgetEnforcer.getExceeded();
       const reason: unknown = abortController.signal.reason;
@@ -1000,6 +1270,10 @@ export async function runNonInteractive(
         // resumable, this throw carries the original budget message
         // so the outer catch's `errorMessage` field stays actionable
         // (vs. a useless literal "unreachable").
+        // 明示的な到達不能箇所。本番では `handleBudgetExceededError` は `never`（`process.exit` を呼ぶ）。
+        // テストが `process.exit` をスタブ化した場合や、将来のリファクタでハンドラーが戻るように
+        // なった場合でも、この throw は元の予算メッセージを運ぶので、外側の catch の `errorMessage`
+        // が役に立つ内容のままになる（役に立たない "unreachable" という文字列ではなく）。
         throw new Error(exceeded.message);
       }
       if (recoverable) throw reason;
@@ -1007,11 +1281,16 @@ export async function runNonInteractive(
       throw new Error('Operation cancelled.');
     };
 
+    // 【補足】メインターンの後に処理する「ローカルキュー」の 1 要素。バックグラウンドタスクの完了通知、
+    // Monitor のイベント、cron の発火、Mod が投入したプロンプトなどがここに積まれ、セッションが
+    // アイドルになったタイミングで 1 件ずつ LLM へのターンとして送られる（drain 処理）。
+    // displayText は SDK / 利用者に見せる文面、modelText はモデルへ送る文面。
     interface LocalQueueItem {
       displayText: string;
       modelText: string;
       sendMessageType: SendMessageType;
       // A prompt a Mod submitted, which runs as a turn of its own.
+      // Mod が投入したプロンプト。独立したターンとして実行される。
       modPrompt?: ModQueuedPrompt;
       todoWorkChainId?: string;
       monitorId?: string;
@@ -1030,6 +1309,7 @@ export async function runNonInteractive(
     const localQueue: LocalQueueItem[] = [];
     // The Mods' own prompts wait for the session to be idle, as the queue's
     // other items do.
+    // Mod 自身のプロンプトも、キューの他の要素と同様にセッションがアイドルになるまで待つ。
     const pullModPrompts = () => {
       for (
         let prompt = modSession?.takeSubmittedPrompt();
@@ -1043,6 +1323,8 @@ export async function runNonInteractive(
           modPrompt: prompt,
         });
     };
+    // 【補足】sdkOnlyMonitorQueue: モデルには送らず SDK 利用者に通知だけするための Monitor イベントの待ち行列。
+    // isCancelledMonitorEvent: 既にキャンセルされた Monitor の「running」イベントは古い情報なので捨てる判定。
     const sdkOnlyMonitorQueue: LocalQueueItem[] = [];
     const isCancelledMonitorEvent = (item: LocalQueueItem) =>
       Boolean(
@@ -1060,6 +1342,8 @@ export async function runNonInteractive(
     };
     // The client did not send a Mod's prompt, so it learns of it as it does of
     // a notification: the text as a user message, then who submitted it.
+    // Mod のプロンプトはクライアントが送ったものではないので、通知と同じ方法で知らせる。
+    // まず本文をユーザーメッセージとして、続いて誰が投入したかを system メッセージとして出す。
     const emitModPromptToSdk = (prompt: ModQueuedPrompt) => {
       adapter.emitUserMessage([{ text: prompt.text }]);
       adapter.emitSystemMessage('mod_prompt', { mod: prompt.plugin });
@@ -1072,6 +1356,8 @@ export async function runNonInteractive(
         }
       }
     };
+    // 【補足】finalizeOneShotMonitors: ワンショット実行の終了時に、残っている Monitor（バックグラウンドの監視処理）を
+    // すべて中断し、以降の Monitor イベントをモデル向けキューに入れないようにして、溜まった通知を SDK にだけ流す。
     let captureMonitorTurnsInLocalQueue = true;
     let oneShotMonitorsFinalized = false;
     const finalizeOneShotMonitors = () => {
@@ -1091,6 +1377,12 @@ export async function runNonInteractive(
     // stdout instead and let the natural return drive cleanup. (Aborting
     // is also wrong: the abort path runs handleCancellationError → exit
     // 130 and re-introduces the same bypass.)
+    //
+    // 日本語
+    // EPIPE（パイプの読み手が先に閉じた。例: `qwen -p ... | head`）のとき、ここで process.exit しない。
+    // それをすると呼び出し元の runExitCleanup → flush() を飛ばし、キュー済みの JSONL 書き込みが失われる。
+    // 代わりに stdout を破棄し、自然な return で後始末を進めさせる（中断させるのも誤り。中断経路は
+    // handleCancellationError → 終了コード 130 となり、同じ飛ばしを再び引き起こす）。
     let pipeBroken = false;
     let workflowApprovalChannelRegistered = false;
     const stdoutErrorHandler = (err: NodeJS.ErrnoException) => {
@@ -1101,6 +1393,8 @@ export async function runNonInteractive(
     };
 
     // Setup signal handlers for graceful shutdown
+    // 穏やかな終了（graceful shutdown）のためのシグナルハンドラーを用意する
+    // 【補足】SIGINT/SIGTERM を受けたら abortController を中断し、進行中の LLM 通信やツール実行を止める。
     const shutdownHandler = () => {
       debugLogger.debug('[runNonInteractive] Shutdown signal received');
       abortController.abort();
@@ -1110,12 +1404,21 @@ export async function runNonInteractive(
     // When teammates send messages to the leader, they
     // accumulate here and are drained into the LLM
     // conversation between turns.
+    //
+    // 日本語
+    // ─── チームメイトのメッセージキュー ───
+    // チームメイト（エージェントチーム機能で並行動作する他のエージェント）がリーダーにメッセージを送ると
+    // ここに溜まり、ターンの合間に LLM の会話へ流し込まれる。
     const pendingTeammateMessages: string[] = [];
     // Track the manager we're currently bound to so we can
     // detach the leader callback and approval listener before
     // a new manager is installed (or in `finally`). Without
     // this, a reused stream-json session could leave callbacks
     // attached to a stale TeamManager.
+    // 現在バインドしている TeamManager を記録しておき、新しいマネージャーが設定される前（または `finally`）に
+    // リーダー用コールバックと承認リスナーを外せるようにする。これがないと、使い回される stream-json
+    // セッションで古い TeamManager にコールバックが付いたままになり得る。
+    // 【補足】`import('...').TeamManager` は型だけをその場で参照する書き方（import 文を書かずに型を使う）。
     let boundManager: import('@qwen-code/qwen-code-core').TeamManager | null =
       null;
     let approvalListener:
@@ -1139,6 +1442,7 @@ export async function runNonInteractive(
       manager: import('@qwen-code/qwen-code-core').TeamManager | null,
     ) => {
       // Detach from the previous manager before rebinding.
+      // 再バインドの前に以前のマネージャーから外す。
       if (boundManager && boundManager !== manager) {
         detachFromManager(boundManager);
       }

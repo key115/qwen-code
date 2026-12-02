@@ -9,6 +9,16 @@ import { normalize } from './tokenLimits.js';
 import type { ModelReasoningCapabilities } from '../models/types.js';
 import type { ContentGeneratorConfig } from './contentGenerator.js';
 
+// 【補足】このファイルの役割: 推論強度（reasoning effort, 思考の深さ）の共通段階
+// （low / medium / high / xhigh / max）と、その正規化・丸め込み（clamp）・設定への書き込みを担う。
+// - ユーザー向けの `/effort` コマンド（packages/cli/src/ui/commands/effort-command.ts）や
+//   ACP 連携（packages/cli/src/acp-integration/model-configuration.ts）が normalizeReasoningEffort() などを使う。
+// - packages/core/src/config/config.ts の Config.setReasoningEffort() が setGeneratorReasoningEffort() を使う。
+// - 実際の API ワイヤ形式への変換は reasoning-overrides.ts や各プロバイダー
+//   （anthropicContentGenerator / openaiContentGenerator 等）が clampReasoningEffort() を使って行う。
+// - モデルごとの対応段階は getGptReasoningCapabilities()（GPT 系の組み込み表）や
+//   parseModelReasoningCapabilities()（settings の capabilities.reasoning）から得る。
+
 /**
  * Unified reasoning-effort ladder exposed to users (e.g. via `/effort`).
  *
@@ -18,10 +28,24 @@ import type { ContentGeneratorConfig } from './contentGenerator.js';
  * tier onto what the active model supports. The ordered ladder + numeric ranks
  * are borrowed from openclaw's thinking-level model so a new provider only needs
  * to declare its supported subset.
+ *
+ * 日本語
+ * ユーザーに公開する（例: `/effort` 経由）統一された推論強度の段階（ladder）。
+ *
+ * プロバイダーごとに受け付ける段階の部分集合も、送信するフィールド名
+ * （`reasoning_effort`、`output_config.effort`、`thinking_level`、`enable_thinking` など）も異なる。
+ * 各プロバイダーのアダプターが、この正規の段階を利用中のモデルが対応する値へ変換・丸め込みする。
+ * 順序付きの段階と数値ランクは openclaw の thinking-level モデルを参考にしており、
+ * 新しいプロバイダーは対応する部分集合を宣言するだけで済む。
+ *
+ * 【補足】TypeScript の文字列リテラルのユニオン型（union type）。Java の enum に近いが、
+ * 実行時の値は単なる文字列であり、コンパイル時にのみ値の範囲がチェックされる。
  */
 export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
-/** Ordered weakest → strongest. Drives the `/effort` picker and clamping. */
+/** Ordered weakest → strongest. Drives the `/effort` picker and clamping. （弱い → 強い順に並ぶ。`/effort` の選択肢表示と丸め込みに使われる） */
+// 【補足】`as const` はリテラルを読み取り専用として扱わせる指定。ここでは型注釈 readonly ReasoningEffort[] が
+// 優先されるため、主に「書き換えない」意図の明示になっている。
 export const REASONING_EFFORT_TIERS: readonly ReasoningEffort[] = [
   'low',
   'medium',
@@ -34,6 +58,14 @@ export const REASONING_EFFORT_TIERS: readonly ReasoningEffort[] = [
  * Numeric strength used when clamping a requested tier down to what a model
  * supports. Gaps are intentional so future intermediate tiers (e.g. a
  * `minimal: 10`) can slot in without renumbering.
+ *
+ * 日本語
+ * 要求された段階をモデルが対応する段階へ丸め込むときに使う数値の強さ。
+ * 値に間隔を空けているのは意図的で、将来中間の段階（例: `minimal: 10`）を
+ * 番号の振り直しなしに追加できるようにするため。
+ *
+ * 【補足】`Record<K, V>` は「キー K の全要素に値 V を持つオブジェクト」の型で、Java の
+ * `EnumMap<K, V>` に近い。ReasoningEffort の全段階が揃っていないとコンパイルエラーになる。
  */
 export const REASONING_EFFORT_RANKS: Record<ReasoningEffort, number> = {
   low: 20,
@@ -43,6 +75,15 @@ export const REASONING_EFFORT_RANKS: Record<ReasoningEffort, number> = {
   max: 70,
 };
 
+// 【補足】GPT 系モデル名から、対応する推論強度の一覧・既定値・既定で思考が有効か・
+// 思考を無効化できないか（thinkingMandatory）を返す組み込みの対応表。未知のモデルは undefined。
+// モデル名は次の順に正規化してから照合する:
+//   1. 前後の空白と `:batch` 接尾辞を除去し、normalize()（tokenLimits.ts）でプロバイダー接頭辞等を落とす
+//   2. 末尾の日付スナップショット（例: `-2025-08-07`）を除去
+//   3. `gpt-5.4.1` のようなパッチ番号を `gpt-5.4` にまとめる
+// 主な呼び出し元: packages/core/src/models/content-generator-config.ts、reasoning-overrides.ts、
+// packages/core/src/config/config.ts。
+// 戻り値型は「オブジェクト | undefined」のユニオン型で、Java なら Optional に相当する扱い。
 export function getGptReasoningCapabilities(model: string | undefined):
   | {
       efforts: readonly ReasoningEffort[];
@@ -144,6 +185,9 @@ export function getGptReasoningCapabilities(model: string | undefined):
   }
 }
 
+// 【補足】設定値が「未指定」とみなせるか（null / undefined / 空文字）を判定する。
+// `== null` は null と undefined の両方に一致する JavaScript の慣用句（`===` との違いに注意）。
+// openaiContentGenerator/pipeline.ts などで、空の reasoning_effort をワイヤに送らないために使う。
 export function isReasoningEffortPlaceholder(value: unknown): boolean {
   return value == null || value === '';
 }
@@ -152,6 +196,14 @@ export function isReasoningEffortPlaceholder(value: unknown): boolean {
  * Normalize free-form user input to a canonical tier. Accepts separators and a
  * few common aliases (`x-high`, `extra-high`, `maximum`). Returns `undefined`
  * for anything unrecognized so callers can surface a helpful error.
+ *
+ * 日本語
+ * 自由入力されたユーザー文字列を正規の段階に正規化する。区切り文字や
+ * よく使われる別名（`x-high`、`extra-high`、`maximum`）も受け付ける。
+ * 認識できない値は `undefined` を返し、呼び出し側が分かりやすいエラーを表示できるようにする。
+ *
+ * 【補足】主な呼び出し元: packages/cli/src/ui/commands/effort-command.ts（`/effort` コマンド）、
+ * packages/cli/src/utils/modelConfigUtils.ts（設定値の読み込み）。
  */
 export function normalizeReasoningEffort(
   raw?: string | null,
@@ -159,6 +211,8 @@ export function normalizeReasoningEffort(
   if (!raw || typeof raw !== 'string') {
     return undefined;
   }
+  // 【補足】小文字化し、空白・アンダースコア・ハイフンをすべて除去して比較キーにする
+  // （例: "X-High" → "xhigh"、"extra_high" → "extrahigh"）。
   const key = raw
     .trim()
     .toLowerCase()

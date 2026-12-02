@@ -4,6 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: LLM の利用量（トークン数・リクエスト数・ツール呼び出し・スキル・変更行数など）を
+// セッション単位で集計し、グローバルな `~/.qwen/usage_record.jsonl` に永続化・読み込み・集約するサービス。
+// 主な処理は次の 4 系統:
+//   1. 書き込み: persistSessionUsage()（packages/cli/src/utils/usage-persistence.ts から /clear・終了時に呼ばれる）
+//   2. 削除前の救済: prepare/commitUsageBeforeTranscriptDeletion()（packages/core/src/services/sessionService.ts が
+//      トランスクリプト（セッション JSONL）削除前に呼び、利用量が失われないよう記録を残す）
+//   3. 読み込み: loadUsageHistory()（CLI の /stats、packages/cli/src/ui/utils/statsDataService.ts）と
+//      loadUsageHistoryWithLive()（デーモンの利用量ダッシュボード、packages/core/src/services/usage-dashboard-service.ts）
+//   4. 集約: aggregateUsage() で期間（today/week/month/all）ごとのレポートを作る
+// 永続化されていないセッション（デーモン / Web Shell など）は、各セッションのトランスクリプト内の
+// `ui_telemetry` レコードを再生（replay）して利用量を再構築する。同一セッションの重複計上を避けるため、
+// 「累積スナップショット」「実行単位（runScoped）」「トランスクリプト再構築（transcriptRebuild）」
+// 「補完分（transcriptSupplement）」という出自（provenance）の違いを区別して重複排除する点が最も複雑な部分。
+
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -45,6 +59,20 @@ const MS_PER_DAY = 24 * 60 * 60 * 1000;
  * latency: replaying a full year of transcripts costs ~13s here vs. ~1.7s for
  * this window (heavy Web Shell users accumulate thousands of unpersisted
  * transcripts). Widen only alongside a cheaper scan.
+ *
+ * 日本語
+ * {@link loadUsageHistoryWithLive} が、永続化されていない（デーモン / Web Shell / 実行中の）
+ * セッションを履歴へマージするときに使う「直近 N 日」の窓（trailing window）。
+ *
+ * 利用量ダッシュボードが提供する最大の集計/日次範囲（month = 30 日）に余裕を足した大きさにしてあり、
+ * ヒーロー合計値・内訳タイル・日別の折れ線/棒グラフが正確になる。重要なのは、ヒートマップ全体の期間
+ * （約 12 か月）に合わせたサイズでは「ない」こと: 永続化済みの `usage_record.jsonl` のレコードは
+ * 古さに関係なく常に結合（union）されるのでヒートマップは全履歴を保つが、この窓より古い
+ * 「一度も永続化されていない」デーモンセッションは再生されず、そのセルはわずかに少なく数えられる。
+ * この見た目上の欠落は読み込み遅延とのトレードオフとして意図的に受け入れている:
+ * 1 年分のトランスクリプト再生は約 13 秒かかるのに対し、この窓なら約 1.7 秒で済む
+ * （Web Shell のヘビーユーザーは未永続化のトランスクリプトが数千件たまる）。
+ * 窓を広げるのは、より安価なスキャン手段と併せてのみにすること。
  */
 const LIVE_REBUILD_WINDOW_DAYS = 35;
 /**
@@ -52,9 +80,20 @@ const LIVE_REBUILD_WINDOW_DAYS = 35;
  * of independent transcripts on a cold cache; the per-file summaries are still
  * deduped in directory order afterwards, so the result is order-identical to a
  * sequential scan.
+ *
+ * 日本語
+ * トランスクリプト再生スキャンの同時実行数の上限。キャッシュが冷えた状態で、独立した
+ * トランスクリプトのディスク読み込みを重ね合わせる。ファイルごとの要約は後でディレクトリ順に
+ * 重複排除されるので、結果は逐次スキャンと同じ順序になる。
+ * 【補足】rebuildFromSessionJsonl() の Phase 2 で、この数だけ worker（async 関数）を Promise.all で
+ * 並べて共有カーソルからファイルを取り合う。Node.js はシングルスレッドなので `cursor++` に競合はない。
  */
 const REBUILD_CONCURRENCY = 8;
 
+// 【補足】usage_record.jsonl の 1 行に対応するレコード型。1 セッション（または 1 実行）分の利用量を表す。
+// Java でいう DTO に近いが、TypeScript の interface は実行時には存在しない（型チェック専用）。
+// `version: 1` はリテラル型で、値が 1 以外なら型エラーになる。
+// `?` 付きのフィールドは古いバージョンで書かれたレコードには存在しない可能性がある（後方互換）。
 export interface UsageSummaryRecord {
   version: 1;
   sessionId: string;
@@ -73,7 +112,7 @@ export interface UsageSummaryRecord {
       thoughtsTokens: number;
       totalTokens: number;
       totalLatencyMs?: number;
-      /** Failed attempts, which the successful-response ledger does not contain. */
+      /** Failed attempts, which the successful-response ledger does not contain. （失敗した試行回数。成功応答の台帳（ledger）には含まれない） */
       errors?: number;
       errorLatencyMs?: number;
     }
@@ -91,7 +130,7 @@ export interface UsageSummaryRecord {
     linesAdded: number;
     linesRemoved: number;
   };
-  /** Optional — older records (written before skills were tracked) omit it. */
+  /** Optional — older records (written before skills were tracked) omit it. （任意項目。スキル追跡導入前に書かれた古いレコードには存在しない） */
   skills?: {
     totalCalls: number;
     totalSuccess: number;
@@ -104,25 +143,36 @@ export interface UsageSummaryRecord {
    * written before run-scoped persistence, and on records reconstructed from a
    * whole transcript: those carry cumulative counters, making several records
    * under one id copies of the same spend rather than separate runs.
+   *
+   * 日本語
+   * カウンターがそれを書いた「その実行（run）」だけを対象にしている場合に true。このとき、同じ
+   * sessionId で時間窓が重ならない 2 つのレコードは足し算できる。実行単位の永続化導入前に書かれた
+   * レコードや、トランスクリプト全体から再構築したレコードには存在しない: それらは累積カウンターを
+   * 持つため、同じ id の複数レコードは別々の実行ではなく同じ消費量のコピーである。
    */
   runScoped?: boolean;
-  /** True when built from a transcript's event-time telemetry records. */
+  /** True when built from a transcript's event-time telemetry records. （トランスクリプト内のイベント時刻付きテレメトリーレコードから構築した場合に true） */
   transcriptRebuild?: boolean;
-  /** Locally unique requests behind these counters; absent on older records. */
+  /** Locally unique requests behind these counters; absent on older records. （このカウンターの元になった、ローカルで一意なリクエスト ID 群。古いレコードには無い） */
   requestExecutionIds?: string[];
-  /** Successful responses only; failed requests have no token-ledger row. */
+  /** Successful responses only; failed requests have no token-ledger row. （成功応答のみ。失敗リクエストにはトークン台帳の行が無い） */
   successfulRequestExecutionIds?: string[];
-  /** Ephemeral identified activity after known runs, not a fresh run write. */
+  /** Ephemeral identified activity after known runs, not a fresh run write. （既知の実行の後に識別された一時的な活動分。新しい実行の書き込みではない） */
   transcriptSupplement?: boolean;
 }
 
+// 【補足】トランスクリプト削除前の救済処理を「準備（読み取りのみ）」と「確定（書き込み）」の 2 段階に
+// 分けるための受け渡し用の型。sessionService.ts が prepare → 削除 → commit の順に使う。
 export interface PreparedUsageBeforeTranscriptDeletion {
   usagePath: string;
   record: UsageSummaryRecord;
 }
 
+// 【補足】文字列リテラルのユニオン型。Java の enum に相当するが、実行時の値はただの文字列。
 export type TimeRange = 'today' | 'week' | 'month' | 'all';
 
+// 【補足】aggregateUsage() の戻り値。期間内の全レコードを合算した集計結果で、/stats 画面や
+// 利用量ダッシュボードの表示データになる。
 export interface AggregatedReport {
   timeRange: TimeRange;
   periodStart: Date;
@@ -176,10 +226,15 @@ export interface AggregatedReport {
   }>;
 }
 
+// 【補足】永続化先のパス（通常 `~/.qwen/usage_record.jsonl`）。全プロジェクト共通の 1 ファイルで、
+// 1 行 1 JSON（JSONL）の追記専用ログとして使う。
 function getUsageHistoryPath(): string {
   return path.join(Storage.getGlobalQwenDir(), 'usage_record.jsonl');
 }
 
+// 【補足】この実行で記録に値する活動（API リクエストかスキル呼び出し）があったかを判定する。
+// 何もしていないセッションで空レコードを書かないためのガード。
+// packages/cli/src/utils/usage-persistence.ts や StatsDialog.tsx から呼ばれる。
 export function hasRunActivity(metrics: SessionMetrics): boolean {
   return (
     Object.values(metrics.models).some((m) => m.api.totalRequests > 0) ||
@@ -187,6 +242,8 @@ export function hasRunActivity(metrics: SessionMetrics): boolean {
   );
 }
 
+// 【補足】メトリクスを「実行単位（runScoped: true）」のレコードに変換する。スプレッド構文 `...` で
+// metricsToUsageRecord() の結果をコピーし、runScoped を追加している（Java のビルダーでの上書きに近い）。
 export function metricsToRunUsageRecord(
   sessionId: string,
   project: string,
@@ -200,6 +257,9 @@ export function metricsToRunUsageRecord(
   };
 }
 
+// 【補足】現在の実行の利用量を usage_record.jsonl に 1 行同期追記する。
+// packages/cli/src/utils/usage-persistence.ts（/clear 時の clearCommand.ts、ACP の acpAgent.ts から）
+// 経由で呼ばれる。同期書き込み（writeLineSync）なのはプロセス終了直前でも確実に書き切るため【推測】。
 export function persistSessionUsage(params: {
   sessionId: string;
   startTime: Date;
@@ -218,6 +278,12 @@ export function persistSessionUsage(params: {
   jsonl.writeLineSync(getUsageHistoryPath(), record);
 }
 
+// 【補足】UiTelemetryService が集計したセッションメトリクス（SessionMetrics）を、永続化用の
+// UsageSummaryRecord 形式に変換する純粋関数。トランスクリプト再生（summarizeTranscriptFile）でも共用する。
+//   - models: モデル名ごとのトークン数・リクエスト数・レイテンシ。エラーがある場合のみ errors 系を付与。
+//   - totalTokens は total が 0 なら prompt + candidates + thoughts から補完する。
+//   - requestExecutionIds は重複排除で使うため、順序に依存しないようソートして保存する。
+// `Object.create(null)` はプロトタイプを持たない空オブジェクトで、モデル名が `__proto__` などでも安全。
 export function metricsToUsageRecord(
   sessionId: string,
   project: string,
@@ -312,10 +378,21 @@ export function metricsToUsageRecord(
  * trailing lines (a session that idled right after a big tool call ends on a
  * multi-megabyte `tool_result`) are NOT JSON-parsed; their last top-level
  * `timestamp` is extracted as raw text instead (still glued-line aware).
+ *
+ * 日本語
+ * 末尾行がこの文字数以下なら、ループ後に JSON パースする。これにより `}{` で連結されてしまった
+ * 最終行でも最後のレコードのタイムスタンプを回収できる。これより大きい末尾行（大きなツール呼び出し
+ * 直後にアイドルになったセッションは、数 MB の `tool_result` で終わる）は JSON パース「しない」。
+ * 代わりに最後のトップレベル `timestamp` を生テキストとして抽出する（連結行にも対応）。
+ * 【補足】`}{` 連結行とは、追記中にプロセスが中断され改行が書かれずに次のレコードが続いた壊れた行のこと。
  */
 const MAX_TRAILING_PARSE_CHARS = 64 * 1024;
 
-/** Detect a root-level fork marker without JSON-parsing a large tool payload. */
+/** Detect a root-level fork marker without JSON-parsing a large tool payload. （大きなツールペイロードを JSON パースせずに、ルート階層のフォークマーカーを検出する） */
+// 【補足】文字列内かどうか・エスケープ中かどうか・括弧の深さ（depth）を追う小さな状態機械（state machine）。
+// depth === 1（トップレベルオブジェクトの直下）にある `"forkedFrom"` キーだけを true とし、
+// 直前が `{` か `,`、直後が `:` であること（＝値ではなくキーであること）も確認する。
+// forkedFrom は /fork などで親セッションから引き継いだレコードの印で、利用量の二重計上を防ぐために除外する。
 function hasTopLevelForkedFrom(line: string): boolean {
   const key = '"forkedFrom"';
   let depth = 0;
@@ -351,7 +428,8 @@ function hasTopLevelForkedFrom(line: string): boolean {
   return false;
 }
 
-/** Slice top-level JSON objects, including objects glued by an interrupted append. */
+/** Slice top-level JSON objects, including objects glued by an interrupted append. （トップレベルの JSON オブジェクトを切り出す。中断された追記で連結されたオブジェクトも分割する） */
+// 【補足】例: `{"a":1}{"b":2}` → [`{"a":1}`, `{"b":2}`]。パースはせず、depth が 0 に戻った位置で切るだけ。
 function splitTranscriptObjects(line: string): string[] {
   const records: string[] = [];
   let depth = 0;
@@ -386,7 +464,11 @@ function splitTranscriptObjects(line: string): string[] {
   return records;
 }
 
-/** Remove inherited records while retaining every subsequent native record. */
+/** Remove inherited records while retaining every subsequent native record. （親から引き継いだレコードを除去し、その後のこのセッション固有のレコードはすべて残す） */
+// 【補足】処理の流れ:
+//   1. `"forkedFrom"` という部分文字列が無ければ（大半の行）そのまま返す（最速経路）。
+//   2. 小さい行は寛容パース（parseLineTolerant）して forkedFrom を持つレコードを除外し、再度文字列化する。
+//   3. 大きい行はパースせず、状態機械で切り出してトップレベル forkedFrom を持つものを除外する。
 function retainTranscriptRows(line: string, filePath: string): string[] {
   if (!line.includes('"forkedFrom"')) return [line];
   if (line.length <= MAX_TRAILING_PARSE_CHARS) {
@@ -396,6 +478,7 @@ function retainTranscriptRows(line: string, filePath: string): string[] {
       .map((record) => JSON.stringify(record));
   }
   // Never JSON-parse a large payload merely to discover a fork marker.
+  // フォークマーカーを見つけるためだけに大きなペイロードを JSON パースしてはならない。
   return splitTranscriptObjects(line).filter(
     (record) => !hasTopLevelForkedFrom(record),
   );
@@ -411,6 +494,15 @@ function retainTranscriptRows(line: string, filePath: string): string[] {
  * For a `}{`-glued line the last top-level fragment's timestamp wins. Returns
  * undefined when no well-formed top-level timestamp is present (corrupt tail),
  * letting the caller fall back.
+ *
+ * 日本語
+ * パースするには大きすぎる末尾行から、JSON パースせずに「最後の」トップレベルレコード自身の
+ * `timestamp` を取り出す。括弧/文字列/エスケープの状態機械で行を走査し、`timestamp` キーは
+ * depth 1（トップレベルオブジェクトの直接の子）にあるものだけを受け付ける。そのため、レコードの
+ * ペイロード内部にネストした `timestamp`（例: tool_result の `functionResponse.response`）が
+ * レコード自身の終了時刻を乗っ取ることは決してない。`}{` 連結行では最後のトップレベル断片の
+ * タイムスタンプが採用される。正しい形のトップレベル timestamp が無い場合（末尾が壊れている）は
+ * undefined を返し、呼び出し元にフォールバックさせる。
  */
 function extractLastTopLevelTimestamp(line: string): string | undefined {
   const KEY = '"timestamp"';
@@ -450,7 +542,7 @@ function extractLastTopLevelTimestamp(line: string): string | undefined {
             }
             if (closed) {
               last = unescapeJsonString(line.slice(j + 1, k));
-              i = k; // resume after the value's closing quote
+              i = k; // resume after the value's closing quote （値の閉じ引用符の直後から走査を再開する）
               continue;
             }
           }
@@ -484,6 +576,31 @@ function extractLastTopLevelTimestamp(line: string): string | undefined {
  * timestamp comes from the trailing record — parsed when the trailing line is
  * small, or extracted as raw text (last top-level match, glued-line aware)
  * when it is large — with a per-line fallback for a corrupt trailing line.
+ *
+ * 日本語
+ * セッションのトランスクリプトにある `ui_telemetry` レコードを再生（replay）して利用量サマリーを作る。
+ * 空のトランスクリプトなら null を返す。テレメトリーイベントが無い（またはタイムスタンプが
+ * パースできない）場合は `record` が null になるが、呼び出し元がセッション単位で重複排除できるよう
+ * sessionId は返す。読み込みエラーは null に潰さず再スロー（rethrow）する。こうして呼び出し元が
+ * 失敗したスキャンを「利用量なし」という確定結果としてメモ化（キャッシュ）することを防ぐ。
+ *
+ * 再構築マイグレーションと削除前の救済処理（#7384）で共有する唯一の実装であり、両者がずれることはない。
+ *
+ * ファイルはストリームで読み、JSON パースするのは「最初のレコード」「テレメトリーを含みうる行
+ * （`"ui_telemetry"` はそのようなレコードに必ず含まれる部分文字列）」「小さな末尾行」だけ。
+ * トランスクリプトの大部分は利用量に無関係な大きなツール結果ペイロードであり、それらのパースが
+ * ダッシュボード読み込みの支配的コストだった（数 GB の履歴で約 80 秒）。終了時刻は末尾レコードから
+ * 取る: 末尾行が小さければパースし、大きければ生テキストとして抽出する（最後のトップレベル一致、
+ * 連結行対応）。末尾行が壊れている場合は行ごとのフォールバックを使う。
+ *
+ * 【補足】引数の意味:
+ *   - beforeMs: この時刻以降のイベントは除外する（後続の既知の実行（run）が自分で記録している範囲）
+ *   - afterMs: 既知の最後の実行の終了時刻。これより後で ID 付きの API 呼び出しは「補完分（supplement）」
+ *     として別レコードに集める
+ *   - excludedRequestIds: 既知の実行が既に持っているリクエスト ID（補完分から除外）
+ *   - projectScope: ヘッダー（先頭レコード）の sessionId と cwd を読んだ後に、そのプロジェクト/セッション
+ *     固有の境界値へ差し替えるためのマップ群。呼び出し元へ結果を書き戻す出力欄（rejectedSupplemental 等）も兼ねる
+ * 呼び出し元: rebuildFromSessionJsonl() の Phase 2、および prepareUsageBeforeTranscriptDeletion()。
  */
 async function summarizeTranscriptFile(
   filePath: string,
@@ -507,7 +624,10 @@ async function summarizeTranscriptFile(
     rejectedSupplemental?: boolean;
   },
 ): Promise<TranscriptSummary> {
+  // 【補足】本番と同じ UiTelemetryService にイベントを流し込むことで、ライブ実行時と同じ集計ロジックで
+  // メトリクスを再現する（集計ロジックの二重実装を避ける設計）。
   const telemetry = new UiTelemetryService();
+  // 【補足】既知の実行より後の API 呼び出しを execution_id ごとにまとめる。後で 1 リクエスト = 1 補完レコードになる。
   const supplementalRequests = new Map<
     string,
     { events: UiEvent[]; startTime: number; endTime: number }

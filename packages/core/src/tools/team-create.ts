@@ -6,7 +6,18 @@
 
 /**
  * team_create tool — creates a new agent team.
+ *
+ * 日本語
+ * team_create ツール — 新しいエージェントチームを作成する。
  */
+
+// 【補足】このファイルの役割: リーダー（メインのエージェント）がエージェントチームを立ち上げるツール。
+// packages/core/src/config/config.ts でチーム機能有効時に遅延登録される。実行すると:
+//   1. ~/.qwen/teams/{team}/config.json（チームファイル）を排他的に作成（残骸があれば回収を試みる）
+//   2. ~/.qwen/tasks/{team}/ のタスクリストと受信箱（inbox）を初期化
+//   3. InProcessBackend（同一プロセス内でチームメイトを動かすバックエンド）と TeamManager を作り、
+//      Config に TeamManager / TeamContext を設定 → 以後 task_* / send_message などのツールがそれを参照する
+// ツール説明文（長いテンプレートリテラル）はチーム運用の手順をモデルに教えるプロンプトになっている。
 
 import type { ToolInvocation, ToolResult, TeamResultDisplay } from './tools.js';
 import { BaseDeclarativeTool, BaseToolInvocation, Kind } from './tools.js';
@@ -60,6 +71,8 @@ class TeamCreateInvocation extends BaseToolInvocation<
     }
 
     // Mutual exclusion: Team and Arena cannot coexist.
+    // 相互排他: チームとアリーナ（Arena）は共存できない。
+    // 【補足】Arena は複数エージェント（モデル）に同じ課題を並行で解かせて比較する別機能。
     if (this.config.getArenaManager()) {
       const msg =
         'Cannot create a team while an Arena session is active. ' +
@@ -72,6 +85,7 @@ class TeamCreateInvocation extends BaseToolInvocation<
     }
 
     // Prevent creating a second team.
+    // 2 つ目のチームの作成を防ぐ（1 セッションにつきチームは 1 つ）。
     if (this.config.getTeamManager()) {
       const msg =
         'A team is already active. Delete it before ' + 'creating a new one.';
@@ -82,6 +96,7 @@ class TeamCreateInvocation extends BaseToolInvocation<
       };
     }
 
+    // 【補足】エージェント実行バックエンドがコンテナ必須の設定なら、プロセス内で動くチームは使えないので拒否する。
     if (this.config.getAgentExecutionBackend?.() === 'container') {
       const msg =
         'Container execution is required; team and Arena agents are unsupported.';
@@ -95,6 +110,11 @@ class TeamCreateInvocation extends BaseToolInvocation<
     // Build team file. The owner identity (session UUID + PID) is what
     // lets a later `team_create` distinguish "name in use by a live
     // session" from "stranded by an exit that never ran team_delete".
+    //
+    // 日本語
+    // チームファイルを組み立てる。所有者の識別情報（セッション UUID + PID）があることで、後の
+    // `team_create` が「生きているセッションがその名前を使用中」なのか「team_delete を実行しないまま
+    // 終了して取り残された」のかを区別できる。
     const leadAgentId = formatAgentId(LEADER_NAME, teamName);
     const teamFile: TeamFile = {
       name: teamName,
@@ -114,6 +134,15 @@ class TeamCreateInvocation extends BaseToolInvocation<
     // Reclaim the stale case via the recorded leadPid and retry once;
     // only a live owner (or an unverifiable pre-leadPid file) keeps
     // the name wedged.
+    //
+    // 日本語
+    // チームファイルをアトミックに作成する。EEXIST は別のチームファイルがこの名前を保持していることを意味する —
+    // 生きている並行セッション（上のプロセス内ガードは現在の Config しか確認しない）か、古い残骸のどちらか。
+    // 通常終了時にチームディレクトリを削除する処理はないため、Ctrl+C / 完了したヘッドレス実行 / クラッシュの
+    // たびに名前が取り残される。古いケースは記録された leadPid を使って回収し、1 回だけ再試行する。
+    // 名前が塞がったままになるのは、所有者が生きている場合（または leadPid 導入前の検証できないファイル）だけ。
+    // 【補足】EEXIST は Node.js のファイルシステムエラーコード（ファイルが既に存在）。isNodeError() は
+    // err に code プロパティがあるかを確かめる型ガード（type guard）。
     try {
       await createTeamFile(teamName, teamFile);
     } catch (err) {
@@ -134,6 +163,8 @@ class TeamCreateInvocation extends BaseToolInvocation<
         }
         // Stale team reclaimed — retry the exclusive create. A loss
         // here means a concurrent creator won the race; let it throw.
+        // 古いチームを回収できた — 排他的な作成を再試行する。ここで失敗するのは並行する作成者が
+        // 競合に勝った場合なので、そのまま例外を投げさせる。
         await createTeamFile(teamName, teamFile);
       } else {
         throw err;
@@ -141,10 +172,15 @@ class TeamCreateInvocation extends BaseToolInvocation<
     }
 
     // Reset tasks and inboxes only after the team file is ours.
+    // チームファイルが自分のものになった後でのみ、タスクと受信箱をリセットする
+    // （他セッションが使用中のデータを消さないため）。
     await resetTaskList(teamName);
     await clearAllInboxes(teamName);
 
     // Create backend and manager.
+    // バックエンドとマネージャーを作成する。
+    // 【補足】InProcessBackend はチームメイトを同じ Node.js プロセス内のエージェントとして実行する。
+    // TeamManager はチームメイトの起動・メッセージ配信・タスク割り当てなどチーム全体を統括する。
     const backend = new InProcessBackend(this.config);
     await backend.init();
     const manager = new TeamManager(
@@ -157,6 +193,7 @@ class TeamCreateInvocation extends BaseToolInvocation<
     );
 
     // Set on config so other tools can find it.
+    // 他のツールが見つけられるよう Config に設定する。
     this.config.setTeamManager(manager);
 
     const ctx: TeamContext = {
@@ -172,6 +209,12 @@ class TeamCreateInvocation extends BaseToolInvocation<
     // in the teammate's tab (AgentChatView). The bridge
     // (leaderPermissionBridge) is available for future use if
     // approvals need to appear in the leader's context too.
+    //
+    // 日本語
+    // ここではリーダー承認ブリッジを登録しない。チームメイトのツール承認は各チームメイト自身の
+    // pendingApprovals マップを通じて表示され、対話型 UI はそれをチームメイトのタブ（AgentChatView）に描画する。
+    // 承認をリーダーのコンテキストにも出す必要が出てきた場合に備え、ブリッジ（leaderPermissionBridge）は
+    // 将来の利用のために用意されている。
 
     const display: TeamResultDisplay = {
       type: 'team_result',
@@ -193,6 +236,9 @@ export class TeamCreateTool extends BaseDeclarativeTool<
 > {
   static readonly Name = ToolNames.TEAM_CREATE;
 
+  // 【補足】第 3 引数の長いテンプレートリテラルはモデル向けのツール説明（プロンプト）。いつチームを使うか、
+  // チームメイトのエージェント種別の選び方、ワークフロー、タスク所有、メッセージの自動配信、アイドル状態の扱い
+  // などを教える。`${...}` 部分で最大チームメイト数（設定値 or MAX_TEAMMATES）やツール名が埋め込まれる。
   constructor(private config: Config) {
     super(
       TeamCreateTool.Name,

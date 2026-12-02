@@ -20,8 +20,21 @@ import {
 } from './output-styles.js';
 import type { OutputStyleDefinition } from './output-styles.js';
 
+// 【補足】このファイルの役割: LLM に送る「システムプロンプト」を組み立てる中核モジュール。
+// - getCoreSystemPrompt(): Qwen Code の既定システムプロンプト（アイデンティティ、Core Mandates、
+//   ツール利用ガイド、ソフトウェアエンジニアリングのワークフロー、環境情報、Git 情報、ツール呼び出し例 等）
+// - 環境変数による上書き: QWEN_SYSTEM_MD（プロンプト全体の置き換え）、QWEN_SYSTEM_IDENTITY_MD
+//   （冒頭のアイデンティティ文だけ置き換え）
+// - assembleSystemPrompt(): ベース・コンテキストファイル（QWEN.md 等のメモリ）・追記プロンプトの層の順序を一元管理
+// - 対話モード（interactive / headless / acp）やセッションで宣言済みのツールに応じて文面を出し分ける
+// - plan モードのリマインダー、圧縮（compression）用プロンプトなど関連プロンプトも提供
+// 主な呼び出し元: ./client.ts（チャット開始時のシステム指示生成）、./llm-chat.ts、
+// packages/cli の /context コマンド（トークン見積もり）、サブエージェント生成処理など。
+// 注意: テンプレートリテラル内の英語は LLM にそのまま送られるプロンプト本文であり、コメントではない。
 const debugLogger = createDebugLogger('PROMPTS');
 
+// 【補足】システムプロンプトの対話モード。'interactive' = 通常の対話 TUI、'headless' = 非対話の 1 回実行
+// （-p など）、'acp' = ACP ホスト（Zed などのエディター連携や stream-json）経由。
 export type SystemPromptInteractionMode = 'interactive' | 'headless' | 'acp';
 
 /**
@@ -30,6 +43,15 @@ export type SystemPromptInteractionMode = 'interactive' | 'headless' | 'acp';
  * the core system prompt (generation and `/context` token estimation) cannot
  * drift apart. Uses a structural type to avoid a hard dependency on the full
  * Config class.
+ *
+ * 日本語
+ * 設定からシステムプロンプトの対話モードを解決する。ACP > interactive > headless という優先順位の
+ * 唯一の情報源であり、コアシステムプロンプトを組み立てる呼び出し側（生成と `/context` のトークン見積もり）
+ * の間で食い違いが起きないようにする。Config クラス全体への強い依存を避けるため、構造的型（structural type）
+ * を使う。
+ * 【補足】TypeScript は「名前」ではなく「形」で型の互換性を判断する（構造的部分型）。引数の型として
+ * 必要なメソッドだけを持つオブジェクト型を書けば、Config でもテスト用の簡易オブジェクトでも渡せる
+ * （Java のように implements 宣言は不要）。
  */
 export function resolveInteractionMode(config: {
   getExperimentalZedIntegration(): boolean;
@@ -42,6 +64,12 @@ export function resolveInteractionMode(config: {
   // questions and responses. Resolving stream-json to 'headless' here would
   // wrongly tell the model to never ask a question while the runtime still
   // allows 'ask_user_question'.
+  //
+  // 日本語
+  // ACP モードの判定は、質問/権限まわりの箇所（askUserQuestion.ts、enterPlanMode.ts、coreToolScheduler.ts）
+  // で使われる実行時の定義と一致させなければならない。それらは stream-json セッションを、ホストが質問と
+  // 応答を中継できるので ACP 対応とみなしている。ここで stream-json を 'headless' と解決すると、
+  // 実行時は 'ask_user_question' を許可しているのに、モデルには「決して質問するな」と誤って伝えてしまう。
   if (
     config.getExperimentalZedIntegration() ||
     config.getInputFormat?.() === InputFormat.STREAM_JSON
@@ -51,6 +79,7 @@ export function resolveInteractionMode(config: {
   return config.isInteractive() ? 'interactive' : 'headless';
 }
 
+// 【補足】対話モードごとに、プロンプト冒頭の役割（role）と「質問してよいか」の方針（questions）の文面を返す。
 function getInteractionModePrompt(mode: SystemPromptInteractionMode): {
   role: string;
   questions: string;
@@ -71,6 +100,10 @@ function getInteractionModePrompt(mode: SystemPromptInteractionMode): {
     default: {
       // Exhaustiveness guard: adding a new SystemPromptInteractionMode without a
       // case above now fails typecheck here instead of silently falling back.
+      // （網羅性チェック: 新しい SystemPromptInteractionMode を追加して上に case を書き忘れると、
+      // 黙ってフォールバックするのではなく、ここで型チェックが失敗する）
+      // 【補足】全 case を処理済みなら mode の型は never（あり得ない型）に絞り込まれるので代入できる。
+      // 未処理の値が残っていると never に代入できずコンパイルエラーになる、という TypeScript の定番手法。
       const _exhaustive: never = mode;
       void _exhaustive;
       return getInteractiveInteractionModePrompt();
@@ -92,6 +125,10 @@ function getInteractiveInteractionModePrompt(): {
  * Default leading identity sentence of the core system prompt.
  * Factored out so `QWEN_SYSTEM_IDENTITY_MD` can replace this single unit
  * without fragile splicing of the large base-prompt template.
+ *
+ * 日本語
+ * コアシステムプロンプトの既定の冒頭アイデンティティ文。`QWEN_SYSTEM_IDENTITY_MD` がこの 1 単位だけを
+ * 置き換えられるよう、大きなベースプロンプトのテンプレートを壊れやすく切り貼りせずに済むように切り出してある。
  */
 function getDefaultCoreIdentitySentence(
   role: string,
@@ -100,6 +137,9 @@ function getDefaultCoreIdentitySentence(
   // With a style active the identity points at it, mirroring what the style
   // section further down actually governs. Without one the wording is
   // unchanged, so the default prompt stays byte-identical.
+  // （スタイルが有効な場合、アイデンティティ文はそのスタイルを指す。これは後方のスタイルセクションが
+  // 実際に支配する内容を反映している。スタイルが無い場合は文言を変えないので、既定のプロンプトは
+  // バイト単位で同一のまま）
   const focus = hasOutputStyle
     ? 'responding according to your "Output Style" below, which describes how you should respond to user queries'
     : 'specializing in software engineering tasks';
@@ -115,17 +155,28 @@ function getDefaultCoreIdentitySentence(
  * (unlike `QWEN_SYSTEM_MD`, there is no default identity file, so switch
  * values like `1`/`true` are ignored). Missing files, empty/whitespace-only
  * files, and path-resolution failures fail loud.
+ *
+ * 日本語
+ * `QWEN_SYSTEM_IDENTITY_MD` によるオプトインのアイデンティティ上書きを解決する。
+ *
+ * これは「信頼された配布者レベル」のシステムプロンプト断片である: ファイルの内容は、既定のコア
+ * プロンプトの冒頭アイデンティティ段落としてそのまま挿入される（サニタイズされたブランド名フィールド
+ * ではない）。有効になるのは実在するファイルパスを指定した場合だけ（`QWEN_SYSTEM_MD` と違い既定の
+ * アイデンティティファイルは無いので、`1`/`true` のようなスイッチ値は無視される）。ファイルが無い、
+ * 空・空白のみ、パス解決の失敗は、いずれも例外を投げて明示的に失敗させる（fail loud）。
  */
 function resolveCoreIdentityOverride(): string | null {
   const rawEnv = process.env['QWEN_SYSTEM_IDENTITY_MD'];
   const trimmed = rawEnv?.trim();
   // Unset or whitespace → no override.
+  // （未設定または空白のみ → 上書きなし）
   if (!trimmed) {
     return null;
   }
 
   const resolution = resolvePathFromEnv(rawEnv);
   // Boolean-like switches → no override (no default identity file).
+  // （真偽値のようなスイッチ → 上書きなし（既定のアイデンティティファイルは存在しない））
   if (resolution.isSwitch) {
     return null;
   }
@@ -133,6 +184,8 @@ function resolveCoreIdentityOverride(): string | null {
   // Env was set to a path-like value but resolution produced no path
   // (e.g. `~/...` when `os.homedir()` fails). Do not silently fall back to
   // the default Qwen identity when an explicit override was configured.
+  // （環境変数にパスらしき値が設定されたのに、解決結果のパスが無い場合（例: `os.homedir()` が失敗した
+  // ときの `~/...`）。明示的に上書きが設定されたのに、既定の Qwen アイデンティティへ黙って戻ってはならない）
   if (!resolution.value) {
     throw new Error(`failed to resolve system identity path '${trimmed}'`);
   }
@@ -149,15 +202,22 @@ function resolveCoreIdentityOverride(): string | null {
 
   // Trim trailing whitespace/newlines so the blank line before
   // `# Core Mandates` stays a clean paragraph separator.
+  // （末尾の空白・改行を削り、`# Core Mandates` の前の空行がきれいな段落区切りのまま保たれるようにする）
   return contents.trimEnd();
 }
 
+// 【補足】環境変数（QWEN_SYSTEM_MD 等）の値を解釈する共通関数。戻り値:
+// - isSwitch: 値が '0' / 'false' / '1' / 'true' のようなスイッチか
+// - value: スイッチならその小文字値、パスなら絶対パス、未設定・解決失敗なら null
+// - isDisabled: スイッチが '0' / 'false'（無効化）か
+// `~` / `~/...` はホームディレクトリに展開する。
 export function resolvePathFromEnv(envVar?: string): {
   isSwitch: boolean;
   value: string | null;
   isDisabled: boolean;
 } {
   // Handle the case where the environment variable is not set, empty, or just whitespace.
+  // （環境変数が未設定・空・空白のみの場合を処理する）
   const trimmedEnvVar = envVar?.trim();
   if (!trimmedEnvVar) {
     return { isSwitch: false, value: null, isDisabled: false };
@@ -165,19 +225,23 @@ export function resolvePathFromEnv(envVar?: string): {
 
   const lowerEnvVar = trimmedEnvVar.toLowerCase();
   // Check if the input is a common boolean-like string.
+  // （入力がよくある真偽値風の文字列かを確認する）
   if (['0', 'false', '1', 'true'].includes(lowerEnvVar)) {
     // If so, identify it as a "switch" and return its value.
+    // （そうなら「スイッチ」とみなし、その値を返す）
     const isDisabled = ['0', 'false'].includes(lowerEnvVar);
     return { isSwitch: true, value: lowerEnvVar, isDisabled };
   }
 
   // If it's not a switch, treat it as a potential file path.
+  // （スイッチでなければ、ファイルパスの候補として扱う）
   let customPath = trimmedEnvVar;
 
   // Safely expand the tilde (~) character to the user's home directory.
+  // （チルダ（~）をユーザーのホームディレクトリへ安全に展開する）
   if (customPath.startsWith('~/') || customPath === '~') {
     try {
-      const home = os.homedir(); // This is the call that can throw an error.
+      const home = os.homedir(); // This is the call that can throw an error. （例外を投げ得るのはこの呼び出し）
       if (customPath === '~') {
         customPath = home;
       } else {
@@ -185,16 +249,19 @@ export function resolvePathFromEnv(envVar?: string): {
       }
     } catch (error) {
       // If os.homedir() fails, we catch the error instead of crashing.
+      // （os.homedir() が失敗しても、クラッシュさせずに例外を捕捉する）
       debugLogger.warn(
         `Could not resolve home directory for path: ${trimmedEnvVar}`,
         error,
       );
       // Return null to indicate the path resolution failed.
+      // （パス解決に失敗したことを示すため null を返す）
       return { isSwitch: false, value: null, isDisabled: false };
     }
   }
 
   // Return it as a non-switch with the fully resolved absolute path.
+  // （スイッチではないものとして、完全に解決した絶対パスを返す）
   return {
     isSwitch: false,
     value: path.resolve(customPath),
@@ -207,6 +274,12 @@ export function resolvePathFromEnv(envVar?: string): {
  * full, user-owned prompt that carries no output-style section, so the prompt
  * builders and the per-turn style reminder consult this together — a session
  * is never reminded about a style its prompt does not carry.
+ *
+ * 日本語
+ * `QWEN_SYSTEM_MD` がベースのシステムプロンプトを置き換えるかどうか。この上書きはユーザーが所有する
+ * 完全なプロンプトで、出力スタイルのセクションを持たない。そのため、プロンプトの組み立て処理と
+ * ターンごとのスタイルリマインダーが一緒にこれを参照し、プロンプトに含まれないスタイルについて
+ * セッションが念押しされることが無いようにしている。
  */
 export function isSystemMdActive(): boolean {
   const resolution = resolvePathFromEnv(process.env['QWEN_SYSTEM_MD']);
@@ -226,6 +299,19 @@ export function isSystemMdActive(): boolean {
  * @param appendInstruction - Back-compat convenience slot for the append prompt.
  *   @deprecated Prefer the `appendPrompt` slot of `assembleSystemPrompt`.
  * @returns Processed custom system instruction with user memory and extra append instructions applied
+ *
+ * 日本語
+ * カスタムのシステム指示を処理し、ユーザーメモリがあれば追記する。実際にカスタム指示がある場合にだけ
+ * 使うこと。
+ * - customInstruction: カスタムのシステム指示（@google/genai の ContentUnion）
+ * - userMemory: コンテキストファイル用の後方互換の便宜的な引数。非推奨: 層の順序を 1 か所で管理するため、
+ *   `assembleSystemPrompt` で明示的に層を組み立てること（例:
+ *   `assembleSystemPrompt({ base: getCustomSystemPrompt(instruction), contextFiles })`）。ここでメモリを渡し、
+ *   さらに結果を `assembleSystemPrompt({ contextFiles })` で包むと二重に含まれてしまう。
+ * - appendInstruction: 追記プロンプト用の後方互換の引数。非推奨: `assembleSystemPrompt` の `appendPrompt` を使うこと。
+ * - 戻り値: ユーザーメモリと追記指示を適用したカスタムシステム指示
+ * 【補足】customInstruction は文字列・Part 配列・Content・単一 Part のいずれかの形を取り得るので、
+ * 下で形ごとにテキストを取り出している（`'parts' in x` はプロパティ有無による型の絞り込み）。
  */
 export function getCustomSystemPrompt(
   customInstruction: GenerateContentConfig['systemInstruction'],
@@ -233,27 +319,32 @@ export function getCustomSystemPrompt(
   appendInstruction?: string,
 ): string {
   // Extract text from custom instruction
+  // （カスタム指示からテキストを取り出す）
   let instructionText = '';
 
   if (typeof customInstruction === 'string') {
     instructionText = customInstruction;
   } else if (Array.isArray(customInstruction)) {
     // PartUnion[]
+    // （Part の配列）
     instructionText = customInstruction
       .map((part) => (typeof part === 'string' ? part : part.text || ''))
       .join('');
   } else if (customInstruction && 'parts' in customInstruction) {
     // Content
+    // （Content オブジェクト（role と parts を持つ））
     instructionText =
       customInstruction.parts
         ?.map((part) => (typeof part === 'string' ? part : part.text || ''))
         .join('') || '';
   } else if (customInstruction && 'text' in customInstruction) {
     // PartUnion (single part)
+    // （単一の Part）
     instructionText = customInstruction.text || '';
   }
 
   // Append user memory using the same pattern as getCoreSystemPrompt
+  // （getCoreSystemPrompt と同じ方式でユーザーメモリを追記する）
   return assembleSystemPrompt({
     base: instructionText,
     contextFiles: userMemory,
@@ -267,6 +358,14 @@ export function getCustomSystemPrompt(
  * "assume every tool is declared" and reproduces the prompt byte for byte as it
  * was before gating existed, which is what every caller that has no registry
  * snapshot to offer gets.
+ *
+ * 日本語
+ * セッションがモデルに宣言したツールの集合。ツール固有のプロンプト文面をリクエストと一致させるために
+ * 使う（#12032）。`declaredTools: undefined` は「すべてのツールが宣言済みとみなす」ことを意味し、
+ * ゲート機能が導入される前とバイト単位で同一のプロンプトを再現する。ツールレジストリのスナップショットを
+ * 渡せない呼び出し側はすべてこの挙動になる。
+ * 【補足】agentReachable は Agent ツールが遅延ツール（deferred tool）経由で到達可能か、
+ * executionSandbox* はサンドボックスの設定（ファイルシステム書き込み範囲・実装・ネットワーク）を示す。
  */
 export interface PromptToolSurface {
   declaredTools?: ReadonlySet<string>;
@@ -287,6 +386,17 @@ export interface PromptToolSurface {
  * deferred-tool reminder shows instead (#12702). Lines absent from this table
  * are policy that holds regardless of the tool surface (tool fallback, parallel
  * calls, respecting denials) and are never dropped.
+ *
+ * 日本語
+ * `## Using Your Tools` の各ゲート対象行が、どのツールについて述べているかの表。行が残るのは、その行が
+ * 名指しするツールすべてをセッションが呼び出せる場合だけ: 宣言済みであるか、Agent に限り遅延ツールの
+ * ブリッジ経由で到達可能な場合（`gateToolGuidance` 参照）。呼び出せないツールを名指しする行は、モデルを
+ * 呼べないものへ向かわせてしまう。それこそがこのゲート機能が直す欠陥である。それ以外の遅延ツールは
+ * 到達可能だが宣言されていないので、その行は落とす。その選択ルールは代わりに、遅延ツールの
+ * リマインダーが表示する説明文の 1 行目で伝わる（#12702）。この表に無い行は、ツールの構成に関係なく
+ * 成り立つ方針（ツールのフォールバック、並列呼び出し、拒否の尊重）であり、決して落とさない。
+ * 【補足】prefix はプロンプト本文中の行頭文字列と完全一致で照合される。プロンプト本文を変更する際は
+ * この表との整合に注意が必要。
  */
 const TOOL_GUIDANCE_LINE_GATES: ReadonlyArray<{
   prefix: string;
@@ -331,6 +441,19 @@ const PREFER_DEDICATED_TOOLS_PREFIX = '- **Prefer Dedicated Tools:**';
  * Implemented as a line filter rather than a rebuilt template on purpose: with
  * no snapshot the section returns unchanged, so the default prompt cannot drift
  * while gating is added.
+ *
+ * 日本語
+ * セッションが呼び出せないツールについてのツールガイド行を落とす。Agent の方針行は、Agent が遅延ツールの
+ * ブリッジ経由で到達可能な場合にも残る。
+ *
+ * この例外を持つのは意図的に Agent だけである: 委譲（delegation）とコードベース検索の箇条書きは、
+ * モデルをブリッジへ向かわせて Agent を発見させる方針そのものなので、Agent が遅延されるたびにそれらを
+ * 落とすと、遅延が「黙っての削除」になってしまう。他のすべての遅延ツールの行（monitor を含む）は
+ * 引き続き落とす。それらの発見は起動時リマインダーの役目であり、その箇条書きは使い方の指針であって、
+ * 自身の発見を促す方針ではないため。
+ *
+ * テンプレートを作り直すのではなく、意図的に行フィルターとして実装している: スナップショットが無ければ
+ * セクションは変更されずに返るので、ゲート機能を追加しても既定のプロンプトがずれることはない。
  */
 function gateToolGuidance(
   section: string,
@@ -354,6 +477,8 @@ function gateToolGuidance(
   });
   // The "prefer dedicated tools" bullet only introduces its sub-bullets, so it
   // goes when every tool it was going to recommend is gone.
+  // （「専用ツールを優先せよ」の箇条書きは下位項目を導入するだけなので、推奨するはずだったツールが
+  // すべて無くなったら、それも取り除く）
   const parentIndex = kept.findIndex((line) =>
     line.startsWith(PREFER_DEDICATED_TOOLS_PREFIX),
   );
@@ -372,6 +497,14 @@ function gateToolGuidance(
 // qwen-coder XML form, the qwen-vl JSON form, and the Gemma 4 native form. The
 // JSON alternative requires the `"arguments"` key that always follows it, so a
 // `"name"` field in unrelated JSON inside an example is not read as a call.
+//
+// 日本語
+// 例示ブロックが使うすべての記法。`getToolCallExamples` はモデルごとに異なる記法を選ぶため:
+// ブラケット形式（汎用・コードモード）、qwen-coder の XML 形式、qwen-vl の JSON 形式、Gemma 4 のネイティブ形式。
+// JSON の選択肢は直後に必ず続く `"arguments"` キーを要求するので、例示内の無関係な JSON にある `"name"`
+// フィールドがツール呼び出しと誤読されることはない。
+// 【補足】4 つの選択肢それぞれがキャプチャグループ 1〜4 を持ち、exampleToolNames() で最初に一致した
+// グループの値をツール名として取り出す。
 const TOOL_CALL_IN_EXAMPLE =
   /\[tool_call:\s*([A-Za-z0-9_]+)|<function=([A-Za-z0-9_]+)>|"name":\s*"([A-Za-z0-9_]+)",\s*"arguments"|<\|tool_call>call:([A-Za-z0-9_]+)/g;
 
@@ -384,6 +517,8 @@ function exampleToolNames(block: string): string[] {
 // Matched as a pair rather than split on blank lines: a single example can
 // contain blank lines of its own, and splitting on them orphans the tool calls
 // in its later paragraphs from the `<example>` tag that gates them.
+// （空行で分割せず、開始・終了タグの組で照合する。1 つの例示の中にも空行があり得るため、空行で分割すると
+// 後半の段落にあるツール呼び出しが、それをゲートする `<example>` タグから切り離されてしまう）
 const EXAMPLE_BLOCK = /<example>[\s\S]*?<\/example>\n*/g;
 
 /**
@@ -393,6 +528,13 @@ const EXAMPLE_BLOCK = /<example>[\s\S]*?<\/example>\n*/g;
  * When no example survives the heading goes too, rather than leaving a section
  * with nothing under it. All four notations are recognised, so gating does not
  * silently stop working on the model-specific example sets.
+ *
+ * 日本語
+ * このセッションが宣言していないツールを実演する `<example>` ブロックを落とし、モデルが実行できない
+ * 呼び出しをプロンプトで見せないようにする（#12032）。
+ *
+ * 例示が 1 つも残らなければ、中身の無いセクションを残すのではなく見出しも取り除く。4 つの記法すべてを
+ * 認識するので、モデル固有の例示セットでゲート機能が黙って効かなくなることはない。
  */
 function filterToolCallExamples(
   examples: string,
@@ -412,6 +554,7 @@ function filterToolCallExamples(
   });
   if (keptExamples === 0) return '';
   // Dropping a block from the middle can leave the gap behind it.
+  // （途中のブロックを落とすと空行の隙間が残り得るので、3 つ以上連続する改行を 2 つに詰める）
   return filtered.replace(/\n{3,}/g, '\n\n').trimEnd();
 }
 
@@ -421,10 +564,18 @@ function filterToolCallExamples(
  * Split out so an output style with `keepCodingInstructions: false` can drop
  * exactly this section and nothing else — mandates, safety rules, tool
  * guidance and tone stay in force under every style.
+ *
+ * 日本語
+ * ソフトウェアエンジニアリング作業を行うためのワークフロー指針（Plan → Implement → Adapt → Verify → Report）。
+ *
+ * `keepCodingInstructions: false` の出力スタイルが、ちょうどこのセクションだけを落とせるように切り出してある。
+ * 必須事項・安全規則・ツール指針・口調は、どのスタイルでも有効なまま。
  */
 function getSoftwareEngineeringTasksSection(todoWriteEnabled: boolean): string {
   // With todo_write on, the when/how rules live in '# Task Management'; the
   // Plan bullet only names the tool and the skip rule.
+  // （todo_write が有効なら、いつ・どう使うかのルールは '# Task Management' セクションにあるので、
+  // Plan の箇条書きではツール名と「単純なタスクでは省く」ルールだけを述べる）
   const planGuidance = todoWriteEnabled
     ? `Track complex, ambiguous, or multi-step work with '${ToolNames.TODO_WRITE}'; skip it for simple tasks unless the user explicitly requests a plan.`
     : 'For complex, ambiguous, or multi-step work, form a concise, outcome-oriented approach and revise it as you learn. Skip formal planning for simple tasks unless the user explicitly requests a plan.';
@@ -445,6 +596,15 @@ When requested to perform tasks like fixing bugs, adding features, refactoring, 
  * In CodeModeOnly the model can only call `exec`, so the Direct-mode text would
  * name a tool surface it does not have. The mechanics of `exec` itself live in
  * its tool description; this section carries only policy.
+ *
+ * 日本語
+ * 「Using Your Tools」セクションを組み立てる。
+ *
+ * CodeModeOnly ではモデルが呼べるのは `exec` だけなので、Direct モードの文面では、モデルが持たない
+ * ツール構成を名指ししてしまう。`exec` 自体の仕組みはそのツール説明に書かれており、このセクションが
+ * 扱うのは方針だけである。
+ * 【補足】CodeModeOnly（コードモード）では、通常ツールは `exec` ツールに渡す JavaScript プログラム内の
+ * `tools.<jsName>(args)` として呼ぶ。そのため 2 種類の文面を出し分けている。
  */
 function getToolGuidanceSection(
   codeModeOnly: boolean,
@@ -482,6 +642,9 @@ ${taskManagementToolGuidance}- **File Paths:** Always use absolute paths when re
   // CodeModeOnly is deliberately not gated above: there the declared surface is
   // `exec` plus a few direct controls, while the tools this section names are
   // reached as `tools.<jsName>` inside `exec` and are not declarations at all.
+  // （CodeModeOnly では意図的にゲートをかけていない: そこでの宣言済みツールは `exec` と少数の直接制御
+  // ツールであり、このセクションが名指しするツールは `exec` 内で `tools.<jsName>` として到達するもので、
+  // そもそも宣言ではないため）
   const directGuidance = `
 ## Using Your Tools
 - **Prefer Dedicated Tools:** Do NOT use the '${ToolNames.SHELL}' to run commands when a relevant dedicated tool is provided. Dedicated tools make actions easier to review:
@@ -509,6 +672,15 @@ ${taskManagementToolGuidance}- **Parallel Tool Calls:** Call independent tools i
  *
  * Extracted so the same text can be produced with and without an output
  * style: the QWEN_WRITE_SYSTEM_MD dump always wants the unstyled form.
+ *
+ * 日本語
+ * 既定の（上書きされていない）ベースシステムプロンプトを組み立てる。
+ *
+ * 同じ文面を出力スタイルあり・なしの両方で生成できるよう切り出してある。QWEN_WRITE_SYSTEM_MD による
+ * 書き出しは常にスタイル無しの形を必要とするため。
+ * 【補足】構成（順番）: アイデンティティ文 → # Core Mandates → # Task Management（todo_write 有効時）→
+ * # Primary Workflows（ソフトウェアエンジニアリング手順）→ # Operational Guidelines（伝え方・口調・安全規則・
+ * ツール指針）→ サンドボックス説明 → Git リポジトリ説明。
  */
 function buildDefaultBasePrompt(
   interaction: { role: string; questions: string },
@@ -522,6 +694,8 @@ function buildDefaultBasePrompt(
   // A style with `keepCodingInstructions: false` drops exactly the
   // software-engineering workflow section; every other section, including the
   // safety rules in `getActionsSection`, is unaffected.
+  // （`keepCodingInstructions: false` のスタイルは、ソフトウェアエンジニアリングのワークフローセクション
+  // だけを落とす。`getActionsSection` の安全規則を含め、他のセクションはすべて影響を受けない）
   const softwareEngineeringTasks =
     outputStyle?.keepCodingInstructions === false
       ? ''
@@ -542,6 +716,8 @@ When you create a todo list:
   // A QWEN_SYSTEM_IDENTITY_MD override is inserted verbatim, so the styled
   // variant applies only to the default identity sentence — the override is
   // distributor-owned wording we must not rewrite.
+  // （QWEN_SYSTEM_IDENTITY_MD の上書きはそのまま挿入されるので、スタイル付きの言い回しは既定の
+  // アイデンティティ文にだけ適用する。上書きは配布者が所有する文言であり、書き換えてはならない）
   const coreIdentity =
     identityOverride ??
     getDefaultCoreIdentitySentence(interaction.role, Boolean(outputStyle));
@@ -604,14 +780,21 @@ ${toolGuidance}
 
 ${(function () {
   // Determine sandbox status based on environment variables
+  // （環境変数に基づいてサンドボックスの状態を判定する）
+  // 【補足】この即時実行関数（IIFE）はテンプレートリテラルの ${...} 内で実行され、戻り値の文字列が
+  // プロンプトに埋め込まれる。ツール実行サンドボックス（surface 指定）→ macOS Seatbelt（sandbox-exec）→
+  // bwrap → 汎用コンテナ → サンドボックス無し、の順に判定して説明文を選ぶ。
   const executionSandboxFilesystem = surface?.executionSandboxFilesystem;
   const isSandboxExec = process.env['SANDBOX'] === 'sandbox-exec';
   // The in-place bwrap backend confines this process behind a read-only host
   // root rather than running a container, and its denials read "Read-only
   // file system" instead of "Operation not permitted" — so it needs its own
   // section rather than the container wording below.
+  // （その場で動く bwrap バックエンドは、コンテナを動かすのではなく読み取り専用のホストルートの内側に
+  // このプロセスを閉じ込める。拒否時のエラーは "Operation not permitted" ではなく "Read-only file system"
+  // になるので、下のコンテナ向けの文面ではなく専用のセクションが必要）
   const isKernelSandbox = process.env['SANDBOX'] === 'bwrap';
-  const isGenericSandbox = !!process.env['SANDBOX']; // Check if SANDBOX is set to any non-empty value
+  const isGenericSandbox = !!process.env['SANDBOX']; // Check if SANDBOX is set to any non-empty value （SANDBOX に空でない何らかの値が設定されているか）
 
   if (executionSandboxFilesystem) {
     if (surface?.executionSandboxBackend === 'landlock') {
@@ -700,6 +883,19 @@ Interaction mode reminder: ${interaction.questions}
  * Uses a structural type, like {@link resolveInteractionMode}, to avoid a
  * hard dependency on the full Config class; a config that reports no trust
  * verdict keeps whatever style it resolved.
+ *
+ * 日本語
+ * メインセッションのプロンプトが実際に持つ出力スタイル。プロンプトの組み立て処理とターンごとの
+ * スタイルリマインダーが一緒に参照する唯一の判定であり、プロンプトに無いスタイルについてセッションが
+ * 念押しされることはない。プロンプトの上書きは文面を最初から最後まで所有する: カスタムの `systemPrompt`
+ * も `QWEN_SYSTEM_MD` による置き換えもスタイルセクションを持たないので、どちらもリマインダーを受けない。
+ * チェックインされたスタイルファイルはプロンプトなので、ワークスペースが信頼されなくなった時点で
+ * `project` スタイルは外す: カタログは起動時に一度だけ読まれるが、信頼状態はセッション途中で
+ * 切り替わり得るため、プロンプトとリマインダーがそれを使うこの場所で改めてゲートを確認する。
+ * {@link resolveInteractionMode} と同様に構造的型を使い、Config クラス全体への強い依存を避ける。
+ * 信頼の判定を報告しない config では、解決されたスタイルをそのまま保持する。
+ * 【補足】`config.isTrustedFolder?.() === false` は「メソッドが存在し、かつ明示的に false を返す」場合だけ真。
+ * メソッドが無い（undefined）場合は信頼判定なしとして扱う。
  */
 export function resolveMainSessionOutputStyle(config: {
   getSystemPrompt(): string | undefined;
@@ -719,12 +915,19 @@ export function resolveMainSessionOutputStyle(config: {
   return resolveEffectiveOutputStyle(style, resolveInteractionMode(config));
 }
 
+// 【補足】コアシステムプロンプトの「材料」をファイルシステムから読み込んだ結果。
+// systemMdPath: QWEN_SYSTEM_MD の参照（または書き出し）先パス、systemPrompt: QWEN_SYSTEM_MD 有効時の
+// ファイル内容（無効なら undefined）、identity: QWEN_SYSTEM_IDENTITY_MD による冒頭文の上書き（無ければ null）。
+// 事前に読み込んで getCoreSystemPrompt() の options.source に渡せば、ファイル I/O を省ける。
 export interface CoreSystemPromptSource {
   systemMdPath: string;
   systemPrompt?: string;
   identity: string | null;
 }
 
+// 【補足】QWEN_SYSTEM_MD が有効なら、そのパス（スイッチ値 '1'/'true' の場合は既定の .qwen/system.md）の
+// ファイルを読む。有効なのにファイルが無ければ例外を投げる。無効ならアイデンティティ上書きを解決する。
+// `...(cond ? {a} : {})` は条件付きでプロパティを追加するスプレッド構文の定番の書き方。
 export function loadCoreSystemPromptSource(): CoreSystemPromptSource {
   const systemMdEnabled = isSystemMdActive();
   const resolution = resolvePathFromEnv(process.env['QWEN_SYSTEM_MD']);
@@ -761,6 +964,25 @@ export function loadCoreSystemPromptSource(): CoreSystemPromptSource {
  * @param todoWriteEnabled - Whether the default prompt may advertise Todo.
  * @param codeModeOnly - Whether the model's only callable ordinary tool is
  *   `exec`, which selects the code-mode tool guidance and worked examples.
+ *
+ * 日本語
+ * 安定したベースシステムプロンプト（アイデンティティ、必須事項、ツール指針）を組み立てる。
+ * - userMemory: コンテキストファイル用の後方互換の便宜的な引数。非推奨: 層の順序を 1 か所で管理するため、
+ *   `assembleSystemPrompt` で明示的に層を組み立てること（例:
+ *   `assembleSystemPrompt({ base: getCoreSystemPrompt(undefined, model), contextFiles })`）。ここでメモリを渡し、
+ *   さらに結果を `assembleSystemPrompt({ contextFiles })` で包むと二重に含まれてしまう。
+ * - model: モデル ID。モデル固有のプロンプト変種（ツール呼び出し例の記法など）の選択に使う。
+ * - appendInstruction: 追記プロンプト用の後方互換の引数。非推奨: `assembleSystemPrompt` の `appendPrompt` を使うこと。
+ * - interactionMode: 対話 / ヘッドレス等のプロンプト変種。
+ * - outputStyle: 有効な出力スタイル。ベースプロンプトに重ねられる。`QWEN_SYSTEM_MD` がベースを置き換える
+ *   場合は無視される（下記参照）。
+ * - todoWriteEnabled: 既定のプロンプトで Todo ツールを案内してよいか。
+ * - codeModeOnly: モデルが呼べる通常ツールが `exec` だけか。コードモード用のツール指針と例示を選ぶ。
+ * 【補足】処理手順: (1) 有効な出力スタイルを解決 → (2) QWEN_SYSTEM_MD 等の材料を読み込み →
+ * (3) 上書きがあればそれを、無ければ buildDefaultBasePrompt() でベースを作る → (4) QWEN_WRITE_SYSTEM_MD
+ * 指定時はスタイル無しのベースをファイルへ書き出す → (5) スタイルを適用し、assembleSystemPrompt() で
+ * メモリと追記プロンプトを連結して返す。
+ * 主な呼び出し元: ./client.ts（チャット開始時）、packages/cli の /context コマンドなど。
  */
 export function getCoreSystemPrompt(
   userMemory?: string,
@@ -773,6 +995,9 @@ export function getCoreSystemPrompt(
   // Trailing options object rather than an eighth positional parameter: this
   // function is re-exported from the package root and its arity is asserted by
   // callers' tests (#12032).
+  // （8 番目の位置引数を増やすのではなく、末尾のオプションオブジェクトにしている: この関数はパッケージ
+  // ルートから再エクスポートされ、引数の個数（arity）を呼び出し側のテストが検証しているため（#12032））
+  // 【補足】`PromptToolSurface & { source?: ... }` は交差型で、両方のプロパティを持つオブジェクト型になる。
   options?: PromptToolSurface & { source?: CoreSystemPromptSource },
 ): string {
   const source = options?.source;
@@ -782,6 +1007,8 @@ export function getCoreSystemPrompt(
   );
   // if QWEN_SYSTEM_MD is set (and not 0|false), override system prompt from file
   // default path is .qwen/system.md (project-level), can be overridden via QWEN_SYSTEM_MD
+  // （QWEN_SYSTEM_MD が設定されていれば（0|false 以外）、システムプロンプトをファイルから上書きする。
+  // 既定のパスは .qwen/system.md（プロジェクトレベル）で、QWEN_SYSTEM_MD にパスを指定すれば変更できる）
   const promptSource = source ?? loadCoreSystemPromptSource();
   const systemMdEnabled = promptSource.systemPrompt !== undefined;
   const systemMdPath = promptSource.systemMdPath;
@@ -797,6 +1024,15 @@ export function getCoreSystemPrompt(
   // `QWEN_SYSTEM_IDENTITY_MD` and the active output style only apply on the
   // default-prompt branch and are ignored whenever `QWEN_SYSTEM_MD` is in
   // effect (including empty-file clear).
+  //
+  // 日本語
+  // QWEN_SYSTEM_MD による上書きはベースプロンプトをそのまま置き換え、意図的に対話モードの指針を追加しない:
+  // 上書きはユーザーが所有する完全なプロンプトであり、こちらのモード文言を注入すると上書きの意味が無くなる。
+  // カスタムプロンプトは自分でモードを意識する責任を負う（例: ヘッドレス実行でモデルに質問を指示しない）。
+  // 下の `appendInstruction` はどちらの分岐でも適用される。
+  //
+  // `QWEN_SYSTEM_IDENTITY_MD` と有効な出力スタイルは既定プロンプトの分岐でのみ適用され、`QWEN_SYSTEM_MD` が
+  // 有効なとき（空ファイルによる消去を含む）は常に無視される。
   const basePrompt = systemMdEnabled
     ? promptSource.systemPrompt!
     : buildDefaultBasePrompt(
@@ -810,12 +1046,16 @@ export function getCoreSystemPrompt(
       );
 
   // if QWEN_WRITE_SYSTEM_MD is set (and not 0|false), write base system prompt to file
+  // （QWEN_WRITE_SYSTEM_MD が設定されていれば（0|false 以外）、ベースのシステムプロンプトをファイルへ書き出す）
   const writeSystemMdResolution = resolvePathFromEnv(
     process.env['QWEN_WRITE_SYSTEM_MD'],
   );
 
   // Check if the feature is enabled. This proceeds only if the environment
   // variable is set and is not explicitly '0' or 'false'.
+  // （機能が有効かを確認する。環境変数が設定され、かつ明示的に '0' や 'false' でない場合のみ進む）
+  // 【補足】source が渡された場合（事前読み込み済み）は書き出しを行わない。スイッチ値なら systemMdPath に、
+  // パスならそのパスに書き出す。
   if (
     !source &&
     writeSystemMdResolution.value &&
@@ -829,6 +1069,9 @@ export function getCoreSystemPrompt(
     // Dump the unstyled base. That file is meant to be reusable as a
     // QWEN_SYSTEM_MD base, and a style is layered on top of a base — writing
     // the styled form would apply the style twice once the dump is fed back.
+    // （スタイル無しのベースを書き出す。このファイルは QWEN_SYSTEM_MD のベースとして再利用されることを想定
+    // しており、スタイルはベースの上に重ねるものなので、スタイル付きで書き出すと読み戻したときにスタイルが
+    // 二重に適用されてしまう）
     fs.writeFileSync(
       writePath,
       systemMdEnabled
@@ -854,6 +1097,7 @@ export function getCoreSystemPrompt(
   });
 }
 
+// 【補足】空でないテキストを "\n\n---\n\n" の区切り線付きで返す（空なら空文字列）。各層の連結に使う。
 function buildSystemPromptSuffix(text?: string): string {
   const trimmed = text?.trim();
   return trimmed ? `\n\n---\n\n${trimmed}` : '';
@@ -864,34 +1108,58 @@ function buildSystemPromptSuffix(text?: string): string {
  * volatile. Callers only classify content into slots; `assembleSystemPrompt`
  * is the single place that knows the order, so a segment cannot be appended
  * in the wrong position at a call site.
+ *
+ * 日本語
+ * システムプロンプトの断片（セグメント）。1 つの断片につき 1 スロットで、安定 → コンテキスト → 変動 の順に並ぶ。
+ * 呼び出し側は内容をスロットに分類するだけで、順序を知っているのは `assembleSystemPrompt` だけなので、
+ * 呼び出し箇所で断片を誤った位置に追加することは起こり得ない。
+ * 【補足】この順序はプロンプトキャッシュのためのもの。変わりにくいものほど前に置くと、変化があっても
+ * 先頭の共通部分（キャッシュ済みプレフィックス）が長く保たれ、課金と遅延が減る。
  */
 export interface SystemPromptLayers {
   /**
    * Stable layer: the base prompt (identity, mandates, tool guidance) —
    * fixed for the whole session.
+   *
+   * 日本語
+   * 安定層: ベースプロンプト（アイデンティティ、必須事項、ツール指針）。セッション全体で固定。
    */
   base: string;
   /**
    * Stable layer: the omni progressive-media-understanding contract
    * (omni/media-guidance.ts) — fixed for the whole session (the omni
    * config and provider do not change in-session).
+   *
+   * 日本語
+   * 安定層: omni の段階的メディア理解の取り決め（omni/media-guidance.ts）。セッション全体で固定
+   * （omni の設定とプロバイダーはセッション中に変わらない）。
    */
   mediaGuidance?: string | null;
   /**
    * Context layer: concatenated context files (QWEN.md hierarchy, baseline
    * rules, extension files). Reloaded only on explicit refresh.
+   *
+   * 日本語
+   * コンテキスト層: 連結したコンテキストファイル（QWEN.md の階層、基本ルール、拡張機能のファイル）。
+   * 明示的なリフレッシュ時にのみ再読み込みされる。
    */
   contextFiles?: string;
-  /** Context layer: caller-supplied append prompt (e.g. --append-system-prompt). */
+  /** Context layer: caller-supplied append prompt (e.g. --append-system-prompt). （コンテキスト層: 呼び出し側が与える追記プロンプト（例: --append-system-prompt）） */
   appendPrompt?: string;
   /**
    * Volatile layer: the managed auto-memory section, rewritten in-session on
    * every memory save. Always last, so a save invalidates the shortest
    * possible cached prompt prefix.
+   *
+   * 日本語
+   * 変動層: 管理された自動メモリのセクション。メモリを保存するたびにセッション中に書き換えられる。常に最後に
+   * 置くことで、保存によって無効になるキャッシュ済みプロンプトのプレフィックスを最短にする。
    */
   autoMemory?: string;
 }
 
+// 【補足】層を決められた順序（base → mediaGuidance → contextFiles → appendPrompt → autoMemory）で連結する。
+// `?? undefined` は null を undefined に揃えるため（buildSystemPromptSuffix の引数型に合わせる）。
 export function assembleSystemPrompt(layers: SystemPromptLayers): string {
   return (
     layers.base +
@@ -902,7 +1170,7 @@ export function assembleSystemPrompt(layers: SystemPromptLayers): string {
   );
 }
 
-/** Guidance for scope, authorization, and protecting existing user work. */
+/** Guidance for scope, authorization, and protecting existing user work. （作業範囲・承認・既存のユーザー作業の保護についての指針（「慎重な行動実行」セクション）） */
 function getActionsSection(): string {
   return `
 # Executing actions with care
@@ -929,6 +1197,19 @@ Inspect unexpected files, branches, or configuration before modifying them. Prot
  * NOT in this prompt — it is appended once by `postProcessSummary` in
  * `postCompactAttachments.ts` so the summary model does not re-generate
  * it every compaction.
+ *
+ * 日本語
+ * 会話履歴の圧縮（compression）処理用のシステムプロンプトを返す。
+ *
+ * 要約モデルに、思考過程を `<analysis>` ブロックで囲ませ（結果が履歴に入る前に除去される）、その後に
+ * claude-code の圧縮形式に合わせた 9 つの下位セクションを持つ `<state_snapshot>` XML を出力させる:
+ * primary_request_and_intent, key_technical_concepts, files_and_code_sections, errors_and_fixes,
+ * problem_solving, all_user_messages, pending_tasks, current_work, next_step。
+ *
+ * 再開用の末尾文（「要約に言及するな…」など）はこのプロンプトには含めない。それは
+ * `postCompactAttachments.ts` の `postProcessSummary` が一度だけ追記するので、要約モデルが圧縮のたびに
+ * それを再生成することはない。
+ * 【補足】コンテキストウィンドウが溢れそうになったとき、services/chatCompressionService.ts 等から使われる。
  */
 export function getCompressionPrompt(): string {
   return `
@@ -982,6 +1263,12 @@ Then produce the final summary as the EXACT XML structure below. Be dense. Omit 
  * Provides the system prompt for generating project summaries in markdown format.
  * This prompt instructs the model to create a structured markdown summary
  * that can be saved to a file for future reference.
+ *
+ * 日本語
+ * プロジェクト要約を Markdown 形式で生成するためのプロンプトを返す。このプロンプトは、後で参照できるよう
+ * ファイルに保存可能な、構造化された Markdown 要約を作るようモデルに指示する。
+ * 【補足】テンプレート内の `<!-- ... -->` は Markdown の雛形としてモデルに見せる文字列であり、
+ * ソースコードのコメントではない。
  */
 export function getProjectSummaryPrompt(): string {
   return `Please analyze the conversation history above and generate a comprehensive project summary in markdown format. Focus on extracting the most important context, decisions, and progress that would be valuable for future sessions. Generate the summary directly without using any tools.
@@ -1008,6 +1295,10 @@ You are a specialized context summarizer that creates a comprehensive markdown s
 `.trim();
 }
 
+// 【補足】ここから先はシステムプロンプト末尾に入れる「ツール呼び出しの例示」（few-shot 例）。モデルの系統
+// ごとにツール呼び出しの記法が異なるため、汎用（ブラケット形式）・コードモード・qwen-coder（XML 形式）・
+// qwen-vl（JSON 形式）・Gemma 4 などの変種を用意し、getToolCallExamples() がモデル名で選ぶ。
+// 宣言されていないツールを使う例は filterToolCallExamples() で除外される。
 const generalToolCallExamples = `
 # Examples (Illustrating Tone and Workflow)
 <example>
@@ -1056,6 +1347,12 @@ Added the tests; the project's test command passed.
  * The model-family variants below teach a direct tool-call syntax; in
  * CodeModeOnly the only surface is one `exec` tool whose argument is a
  * JavaScript program, so the syntax differences they exist for do not apply.
+ *
+ * 日本語
+ * CodeModeOnly 用の実例集。
+ *
+ * 下にあるモデル系統別の変種は、直接のツール呼び出し構文を教えるためのもの。CodeModeOnly では、
+ * 引数が JavaScript プログラムである `exec` ツール 1 つしか無いので、それらが対応する構文の違いは関係しない。
  */
 const codeModeToolCallExamples = `
 # Examples (Illustrating Tone and Workflow)
@@ -1367,8 +1664,11 @@ Added the tests; the project's test command passed.
 
 `.trim();
 
+// 【補足】モデル名（または環境変数 QWEN_CODE_TOOL_CALL_STYLE）から、ツール呼び出し例示の記法を選ぶ。
+// どれにも該当しなければ空文字列（例示なし）。
 function getToolCallExamples(model?: string): string {
   // Check for environment variable override first
+  // （まず環境変数による上書きを確認する）
   const toolCallStyle = process.env['QWEN_CODE_TOOL_CALL_STYLE'];
   if (toolCallStyle) {
     switch (toolCallStyle.toLowerCase()) {
@@ -1389,16 +1689,20 @@ function getToolCallExamples(model?: string): string {
   }
 
   // Enhanced regex-based model detection
+  // （正規表現によるモデル判定。model.length < 100 は異常に長い入力での正規表現処理を避けるためと思われる【推測】）
   if (model && model.length < 100) {
     // Match qwen*-coder patterns (e.g., qwen3-coder, qwen2.5-coder, qwen-coder)
+    // （qwen*-coder 系に一致（例: qwen3-coder, qwen2.5-coder, qwen-coder））
     if (/qwen[^-]*-coder/i.test(model)) {
       return qwenCoderToolCallExamples;
     }
     // Match qwen*-vl patterns (e.g., qwen-vl, qwen2-vl, qwen3-vl)
+    // （qwen*-vl 系に一致（例: qwen-vl, qwen2-vl, qwen3-vl））
     if (/qwen[^-]*-vl/i.test(model)) {
       return qwenVlToolCallExamples;
     }
     // Match coder-model pattern (same as qwen3-coder)
+    // （coder-model に一致（qwen3-coder と同じ扱い））
     if (/coder-model/i.test(model)) {
       return qwenCoderToolCallExamples;
     }
@@ -1431,6 +1735,21 @@ function getToolCallExamples(model?: string): string {
  * - Present a comprehensive plan via ExitPlanMode tool
  * - Wait for user confirmation before making any changes
  * - Override any other instructions that would modify system state
+ *
+ * 日本語
+ * plan モードで動作するためのシステムリマインダーのメッセージを生成する。
+ *
+ * この関数は plan モードの制約を強制する内部システムメッセージを作り、ユーザーが提案された計画を承認するまで
+ * AI がシステムに一切の変更を加えないようにする。読み取り専用の振る舞いを保証するため、他の指示より優先される。
+ * 戻り値: plan モードの制限を強制する、整形済みのシステムリマインダー文字列。
+ * （@example は使用例: `getPlanModeSystemReminder()` は "<system-reminder>Plan mode is active..." を返す）
+ * 補足事項（@remarks）: plan モードでは AI は次のように振る舞う:
+ * - 読み取り専用の操作（調査・分析）だけを行う
+ * - ExitPlanMode ツールで包括的な計画を提示する
+ * - 変更を加える前にユーザーの承認を待つ
+ * - システム状態を変更するような他の指示を上書きする
+ * 【補足】planOnly 引数で、計画の提示方法（末尾の文面）を切り替える。plan モード中は毎ターン注入される。
+ * plan-mode-entry-policy.ts は、enter_plan_mode の出力がこの文面で始まるかを判定して保護対象にしている。
  */
 export function getPlanModeSystemReminder(planOnly = false): string {
   return `<system-reminder>
@@ -1491,6 +1810,12 @@ Your plan is ready when you have addressed all ambiguities and it covers: what t
  * (#7671).
  *
  * @param currentMode - The approval mode active when delivery is claimed
+ *
+ * 日本語
+ * 承認済みの `exit_plan_mode` フロー以外で plan モードが変わった後、最初にモデルへ送るターンで 1 回だけ
+ * 注入するリマインダー。plan モードが有効な間は {@link getPlanModeSystemReminder} が毎ターン再注入されるため、
+ * リマインダーが黙って消えるだけでは、モデルが確実に気付けるシグナルにならない（#7671）。
+ * （@param currentMode: 配信を確定した時点で有効な承認モード）
  */
 export function getManualPlanExitSystemReminder(currentMode: string): string {
   return `<system-reminder>
@@ -1503,8 +1828,11 @@ Plan mode is no longer active. This notice supersedes any earlier reminder that 
 /**
  * Generates a system reminder about an active Arena session.
  *
- * @param configFilePath - Absolute path to the arena session's `config.json`
- * @returns A formatted system reminder string wrapped in XML tags
+ * @param configFilePath - Absolute path to the arena session's `config.json` （Arena セッションの `config.json` への絶対パス）
+ * @returns A formatted system reminder string wrapped in XML tags （XML タグで包んだ整形済みのシステムリマインダー文字列）
+ *
+ * 日本語
+ * 有効な Arena セッション（複数エージェントを並行実行して比較する機能）についてのシステムリマインダーを生成する。
  */
 export function getArenaSystemReminder(configFilePath: string): string {
   return `<system-reminder>An Arena session is active. For details, read: ${configFilePath}. This message is for internal use only. Do not mention this to user in your response.</system-reminder>`;
@@ -1512,7 +1840,11 @@ export function getArenaSystemReminder(configFilePath: string): string {
 
 // ============================================================================
 // Insight Analysis Prompts
+// （インサイト分析用のプロンプト）
 // ============================================================================
+// 【補足】過去のセッション履歴を LLM に分析させ、利用傾向や改善提案のレポートを作る機能（/insight 系）用の
+// プロンプト集。呼び出し元: packages/cli/src/services/insight/generators/DataProcessor.ts。
+// 各プロンプトは respond_in_schema 関数で JSON を返すようモデルに指示する。
 
 type InsightPromptType =
   | 'analysis'
@@ -1707,8 +2039,11 @@ Call respond_in_schema function with A VALID JSON OBJECT as argument:
 
 /**
  * Get an insight analysis prompt by type.
- * @param type - The type of insight prompt to retrieve
- * @returns The prompt string for the specified type
+ * @param type - The type of insight prompt to retrieve （取得するインサイトプロンプトの種類）
+ * @returns The prompt string for the specified type （指定した種類のプロンプト文字列）
+ *
+ * 日本語
+ * 種類を指定してインサイト分析用のプロンプトを取得する。
  */
 export function getInsightPrompt(type: InsightPromptType): string {
   return INSIGHT_PROMPTS[type];

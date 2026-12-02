@@ -23,6 +23,16 @@ import { computeSessionStats } from '../utils/computeStats.js';
 import { flattenModelsBySource } from '../utils/modelsBySource.js';
 import { t } from '../../i18n/index.js';
 
+// 【補足】このファイルの役割: `/stats`（引数なし）や終了時サマリーで表示される
+// 「セッション統計」パネル（Ink コンポーネント）を描画する。
+// - 呼び出し元: packages/cli/src/ui/components/HistoryItemDisplay.tsx（履歴項目 type === 'stats'）、
+//   packages/cli/src/ui/components/SessionSummaryDisplay.tsx（終了時 /quit のサマリー、title 付き）。
+// - データ源: SessionContext の useSessionStats()（API・ツール・ファイル変更のメトリクス）を読み、
+//   ui/utils/computeStats.ts の computeSessionStats() で成功率・キャッシュ効率などの派生値を計算する。
+// - 関連: ModelStatsDisplay.tsx（/stats model）、ToolStatsDisplay.tsx（/stats tools）。
+// Ink は React のコンポーネントモデルでターミナルに描画するライブラリで、Box は flexbox レイアウト、
+// Text は文字列描画に相当する（Java の Swing の JPanel / JLabel に近いイメージ）。
+
 // A more flexible and powerful StatRow component
 //
 // 日本語
@@ -38,7 +48,7 @@ const StatRow: React.FC<StatRowProps> = ({ title, children }) => (
     <Box width={28}>
       <Text color={theme.text.link}>{title}</Text>
     </Box>
-    {/* FIX: Wrap children in a Box that can grow to fill remaining space */}
+    {/* FIX: Wrap children in a Box that can grow to fill remaining space （修正: children を残り幅いっぱいに伸びる Box で包む。） */}
     <Box flexGrow={1}>{children}</Box>
   </Box>
 );
@@ -58,7 +68,7 @@ const SubStatRow: React.FC<SubStatRowProps> = ({ title, children }) => (
     <Box width={26}>
       <Text color={theme.text.secondary}>» {title}</Text>
     </Box>
-    {/* FIX: Apply the same flexGrow fix here */}
+    {/* FIX: Apply the same flexGrow fix here （修正: ここにも同じ flexGrow の修正を適用する。） */}
     <Box flexGrow={1}>{children}</Box>
   </Box>
 );
@@ -90,16 +100,24 @@ const ModelUsageTable: React.FC<{
   // when the terminal is at the default 80-column width. Subagent labels
   // longer than 35 characters will wrap — acceptable cosmetic trade-off
   // given the alternative is overflowing the panel border.
+  //
+  // 日本語
+  // 35 + 8 + 15 + 15 = 73 で、ターミナルが既定の 80 桁のときに割り当てられる 76 桁のパネル内に収まる。
+  // 35 文字を超えるサブエージェントのラベルは折り返されるが、パネルの枠線からはみ出すよりは
+  // 見た目上許容できるトレードオフとしている。
   const nameWidth = 35;
   const requestsWidth = 8;
   const inputTokensWidth = 15;
   const outputTokensWidth = 15;
 
+  // 【補足】flattenModelsBySource()（ui/utils/modelsBySource.ts）は、モデルごとのメトリクスを
+  // 「モデル × 呼び出し元（メイン会話 / サブエージェント等）」の行に平坦化する。
+  // リクエスト数 0 のモデルは除外される。1 要素 = 表の 1 行になる。
   const entries = flattenModelsBySource(models);
 
   return (
     <Box flexDirection="column" marginTop={1}>
-      {/* Header */}
+      {/* Header （見出し行） */}
       <Box>
         <Box width={nameWidth}>
           <Text bold color={theme.text.primary}>
@@ -122,7 +140,7 @@ const ModelUsageTable: React.FC<{
           </Text>
         </Box>
       </Box>
-      {/* Divider */}
+      {/* Divider （区切り線） */}
       <Box
         borderStyle="round"
         borderBottom={true}
@@ -133,7 +151,7 @@ const ModelUsageTable: React.FC<{
         width={nameWidth + requestsWidth + inputTokensWidth + outputTokensWidth}
       ></Box>
 
-      {/* Rows */}
+      {/* Rows （データ行） */}
       {entries.map(({ key, label, metrics }) => (
         <Box key={key}>
           <Box width={nameWidth}>
@@ -183,11 +201,16 @@ export const StatsDisplay: React.FC<StatsDisplayProps> = ({
   title,
   width,
 }) => {
+  // 【補足】useSessionStats() は React Context から現在セッションの統計を取得するフック。
+  // `const { a, b } = obj` は分割代入（destructuring）で、Java の getter 呼び出しをまとめて書く構文。
+  // computeSessionStats() は成功率・同意率・API 時間比率・キャッシュ効率などを算出する純粋関数。
   const { stats } = useSessionStats();
   const { metrics } = stats;
   const { models, tools, files } = metrics;
   const computed = computeSessionStats(metrics);
 
+  // 【補足】成功率・ユーザー同意率を緑/黄/赤で色分けするためのしきい値。
+  // getStatusColor()（ui/utils/displayUtils.ts）が値としきい値から色を返す。
   const successThresholds = {
     green: TOOL_SUCCESS_RATE_HIGH,
     yellow: TOOL_SUCCESS_RATE_MEDIUM,
@@ -202,6 +225,9 @@ export const StatsDisplay: React.FC<StatsDisplayProps> = ({
     agreementThresholds,
   );
 
+  // 【補足】タイトル描画。title が渡された場合（終了時サマリーなど）はテーマのグラデーション色で描画し、
+  // グラデーション色が使えないテーマではアクセント色の単色にフォールバックする。
+  // title が無ければ既定の「Session Stats」を表示する。
   const renderTitle = () => {
     if (title) {
       const gradientColors = getRenderableGradientColors(theme.ui.gradient);
@@ -224,6 +250,9 @@ export const StatsDisplay: React.FC<StatsDisplayProps> = ({
     );
   };
 
+  // 【補足】パネル構成: タイトル → 対話サマリー（ツール呼び出し・成功率・同意率・コード変更行数）
+  // → パフォーマンス（経過時間・API/ツール時間）→ モデル別使用量表（モデル利用がある場合のみ）。
+  // `cond && <X/>` は JSX の条件付き描画で、cond が falsy なら何も描画しない。
   return (
     <Box
       borderStyle="round"

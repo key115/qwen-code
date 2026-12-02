@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Managed Runtime ワーカーの MCP 関連 HTTP ルートを Express に登録する。
+// - MANAGED_MCP_ROUTE（POST）: MCP 制御要求（configure/discover/invoke/release/status/cancel）
+// - .../definitions: ワークスペースで公開されている MCP サーバー定義のサマリー取得
+// - .../reclaim: ブローカー専用。アイドルなセッションの MCP 接続を回収（クローズ）する
+// 本体処理は managed-mcp-runtime.ts の ManagedMcpRuntime に委譲し、ここでは
+// 認可・ボディ形式の厳格な検証・エラーコードの HTTP ステータスへの変換だけを行う。
+// 呼び出し元: managed-context-worker.ts（`if (mcp) registerManagedMcpRoutes(app, boot, mcp)`）。
+
 import type { Application, Request, Response } from 'express';
 import { MANAGED_MCP_ROUTE } from '@qwen-code/qwen-code-core/managed-runtime/managed-mcp-protocol.js';
 import {
@@ -18,6 +26,9 @@ import {
   type ManagedMcpRuntime,
 } from './managed-mcp-runtime.js';
 
+// 【補足】ルート宣言。managed-context-worker.ts の MANAGED_CONTEXT_WORKER_ROUTES（boot v2
+// ワーカーのルート一覧）に含まれる。MCP 非対応プロファイルでは同じパスに 501 応答が登録される。
+// definitions/reclaim はスプレッド構文（...）で基本宣言を複製し、key/path/上限だけ上書きしている。
 export const MANAGED_MCP_WORKER_ROUTE = Object.freeze({
   key: 'mcp',
   method: 'POST',
@@ -35,7 +46,7 @@ export const MANAGED_MCP_DEFINITIONS_WORKER_ROUTE = Object.freeze({
   requestBodyLimitBytes: 4096,
 } as const);
 
-/** Broker-only: closes an idle parked owner's connections. */
+/** Broker-only: closes an idle parked owner's connections. （ブローカー専用: アイドル状態で待機中の所有者の接続を閉じる） */
 export const MANAGED_MCP_RECLAIM_WORKER_ROUTE = Object.freeze({
   ...MANAGED_MCP_WORKER_ROUTE,
   key: 'mcp-reclaim',
@@ -48,6 +59,10 @@ export function registerManagedMcpRoutes(
   identity: ManagedRuntimeRequestIdentity,
   runtime: ManagedMcpRuntime,
 ): void {
+  // 【補足】各ルートは同じミドルウェア列を持つ: no-store 付与 → 認可 → JSON パース（上限付き）
+  // → 本体 → JSON エラー変換。本体ではキー集合をソートして連結した文字列で比較し、
+  // 「必要なキーが過不足なくある」閉じたスキーマを強制している。
+  // ランタイム側の ManagedMcpError は 409（invalid のみ 400）、それ以外は managed_mcp_unavailable。
   app.post(
     MANAGED_MCP_DEFINITIONS_WORKER_ROUTE.path,
     managedRuntimeNoStore,
@@ -108,6 +123,7 @@ export function registerManagedMcpRoutes(
         return;
       }
       try {
+        // 【補足】処理中の作業があれば drainSession は drain_unknown を投げ、409 になる。
         await runtime.drainSession(request['runtimeSessionId']);
         res.json({
           protocolVersion: 1,
@@ -148,6 +164,9 @@ export function registerManagedMcpRoutes(
         return;
       }
       try {
+        // 【補足】operation の中身の検証は runtime.control() 内の parseManagedMcpControl() が行う。
+        // ここから呼ぶ場合 allowTool は既定の false なので、tool_call はこのルートでは拒否される
+        // （ツール実行は managed-runtime-tool-executor.ts 経由の invokeTool() のみ）。
         const operation = await runtime.control(
           request['runtimeSessionId'],
           request['operation'],

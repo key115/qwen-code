@@ -21,6 +21,18 @@ import {
 } from '../utils/shellAstParser.js';
 import { normalizeMonitorCommand } from '../utils/shell-utils.js';
 
+// 【補足】このファイルの役割: plan モード（計画のみで変更を加えないモード）中のシェル系ツール
+// （run_shell_command / monitor）の実行可否を決めるポリシー。コマンドを AST 解析で
+// 'read-only'（読み取り専用）/ 'write'（状態変更）/ 'unknown'（判定不能）に分類し、
+// read-only は実行可、write はブロック、unknown はその 1 回限りのユーザー承認を求める。
+// 承認待ちの間にモード・権限ポリシー・引数・作業ディレクトリが変わっていないかを「スナップショット」と
+// 比較して検証し、変わっていれば承認を無効（stale）にする（TOCTOU 対策）。
+// 処理の流れ（呼び出し元: ./coreToolScheduler.ts、packages/cli/src/acp-integration/session/Session.ts）:
+// 1. evaluatePlanModeShellPolicy: 分類とスナップショット作成
+// 2. validatePlanModeShellContext: 実行前・確認前にスナップショットとの一致を検証
+// 3. decoratePlanModeShellConfirmation: 確認ダイアログに警告を付け「常に許可」等を隠す
+// 4. validatePlanModeShellApproval: ユーザーの承認結果を検証（ProceedOnce 以外や内容変更は取り消し）
+// 以下の定数はモデル/ユーザーに示すメッセージ（英語のまま出力される）。
 const UNKNOWN_WARNING =
   'Plan mode could not determine whether this shell command is read-only. Approval applies only to this exact invocation once; it may modify system state, and Plan mode will remain active.';
 const WRITE_BLOCK_MESSAGE =
@@ -30,6 +42,9 @@ const NO_APPROVAL_MESSAGE =
 const STALE_APPROVAL_MESSAGE =
   'Plan-mode shell approval is no longer valid because the mode, permission policy, or exact invocation changed. Submit a new tool call.';
 
+// 【補足】分類した時点の状態のスナップショット。後で現在の状態と比較し、承認が古くなっていないか
+// （モード切り替え・引数の差し替え・作業ディレクトリ変更など）を検出するために使う。
+// approvalModeRevision は承認モードが変更されるたびに増える版番号。
 interface PlanModeShellContextSnapshot {
   requestArgs: Record<string, unknown>;
   invocationParams: Record<string, unknown>;
@@ -46,17 +61,19 @@ type ApplicablePlanModeShellDecision = {
   noApprovalMessage: typeof NO_APPROVAL_MESSAGE;
 };
 
-/** @internal */
+/** @internal （内部用 API。ポリシー評価の結果。対象外なら 'not-applicable'、対象なら分類とスナップショットを持つ） */
 export type PlanModeShellDecision =
   | { classification: 'not-applicable' }
   | ApplicablePlanModeShellDecision;
 
+// 【補足】型ガード。true なら decision を ApplicablePlanModeShellDecision（snapshot 等を持つ側）に絞り込める。
 function isApplicable(
   decision: PlanModeShellDecision,
 ): decision is ApplicablePlanModeShellDecision {
   return decision.classification !== 'not-applicable';
 }
 
+// 【補足】structuredClone による深いコピー。スナップショットが後から呼び出し側の変更で書き換わらないようにする。
 function clone<T>(value: T): T {
   return structuredClone(value);
 }
@@ -67,6 +84,10 @@ function abortError(signal: AbortSignal): Error {
     : new Error('Plan-mode shell policy evaluation was aborted.');
 }
 
+// 【補足】非同期処理 operation と中断シグナル（AbortSignal）を競争（race）させる。先に中断されれば
+// その理由で reject し、そうでなければ operation の結果で resolve/reject する。settled フラグで
+// 二重決着を防ぎ、決着時に abort リスナーを外してリークを防ぐ。operation 自体は中断されず、
+// 結果を待たなくなるだけである点に注意。
 function raceWithAbort<T>(
   operation: () => Promise<T>,
   signal: AbortSignal,
@@ -104,6 +125,7 @@ function appendUnique(values: string[] | undefined, value: string): string[] {
   return values?.includes(value) ? values : [...(values ?? []), value];
 }
 
+// 【補足】コマンドが実行される作業ディレクトリ。ツール引数 directory があればそれ、無ければ対象ディレクトリ。
 function effectiveWorkingDirectory(
   config: Config,
   invocationParams: Record<string, unknown>,
@@ -114,7 +136,10 @@ function effectiveWorkingDirectory(
     : config.getTargetDir();
 }
 
-/** @internal */
+/** @internal （内部用 API。plan モード中のシェル/monitor 呼び出しを分類し、スナップショットを作る） */
+// 【補足】シェル/monitor 以外のツール、または plan モード以外なら 'not-applicable'。monitor は
+// 監視用ラッパーを外した実コマンド（safetyCommand）で分類する。分類中に中断されたら例外を再送出し、
+// 分類器自体の失敗は安全側に倒して 'unknown'（＝ユーザー承認が必要）とする。
 export async function evaluatePlanModeShellPolicy(input: {
   config: Config;
   toolName: string;
@@ -188,7 +213,11 @@ export async function evaluatePlanModeShellPolicy(input: {
   };
 }
 
-/** @internal */
+/** @internal （内部用 API。現在の状態がスナップショットと一致するかを検証し、不一致ならエラーメッセージを返す） */
+// 【補足】戻り値が undefined なら有効、文字列なら STALE_APPROVAL_MESSAGE（無効）。検証内容:
+// plan モードのままか / モードの版番号が同じか / 作業ディレクトリ・引数が深い比較で同一か /
+// PermissionManager が今は deny を返さないか。権限評価は非同期なので、その後にもう一度
+// matchesSnapshot() で再確認している（await 中の状態変化への対策）。
 export async function validatePlanModeShellContext(input: {
   config: Config;
   decision: PlanModeShellDecision;
@@ -240,7 +269,10 @@ export async function validatePlanModeShellContext(input: {
   return matchesSnapshot() ? undefined : STALE_APPROVAL_MESSAGE;
 }
 
-/** @internal */
+/** @internal （内部用 API。確認ダイアログの内容を plan モード向けに加工する） */
+// 【補足】分類が unknown 以外なら「常に許可」を隠すだけ。unknown の場合、exec 型には警告を追加し、
+// edit 型（ファイル書き込みを伴うもの）には変更・IDE 差分表示も無効にして正確なコマンドを警告に示す。
+// 質問型や想定外の型では承認手段が無いため、noApprovalMessage で例外を投げて実行しない。
 export function decoratePlanModeShellConfirmation(
   decision: PlanModeShellDecision,
   confirmation: ToolCallConfirmationDetails,
@@ -280,7 +312,10 @@ export function decoratePlanModeShellConfirmation(
   throw new Error(decision.noApprovalMessage);
 }
 
-/** @internal */
+/** @internal （内部用 API。ユーザーの承認結果を検証し、無効なら Cancel に差し替える） */
+// 【補足】Cancel はそのまま通す。それ以外は、(1) 状態がスナップショットと一致する、(2) 結果が
+// ProceedOnce（今回だけ許可）である、(3) 承認時に内容（newContent / updatedInput）が書き換えられて
+// いない、のすべてを満たす場合のみ ProceedOnce を返す。「常に許可」系は plan モードでは受け付けない。
 export async function validatePlanModeShellApproval(input: {
   config: Config;
   decision: PlanModeShellDecision;

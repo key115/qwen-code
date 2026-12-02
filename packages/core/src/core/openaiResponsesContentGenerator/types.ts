@@ -4,13 +4,24 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: OpenAI Responses API（/v1/responses）の HTTP リクエスト・入出力アイテム・
+// レスポンス・SSE（Server-Sent Events）イベントの形を表す TypeScript 型定義だけを集めたファイル。
+// 実行時コードは無い（型は JS 出力時に消える）。同ディレクトリの responses-converter.ts
+// （Gemini 形式 ⇔ Responses 形式の変換）、responses-pipeline.ts（HTTP 送受信・ストリーム処理）、
+// responses-reasoning-rejection.ts（reasoning 再送拒否のリトライ）などが import して使う。
+// フィールド名がスネークケース（call_id 等）なのは、API の JSON をそのまま型付けしているため。
+// 【補足】TypeScript の文字列リテラルのユニオン型（'low' | 'medium' | ...）は Java の enum に近いが、
+// 実体はただの文字列で、型チェック時にのみ値が制限される。
 import type { ReasoningEffort } from '../reasoning-effort.js';
 
 // ── Request types ──────────────────────────────────────────────────────
+// （リクエスト側の型）
 
 export type ResponsesApiVerbosity = 'low' | 'medium' | 'high';
 // The Responses API reasoning.effort enum (none, minimal, low, medium, high,
 // xhigh, max) is a superset of the unified ReasoningEffort ladder.
+// （Responses API の reasoning.effort の列挙値（none, minimal, low, medium, high, xhigh, max）は、
+// 統一された ReasoningEffort の段階のスーパーセットである）
 export type ResponsesApiReasoningEffort = ReasoningEffort | 'none' | 'minimal';
 export type ResponsesApiReasoningSummary = 'auto' | 'concise' | 'detailed';
 export type ResponsesApiServiceTier = 'auto' | 'priority';
@@ -47,6 +58,9 @@ export interface ResponsesApiToolCustom {
   format: { type: 'text' };
 }
 
+// 【補足】ツール定義は 2 種類: JSON Schema で引数を定義する通常の function ツールと、
+// 自由形式テキストを入力に取る custom ツール。`|` で並べたユニオン型は type フィールドで判別する
+// 「判別可能ユニオン（discriminated union）」で、switch (tool.type) で型が絞り込まれる。
 export type ResponsesApiTool =
   | ResponsesApiToolFunction
   | ResponsesApiToolCustom;
@@ -56,6 +70,9 @@ export type ResponsesApiTruncation =
   | 'disabled'
   | { type: 'auto' | 'disabled' };
 
+// 【補足】POST /responses に送るリクエストボディ全体。input が会話履歴（入力アイテムの配列）、
+// instructions がシステムプロンプト相当。`?` 付きのプロパティは省略可能（undefined 可）。
+// previous_response_id / store はサーバー側に会話状態を保持させる場合に使う。
 export interface ResponsesApiRequest {
   model: string;
   input: ResponsesApiInputItem[];
@@ -83,6 +100,9 @@ export interface ResponsesApiRequest {
 }
 
 // ── Input item types (what we send) ────────────────────────────────────
+// （入力アイテムの型: こちらから送るもの）
+// 【補足】Responses API では会話履歴を「メッセージ」「ツール呼び出し」「ツール出力」「推論（reasoning）」
+// などの型付きアイテムの平坦な配列で表す。ツール呼び出しと出力は call_id で対応付けられる。
 
 export type ResponsesApiInputItem =
   | ResponsesApiMessageItem
@@ -103,6 +123,9 @@ export interface ResponsesApiReasoningContent {
   text: string;
 }
 
+// 【補足】再送する reasoning アイテムは 2 形態: OpenAI の暗号化形式（encrypted_content + summary）と、
+// 平文の推論テキストを持つ形式（content）。`content?: never` は「このプロパティは存在してはならない」
+// という指定で、両形態が混ざらないよう型で排他にしている。
 export interface ResponsesApiEncryptedReasoningItem {
   type: 'reasoning';
   id: string;
@@ -150,6 +173,8 @@ export interface ResponsesApiImagePart {
   detail?: 'auto' | 'low' | 'high';
 }
 
+// 【補足】`&` は交差型（intersection）。音声は data（インラインのデータ）か audio_url の
+// どちらか一方だけを持つ、という排他条件を never を使って表現している。
 export type ResponsesApiAudioPart = {
   type: 'input_audio';
   format: string;
@@ -192,6 +217,7 @@ export interface ResponsesApiItemReference {
 }
 
 // ── Output item types (what we receive) ────────────────────────────────
+// （出力アイテムの型: API から受け取るもの）
 
 export interface ResponsesApiOutputMessage {
   type: 'message';
@@ -244,6 +270,8 @@ export type ResponsesApiOutputItem =
   | ResponsesApiOutputReasoningSummary;
 
 // ── Response envelope ──────────────────────────────────────────────────
+// （レスポンス全体の封筒（envelope）型。usage はトークン使用量で、キャッシュヒット数や
+// 推論トークン数の内訳も含む）
 
 export interface ResponsesApiUsage {
   input_tokens: number;
@@ -271,6 +299,10 @@ export interface ResponsesApiResponse {
 }
 
 // ── SSE event types ────────────────────────────────────────────────────
+// （SSE イベントの型）
+// 【補足】stream: true のとき、API は "event: <種別>\ndata: <JSON>" の SSE を逐次送ってくる。
+// *.delta が差分（テキストやツール引数の断片）、*.done が確定、response.completed/failed/incomplete が
+// ストリーム終了を表す。responses-pipeline.ts がこれらを Gemini 形式のチャンクに変換する。
 
 export type ResponsesSSEEventType =
   | 'response.created'

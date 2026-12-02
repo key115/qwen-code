@@ -7,8 +7,22 @@ import type {
   ShellProgressData,
 } from '@qwen-code/qwen-code-core';
 
+// 【補足】このファイルの役割: 非対話モード（`--output-format json / stream-json`、`--input-format stream-json`）で
+// CLI と SDK（TypeScript/Python SDK など外部プロセス）の間をやり取りするメッセージの型定義（ワイヤーフォーマット）。
+// Anthropic の Messages API / Claude Agent SDK の形式に寄せており、フィールド名は snake_case。
+// 大きく 3 種類:
+// 1. データメッセージ CLIMessage（user / assistant / system / result / stream_event）
+// 2. 制御メッセージ ControlMessage（control_request / control_response / control_cancel_request）
+//    — 権限確認（can_use_tool）、初期化（initialize）、モデル変更などの双方向 RPC
+// 3. 実行時に形を判別するための型ガード関数（isXxx）
+// 主な利用元: nonInteractive/io/*OutputAdapter.ts（出力）、io/StreamJsonInputReader.ts（入力）、
+// nonInteractive/session.ts、nonInteractive/control/**（制御プレーン）。
+// 【補足】TypeScript の interface は構造的型付け（形が合えば適合）で、実行時には消える。
+// そのため外部から来た JSON の判別には下部の型ガード関数を使う。
+// 1 行目の eslint-disable は、型ガードの引数に any を使うためのもの。
+
 /**
- * Annotation for attaching metadata to content blocks
+ * Annotation for attaching metadata to content blocks * コンテンツブロックにメタデータを付与するための注釈
  */
 export interface Annotation {
   type: string;
@@ -16,7 +30,8 @@ export interface Annotation {
 }
 
 /**
- * Usage information types
+ * Usage information types * 使用量（トークン数）情報の型
+ * 【補足】LLM API のトークン使用量。cache_* はプロンプトキャッシュの作成/読み取りトークン数。
  */
 export interface Usage {
   input_tokens: number;
@@ -47,7 +62,8 @@ export interface ModelUsage {
 }
 
 /**
- * Permission denial information
+ * Permission denial information * 権限拒否の情報
+ * 【補足】result メッセージの permission_denials に、ユーザー/SDK が拒否したツール呼び出しを列挙する。
  */
 export interface CLIPermissionDenial {
   tool_name: string;
@@ -56,7 +72,9 @@ export interface CLIPermissionDenial {
 }
 
 /**
- * Content block types from Anthropic SDK
+ * Content block types from Anthropic SDK * Anthropic SDK 由来のコンテンツブロック型
+ * 【補足】メッセージ本文はブロックの配列で、text / thinking（思考過程）/ tool_use（ツール呼び出し要求）/
+ * tool_result（ツール実行結果）の 4 種類。type フィールドで判別するユニオン型（判別可能なユニオン）になっている。
  */
 export interface TextBlock {
   type: 'text';
@@ -94,7 +112,7 @@ export type ContentBlock =
   | ToolResultBlock;
 
 /**
- * Anthropic SDK Message types
+ * Anthropic SDK Message types * Anthropic SDK のメッセージ型（API レベルの user / assistant メッセージ本体）
  */
 export interface APIUserMessage {
   role: 'user';
@@ -112,7 +130,9 @@ export interface APIAssistantMessage {
 }
 
 /**
- * CLI Message wrapper types
+ * CLI Message wrapper types * CLI メッセージのラッパー型
+ * 【補足】API メッセージを session_id・uuid・parent_tool_use_id（サブエージェント由来なら親の tool_use ID）で包んだもの。
+ * 1 つのラッパーが stream-json の 1 行に対応する。
  */
 export interface CLIUserMessage {
   type: 'user';
@@ -198,7 +218,10 @@ export interface CLIResultMessageError {
 export type CLIResultMessage = CLIResultMessageSuccess | CLIResultMessageError;
 
 /**
- * Stream event types for real-time message updates
+ * Stream event types for real-time message updates * リアルタイムなメッセージ更新のためのストリームイベント型
+ * 【補足】`--include-partial-messages` 指定時に stream_event として送られる差分イベント。
+ * message_start → content_block_start → content_block_delta* → content_block_stop → ... → message_stop の順に流れる。
+ * tool_progress と goal_state は Qwen Code 独自の拡張イベント。
  */
 export interface MessageStartStreamEvent {
   type: 'message_start';
@@ -278,6 +301,11 @@ export type PermissionMode = ApprovalModeValue;
 /**
  * Permission suggestion for tool use requests
  * TODO: Align with `ToolCallConfirmationDetails`
+ *
+ * 日本語
+ * ツール使用リクエストに対する権限の選択肢。
+ * TODO: `ToolCallConfirmationDetails` と整合させる。
+ * 【補足】生成は nonInteractive/permission-suggestions.ts の buildPermissionSuggestions()。
  */
 export interface PermissionSuggestion {
   type: 'allow' | 'deny' | 'modify';
@@ -287,7 +315,7 @@ export interface PermissionSuggestion {
 }
 
 /**
- * Hook callback placeholder for future implementation
+ * Hook callback placeholder for future implementation * 将来の実装のためのフックコールバックのプレースホルダー
  */
 export interface HookRegistration {
   event: string;
@@ -295,7 +323,7 @@ export interface HookRegistration {
 }
 
 /**
- * Hook callback result placeholder for future implementation
+ * Hook callback result placeholder for future implementation * 将来の実装のためのフックコールバック結果のプレースホルダー
  */
 export interface HookCallbackResult {
   shouldSkip?: boolean;
@@ -312,11 +340,16 @@ export interface CLIControlInterruptRequest {
  * Continue the most recent unfinished turn from existing history without
  * sending a new user message. The reply reports whether a continuation was
  * accepted; the resumed turn's output then flows as regular stream messages.
+ *
+ * 日本語
+ * 新しいユーザーメッセージを送らずに、既存の履歴から最後の未完了ターンを続行する。
+ * 応答は続行が受理されたかどうかを報告し、再開されたターンの出力はその後、通常のストリームメッセージとして流れる。
  */
 export interface CLIControlContinueLastTurnRequest {
   subtype: 'continue_last_turn';
 }
 
+// 【補足】CLI → SDK 方向の権限確認リクエスト。SDK 側の canUseTool コールバックで許可/拒否を判断してもらう。
 export interface CLIControlPermissionRequest {
   subtype: 'can_use_tool';
   tool_name: string;
@@ -329,6 +362,10 @@ export interface CLIControlPermissionRequest {
 /**
  * Wire format for SDK MCP server config in initialization request.
  * The actual Server instance stays in the SDK process.
+ *
+ * 日本語
+ * 初期化リクエスト内の SDK MCP サーバー設定のワイヤーフォーマット。
+ * 実際の Server インスタンスは SDK プロセス内に留まる（CLI からは制御プレーン経由の mcp_message で呼び出す）。
  */
 export interface SDKMcpServerConfig {
   type: 'sdk';
@@ -338,6 +375,11 @@ export interface SDKMcpServerConfig {
 /**
  * Wire format for external MCP server config in initialization request.
  * Represents stdio/SSE/HTTP/TCP transports that must run in the CLI process.
+ *
+ * 日本語
+ * 初期化リクエスト内の外部 MCP サーバー設定のワイヤーフォーマット。
+ * CLI プロセス側で動かす必要がある stdio/SSE/HTTP/TCP トランスポートを表す。
+ * 【補足】command/args なら stdio、url なら SSE、httpUrl なら Streamable HTTP、tcp なら TCP 接続【推測】。
  */
 export interface CLIMcpServerConfig {
   command?: string;
@@ -377,6 +419,7 @@ export interface CLIMcpServerConfig {
   targetServiceAccount?: string;
 }
 
+// 【補足】SDK → CLI 方向の最初の制御リクエスト。フック・MCP サーバー・サブエージェント・推論エフォート等を設定する。
 export interface CLIControlInitializeRequest {
   subtype: 'initialize';
   hooks?: HookRegistration[] | null;
@@ -387,17 +430,31 @@ export interface CLIControlInitializeRequest {
    * SDK MCP servers config
    * These are MCP servers running in the SDK process, connected via control plane.
    * External MCP servers are configured separately in settings, not via initialization.
+   *
+   * 日本語
+   * SDK MCP サーバーの設定。これらは SDK プロセス内で動作し、制御プレーン経由で接続される MCP サーバー。
+   * 外部 MCP サーバーは初期化ではなく設定（settings）で別途構成される。
+   * 【注意: 実装との差異】直後に mcpServers フィールドがあり、外部 MCP サーバーも初期化リクエストで渡せる。
+   * また Omit の対象 'instance' は SDKMcpServerConfig に存在しないため、実質 SDKMcpServerConfig と同じ型。
    */
   sdkMcpServers?: Record<string, Omit<SDKMcpServerConfig, 'instance'>>;
   /**
    * External MCP servers that the SDK wants the CLI to manage.
    * These run outside the SDK process and require CLI-side transport setup.
+   *
+   * 日本語
+   * SDK が CLI に管理を任せたい外部 MCP サーバー。
+   * SDK プロセスの外で動作し、CLI 側でのトランスポート設定が必要。
    */
   mcpServers?: Record<string, CLIMcpServerConfig>;
   agents?: SubagentConfig[];
   /**
    * Initial reasoning effort tier: 'low' | 'medium' | 'high' | 'xhigh' | 'max'.
    * Applied at session start via config.setReasoningEffort().
+   *
+   * 日本語
+   * 初期の推論エフォート段階: 'low' | 'medium' | 'high' | 'xhigh' | 'max'。
+   * セッション開始時に config.setReasoningEffort() で適用される。
    */
   effort?: string;
   workflowMode?: boolean;
@@ -467,6 +524,7 @@ export interface CLIControlGetContextUsageRequest {
   show_details?: boolean;
 }
 
+// 【補足】制御リクエストの本体。subtype フィールドで種類を判別する（ControlDispatcher が subtype ごとに各コントローラーへ振り分ける）。
 export type ControlRequestPayload =
   | CLIControlInterruptRequest
   | CLIControlContinueLastTurnRequest
@@ -485,6 +543,7 @@ export type ControlRequestPayload =
   | CLIControlGetAvailableModelsRequest
   | CLIControlGetUsageInfoRequest;
 
+// 【補足】制御リクエストの封筒。request_id で対応する control_response を突き合わせる（非同期 RPC）。
 export interface CLIControlRequest {
   type: 'control_request';
   request_id: string;
@@ -492,7 +551,7 @@ export interface CLIControlRequest {
 }
 
 /**
- * Permission approval result
+ * Permission approval result * 権限承認の結果
  */
 export interface PermissionApproval {
   allowed: boolean;
@@ -517,6 +576,7 @@ export interface CLIControlResponse {
   response: ControlResponse | ControlErrorResponse;
 }
 
+// 【補足】処理中の制御リクエスト（request_id）の取り消し要求。
 export interface ControlCancelRequest {
   type: 'control_cancel_request';
   request_id?: string;
@@ -528,7 +588,7 @@ export type ControlMessage =
   | ControlCancelRequest;
 
 /**
- * Union of all CLI message types
+ * Union of all CLI message types * すべての CLI メッセージ型のユニオン
  */
 export type CLIMessage =
   | CLIUserMessage
@@ -538,7 +598,9 @@ export type CLIMessage =
   | CLIPartialAssistantMessage;
 
 /**
- * Type guard functions for message discrimination
+ * Type guard functions for message discrimination * メッセージを判別するための型ガード関数
+ * 【補足】`msg is T` を返す関数で、true のとき呼び出し側で msg が T 型に絞り込まれる。
+ * type だけでなく必須フィールドの存在（`'uuid' in msg` など）も確認し、不完全な JSON を弾く。
  */
 
 export function isCLIUserMessage(msg: any): msg is CLIUserMessage {
@@ -626,7 +688,7 @@ export function isControlCancel(msg: any): msg is ControlCancelRequest {
 }
 
 /**
- * Content block type guards
+ * Content block type guards * コンテンツブロックの型ガード
  */
 
 export function isTextBlock(block: any): block is TextBlock {

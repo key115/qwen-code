@@ -6,7 +6,16 @@
 
 /**
  * task_list tool — list tasks with optional filters.
+ *
+ * 日本語
+ * task_list ツール — 任意のフィルターでタスクを一覧表示する。
  */
+
+// 【補足】このファイルの役割: エージェントチーム（実験機能）のタスクリストを状態・担当者・依存元タスクで
+// 絞り込んで一覧表示するツール。packages/core/src/config/config.ts でチーム機能有効時に遅延登録される。
+// データ取得は packages/core/src/agents/team/tasks.ts の listTasks()。リーダーが呼んだ場合は
+// 未読のチームメイトからのメッセージも結果に添付し、「task_list で繰り返しポーリングしないこと」という
+// ヒントも返す（リーダーのターンを無駄に消費させないため）。
 
 import type {
   ToolInvocation,
@@ -24,6 +33,7 @@ import {
   normalizeTaskId,
 } from '../agents/team/tasks.js';
 
+// 【補足】status は文字列リテラルのユニオン型（Java の enum に近いが、実体はただの文字列）。
 export interface TaskListParams {
   status?: 'pending' | 'in_progress' | 'completed';
   owner?: string;
@@ -74,6 +84,13 @@ class TaskListInvocation extends BaseToolInvocation<
     // the schema marks them optional and `getDescription()` only shows
     // truthy filter values, so a blank value must not activate a
     // filter (#9281).
+    //
+    // 日本語
+    // 空（空文字 / 空白のみ）の任意フィルターは未指定と同じに扱う。スキーマではこれらは任意項目で、
+    // `getDescription()` も truthy なフィルター値しか表示しないため、空の値でフィルターを有効化しては
+    // ならない（#9281）。
+    // 【補足】owner は sanitizeName() で正規化し、正規化結果が空になる（英数字・ハイフンを含まない）なら
+    // 黙って全件を返すのではなくエラーにする（fail closed）。
     let ownerFilter: string | undefined;
     if (this.params.owner !== undefined && this.params.owner.trim() !== '') {
       ownerFilter = sanitizeName(this.params.owner);
@@ -96,6 +113,10 @@ class TaskListInvocation extends BaseToolInvocation<
         // Non-blank input that normalizes to nothing (e.g. a bare
         // '#'): fail closed like the owner path instead of
         // activating a filter that can never match.
+        //
+        // 日本語
+        // 空白ではないのに正規化すると何も残らない入力（例: '#' だけ）の場合は、owner の場合と同様に
+        // 安全側に倒して失敗させる（fail closed）。決して一致しないフィルターを有効化することはしない。
         const msg =
           'Cannot filter by blockedBy: blockedBy must be a task ID, ' +
           'optionally prefixed with #.';
@@ -105,6 +126,9 @@ class TaskListInvocation extends BaseToolInvocation<
           error: { message: msg },
         };
       }
+      // 【補足】ID の形式が不正なら assertValidTaskId() が例外を投げるので、それを ToolResult のエラーに変換する。
+      // タスク ID は正の整数のみ許可され（packages/core/src/agents/team/tasks.ts）、`../` などでタスク用
+      // ディレクトリの外を参照されることも防いでいる。
       try {
         assertValidTaskId(blockedByFilter);
       } catch (err) {
@@ -137,6 +161,11 @@ class TaskListInvocation extends BaseToolInvocation<
 
     // Include unread leader messages if called by the
     // leader (no teammate identity = leader context).
+    //
+    // 日本語
+    // リーダーから呼ばれた場合は、リーダー宛ての未読メッセージも含める
+    // （チームメイトとしての識別情報がない = リーダーのコンテキスト）。
+    // 【補足】getTeamName() はチームメイトとして動いている場合にだけ値を返すため、`!getTeamName()` でリーダー判定している。
     const manager = this.config.getTeamManager();
     if (manager && !getTeamName()) {
       try {
@@ -148,15 +177,22 @@ class TaskListInvocation extends BaseToolInvocation<
           // uses (stable tag + structural escaping) so a teammate can't
           // slip a forged `[leader]: ...` header into the leader's
           // conversation through the `task_list` path.
+          //
+          // 日本語
+          // `pollLeaderInbox` が使うのと同じ `<teammate_message>` エンベロープ（固定タグ + 構造的エスケープ）を
+          // 通すことで、チームメイトが `task_list` 経由で偽の `[leader]: ...` ヘッダーをリーダーの会話へ
+          // 紛れ込ませる（なりすます）ことを防ぐ。
           for (const wrapped of manager.formatLeaderEnvelope(msgs)) {
             lines.push(wrapped);
           }
         }
       } catch {
         // Ignore — leader inbox may not exist.
+        // 無視する — リーダーの受信箱がまだ存在しない場合がある。
       }
 
       // Hint to the leader: don't poll task_list repeatedly.
+      // リーダーへのヒント: task_list を繰り返しポーリングしないこと。
       if (manager.hasActiveTeammates()) {
         lines.push('');
         lines.push(
@@ -170,6 +206,8 @@ class TaskListInvocation extends BaseToolInvocation<
 
     const llmContent = lines.join('\n');
 
+    // 【補足】LLM には整形済みテキスト（llmContent）、UI には構造化データ（returnDisplay）を別々に返す。
+    // UI 側は type: 'task_list' を見てタスク一覧表示用のコンポーネントで描画する。
     const display: TaskListResultDisplay = {
       type: 'task_list',
       tasks: tasks.map((t) => ({

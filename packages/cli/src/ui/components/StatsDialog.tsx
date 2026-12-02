@@ -29,25 +29,53 @@ import { SessionTab } from './StatsSessionTab.js';
 import { ActivityTab } from './StatsActivityTab.js';
 import { EfficiencyTab } from './StatsEfficiencyTab.js';
 
+// 【補足】このファイルの役割: `/stats` で開く統計ダイアログ。3 つのタブを持つ:
+//   - Session: 現在のセッションの統計（StatsSessionTab.tsx）
+//   - Activity: 期間内の利用状況（StatsActivityTab.tsx）
+//   - Efficiency: モデル・ツール別の効率（StatsEfficiencyTab.tsx）
+// Activity / Efficiency は過去の利用履歴を非同期に読み込む（loadStatsData:
+// packages/cli/src/ui/utils/statsDataService.ts）。期間は r キーで all → month → week → today と循環する。
+// 呼び出し元は 2 つ:
+//   1. packages/cli/src/ui/components/DialogManager.tsx（単独のダイアログとして全画面表示）
+//   2. packages/cli/src/ui/components/SettingsDialog.tsx の Stats タブ（埋め込みモード:
+//      availableHeight と isFocused を渡し、高さ制限とキー入力の受け付けを親が制御する）
+
 // Fixed rows of chrome the embedded Efficiency tab renders around the model
 // table, subtracted from the host's availableHeight when capping the model
 // list. Itemized: dialog border (2) + padding (2) + tab bar (1) + performance
 // cards (3) + cards marginBottom (1) + range indicator (2) + hint row (2) +
 // inter-section spacing + "Models" header (2). A height-based estimate,
 // deliberately left with headroom.
+//
+// 日本語
+// 埋め込み時の Efficiency タブがモデル表の周囲に描画する固定の装飾行（chrome）の数。
+// モデル一覧の行数上限を決める際に、ホストの availableHeight から差し引く。
+// 内訳: ダイアログ枠 (2) + パディング (2) + タブバー (1) + パフォーマンスカード (3)
+// + カード下マージン (1) + 期間インジケーター (2) + ヒント行 (2) + セクション間の余白
+// + "Models" 見出し (2)。高さに基づく概算で、意図的に余裕を持たせてある。
 const EFFICIENCY_CHROME_ROWS = 24;
 // The tool leaderboard, when present, adds its data rows plus 3 fixed rows
 // (title + column header + marginBottom); when empty it renders nothing.
+// ツールランキング（tool leaderboard）は、存在する場合はデータ行に加えて固定 3 行
+// （タイトル + 列見出し + 下マージン）を使う。空なら何も描画しない。
 const TOOL_LEADERBOARD_FIXED_ROWS = 3;
 // In embedded (height-limited) mode the tool leaderboard is itself capped so a
 // long tool list can't eat the entire height budget and force the model table
 // to overflow. Mirrors how the model table is capped via maxModelRows.
+// 埋め込み（高さ制限あり）モードでは、ツールランキング自体にも行数上限を設ける。
+// 長いツール一覧が高さの予算を食い尽くし、モデル表をはみ出させるのを防ぐため。
+// モデル表を maxModelRows で制限しているのと同じ考え方。
 const MAX_EMBEDDED_TOOL_ROWS = 5;
 // The Code Impact section, rendered only when there are line changes, occupies
 // one row below the model table. Subtract it when present so the model list
 // can't overestimate its available space and overflow the host view.
+// Code Impact セクション（行の追加・削除がある場合のみ描画）はモデル表の下に 1 行を占める。
+// 存在する場合はこれも差し引き、モデル一覧が使える高さを過大評価してホスト画面から
+// はみ出さないようにする。
 const CODE_IMPACT_ROWS = 1;
 
+// 【補足】タブバー。アクティブなタブは背景色を反転して強調する。hint は埋め込み時の
+// 「(Tab で切り替え)」表示用。
 const StatsTabs: React.FC<{ activeTab: StatsTab; hint?: string }> = ({
   activeTab,
   hint,
@@ -74,6 +102,7 @@ const StatsTabs: React.FC<{ activeTab: StatsTab; hint?: string }> = ({
   </Box>
 );
 
+// 【補足】期間（All · Month · Week · Today）を横に並べ、選択中の期間を太字・下線で示す。
 const RangeIndicator: React.FC<{ range: TimeRange }> = ({ range }) => (
   <Box flexDirection="row" marginTop={1}>
     {RANGE_CYCLE.map((r, i) => (
@@ -93,6 +122,10 @@ const RangeIndicator: React.FC<{ range: TimeRange }> = ({ range }) => (
   </Box>
 );
 
+// 【補足】実行中セッションのメトリクスを、履歴と同じ形式の利用記録（RunUsageRecord）に変換する。
+// 履歴ファイルに書かれるのはセッション終了時なので、今のセッション分をここで「ライブ記録」として
+// 作り、loadStatsData() に渡して集計に含める。活動が無ければ undefined。
+// `import('...').SessionMetrics` はインポート文なしで型だけを参照する TS の import 型構文。
 export function buildCurrentSessionRecord(
   sessionId: string,
   startTime: Date,
@@ -117,11 +150,20 @@ interface StatsDialogProps {
    * When false, the dialog stops consuming keyboard input. Used when the dialog
    * is embedded inside another view (e.g. the Settings dialog's Stats tab) so it
    * only reacts to keys while that tab's content is focused.
+   *
+   * 日本語
+   * false の間、ダイアログはキーボード入力を消費しない。別のビュー（例: 設定ダイアログの
+   * Stats タブ）に埋め込まれたときに使い、そのタブの中身にフォーカスがある間だけキーに反応させる。
    */
   isFocused?: boolean;
   /**
    * Rows available for the dialog content. When set (embedded mode), the
    * Efficiency tab's model table is capped so it cannot overflow the host view.
+   *
+   * 日本語
+   * ダイアログの中身に使える行数。指定された場合（埋め込みモード）、Efficiency タブの
+   * モデル表の行数を制限し、ホスト画面からはみ出さないようにする。
+   * 【補足】この値が指定されているかどうか（`!= null`）が「埋め込みモードか」の判定にも使われる。
    */
   availableHeight?: number;
 }
@@ -141,10 +183,15 @@ export const StatsDialog: React.FC<StatsDialogProps> = ({
   const { stats } = useSessionStats();
   const config = useConfig();
 
+  // 【補足】幅は最低 72 文字を確保し、本文幅は枠線とパディング分（6）を引いたもの。
   const range = RANGE_CYCLE[rangeIndex]!;
   const safeWidth = Math.max(72, width ?? 100);
   const bodyWidth = safeWidth - 6;
 
+  // 【補足】期間（range）かセッション ID が変わるたびに統計データを非同期で再読み込みする。
+  // stale フラグ: useEffect のクリーンアップ関数（return () => ...）で true にし、
+  // 古いリクエストの結果が後から届いても state を上書きしないようにする（競合状態の回避）。
+  // Java でいう「キャンセル済みタスクの結果を捨てる」処理に相当する。
   useEffect(() => {
     let stale = false;
     setLoading(true);
@@ -174,6 +221,7 @@ export const StatsDialog: React.FC<StatsDialogProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- only reload on range/session change, not every metrics tick
   }, [range, stats.sessionId]);
 
+  // 【補足】direction（+1 / -1）だけタブを循環移動する。`+ TAB_DEFS.length` は負の剰余を避けるため。
   const handleTabChange = useCallback(
     (direction: 1 | -1) => {
       const idx = TAB_DEFS.findIndex((td) => td.tab === activeTab);
@@ -183,6 +231,10 @@ export const StatsDialog: React.FC<StatsDialogProps> = ({
     [activeTab],
   );
 
+  // 【補足】キー操作:
+  // - Esc: 閉じる / Tab・Shift+Tab: タブ切り替え / r: 期間を循環
+  // - ←/h, →/l: Activity タブかつ全期間のときだけ、グラフの表示月を過去 / 新しい方へ移動
+  //   （オフセットはデータのある月数 - 1 を上限、0 を下限に丸める）
   useKeypress(
     (key) => {
       if (key.name === 'escape') {
@@ -222,6 +274,7 @@ export const StatsDialog: React.FC<StatsDialogProps> = ({
     { isActive: isFocused },
   );
 
+  // 【補足】下部の操作ヒント。\xB7 は中黒「·」、←→ は「←→」。
   const hintText = !isFocused
     ? ''
     : activeTab === 'session'
@@ -287,6 +340,8 @@ export const StatsDialog: React.FC<StatsDialogProps> = ({
                             ? // The tool leaderboard is capped in embedded mode,
                               // so only the visible rows (plus a "+N more" line
                               // when truncated) consume height here.
+                              // 埋め込みモードではツールランキングに上限があるため、
+                              // 高さを使うのは表示される行（切り詰め時は「+N more」行を加える）のみ。
                               Math.min(
                                 data.toolLeaderboard.length,
                                 MAX_EMBEDDED_TOOL_ROWS,

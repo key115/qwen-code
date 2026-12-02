@@ -8,6 +8,14 @@ import type { ToolResult } from './tools.js';
 import { BaseDeclarativeTool, BaseToolInvocation, Kind } from './tools.js';
 import { ToolDisplayNames, ToolNames } from './tool-names.js';
 
+// 【補足】このファイルの役割: 構造化出力（structured output）用の合成ツール `structured_output` を定義する。
+// CLI の --json-schema 指定時（packages/cli/src/nonInteractiveCli.ts）や、ワークフローの
+// agent({schema}) 呼び出し（packages/core/src/agents/runtime/workflow-orchestrator.ts など）で登録され、
+// モデルはこのツールの引数として最終回答 JSON を渡す。ツールのパラメータスキーマ＝ユーザー指定の
+// JSON Schema なので、引数検証がそのまま出力検証になる。実際のツール実行は「受理しました」と返すだけで、
+// セッション終了は呼び出し側が判断する。
+
+// 【補足】モデルに見せるツール説明文（プロンプトの一部）。文字列は実行時の値なので変更しない。
 const structuredOutputDescription = `Submit your final answer as structured JSON that conforms to the provided schema.
 
 CRITICAL: In structured-output mode, this is the ONLY way to deliver the final result. Call this tool to deliver the final result; the first call with valid arguments ends the session. Do not emit the final answer as plain text — it will be discarded. Use other tools (Read, Grep, etc.) to gather the information you need before calling this tool.
@@ -34,6 +42,23 @@ export type StructuredOutputParams = Record<string, unknown>;
  * structured payload; they're already on stdout via `result` /
  * `structured_result`, so persisting them again is duplication that
  * leaks payload data into long-lived storage.
+ *
+ * 日本語
+ * `structured_output` ツール呼び出しの `args` を置き換えるプレースホルダー。
+ * ユーザーの構造化ペイロードを永続化・再配信してしまうあらゆる箇所で使われる。
+ *
+ * この定数で秘匿化（redact）している端末内の箇所は 2 つ:
+ *   1. `telemetry/types.ts` の `ToolCallEvent` — ペイロードを OTLP エクスポート /
+ *      QwenLogger / ui-telemetry ストリーム / チャット記録の UI イベントミラーから除外する。
+ *   2. `core/llm-chat.ts` の `redactStructuredOutputArgsForRecording`
+ *      — ペイロードをディスク上のチャット記録 JSONL（`--continue` / `--resume` 時に
+ *      モデルのコンテキストへ再投入される）から除外する。
+ *
+ * 両方の箇所の実装がずれないよう共有している。args はユーザーの最終的な構造化ペイロードそのもので、
+ * すでに `result` / `structured_result` 経由で stdout に出ているため、再度永続化するのは重複であり、
+ * ペイロードのデータを長期保存領域へ漏らすことになる。
+ * 【補足】`as const` は値を読み取り専用のリテラル型として固定する TypeScript 構文
+ * （Java の `static final` に近いが、型レベルでも中身の文字列が固定される）。
  */
 export const STRUCTURED_OUTPUT_REDACTED_ARGS = {
   __redacted: 'structured_output payload (see stdout result)',
@@ -52,6 +77,19 @@ export const STRUCTURED_OUTPUT_REDACTED_ARGS = {
  * tool is never hidden behind the bridge — the model has to
  * see this tool in its function-declaration list from the very first turn,
  * otherwise the structured-output contract can't be honored at all.
+ *
+ * 日本語
+ * ユーザーが --json-schema を渡したときだけ登録される合成ツール。
+ * このツールのパラメータスキーマはユーザー指定の JSON Schema そのものなので、
+ * モデルのツール呼び出しはそれに適合しなければならない。検証は execute() の前に
+ * BaseDeclarativeTool.validateToolParams（Ajv）が行う。
+ *
+ * 呼び出し側（nonInteractiveCli）はこのツールの成功呼び出しを認識してセッションを終了し、
+ * request.args を構造化結果として使う。
+ *
+ * 遅延ツール（deferred-tool）の仕組みには `alwaysLoad: true` で組み込まれており、
+ * ブリッジの裏に隠されることは決してない。モデルは最初のターンから関数宣言リストで
+ * このツールを見る必要があり、そうでなければ構造化出力の契約をまったく守れない。
  */
 export class SyntheticOutputTool extends BaseDeclarativeTool<
   StructuredOutputParams,
@@ -64,6 +102,13 @@ export class SyntheticOutputTool extends BaseDeclarativeTool<
    *   given. Workflow `agent({schema})` passes a validator compiled for that
    *   one call, so a schema that fails to compile, or shares an `$id` with
    *   another schema, is never skipped. Returns an error message, or null.
+   *   （指定された場合、既定のパラメータ検証を置き換える。ワークフローの `agent({schema})` は
+   *   その 1 回の呼び出し用にコンパイルした検証関数を渡すため、コンパイルに失敗するスキーマや
+   *   他のスキーマと `$id` が重複するスキーマでも検証が飛ばされることはない。
+   *   エラーメッセージまたは null を返す。）
+   * 【補足】userSchema はそのままツールのパラメータスキーマとして基底クラスに渡される。
+   * `private readonly validateParams?` はコンストラクタ引数をそのままフィールドにする
+   * TypeScript の「パラメータプロパティ」構文（Java ではフィールド宣言と代入を別に書く）。
    */
   constructor(
     userSchema: Record<string, unknown>,
@@ -75,14 +120,15 @@ export class SyntheticOutputTool extends BaseDeclarativeTool<
       structuredOutputDescription,
       Kind.Think,
       userSchema,
-      false, // isOutputMarkdown
-      false, // canUpdateOutput
-      false, // shouldDefer — must be visible so the model knows to call it
-      true, // alwaysLoad — never hidden behind the deferred-tool bridge
+      false, // isOutputMarkdown （出力を Markdown として扱わない）
+      false, // canUpdateOutput （実行中の出力更新をしない）
+      false, // shouldDefer — must be visible so the model knows to call it （遅延させない — モデルが呼ぶべきと分かるよう見えている必要がある）
+      true, // alwaysLoad — never hidden behind the deferred-tool bridge （常にロード — 遅延ツールブリッジの裏に隠さない）
       'structured output json schema final result submit',
     );
   }
 
+  // 【補足】専用の検証関数が渡されていればそれを優先し、無ければ基底クラスの Ajv 検証を使う。
   override validateToolParams(params: StructuredOutputParams): string | null {
     if (this.validateParams) {
       return this.validateParams(params);
@@ -95,6 +141,8 @@ export class SyntheticOutputTool extends BaseDeclarativeTool<
   }
 }
 
+// 【補足】実際の「実行」は受理メッセージを返すだけ。構造化結果そのもの（request.args）の取り出しと
+// セッション終了は呼び出し側（nonInteractiveCli やワークフローのランタイム）が行う。
 class SyntheticOutputInvocation extends BaseToolInvocation<
   StructuredOutputParams,
   ToolResult

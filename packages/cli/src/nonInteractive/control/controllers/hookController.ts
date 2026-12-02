@@ -9,7 +9,18 @@
  *
  * Handles hook-related control requests:
  * - hook_callback: Process hook callbacks (placeholder for future)
+ *
+ * 日本語
+ * Hook Controller（フックコントローラー）
+ *
+ * フック関連の制御リクエストを処理する:
+ * - hook_callback: フックのコールバックを処理する（将来のための仮実装）
  */
+
+// 【補足】このファイルの役割: SDK 側で登録されたフックのコールバックを処理する予定のコントローラー。
+// 現状のコードでは ControlDispatcher で生成されておらず、getControllerForRequest() にも
+// hook_callback の case が無いため、実際には呼ばれない雛形（placeholder）である。
+// systemController.ts の制御能力（capabilities）でも can_handle_hook_callback: false と宣言されている。
 
 import { BaseController } from './baseController.js';
 import type {
@@ -20,6 +31,7 @@ import type {
 export class HookController extends BaseController {
   /**
    * Handle hook control requests
+   * （フック関連の制御リクエストを処理する。subtype で分岐し、未対応なら例外を投げる）
    */
   protected async handleRequestPayload(
     payload: ControlRequestPayload,
@@ -38,6 +50,10 @@ export class HookController extends BaseController {
    * Handle hook_callback request
    *
    * Processes hook callbacks (placeholder implementation)
+   *
+   * 日本語
+   * hook_callback リクエストを処理する。
+   * フックのコールバックを処理する（仮実装）。
    */
   private async handleHookCallback(
     payload: CLIHookCallbackRequest,
@@ -47,6 +63,7 @@ export class HookController extends BaseController {
     );
 
     // Hook callback processing not yet implemented
+    // フックコールバックの処理は未実装（受け取った ID をそのまま返すだけ）
     return {
       result: 'Hook callback processing not yet implemented',
       callback_id: payload.callback_id,

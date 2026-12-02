@@ -4,6 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: SSH 接続先ノード上で Managed Runtime を立ち上げ・観測・退役させる
+// 「ブートストラップ」プロトコルの実装。制御プレーンが SSH 経由で `qwen managed-runtime-bootstrap`
+// （packages/cli/src/cli.ts）を実行し、stdin に JSON 要求を 1 つ渡し、stdout から JSON 応答を 1 行受け取る。
+// 主な操作（executeSshBootstrap() の operation）:
+//   - probe: ノードの環境（OS・Node.js・qwen のバージョン）とストレージの身元を調べる。
+//            files 指定時はワークスペースファイルの読み取り/アップロードを行う
+//   - register-storage: ストレージのルートに所有者専用のマーカーファイルを書き、ホストに結び付ける
+//   - ensure: ワーカーの起動意図（intent.json）を記録し、必要ならワーカープロセスを 1 回だけ起動する
+//   - observe: 状態ディレクトリ内の証拠ファイルからワーカーの状態（INTENT/STARTING/READY/...）を判定する
+//   - stop: ワーカーを退役させ、クリーンな終了の証明（clean.json）を残す
+// 状態はすべて所有者専用（0o600/0o700）の JSON ファイルとして永続化し、作成は「一時ファイル → link」で
+// 原子的かつ一度きりにすることで、SSH 切断や再試行があっても二重起動や矛盾が起きないようにしている。
+// 関連: managed-runtime-ssh-worker.ts（起動されたワーカー側。ここの関数群を import して使う）。
+
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { constants, promises as fs } from 'node:fs';
@@ -32,6 +46,10 @@ import {
   type ManagedContextReady,
 } from './managed-context-envelope.js';
 
+// 【補足】MARKER: ストレージのルートに置くマーカーファイル名。MAX_BYTES: 状態ファイル・通常要求の上限。
+// MAX_UPLOAD_REQUEST_BYTES: アップロード要求の上限。ID/UUID: 識別子の形式。
+// hostId: ホスト識別子のプロセス内キャッシュ（machine-id から HMAC で導出）。
+// SSH_RETIRE_PATH: 起動済みワーカーへ退役を依頼する HTTP パス。
 const MARKER = '.qwen-managed-storage.json';
 const MAX_BYTES = 64 * 1024;
 const MAX_UPLOAD_REQUEST_BYTES = 12 * 1024 * 1024;
@@ -40,6 +58,9 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 let hostId: string | undefined;
 export const SSH_RETIRE_PATH = '/internal/managed-runtime/v3/retire';
 
+// 【補足】ストレージ（ワークスペースのルートディレクトリ）の物理的な身元。ホスト ID・デバイス番号・
+// inode・作成時刻の組で「同じホストの同じディレクトリ」であることを識別する（パスだけでは
+// 削除→再作成やマウント差し替えを検出できないため）。
 export interface SshStorageIdentity {
   readonly root: string;
   readonly hostId: string;
@@ -48,6 +69,7 @@ export interface SshStorageIdentity {
   readonly birthTime: string;
 }
 
+// 【補足】ストレージに書くマーカーの内容。身元に加え、テナント・ストレージ ID・登録 ID を結び付ける。
 export interface SshStorageMarker extends SshStorageIdentity {
   readonly version: 2;
   readonly tenantId: string;
@@ -55,6 +77,8 @@ export interface SshStorageMarker extends SshStorageIdentity {
   readonly registrationId: string;
 }
 
+// 【補足】ensure で記録する起動意図（intent.json）。どのリソース・バインディングに対して、
+// どの boot でどのワーカーエントリーを起動するかを表す。
 export interface SshRuntimeRecord {
   readonly version: 1;
   readonly nodeId: string;
@@ -69,6 +93,8 @@ export interface SshRuntimeRecord {
   readonly expectedQwenVersion: string;
 }
 
+// 【補足】ワーカーがクリーンに退役したことの証明（clean.json）。version 2 は拡張機能の
+// 実行モード（cgroup によるプロセスツリー単位か、プロセスグループ単位か）を含む。
 export interface SshRuntimeCleanProof {
   readonly version: 1 | 2;
   readonly executionMode?: 'linux-cgroup' | 'developer-process-group';
@@ -85,6 +111,7 @@ export interface SshRuntimeCleanProof {
   readonly retiredAt: string;
 }
 
+// 【補足】ブートストラップのエラー。code は応答 JSON の error.code に、retryable は再試行可否になる。
 export class SshBootstrapError extends Error {
   constructor(
     readonly code: string,
@@ -95,6 +122,9 @@ export class SshBootstrapError extends Error {
   }
 }
 
+// 【補足】以下は入力検証ヘルパー。refuse(): 身元衝突エラーを投げる（戻り値型 never ＝ 戻らない）。
+// object()/text(): 型と非空・NUL なしを確認。absolute(): 絶対かつ正規化済みのパスのみ許可。
+// within(): candidate が root 配下（root 自身を含む）か。exact(): キー集合が完全一致するか。
 function refuse(message: string): never {
   throw new SshBootstrapError('ssh_runtime_identity_conflict', message);
 }
@@ -138,6 +168,8 @@ function exact(
     refuse('Runtime bootstrap document has unexpected fields.');
 }
 
+// 【補足】所有者専用の JSON ファイルを読む。シンボリックリンクでない通常ファイルで、
+// サイズ上限内、グループ/他者の権限ビットなし、所有者が自プロセスの uid であることを確認する。
 export async function readSshPrivateJson(file: string): Promise<unknown> {
   const stat = await fs.lstat(file);
   if (
@@ -150,6 +182,7 @@ export async function readSshPrivateJson(file: string): Promise<unknown> {
   return JSON.parse(await fs.readFile(file, 'utf8')) as unknown;
 }
 
+// 【補足】親ディレクトリを fsync し、ファイル作成（ディレクトリエントリー）をディスクに確定させる。
 async function syncParentDirectory(file: string): Promise<void> {
   const directory = await fs.open(path.dirname(file), 'r');
   try {
@@ -159,6 +192,8 @@ async function syncParentDirectory(file: string): Promise<void> {
   }
 }
 
+// 【補足】一度だけ書ける JSON の書き込み。既に存在する場合は内容が同一なら成功（冪等）、
+// 異なれば「以前の操作と矛盾」として拒否する。
 export async function writeSshPrivateJson(
   file: string,
   value: unknown,
@@ -170,6 +205,12 @@ export async function writeSshPrivateJson(
     refuse('Runtime state conflicts with an earlier operation.');
 }
 
+// 【補足】原子的な排他作成。手順:
+//   1. 同じディレクトリに一意な一時ファイルを 'wx'（既存なら失敗）・0o600 で作成し、書き込んで fsync
+//   2. fs.link() で本来の名前にハードリンク。既に存在すれば EEXIST になり created=false
+//   3. 一時ファイルを削除し、親ディレクトリを fsync
+// rename と違い link は既存ファイルを上書きしないので、「最初の 1 回だけ勝つ」が保証される。
+// 戻り値: 自分が作成したなら true。
 async function createSshPrivateJson(
   file: string,
   value: unknown,
@@ -200,6 +241,8 @@ async function createSshPrivateJson(
   return created;
 }
 
+// 【補足】所有者専用ディレクトリを（必要なら再帰的に）作成し、正規パス・権限・所有者を検証する。
+// mkdir が新規作成した最上位ディレクトリまで、各階層の親を fsync して作成を確定させる。
 async function privateDirectory(directory: string): Promise<void> {
   const created = await fs.mkdir(directory, { recursive: true, mode: 0o700 });
   const stat = await fs.lstat(directory);
@@ -216,6 +259,8 @@ async function privateDirectory(directory: string): Promise<void> {
   }
 }
 
+// 【補足】identityDocument/markerDocument: 外部から受け取ったストレージ身元とマーカーの検証。
+// マーカーは身元の全フィールドと一致している必要がある。
 function identityDocument(value: unknown): SshStorageIdentity {
   const identity = object(value);
   exact(identity, ['root', 'hostId', 'device', 'inode', 'birthTime']);
@@ -279,6 +324,27 @@ function markerDocument(
  * what binds a storage marker to one host, so an unreadable source must not be
  * papered over with a substitute — a random or hostname-derived value would let
  * a marker written on one host verify on another.
+ *
+ * 日本語
+ * ホストの安定したマシン識別子。読み取れない場合は undefined を返す。
+ *
+ * 例外を投げずに undefined を返すのは、読み取れない情報源をこのモジュール自身の拒否処理の内側に
+ * 留めるためである: 呼び出し元は識別子が無ければ既に `ssh_runtime_identity_conflict` で拒否し、
+ * プロトコル境界はそれ以外のすべてを `ssh_runtime_state_unavailable` に変換する。そのため
+ * ここから生の ENOENT が漏れると誤った失敗が報告されていた — 実際には「安定した識別子を証明
+ * できないホスト」なのに「状態が利用できない」と報告され、本当の原因は呼び出し元が信用しないよう
+ * 言われているメッセージの中に埋もれていた。
+ *
+ * どちらの情報源も、理論上だけでなく実際のホストで本当に存在しないことがある: 最小構成の
+ * コンテナイメージには /etc/machine-id が全く無く（systemd が初回起動時に書くが、コンテナは
+ * systemd を起動しない）、使い捨ての CI プールはまさにそのイメージで動いている。無関係な 4 つの PR に
+ * またがる 8 つのジョブがこれで失敗した — #16975 にその症状が記録されている。macOS の ioreg も
+ * 同様に失敗しうる: 存在しない、実行を拒否する、タイムアウトする、途中で切れた出力では一致しない、など。
+ *
+ * これらすべての場合で、拒否が正しい結果である。この識別子こそがストレージマーカーを 1 つのホストに
+ * 結び付けるものなので、読み取れない情報源を代用品で取り繕ってはならない — 乱数やホスト名由来の値を
+ * 使うと、あるホストで書いたマーカーが別のホストで検証を通ってしまう。
+ * 【補足】Linux は /etc/machine-id、それ以外（macOS）は ioreg の IOPlatformUUID を使う。
  */
 async function readMachineIdentity(): Promise<string | undefined> {
   try {
@@ -300,6 +366,11 @@ async function readMachineIdentity(): Promise<string | undefined> {
   }
 }
 
+// 【補足】ストレージルートを調べて身元（SshStorageIdentity）を作る。Linux/macOS のみ対応。
+// ルートが正規パスのディレクトリで、作成時刻（birthtime）を持ち、読み書き実行できることを確認する。
+// hostId は machine-id を鍵にした HMAC-SHA256 で導出し（生の machine-id を外に出さない）、プロセス内でキャッシュ。
+// 作成時刻はナノ秒精度の bigint から ISO 8601 文字列を作り、端数は 3/6/9 桁のうち必要最小限の桁で表す。
+// device/inode は BigInt.asUintN(64, ...) で符号なし 64 ビットの 10 進文字列にする。
 export async function inspectSshStorage(
   root: string,
 ): Promise<SshStorageIdentity> {
@@ -312,6 +383,8 @@ export async function inspectSshStorage(
     refuse('Storage root is not canonical.');
   const stat = await fs.lstat(root, { bigint: true });
   // Birth and modification times can legitimately match for an empty directory.
+  // 空のディレクトリでは、作成時刻と更新時刻が一致するのは正当なことである。
+  // 【補足】そのため更新時刻との比較はせず、作成時刻が正の値であることだけを要求している。
   if (!stat.isDirectory() || stat.birthtimeNs <= 0n)
     refuse('Storage directory has no independent birth identity.');
   await fs.access(root, constants.R_OK | constants.W_OK | constants.X_OK);
@@ -340,6 +413,8 @@ export async function inspectSshStorage(
   };
 }
 
+// 【補足】登録済みの身元（とマーカー）が現在のストレージと一致するか再検証する。
+// ファイル操作の前後で呼び、途中でディレクトリが差し替えられていないことを確かめる。
 export async function verifySshStorage(
   identity: SshStorageIdentity,
   marker?: SshStorageMarker,
@@ -356,11 +431,14 @@ export async function verifySshStorage(
     refuse('Registered storage marker changed.');
 }
 
+// 【補足】リソース（1 つのワーカー起動単位）の状態ディレクトリ: <stateDirectory>/resources/<UUID>。
 function resourceDirectory(stateDirectory: string, resourceId: string): string {
   if (!UUID.test(resourceId)) refuse('Runtime resource identity is invalid.');
   return path.join(stateDirectory, 'resources', resourceId);
 }
 
+// 【補足】intent.json を読み、boot・身元・マーカーの整合性（セッション分離であること、
+// マウントルート＝ストレージルート、テナント/ストレージ ID 一致、ディレクトリ位置の一致）を検証する。
 export async function readSshRuntimeRecord(
   directory: string,
 ): Promise<SshRuntimeRecord> {
@@ -404,6 +482,8 @@ export async function readSshRuntimeRecord(
   return value as unknown as SshRuntimeRecord;
 }
 
+// 【補足】退役証明を組み立てる。拡張機能（managedExtensions）があれば version 2 として
+// 実行モードとスコープを含める（条件付きスプレッド `...(cond ? {...} : {})` でフィールドを足す）。
 export function sshCleanProof(
   record: SshRuntimeRecord,
   retirementId: string,
@@ -433,6 +513,8 @@ export function sshCleanProof(
   };
 }
 
+// 【補足】シグナル 0 を送ってプロセスの生存を確認する（実際には何も送らない）。
+// ESRCH（存在しない）なら false、それ以外のエラー（EPERM 等）は判定不能として例外にする。
 function alive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -455,6 +537,17 @@ async function optionalJson(file: string): Promise<unknown | undefined> {
   }
 }
 
+// 【補足】状態ディレクトリ内の証拠ファイルからワーカーの状態を判定する（副作用なし）。
+// 使うファイル: launch.claim（起動権の確保）、pid.json、ready.json、launch-failed.json、
+// stop.json、clean.json。状態の決まり方:
+//   - INTENT:   起動権がまだ取られていない（他の証拠ファイルがあれば矛盾として拒否）。
+//               退役用の起動権だけがあり clean.json が未作成の場合も INTENT のまま
+//   - RETIRED:  clean.json があり、プロセスが無い/起動しなかった/起動失敗した
+//   - BLOCKED:  clean.json があるのにプロセスが生きている、または PID 不明/プロセス死亡
+//   - FAILED:   起動失敗の記録がある
+//   - STARTING: プロセスは生きているが ready.json がまだ無い
+//   - READY:    ready.json があり、boot と一致する
+// 起動権に retirementId が付いている場合は「起動せずに退役した」ことを表す。
 async function observe(
   record: SshRuntimeRecord,
 ): Promise<Record<string, unknown>> {
@@ -553,6 +646,9 @@ async function observe(
   return { ...result, state: 'READY', ready: value };
 }
 
+// 【補足】起動済みワーカーにアテステーション要求を送り、期待どおりの身元を返すか確認する。
+// 退役要求を送る前に「そのポートにいるのが本当に元のワーカーか」を確かめるため。
+// 要求本文は期待応答から実行時に決まる値（インスタンス ID・リース等）を除いたもの。
 async function attest(
   record: SshRuntimeRecord,
   ready: ManagedContextReady,
@@ -579,6 +675,8 @@ async function attest(
     refuse('Original Runtime attestation failed.');
 }
 
+// 【補足】ワーカーへのリクエストヘッダー。managed-runtime-attestation-contract.ts の
+// authorizeManagedRuntime() が要求する Bearer トークン・no-store・リース ID/エポックを付ける。
 export function sshRuntimeHeaders(
   boot: ManagedContextBoot,
 ): Record<string, string> {
@@ -591,6 +689,15 @@ export function sshRuntimeHeaders(
   };
 }
 
+// 【補足】ensure 操作: 起動意図を記録し、launch=true なら 1 回だけワーカーを起動する。手順:
+//   1. qwen のバージョンが要求のピンと一致するか確認
+//   2. ストレージを検証し、状態ディレクトリとワークスペースが重ならないことを確認
+//   3. intent.json を一度きり書き込み（既存なら同一内容であること）、読み戻して検証
+//   4. launch=false、または stop.json がある、または INTENT 以外なら観測結果を返すだけ
+//   5. launch.claim を排他作成できた場合だけ、stdout/stderr ログを開いてワーカーを detached で起動
+//      （環境変数は最小限のホワイトリストのみ引き継ぐ）し、pid.json を記録
+//   6. 起動できなければ launch-failed.json を記録
+//   7. 最大 100 回 × 50ms、STARTING を抜けるまで観測をポーリングして結果を返す
 async function ensure(
   request: Record<string, unknown>,
   nodeId: string,
@@ -705,6 +812,8 @@ async function ensure(
       return observe(saved);
     }
     // The original worker also publishes its PID; never launch a replacement.
+    // 元のワーカーも自分で PID を公開する。代わりのワーカーを起動してはならない。
+    // 【補足】spawn 成功後の失敗（pid.json 書き込み失敗等）は握りつぶし、二重起動を避ける。
   }
   for (let attempt = 0; attempt < 100; attempt++) {
     const observed = await observe(saved);
@@ -718,6 +827,15 @@ async function ensure(
   return observe(saved);
 }
 
+// 【補足】ワークスペースへのファイルアップロード（SSH 切断後の再試行に耐える冪等処理）。手順:
+//   1. 要求内容を正規化（キーをソート）した JSON の sha256 を requestDigest とする
+//   2. <stateDirectory>/workspace-uploads/<uploadId>/claim.json を排他作成し、処理権を取る
+//      （本文 bytes が無い状態照会だけの要求なら pid=null で「未開始」を記録）
+//   3. 既存の claim と内容が違えば upload_conflict
+//   4. receipt.json があればそれを返す（完了済み）
+//   5. 自分が処理権を取ったなら書き込み、他プロセスが処理中（生存中）なら pending を返し、
+//      処理していたプロセスが死んでいれば書き込み結果を検査して確定させる
+//   6. 結果を receipt.json に記録
 async function workspaceUpload(
   request: Record<string, unknown>,
   expected: { device: string; inode: string },
@@ -825,6 +943,8 @@ async function workspaceUpload(
       live = alive(Number(pid));
     } catch {
       // An unknown process state cannot authorize cleanup or a terminal receipt.
+      // プロセスの状態が不明なら、後始末や終端のレシートを確定させる根拠にはならない。
+      // 【補足】そのため live=true のまま（pending 扱い）にする。
     }
     if (live) return workspaceUploadResult(metadata, 'pending');
     result = await inspectWorkspaceUpload(
@@ -840,6 +960,13 @@ async function workspaceUpload(
   return result;
 }
 
+// 【補足】ブートストラップ要求の振り分け。probe/ensure は Node.js 22 以上を要求する。
+// stop 操作の流れ:
+//   - INTENT（未起動）なら retirementId 付きの launch.claim を作り「起動せずに退役」させる
+//   - RETIRED なら stop.json を書いて終了
+//   - FAILED、または起動せずに退役した場合は stop.json と clean.json を書く
+//   - STARTING は再試行可能なエラー（起動完了待ち）、READY 以外は検証不能エラー
+//   - READY ならワーカーをアテステーションしてから退役 API を呼び、RETIRED になるまでポーリング
 export async function executeSshBootstrap(
   value: unknown,
 ): Promise<Record<string, unknown>> {
@@ -1044,6 +1171,8 @@ export async function executeSshBootstrap(
   } catch (error) {
     if (error instanceof SshBootstrapError) throw error;
     // A response can be lost after the worker wrote its proof and exited.
+    // ワーカーが証明を書いて終了した後に、応答だけが失われることがある。
+    // 【補足】そのため通信エラーでも、観測して RETIRED なら成功として扱う。
     if ((await observe(record))['state'] !== 'RETIRED')
       throw new SshBootstrapError(
         'ssh_runtime_retirement_pending',
@@ -1063,6 +1192,11 @@ export async function executeSshBootstrap(
   );
 }
 
+// 【補足】`qwen managed-runtime-bootstrap [--help|--workspace-file-upload]` の本体（cli.ts から呼ばれる）。
+// --help はプロトコルバージョンと対応機能を出力する。それ以外は stdin の JSON 要求を上限付きで読み、
+// UTF-8 として厳格にデコードし、executeSshBootstrap() の結果を {ok:true,result} で出力する。
+// アップロード要求は専用エントリー（--workspace-file-upload）でのみ受け付ける（上限サイズが異なるため）。
+// 想定外の例外は内部情報を漏らさないよう ssh_runtime_state_unavailable に丸める。
 export async function runManagedRuntimeBootstrap(
   help = false,
   workspaceFileUpload = false,
@@ -1126,6 +1260,7 @@ export async function runManagedRuntimeBootstrap(
   process.stdout.write(`${JSON.stringify(response)}\n`);
 }
 
+// 【補足】記録からリソースの状態ディレクトリを求める。managed-runtime-ssh-worker.ts が使う。
 export function sshResourcePath(record: SshRuntimeRecord): string {
   return resourceDirectory(record.stateDirectory, record.resourceId);
 }

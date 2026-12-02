@@ -15,7 +15,28 @@
  * Wraps its content in a local StreamingContext.Provider so reusable
  * components like LoadingIndicator and RespondingSpinner read the
  * agent's derived streaming state instead of the main agent's.
+ *
+ * 日本語
+ * AgentComposer — プロセス内（in-process）エージェントタブ用のフッター領域。
+ *
+ * エージェントタブがアクティブなときにメインの Composer の代わりに表示され、次を実現する:
+ *  - ローディング表示がメインエージェントではなく、そのエージェントの状態を反映する
+ *  - 入力プロンプトがメッセージをそのエージェントへ送る（enqueueMessage 経由）
+ *  - キーボードイベントのスコープを限定し、メインの InputPrompt と競合しない
+ *
+ * 中身をローカルな StreamingContext.Provider で包むことで、LoadingIndicator や
+ * RespondingSpinner のような再利用コンポーネントが、メインエージェントではなく
+ * このエージェントから導出したストリーミング状態を読むようにしている。
  */
+
+// 【補足】このファイルの役割:
+// - packages/cli/src/ui/layouts/DefaultAppLayout.tsx で `<AgentComposer key={activeView} agentId={activeView} />`
+//   として描画される（key が activeView なので、タブを切り替えるたびに再マウントされる）。
+// - 主な部品: LoadingIndicator（実行中表示）、終了ステータス行、QueuedMessageDisplay（送信待ちキュー）、
+//   BaseTextInput（入力欄）、AgentFooter（承認モードとコンテキスト使用率）。
+// - 状態の多くは AgentViewContext（packages/cli/src/ui/contexts/AgentViewContext.tsx）に置かれ、
+//   承認モード・メッセージキュー・タブバーのフォーカス等をタブ間で共有する。
+// - エクスポートしている getAgentComposerLayoutKey / getAgentContextWindowSize は単体テストからも使われる。
 
 import { Box, Text, useStdin } from 'ink';
 import { useCallback, useEffect, useMemo, useRef } from 'react';
@@ -52,12 +73,14 @@ import { t } from '../../../i18n/index.js';
 import { getApprovalModePromptStyle } from '../approvalModeVisuals.js';
 
 // ─── Types ──────────────────────────────────────────────────
+// （型定義）
 
 interface AgentComposerProps {
   agentId: string;
 }
 
 // ─── Layout key ─────────────────────────────────────────────
+// （レイアウトキー）
 
 /**
  * Build the layout key AppContainer's controls-height measure effect depends
@@ -67,6 +90,16 @@ interface AgentComposerProps {
  * wrapping — none of which AppContainer can observe through its own state.
  * Syncing this key to AgentViewContext is what triggers the re-measure;
  * mirrors getLiveAgentPanelLayoutKey for the LiveAgentPanel.
+ *
+ * 日本語
+ * AppContainer の「操作領域の高さ計測」effect が依存するレイアウトキーを組み立て、
+ * エージェントフッターを再計測させる。フッターの高さは、エージェントのストリーミング状態
+ * （LoadingIndicator の行）、終了ステータス行（Completed/Failed/Cancelled）、キュー済み
+ * メッセージの表示、入力テキストの折り返しによって変わるが、AppContainer は自身の状態から
+ * これらを観測できない。このキーを AgentViewContext に同期することで再計測が起動する。
+ * LiveAgentPanel 用の getLiveAgentPanelLayoutKey と同じ考え方。
+ * 【補足】各要素を `|` で連結した文字列にすぎず、どれかが変われば文字列が変わる＝effect の依存値が
+ * 変わる、という仕組み。利用先: packages/cli/src/ui/AppContainer.tsx（agentViewState.agentComposerLayoutKey）。
  */
 export function getAgentComposerLayoutKey(parts: {
   streamingState: StreamingState;
@@ -89,6 +122,20 @@ export function getAgentComposerLayoutKey(parts: {
  * the model's known limit. Its runtime config is no guide here, because a
  * same-provider agent inherits the session's window when the registry
  * declares none, and a cross-provider agent has no window at all.
+ *
+ * 日本語
+ * エージェントタブの使用率表示の基準とするコンテキストウィンドウ（context window）サイズを返す。
+ * セッションと同じモデルを使うエージェントは、セッションのウィンドウを共有する。
+ * 独自のモデルを使うエージェントは、そのモデルのウィンドウを使う（レジストリのエントリが
+ * 宣言する値、なければそのモデルの既知の上限）。ここではエージェントのランタイム設定は
+ * 当てにならない。同一プロバイダーのエージェントはレジストリに宣言がないとセッションの
+ * ウィンドウを継承し、別プロバイダーのエージェントにはウィンドウが一切ないためである。
+ * 【補足】判定の流れ:
+ *   1. エージェントのモデル未指定 → セッションの contextWindowSize
+ *   2. 同じモデル ID かつ同じ経路（authType と baseUrl が一致）→ セッションの contextWindowSize
+ *   3. それ以外 → モデル設定（modelsConfig）で宣言値を探し、無ければ tokenLimit() の既知上限
+ * `Pick<Config, ...>` は型から必要なメンバーだけを抜き出すユーティリティ型で、テストで
+ * 小さなスタブを渡しやすくしている。
  */
 export function getAgentContextWindowSize(
   config: Pick<
@@ -99,6 +146,10 @@ export function getAgentContextWindowSize(
 ): number | undefined {
   // The footer can render from inside the agent's own runtime frame, where
   // these getters answer with the agent's config, so read them outside it.
+  // （フッターはエージェント自身のランタイムフレーム内から描画されることがあり、その場合
+  // これらのゲッターはエージェントの設定を返すため、フレームの外で読む。）
+  // 【補足】runOutsideAgentContext() は AsyncLocalStorage の exit() でエージェント文脈を一時的に
+  // 外して関数を実行する（packages/core/src/agents/runtime/agent-context.ts）。
   const sessionConfig = runOutsideAgentContext(() =>
     config.getContentGeneratorConfig(),
   );
@@ -110,6 +161,8 @@ export function getAgentContextWindowSize(
   const ownRoute = core?.runtimeView?.contentGeneratorConfig;
   // The same model id on another provider or endpoint is a different model,
   // so the session window only applies when the agent also shares its route.
+  // （同じモデル ID でも別のプロバイダーやエンドポイントなら別モデルなので、セッションの
+  // ウィンドウはエージェントが経路も共有している場合にのみ適用する。）
   const onSessionRoute =
     !ownRoute ||
     (ownRoute.authType === sessionConfig?.authType &&
@@ -122,6 +175,8 @@ export function getAgentContextWindowSize(
   // Look up the entry for the route's own endpoint, then the one declared
   // without a base URL. `null` stops either lookup from taking an entry
   // declared for some other endpoint.
+  // （まずその経路のエンドポイント用エントリを探し、次にベース URL なしで宣言されたエントリを探す。
+  // `null` を渡すことで、どちらの検索でも別エンドポイント向けに宣言されたエントリを拾わないようにする。）
   const declared = route?.authType
     ? (
         modelsConfig.getResolvedModel(
@@ -132,15 +187,19 @@ export function getAgentContextWindowSize(
       )?.generationConfig.contextWindowSize
     : undefined;
   // A declared window of 0 would divide the usage by zero.
+  // （宣言値が 0 だと使用率の計算でゼロ除算になるため、正の値のときだけ採用する。）
   return declared !== undefined && declared > 0
     ? declared
     : tokenLimit(agentModel, 'input');
 }
 
 // ─── Component ──────────────────────────────────────────────
+// （コンポーネント本体）
 
 // Shared empty queue identity so unregistered agents don't allocate on
 // every render.
+// （共有の空キュー。未登録のエージェントで描画ごとに新しい配列を確保しないようにする。
+// 参照が毎回同じなので、依存配列やメモ化も無駄に無効化されない。）
 const EMPTY_MESSAGE_QUEUE: readonly string[] = [];
 
 export const AgentComposer: React.FC<AgentComposerProps> = ({ agentId }) => {
@@ -174,16 +233,29 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({ agentId }) => {
     elapsedTime,
     lastPromptTokenCount,
   } = useAgentStreamingState(interactiveAgent);
+  // 【補足】useAgentStreamingState（packages/cli/src/ui/hooks/useAgentStreamingState.ts）は
+  // エージェントのステータスから StreamingState（Idle/Responding/WaitingForConfirmation）や
+  // 入力可能かどうか（isInputActive）、経過時間、直近のプロンプトトークン数を導出する。
 
   // An open right-click context menu owns the keyboard while it is up
   // (mounted on this tab by AgentChatContent's ContentMouseController).
   // KeypressContext broadcasts to every subscriber and discards return
   // values, so the menu cannot consume a key for us — each consumer has to go
   // quiet itself, exactly as InputPrompt does for the main view.
+  //
+  // 日本語
+  // 右クリックのコンテキストメニューが開いている間はメニューがキーボードを所有する
+  // （このタブでは AgentChatContent の ContentMouseController がマウントする）。
+  // KeypressContext は全購読者に配信し戻り値を捨てるため、メニューがキーを消費してくれる
+  // ことはない。メイン画面の InputPrompt と同様に、各利用者が自分で黙る必要がある。
+  // 【補足】inputDismissedMenuRef は「入力欄のキーで閉じたメニュー」を覚えておくための参照。
+  // closeMenu() の反映（再描画）前に届く後続キーを、閉じたメニュー宛てとして飲み込まないようにする。
   const { menu: contextMenu, closeMenu } = useContextMenu();
   const inputDismissedMenuRef = useRef<typeof contextMenu>(null);
 
   // ── Escape to cancel the active agent round ──
+  // （Escape キーで実行中のエージェントのラウンドを中止する。応答中・シェル非操作中・
+  // メニュー非表示のときだけ有効。）
 
   useKeypress(
     (key) => {
@@ -203,6 +275,10 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({ agentId }) => {
   );
 
   // ── Shift+Tab to cycle this agent's approval mode ──
+  // （Shift+Tab でこのエージェントの承認モードを順に切り替える）
+  // 【補足】承認モード（ApprovalMode）はツール実行前にユーザー確認を求めるかどうかの方針
+  // （default / auto-edit / yolo など）。エージェントごとに AgentViewContext で保持し、
+  // 未設定なら DEFAULT。Windows では Shift+Tab を検出できない端末があるため、Tab 単体も受け付ける。
 
   const agentApprovalMode =
     agentApprovalModes.get(agentId) ?? ApprovalMode.DEFAULT;
@@ -227,6 +303,10 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({ agentId }) => {
     // itself. This one writes straight through to the agent runtime's
     // tool-scheduling policy, so a Shift+Tab aimed at the menu would silently
     // change the approval mode of the very teammate being decided about.
+    // （上の Escape 購読者と同じ配信ルール: 開いている右クリックメニューはキーを消費できない
+    // ので、この購読者は自分で黙る必要がある。この処理はエージェントランタイムのツール実行方針に
+    // 直接書き込むため、メニュー宛ての Shift+Tab が、まさに判断対象のチームメイトの承認モードを
+    // 気付かないうちに変えてしまう恐れがある。）
     { isActive: !agentShellFocused && contextMenu === null },
   );
 
@@ -244,6 +324,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({ agentId }) => {
   });
 
   // Sync the active agent buffer text to context.
+  // （アクティブなエージェントの入力テキストをコンテキストへ同期する）
   useEffect(() => {
     setAgentInputBufferText(buffer.text);
   }, [buffer.text, setAgentInputBufferText]);
@@ -255,6 +336,13 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({ agentId }) => {
   // approval keypress releases tab-bar focus (printable char handler),
   // but isInputActive stays false throughout, so without this extra
   // dependency the focus would never be restored.
+  //
+  // 日本語
+  // エージェントの入力が無効なとき（エージェント実行中・完了済みなど）は、矢印キーで直接タブを
+  // 切り替えられるようにタブバーへ自動フォーカスする。依存に streamingState も入れているのは、
+  // WaitingForConfirmation → Responding のような遷移でも effect を再実行させるため。承認の
+  // キー入力はタブバーのフォーカスを解除する（印字可能文字のハンドラー）が、isInputActive は
+  // その間ずっと false のままなので、この追加の依存が無いとフォーカスが二度と戻らない。
   useEffect(() => {
     if (!isInputActive) {
       setAgentTabBarFocused(true);
@@ -262,6 +350,9 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({ agentId }) => {
   }, [isInputActive, streamingState, setAgentTabBarFocused]);
 
   // ── Focus management between input and tab bar ──
+  // （入力欄とタブバーの間のフォーカス管理）
+  // 【補足】BaseTextInput の onKeypress に渡すフック。戻り値 true は「このキーは処理済み
+  // （入力欄に渡さない）」、false は「通常どおり入力欄で処理する」を意味する。
 
   const handleKeypress = useCallback(
     (key: Key): boolean => {
@@ -270,6 +361,12 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({ agentId }) => {
       // then processed normally, mirroring click-away dismissal. The
       // dismissing key must fall through rather than be swallowed, since
       // BaseTextInput still owns every non-navigation key.
+      //
+      // 日本語
+      // 右クリックメニューが開いている間は、ナビゲーションキーはメニューのもの（オーバーレイが
+      // 処理する）。それ以外のキーはメニューを閉じたうえで通常どおり処理する（メニュー外クリックで
+      // 閉じる挙動と同じ）。閉じるきっかけになったキーは飲み込まずに素通しする必要がある。
+      // ナビゲーション以外のキーはすべて BaseTextInput が担当するため。
       if (
         contextMenu !== null &&
         inputDismissedMenuRef.current !== contextMenu
@@ -284,6 +381,8 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({ agentId }) => {
         }
         // Only input dismissal releases subsequent keys before a render.
         // Menu activation must not also submit the draft on that same Enter.
+        // （再描画前に後続キーを解放するのは、入力によってメニューを閉じた場合だけ。
+        // メニュー項目の決定に使った Enter で、同時に下書きまで送信してはならない。）
         inputDismissedMenuRef.current = contextMenu;
         closeMenu();
       }
@@ -292,6 +391,11 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({ agentId }) => {
       // act on the hidden buffer. Printable characters fall through to
       // BaseTextInput naturally; the tab bar handler releases focus on the
       // same event so the keystroke appears in the input immediately.
+      //
+      // 日本語
+      // タブバーにフォーカスがある間は、印字不可能なキーをすべてブロックし、見えていない
+      // バッファに作用しないようにする。印字可能な文字は自然に BaseTextInput へ流れ、タブバー側の
+      // ハンドラーが同じイベントでフォーカスを解放するので、打った文字がすぐ入力欄に現れる。
       if (agentTabBarFocused) {
         if (
           key.sequence &&
@@ -299,12 +403,13 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({ agentId }) => {
           !key.ctrl &&
           !key.meta
         ) {
-          return false; // let BaseTextInput type the character
+          return false; // let BaseTextInput type the character （BaseTextInput に文字を入力させる）
         }
-        return true; // consume non-printable keys
+        return true; // consume non-printable keys （印字不可能なキーは消費する）
       }
 
       // Down arrow at the bottom edge (or empty buffer) → focus the tab bar
+      // （最下行で、または空バッファで下矢印 → タブバーへフォーカスを移す）
       if (keyMatchers[Command.NAVIGATION_DOWN](key)) {
         if (
           buffer.text === '' ||

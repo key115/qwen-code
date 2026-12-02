@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: SSH 越しのリモートワークスペース（ssh://[user@]host[:port]/path）を扱う
+// クライアント実装。ローカルの `ssh` コマンドを子プロセスとして起動し、リモートで Python スクリプト
+// （ssh-workspace-script.ts の SSH_WORKSPACE_SCRIPT）を `python3 -c` で実行して、JSON で
+// ファイル操作（list/glob/grep/read/write 等）やシェルコマンド実行を依頼する。
+// - URL の解析/整形: parseSshWorkspaceUrl() / formatSshWorkspaceUrl()（packages/cli/src/serve/ssh-workspace-store.ts から利用）
+// - 通信本体: SshWorkspaceClient（packages/cli/src/serve/fs/ssh-workspace-file-system.ts や
+//   packages/core/src/services/ssh-execution-environment.ts から利用）
+// セキュリティ上の要点: ホスト名・パスの厳格な検証、シェル引数のクォート、パスワード付き URL の拒否、
+// BatchMode/StrictHostKeyChecking による非対話・既知ホストのみ接続、出力サイズとタイムアウトの上限。
 import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { isIP } from 'node:net';
@@ -11,12 +20,17 @@ import { posix } from 'node:path';
 import { SSH_WORKSPACE_SCRIPT } from './ssh-workspace-script.js';
 import { getQwenIgnoreFileNames } from '../utils/qwenIgnoreParser.js';
 
+// 【補足】SSH ワークスペースの接続先。host は "user@hostname" または "hostname"、
+// port は省略可（ssh の既定 22 を使う）、directory はリモート側の絶対パス。
 export interface SshWorkspace {
   host: string;
   port?: number;
   directory: string;
 }
 
+// 【補足】SSH ワークスペース関連のエラー。code（'invalid_workspace'、'timeout'、'cancelled' など）で
+// 種類を判別できるようにしている。`readonly code` はコンストラクタ引数をそのままフィールドにする
+// TypeScript のパラメータプロパティ構文。
 export class SshWorkspaceError extends Error {
   constructor(
     readonly code: string,
@@ -27,6 +41,8 @@ export class SshWorkspaceError extends Error {
   }
 }
 
+// 【補足】制御文字（コード 0〜31 と DEL=127）を含むかを判定する。改行などを混ぜたコマンド注入や
+// ログ偽装を防ぐための入力検証に使う。
 function containsControlCharacter(value: string): boolean {
   return [...value].some((character) => {
     const code = character.charCodeAt(0);
@@ -34,6 +50,13 @@ function containsControlCharacter(value: string): boolean {
   });
 }
 
+// 【補足】接続先の妥当性を検証し、不正なら SshWorkspaceError('invalid_workspace') を投げる。
+// - host: '@' は高々 1 つ、512 文字以内。ユーザー名は英数字/_ で始まる [A-Za-z0-9_.-]。
+//   ホスト名は英数字で始まる [A-Za-z0-9_.-] か IPv6 アドレス。先頭が '-' のホスト名を禁止することで
+//   ssh のオプションとして解釈される（例: "-oProxyCommand=..."）攻撃を防ぐ。
+// - port: 1〜65535 の整数。
+// - directory: '/' で始まる絶対パス、4096 文字以内、制御文字なし。
+// `parts.at(-1)!` の `!` は非 null アサーション（undefined でないとコンパイラに伝える）。
 function validateWorkspace(workspace: SshWorkspace): void {
   const parts = workspace.host.split('@');
   const hostname = parts.at(-1)!;
@@ -65,6 +88,12 @@ function validateWorkspace(workspace: SshWorkspace): void {
   }
 }
 
+// 【補足】"ssh://[user@]host[:port]/absolute/path" 形式の文字列を SshWorkspace に変換する。
+// パスワード（user:pass@）、クエリ（?）、フラグメント（#）、空白、制御文字を含む URL は拒否する。
+// WHATWG の URL クラスで解析しつつ、URL クラスが正規化して見えなくする部分（userInfo の ':' など）は
+// 元の文字列から authority を切り出して直接チェックしている。
+// IPv6 の角括弧 [..] は外し、パスは percent デコード後に posix.normalize で正規化する。
+// 内部で発生した SshWorkspaceError 以外の例外は、すべて利用者向けの統一メッセージに置き換える。
 export function parseSshWorkspaceUrl(value: string): SshWorkspace {
   try {
     if (
@@ -109,6 +138,9 @@ export function parseSshWorkspaceUrl(value: string): SshWorkspace {
   }
 }
 
+// 【補足】parseSshWorkspaceUrl() の逆変換。SshWorkspace を正規化された ssh:// URL 文字列にする。
+// IPv6 は [..] で囲み、ユーザー名とパスの各セグメントは percent エンコードする。
+// ssh-workspace-store.ts では、この URL 文字列のハッシュを接続 ID として使っている。
 export function formatSshWorkspaceUrl(workspace: SshWorkspace): string {
   validateWorkspace(workspace);
   const parts = workspace.host.split('@');
@@ -124,6 +156,9 @@ export function formatSshWorkspaceUrl(workspace: SshWorkspace): string {
   return `ssh://${user}${host}${port}${directory}`;
 }
 
+// 【補足】リモートのシェルに渡す引数を POSIX シェルのシングルクォートで安全に囲む。
+// 値中の ' は '"'"' （クォートを閉じる → "'" → 再度開く）に置き換える。
+// 例: it's → 'it'"'"'s'。NUL 文字はシェル引数に含められないので拒否する。
 export function quoteSshArgument(value: string): string {
   if (value.includes('\0')) {
     throw new SshWorkspaceError(
@@ -134,6 +169,15 @@ export function quoteSshArgument(value: string): string {
   return `'${value.replaceAll("'", "'\"'\"'")}'`;
 }
 
+// 【補足】ssh を起動するためのコマンド名と引数配列を組み立てる（実行はしない）。
+// 主なオプションの意図:
+// - -T / -tt: 擬似端末（TTY）の割り当てなし / 強制割り当て（tty 引数で切替）
+// - BatchMode=yes: パスワード等の対話プロンプトを出さない（鍵認証のみ）
+// - StrictHostKeyChecking=yes: known_hosts に無いホストへは接続しない（なりすまし防止）
+// - ConnectTimeout / ConnectionAttempts / ServerAlive*: 接続・生存確認のタイムアウト
+// - ForwardAgent=no / ClearAllForwardings=yes: エージェント転送・ポート転送を無効化
+// - '--': 以降をオプションとして解釈させない
+// remoteCommand はリモート側のシェルで解釈される文字列なので、呼び出し側でクォート済みであること。
 export function sshCommand(
   workspace: SshWorkspace,
   remoteCommand: string,
@@ -174,11 +218,16 @@ export function sshCommand(
   };
 }
 
+// 【補足】1 回の要求/応答で送受信できる最大バイト数（32 MiB）と、既定のタイムアウト（30 秒）。
+// UNCERTAIN_STATUS は失敗時のエラーメッセージに付け足す文言で、「リモート側のコマンドはまだ実行中か
+// 完了しているかもしれず状態は不明。再試行はしていない」と利用者に伝える。
 const MAX_TRANSPORT_BYTES = 32 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const UNCERTAIN_STATUS =
   'The remote command may still be running or may have completed; its status is uncertain. It was not retried.';
 
+// 【補足】execute()/run() のオプション。directory は実行ディレクトリ、signal は中断用 AbortSignal、
+// onOutput は出力チャンクを受け取るコールバック（ストリーミング表示用）、timeoutMs は 0 なら無制限。
 interface ExecuteOptions {
   directory?: string;
   signal?: AbortSignal;
@@ -192,6 +241,8 @@ interface CommandResult {
   exitCode: number;
 }
 
+// 【補足】1 つの SSH ワークスペースに対するクライアント。要求ごとに新しい ssh プロセスを起動する
+// （常時接続は持たない）。pending には実行中の要求のキャンセル関数を保持し、dispose() で一括中断する。
 export class SshWorkspaceClient {
   readonly workspace: SshWorkspace;
   private readonly pending = new Set<() => void>();
@@ -200,13 +251,20 @@ export class SshWorkspaceClient {
 
   constructor(workspace: SshWorkspace, customIgnoreFiles?: readonly string[]) {
     validateWorkspace(workspace);
+    // 【補足】list/glob/grep で除外ルールとして使う ignore ファイル名（.qwenignore など）の一覧。
     this.ignoreFiles = getQwenIgnoreFileNames(customIgnoreFiles);
+    // 【補足】Object.freeze で接続先を不変にする（Java の不変オブジェクトに相当）。
     this.workspace = Object.freeze({
       ...workspace,
       directory: posix.normalize(workspace.directory),
     });
   }
 
+  // 【補足】ファイルシステム系の操作（execute 以外）をリモートへ依頼し、結果を型 T として返す汎用メソッド。
+  // ジェネリクス <T> は Java と同様だが、TypeScript では実行時に型検査されないため `as T` は
+  // 単なる型の言い張り（キャスト）である点に注意。
+  // 手順: run() で実行 → 終了コード確認 → stdout を JSON の封筒 { ok, result, error } として解析 →
+  // ok !== true ならリモートのエラーコード/メッセージで SshWorkspaceError を投げる。
   async request<T>(
     operation: string,
     params: Record<string, unknown>,
@@ -253,6 +311,8 @@ export class SshWorkspaceClient {
     return envelope.result as T;
   }
 
+  // 【補足】リモートでシェルコマンドを実行する。stdout/stderr は onOutput に逐次通知され、
+  // 最終的に { stdout, stderr, exitCode } で解決する Promise を返す。
   execute(
     command: string,
     options: ExecuteOptions = {},
@@ -268,11 +328,22 @@ export class SshWorkspaceClient {
     return this.run('execute', { command, path: options.directory }, options);
   }
 
+  // 【補足】クライアントを破棄し、実行中のすべての要求をキャンセルする（以降の要求は即失敗）。
   dispose(): void {
     this.disposed = true;
     for (const cancel of this.pending) cancel();
   }
 
+  // 【補足】すべての要求の共通処理。ssh 子プロセスを起動して stdin に JSON 要求を書き込み、
+  // stdout/stderr を受け取って CommandResult にまとめる。
+  // 1. 破棄済み・中断済み・タイムアウト値が不正・要求が 32 MiB 超なら即 reject。
+  // 2. `ssh ... -- host "python3 -c '<script>'"` を spawn（Unix では detached でプロセスグループを作り、
+  //    失敗時にグループごと SIGKILL できるようにする）。
+  // 3. execute 以外: stdout をそのまま蓄積し、stdin は要求を書いて閉じる（end）。
+  //    execute: stdout は改行区切りの JSON フレーム（base64 の出力断片、終了コード、エラー）として逐次解析し、
+  //    stdin は開いたままにする（リモート側が stdin の EOF で切断/キャンセルを検知するため）。
+  // 4. close イベントで終了コード等を検証し、resolve/reject する。
+  // settled フラグで resolve/reject が一度だけ行われることを保証している。
   private run(
     operation: string,
     params: Record<string, unknown>,
@@ -331,6 +402,8 @@ export class SshWorkspaceClient {
       let remoteExitCode: number | undefined;
       let remoteError: { code: string; message: string } | undefined;
       let sendError: Error | undefined;
+      // 【補足】base64 でバイト列として届く出力を UTF-8 文字列に戻すデコーダ。StringDecoder は
+      // マルチバイト文字がフレームの境界で分断されても、次のチャンクと合わせて正しく復元する。
       const decoders = {
         stdout: new StringDecoder('utf8'),
         stderr: new StringDecoder('utf8'),
@@ -340,6 +413,8 @@ export class SshWorkspaceClient {
         options.signal?.removeEventListener('abort', cancel);
         this.pending.delete(cancel);
       };
+      // 【補足】失敗処理。まだ ssh プロセスが生きていれば SIGKILL で止める。Unix では負の PID
+      // （-child.pid）を指定してプロセスグループ全体を kill し、失敗したら子プロセスだけを kill する。
       const fail = (code: string, message: string) => {
         if (settled) return;
         settled = true;
@@ -372,6 +447,12 @@ export class SshWorkspaceClient {
         else stderr += chunk;
         options.onOutput?.(chunk);
       };
+      // 【補足】ssh から受け取ったチャンクの処理。累計サイズが上限を超えたら打ち切る。
+      // execute の stdout は "1 行 = 1 JSON フレーム" のプロトコル:
+      //   { stream: 'stdout'|'stderr', data: <base64> }  … 出力の断片
+      //   { ok: true, result: { exitCode: 0..255 } }      … 正常終了（最後のフレーム）
+      //   { ok: false, error: { code, message } }         … リモート側のエラー（最後のフレーム）
+      // 終了フレームの後にさらにフレームが来た場合や形式不正は invalid_response として失敗させる。
       const receive = (chunk: string, stream: 'stdout' | 'stderr') => {
         if (settled) return;
         size += Buffer.byteLength(chunk);
@@ -434,9 +515,13 @@ export class SshWorkspaceClient {
       child.on('error', (error) =>
         fail('ssh_failed', `Could not start SSH: ${error.message}`),
       );
+      // 【補足】stdin への書き込みエラー（接続断など）は即失敗にせず記録だけし、close 時に判定する。
       child.stdin.on('error', (error: Error) => {
         sendError = error;
       });
+      // 【補足】プロセス終了時の判定。ssh 自体の失敗（終了コード 255、シグナル終了、stdin 書き込み失敗）は
+      // ssh_failed。execute では終了フレームが無い・未処理のフレームが残っている場合も失敗とする。
+      // 成功時の exitCode は execute ならリモートのコマンドの終了コード、それ以外は ssh の終了コード。
       child.on('close', (code, signal) => {
         if (settled) return;
         if (code === null || code === 255 || signal || sendError) {
@@ -465,6 +550,7 @@ export class SshWorkspaceClient {
         cleanup();
         resolve({ stdout, stderr, exitCode: remoteExitCode ?? code });
       });
+      // 【補足】起動中に中断/破棄されていればキャンセル。そうでなければ要求 JSON を stdin に送る。
       if (options.signal?.aborted || this.disposed) cancel();
       else if (operation === 'execute') child.stdin.write(`${input}\n`);
       else child.stdin.end(input);

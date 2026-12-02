@@ -33,9 +33,23 @@ import type { ToolConfirmationPayload } from '@qwen-code/qwen-code-core/tools/to
 import type { ManagedToolConfirmationPhase } from '@qwen-code/qwen-code-core/tools/managed-tool-runtime.js';
 import { managedToolResponseMediaBytes } from '../acp-integration/managed-tool-media.js';
 
+// 【補足】このファイルの役割: Managed Runtime の「プロバイダー制御（provider-control）」HTTP ルートで
+// やり取りするリクエスト／レスポンスの型定義と、厳格な検証（パース）関数、レスポンスを通信サイズ上限に
+// 収めるための縮小処理（fit）を提供する。
+// 通信の向き: ブローカー側（packages/cli/src/serve/hosted-workspace-broker.ts）が
+//   POST /internal/managed-runtime/provider/v1/control にリクエストを送り、
+// ワーカー側（packages/cli/src/serve/managed-runtime-provider-worker.ts の registerManagedRuntimeProviderRoute()）が
+//   parseManagedRuntimeProviderRequest() で検証 → 実行 → fitManagedRuntimeProviderResult() で縮小 →
+//   parseManagedRuntimeProviderResult() で自己検証してから返す。
+// ブローカー側も受け取った結果を parseManagedRuntimeProviderResult() で再検証する（双方向で同じ検証を共有）。
+// 検証は「許可リスト方式」: 想定外のキーや型が 1 つでもあれば ManagedRuntimeProviderProtocolError を投げる。
+
+// 【補足】プロトコル識別子と、インラインメディア（画像等の base64）・メディア付き結果のサイズ上限。
 export const MANAGED_RUNTIME_PROVIDER_PROTOCOL = 'managed-runtime-provider/1';
 export const MAX_PROVIDER_INLINE_MEDIA_BASE64_BYTES = 768 * 1024;
 export const MAX_PROVIDER_MEDIA_RESULT_BYTES = 896 * 1024;
+// 【補足】ルート定義。Object.freeze + `as const` で実行時にも型上も変更不可（各値がリテラル型になる）。
+// managed-runtime-worker-routes.ts のルート登録表や managed-context-worker.ts からも参照される。
 export const MANAGED_RUNTIME_PROVIDER_ROUTE = Object.freeze({
   key: 'provider-control',
   method: 'POST',
@@ -49,6 +63,11 @@ export const MANAGED_RUNTIME_PROVIDER_ROUTE = Object.freeze({
 /**
  * The project instruction files a Hosted turn reads from the Session's
  * working directory, in prompt order.
+ *
+ * 日本語
+ * Hosted ターンがセッションの作業ディレクトリから読み込むプロジェクト指示ファイル（プロンプトに入れる順）。
+ * 【補足】managed-runtime-tool-executor.ts の readWorkspaceContext() がこの順で読み、
+ * hosted-workspace-tool-turn.ts でもファイル名の判定に使われる。
  */
 export const MANAGED_WORKSPACE_CONTEXT_FILES = [
   'QWEN.md',
@@ -58,14 +77,23 @@ export const MANAGED_WORKSPACE_CONTEXT_FILES = [
 /**
  * Each file's text is capped in characters so the whole result stays under
  * the 1 MiB control limit even when every character JSON-escapes to six bytes.
+ *
+ * 日本語
+ * 各ファイルのテキストは文字数で上限を設ける。全文字が JSON エスケープで 6 バイト（\uXXXX）に
+ * なったとしても、結果全体が 1 MiB の制御上限に収まるようにするため（64Ki 文字 × 6 × 2 ファイル ≒ 768KiB）。
  */
 export const MANAGED_WORKSPACE_CONTEXT_FILE_CHARS = 64 * 1024;
 
+// 【補足】`(typeof X)[number]` は「タプル X の要素型のユニオン」= 'QWEN.md' | 'AGENTS.md' を表す TypeScript の書き方。
 export interface ManagedWorkspaceContextFile {
   name: (typeof MANAGED_WORKSPACE_CONTEXT_FILES)[number];
   text: string;
 }
 
+// 【補足】リクエストに付くセッション情報（エンベロープ）。
+//   - harnessSessionId: ハーネス（会話全体を管理する上位）側のセッション ID。ファイル履歴の所有者 ID にもなる
+//   - runtimeSessionId: ツール実行ランタイム側のセッション ID。ツール呼び出しの identity.sessionId と一致が必要
+//   - turnKind: 初回ターン / 継続ターン / Web ターミナル用
 export interface ManagedRuntimeProviderSession {
   readonly harnessSessionId: string;
   readonly runtimeSessionId: string;
@@ -73,9 +101,19 @@ export interface ManagedRuntimeProviderSession {
   // provider runtime; the Session-close drain still releases it through this
   // envelope, so the worker must accept the turn kind rather than reject the
   // release and wedge the Harness Session close.
+  // 'terminal' は Web ターミナル用に派生した Runtime セッション。プロバイダーのランタイムは持たないが、
+  // セッション終了時の後始末（drain）はこのエンベロープ経由で release するので、ワーカーはこのターン種別を
+  // 受け付けなければならない（拒否すると release が失敗し、ハーネスセッションの終了が詰まってしまう）。
   readonly turnKind: 'bootstrap' | 'continuation' | 'terminal';
 }
 
+// 【補足】プロバイダーへの制御操作の判別共用体（discriminated union）。`kind` プロパティで種類を区別する
+// （Java なら sealed interface + record の組み合わせに近い）。主な操作:
+//   - raw-file-history: ホスト型ファイル履歴の bind / prepare / snapshot / rewind
+//   - manifest: 利用可能なツール一覧の取得 / history: ファイル履歴状態の取得 / workspace-context: QWEN.md 等の取得
+//   - begin-turn: ターン開始 / prepare: ツール呼び出しの準備（引数検証・権限判定の材料取得）
+//   - confirmation / preflight / confirm: ユーザー確認の内容取得・事前確認・確認結果の通知
+//   - bind-history / checkpoint: コア側ファイル履歴の結び付けとチェックポイント作成
 export type ManagedRuntimeProviderControl =
   | RawFileHistoryOperation
   | { kind: 'manifest' | 'history' | 'workspace-context' }
@@ -102,6 +140,8 @@ export type ManagedRuntimeProviderControl =
   | { kind: 'bind-history'; binding: ManagedToolFileHistoryBinding }
   | { kind: 'checkpoint'; promptId: string };
 
+// 【補足】制御操作に加え、ランタイムの確保/解放（acquire/release）、ツール実行（execute）、キャンセル（cancel）、
+// 実行状況の取得（status。afterSequence 以降の進捗イベントを取得）を含めた全操作。
 export type ManagedRuntimeProviderOperation =
   | ManagedRuntimeProviderControl
   | { kind: 'acquire' | 'release' }
@@ -119,6 +159,8 @@ export interface ManagedRuntimeProviderRequest {
   operation: ManagedRuntimeProviderOperation;
 }
 
+// 【補足】プロトコル違反を表すエラー。status は HTTP ステータス（既定 400、識別子衝突は 409、未対応操作は 501）、
+// code はレスポンスに載せる機械可読なエラーコード。ワーカー側ルートでこの例外を HTTP エラー応答に変換する。
 export class ManagedRuntimeProviderProtocolError extends Error {
   constructor(
     message = 'Managed Runtime provider request is invalid.',
@@ -130,6 +172,12 @@ export class ManagedRuntimeProviderProtocolError extends Error {
   }
 }
 
+// 【補足】以下は検証用の小さなヘルパー群。
+//   - object(): 値が（配列でない）プレーンオブジェクトであることを確認
+//   - keys(): 必須キーがすべてあり、必須・任意以外のキーが無いことを確認（未知キーの混入を拒否）
+//   - id(): 1〜512 文字で NUL を含まない文字列であることを確認
+//   - sequence(): 0 以上の安全な整数であることを確認
+//   - oneOf(): 値が許可された文字列のいずれかかを判定
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value))
     throw new ManagedRuntimeProviderProtocolError();
@@ -173,6 +221,17 @@ function id(value: unknown): string {
  * and non-identity operations (acquire/release/manifest) stay available to
  * them. Identity-bearing operations keep requiring core's UUID form through
  * `checkSession`.
+ *
+ * 日本語
+ * エンベロープのセッション ID は、コアの `Config.sessionId` やファイル履歴の所有者ディレクトリ名になり、
+ * どちらもファイル名やログ行に埋め込まれる。そのため既知の危険文字の禁止リストではなく許可リストにする:
+ * 1〜512 文字の ASCII 英数字・`.`・`_`・`-` のみで、`.`/`..` そのものは不可、`..` を含むことも不可。
+ * ブローカーも同じ ID を拒否する（ハーネスセッション ID は warm 時点で、両方の ID は acquire 時点で）。
+ * すべての Runtime セッションはこのエンベロープを通じて release されるため。通信上の契約はあえて UUID 形式を
+ * 要求しない — ブローカー自身の障害ゲート（fault gate）がこのルートを不透明な ID で叩き、識別情報を伴わない
+ * 操作（acquire/release/manifest）はそれらにも利用可能なままにするため。識別情報を伴う操作は
+ * `checkSession` を通じて引き続きコアの UUID 形式を要求する。
+ * 【補足】ID の制限はパストラバーサル（`../` による上位ディレクトリへの脱出）やログ注入を防ぐためのセキュリティ対策。
  */
 const SESSION_ID = /^[A-Za-z0-9._-]{1,512}$/;
 
@@ -197,6 +256,9 @@ function oneOf(value: unknown, values: readonly string[]): boolean {
   return typeof value === 'string' && values.includes(value);
 }
 
+// 【補足】操作に含まれるツール呼び出しの識別情報（identity / reference）のセッション ID が、
+// エンベロープの runtimeSessionId と一致するかを確認する。別セッションのツール呼び出しを
+// 操作できてしまう（なりすまし・混線）のを防ぐ。不一致は 409 identity_conflict。
 function checkSession(
   identity: ManagedToolCallIdentity,
   session: ManagedRuntimeProviderSession,
@@ -209,12 +271,17 @@ function checkSession(
     );
 }
 
+// 【補足】操作種別ごとのペイロードサイズ上限。ファイル履歴系（状態全体をやり取りする）は 8 MiB、それ以外は 1 MiB。
 export function managedRuntimeProviderLimit(kind: string): number {
   return ['bind-history', 'checkpoint', 'history'].includes(kind)
     ? 8 * 1024 * 1024
     : 1024 * 1024;
 }
 
+// 【補足】操作（operation）部分を検証する。kind ごとに必須・任意キーと各値の形式をチェックし、
+// ツール呼び出しの識別情報があればセッション ID の一致も確認する。最後に structuredClone で深いコピーを返し、
+// 呼び出し元が後から元オブジェクトを書き換えても検証済みの値に影響しないようにする。
+// boundedByCaller=true は、呼び出し元（parseManagedRuntimeProviderRequest）がサイズ検証を済ませる場合。
 export function parseManagedRuntimeProviderOperation(
   value: unknown,
   session: ManagedRuntimeProviderSession,
@@ -224,6 +291,9 @@ export function parseManagedRuntimeProviderOperation(
   const kind = id(op['kind']);
   // The composed request parser bounds the whole envelope per kind, which
   // strictly implies this bound; only standalone callers need it re-run.
+  // 組み合わせたリクエストパーサーは kind ごとにエンベロープ全体のサイズを制限しており、それはこの制限を
+  // 厳密に包含する。単独で呼ぶ場合にだけ、ここで再検証する必要がある。
+  // 【補足】managedToolDigest() はダイジェスト計算と同時に、上限を超える値を拒否する役割も持つ。
   if (!boundedByCaller)
     managedToolDigest(value, managedRuntimeProviderLimit(kind));
   switch (kind) {
@@ -298,6 +368,7 @@ export function parseManagedRuntimeProviderOperation(
         session,
       );
       if (kind === 'confirm') {
+        // 【補足】確認結果（outcome）は既知の値に限り、RestorePrevious（以前の状態に戻す）はこの経路では受け付けない。
         if (
           !Object.values(ToolConfirmationOutcome).includes(
             op['outcome'] as ToolConfirmationOutcome,
@@ -314,6 +385,7 @@ export function parseManagedRuntimeProviderOperation(
     case 'bind-history': {
       keys(op, ['kind', 'binding']);
       const binding = parseManagedToolFileHistoryBinding(op['binding']);
+      // 【補足】ファイル履歴の所有者が、このリクエストのハーネス／ランタイムセッションと一致する場合だけ許可する。
       if (
         binding.ownerSessionId !== session.harnessSessionId ||
         binding.ownerRuntimeSessionId !== session.runtimeSessionId
@@ -339,6 +411,13 @@ export function parseManagedRuntimeProviderOperation(
   return structuredClone(value) as ManagedRuntimeProviderOperation;
 }
 
+// 【補足】HTTP リクエストボディ全体を検証する入口。ワーカー側の provider-control ルート
+// （managed-runtime-provider-worker.ts）から呼ばれる。手順:
+//   1. トップレベルのキーが protocolVersion / providerProtocol / session / operation の 4 つだけか
+//   2. プロトコルのバージョンと識別子が一致するか（不一致は 409 incompatible）
+//   3. session の各 ID が許可リスト形式か、turnKind が既知の値か
+//   4. operation を parseManagedRuntimeProviderOperation() で検証
+//   5. 最後にエンベロープ全体を、操作種別に応じたサイズ上限で検証
 export function parseManagedRuntimeProviderRequest(
   value: unknown,
 ): ManagedRuntimeProviderRequest {
@@ -364,6 +443,8 @@ export function parseManagedRuntimeProviderRequest(
   envelopeSessionId(session['runtimeSessionId']);
   if (!oneOf(session['turnKind'], ['bootstrap', 'continuation', 'terminal']))
     throw new ManagedRuntimeProviderProtocolError();
+  // 【補足】`as unknown as T` は二段階の型アサーション（直接変換できない型同士を強制的にキャストする）。
+  // 実行時の検証は直前までに済んでいるため、ここでは型を付け替えるだけ。
   const parsedSession = session as unknown as ManagedRuntimeProviderSession;
   const parsed: ManagedRuntimeProviderRequest = {
     protocolVersion: 1,
@@ -379,6 +460,15 @@ export function parseManagedRuntimeProviderRequest(
   return parsed;
 }
 
+// 【補足】操作 operation に対する結果 value が、その操作として正しい形かを検証する。
+// ワーカー側（返す前の自己検証）とブローカー側（hosted-workspace-broker.ts で受け取った結果の検証）の両方から呼ばれる。
+// 主な検証内容:
+//   - begin-turn / confirm は null、acquire / release は true のみ
+//   - raw-file-history: 状態の所有者、rewind 結果のファイル一覧と状態の整合性（conflict 時は変更ゼロ）
+//   - workspace-context: ファイル名が既定順（QWEN.md → AGENTS.md）で重複なく、文字数上限以内
+//   - manifest: ツール一覧のダイジェストが capabilityDigest と一致
+//   - prepare: 返された参照情報が要求の identity と一致し、params のダイジェストが argsDigest と一致
+//   - status / cancel: settled（確定）なら内包する実行結果も execute として再帰的に検証
 export function parseManagedRuntimeProviderResult(
   operation: ManagedRuntimeProviderOperation,
   value: unknown,
@@ -518,6 +608,8 @@ export function parseManagedRuntimeProviderResult(
         throw new ManagedRuntimeProviderProtocolError();
       // The fields core's serializer always emits for each variant; optional
       // ones stay open, since the variants carry more than these.
+      // コアのシリアライザーが各種別で必ず出力するフィールド。任意のフィールドは自由にしておく
+      // （各種別はこれ以外のフィールドも持つため）。
       const required = {
         edit: ['fileName', 'filePath', 'fileDiff', 'newContent'],
         exec: ['command', 'rootCommand'],
@@ -584,6 +676,11 @@ export function parseManagedRuntimeProviderResult(
   return structuredClone(value);
 }
 
+// ---------------------------------------------------------------------------
+// 【補足】ここから下は、実行結果を通信サイズ上限（budgetBytes）に収めるための縮小処理。
+// ---------------------------------------------------------------------------
+
+// 【補足】テキストの途中を省略したときに差し込む注記文字列。
 function providerFitNotice(omitted: number, budgetBytes: number): string {
   return `\n[Managed Runtime provider omitted ${omitted} characters here to fit the ${budgetBytes}-byte wire limit.]\n`;
 }
@@ -591,6 +688,8 @@ function providerFitNotice(omitted: number, budgetBytes: number): string {
 const PROVIDER_RESULT_STUB =
   '[Managed Runtime provider omitted this tool result to fit the wire limit.]';
 
+// 【補足】縮小対象となる 1 つの文字列フィールドへの参照（getter/setter の組）。
+// 元オブジェクトのフィールドを直接読み書きするためのクロージャを保持する。
 interface ProviderFitSlot {
   get(): string;
   set(next: string): void;
@@ -600,6 +699,13 @@ interface ProviderFitSlot {
  * The string leaves of one execution result that legitimately carry bulk tool
  * output. When `display` is a shell result its `truncated` flag flips on any
  * cut; other consumers read the notice marker in the text itself.
+ *
+ * 日本語
+ * 1 つの実行結果のうち、大量のツール出力を正当に含み得る文字列の末端フィールド群を集める。
+ * `display` がシェル結果の場合は、どこかを切り詰めると `truncated` フラグが立つ。他の利用者は
+ * テキスト内の注記の目印を読む。
+ * 【補足】対象: result.llmContent（文字列または各パートの text）、result.returnDisplay（文字列、またはシェル結果の
+ * output/text/error/notices）、error.message。
  */
 function providerFitSlots(target: Record<string, unknown>): ProviderFitSlot[] {
   const slots: ProviderFitSlot[] = [];
@@ -654,7 +760,9 @@ function providerFitSlots(target: Record<string, unknown>): ProviderFitSlot[] {
   return slots;
 }
 
-/** UTF-8 bytes one code point occupies inside a JSON string literal. */
+/** UTF-8 bytes one code point occupies inside a JSON string literal. （1 つのコードポイントが JSON 文字列リテラル内で占める UTF-8 バイト数） */
+// 【補足】`"` と `\` は \" \\ で 2 バイト、制御文字は \n 等の短縮形なら 2、それ以外は \u00XX で 6 バイト。
+// ASCII は 1、それ以降は UTF-8 の長さ（2〜4 バイト）。
 function jsonCodePointBytes(codePoint: number): number {
   if (codePoint === 0x22 || codePoint === 0x5c) return 2;
   if (codePoint < 0x20)
@@ -662,11 +770,13 @@ function jsonCodePointBytes(codePoint: number): number {
   if (codePoint < 0x80) return 1;
   if (codePoint < 0x800) return 2;
   // JSON.stringify escapes an unpaired surrogate as `\uXXXX`.
+  // JSON.stringify は対になっていないサロゲートを `\uXXXX` にエスケープする（6 バイト）。
   if (codePoint >= 0xd800 && codePoint <= 0xdfff) return 6;
   return codePoint < 0x10000 ? 3 : 4;
 }
 
-/** UTF-8 bytes `text` occupies inside a JSON string literal. */
+/** UTF-8 bytes `text` occupies inside a JSON string literal. （`text` が JSON 文字列リテラル内で占める UTF-8 バイト数） */
+// 【補足】JSON.stringify の結果から前後の二重引用符 2 バイトを引いている。
 function jsonTextBytes(text: string): number {
   return Buffer.byteLength(JSON.stringify(text), 'utf8') - 2;
 }
@@ -677,6 +787,16 @@ function jsonTextBytes(text: string): number {
  * that is what the wire limit measures, and whole code points are removed so a
  * surrogate pair is never split. A slot too short to hold its notice is left
  * as it is rather than grown.
+ *
+ * 日本語
+ * 1 つのスロットの中央部分を切り取り、注記を含めた JSON エンコード後のテキストが最大 `targetBytes` に
+ * なるようにする。予算はエンコード後のバイト数で数える（通信上限が測るのはそれだから）。また
+ * コードポイント単位で削除し、サロゲートペアを決して分断しない。注記すら入らないほど短いスロットは、
+ * 長くするのではなくそのまま残す。
+ * 【補足】手順: 1) 先頭から keep/2 バイト分のコードポイントを残す位置（head）を決める
+ *   2) 末尾から残り予算分のコードポイントを残す位置（tail）を決める（サロゲートペアは 1 単位として扱う）
+ *   3) head〜tail の間を「省略しました」注記に置き換え、実際に小さくなった場合だけ書き戻す。
+ * ログの冒頭（コマンド）と末尾（エラーや結果）を両方残すため、中央を削る設計。
  */
 function cutProviderFitSlot(
   slot: ProviderFitSlot,
@@ -688,6 +808,7 @@ function cutProviderFitSlot(
   if (size <= targetBytes) return;
   // `text.length` bounds the omitted code points, so this notice is the
   // largest the cut can produce.
+  // `text.length` は省略されるコードポイント数の上限なので、この注記は切り取りで生じ得る最大の注記となる。
   const keep = Math.max(
     0,
     targetBytes - jsonTextBytes(providerFitNotice(text.length, budgetBytes)),
@@ -724,13 +845,14 @@ function cutProviderFitSlot(
   if (omitted > 0 && jsonTextBytes(next) < size) slot.set(next);
 }
 
+// 【補足】スロットのサイズ情報。bytes は現在の JSON エンコード後のバイト数。
 interface ProviderFitSize {
   readonly bytes: number;
-  /** The largest notice a cut can leave; a slot no larger never shrinks. */
+  /** The largest notice a cut can leave; a slot no larger never shrinks. （切り取りで残り得る最大の注記のサイズ。これ以下のスロットは縮まない） */
   readonly floor: number;
 }
 
-/** The bytes the slots give up when every one above `level` is cut to it. */
+/** The bytes the slots give up when every one above `level` is cut to it. （`level` を超えるスロットをすべて `level` まで切ったときに削減されるバイト数） */
 function providerFitShed(
   slots: readonly ProviderFitSize[],
   level: number,
@@ -747,6 +869,12 @@ function providerFitShed(
  * bytes together: no field is emptied while another keeps most of its text,
  * and each slot's floor is counted, so fields whose notices differ in size
  * still meet the budget in one pass.
+ *
+ * 日本語
+ * 全スロットを共通のサイズまで切ったときに合計で `excess` バイト削減できる、最も大きい共通サイズを求める:
+ * あるフィールドが大部分のテキストを保ったまま別のフィールドが空にされる、ということが無く、
+ * 各スロットの下限（floor）も考慮するので、注記の大きさが異なるフィールド同士でも 1 回で予算に収まる。
+ * 【補足】二分探索（binary search）で level を求めている。level を下げるほど削減量（shed）は単調に増えるため。
  */
 function providerFitLevel(
   slots: readonly ProviderFitSize[],
@@ -772,6 +900,18 @@ function providerFitLevel(
  * Mutates and returns `value`; the caller owns a JSON-round-tripped copy.
  * Invalid or unadmitted media is refused before fitting. An impossible media
  * envelope is refused after auxiliary fields may have been trimmed.
+ *
+ * 日本語
+ * `execute`/`status`/`cancel` の結果を、その JSON が通信予算に収まるまで縮める。正当に大きなツール結果でも
+ * 観測可能なままにするためで、そうしないとルートのサイズ制限が 400 を返し、実行が UNKNOWN（結果不明）のまま
+ * 取り残されてしまう。まず古い進捗イベントから削除し（クライアントには `firstAvailableSeq`/`progressGap` で
+ * 伝える）、次に大きなテキストフィールドを先頭と末尾を残してインラインの注記付きで切り詰める。シェル表示には
+ * `truncated` を設定する。`value` を直接変更して返す（呼び出し元が JSON 往復したコピーを所有している）。
+ * 不正な、または許可されていないメディアは縮小前に拒否する。収まり得ないメディアのエンベロープは、
+ * 補助フィールドが切り詰められた後に拒否されることがある。
+ * 【補足】呼び出し元: managed-runtime-provider-worker.ts の provider-control ルート（応答直前）。
+ * 縮小の段階: 0) メディア検証 → 1) 古い進捗イベントの削除 → （メディア結果なら補助フィールドだけ縮小して終了）
+ *   → 2) 構造化表示・artifacts・フック結果の削除とテキストの一律切り詰め → 3) 最終手段として llmContent をスタブ化。
  */
 export function fitManagedRuntimeProviderResult(
   operation: ManagedRuntimeProviderOperation,
@@ -786,6 +926,8 @@ export function fitManagedRuntimeProviderResult(
     return value;
   if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
   const root = value as Record<string, unknown>;
+  // 【補足】fits(): 現在の root を JSON 化したバイト数が予算以内か。各段階の後で何度も再計算する。
+  // execute の場合は root 自体が実行結果、status/cancel の場合は root.result に実行結果が入っている。
   const fits = () =>
     Buffer.byteLength(JSON.stringify(root), 'utf8') <= budgetBytes;
   const status = operation.kind === 'execute' ? undefined : root;
@@ -804,6 +946,8 @@ export function fitManagedRuntimeProviderResult(
       !Array.isArray(part) &&
       Object.hasOwn(part, 'inlineData'),
   );
+  // 【補足】llmContent に inlineData（画像等）を含む結果は、メディア部分を勝手に縮めると
+  // 別の「受領物」になってしまうため、まず上限内かを検証し、超えていればエラーにする。
   if (mediaResult) {
     let mediaBytes: number;
     try {
@@ -829,6 +973,7 @@ export function fitManagedRuntimeProviderResult(
   if (fits()) return value;
 
   // 1. Evict oldest progress events; they re-derive from the settled result.
+  // 1. 最も古い進捗イベントから削除する。進捗は確定した結果から再導出できるため。
   const progress = status?.['progress'];
   if (status !== undefined && Array.isArray(progress) && progress.length > 0) {
     const lastSeq =
@@ -843,6 +988,8 @@ export function fitManagedRuntimeProviderResult(
     // The estimate can be a few bytes off; close the gap exactly. Progress is
     // evicted before result text is cut because it re-derives from the
     // settled result.
+    // 見積もりは数バイトずれることがあるので、正確に差を詰める。進捗を結果テキストより先に削除するのは、
+    // 確定した結果から再導出できるため。
     let retained = progress.slice(evict);
     while (true) {
       status['progress'] = retained;
@@ -865,6 +1012,10 @@ export function fitManagedRuntimeProviderResult(
 
   // The Runtime already retained this result. Only auxiliary fields may be
   // fitted; changing the media or its caption would create another receipt.
+  // Runtime は既にこの結果を保持している。縮めてよいのは補助フィールドだけで、メディアやその説明文を
+  // 変えると別の受領物（receipt）を作ることになってしまう。
+  // 【補足】ここではフック結果（postHook）を必須項目だけに絞り、failureHook を削除し、それでも大きければ
+  // stopReason / hookError を大きい順に定型文へ置き換える。それでも収まらなければエラー。
   if (mediaResult && execution) {
     if (!fits()) {
       const hook = execution['postHook'];
@@ -918,6 +1069,8 @@ export function fitManagedRuntimeProviderResult(
   // 2. Cut the bulk text fields once, down to one common size. Each field is
   //    cut at most once, so its notice counts everything omitted. When even
   //    every field at its floor cannot meet the budget, step 3 takes over.
+  // 2. 大きなテキストフィールドを 1 回だけ、共通のサイズまで切り詰める。各フィールドは最大 1 回しか切らないので、
+  //    その注記は省略したすべての量を数えている。全フィールドを下限まで切っても予算に収まらない場合は手順 3 に任せる。
   if (execution && !fits()) {
     const measure = () =>
       providerFitSlots(execution).map((slot) => ({
@@ -930,6 +1083,9 @@ export function fitManagedRuntimeProviderResult(
     // cut text could not fit beside it: first what only feeds a client
     // surface (a structured display such as a file diff, then artifacts),
     // then hook results, so the model keeps its own content.
+    // 切り詰めが届かない部分は、完全に切り詰めたテキストでさえその横に収まらない場合に、テキストを切る前に削除する:
+    // まずクライアント表示のためだけのもの（ファイル差分のような構造化表示、次に artifacts）、次にフックの結果。
+    // こうしてモデルが自分のコンテンツ（llmContent）を保てるようにする。
     const overflows = () =>
       Buffer.byteLength(JSON.stringify(root), 'utf8') -
         providerFitShed(slots, 0) >
@@ -968,6 +1124,8 @@ export function fitManagedRuntimeProviderResult(
   // 3. Last resort: when other content the cut cannot reach cannot fit,
   //    the model content becomes an explicit stub so
   //    the terminal observation always fits.
+  // 3. 最終手段: 切り詰めの届かない他のコンテンツが収まらない場合、モデル向けコンテンツを明示的なスタブ
+  //    （省略した旨の定型文）に置き換え、最終的な観測結果が必ず収まるようにする。
   if (!fits() && execution) {
     const result = execution['result'];
     if (result && typeof result === 'object' && !Array.isArray(result))

@@ -19,6 +19,20 @@ import {
   readPidNamespaceId,
 } from '../utils/process-liveness.js';
 
+// 【補足】このファイルの役割: 1 つのセッションのトランスクリプト（`chats/<sessionId>.jsonl`）に
+// 書き込めるプロセスを常に 1 つに限定する「書き込みリース（writer lease）」を実装する。
+// - ランタイムディレクトリ配下にロックファイル（JSON）を作り、所有者（PID・ホスト名・起動時刻 ID 等）を記録する。
+// - 書き込みのたびにトランスクリプトの inode・サイズ・SHA-256 ハッシュを検証し、
+//   外部（別プロセス・手作業）による改変を検出したら SessionTranscriptChangedError で書き込みを拒否する。
+// - 正常終了時はロックを「sealed（封印）」状態にし、最終的なトランスクリプトのハッシュを証明として残す。
+//   次の取得者はその証明と実ファイルが一致すれば安全に引き継げる。
+// - スキーマ 1/2 は通常 CLI 用、スキーマ 3 は Managed（daemon が管理するコミット列ログ）用。
+// 主な利用者: packages/core/src/services/chatRecordingService.ts（記録の追記）、
+// daemon / ACP 側のセッション起動処理。テストは session-writer-lease.test.ts（子プロセスで競合を再現）。
+
+// 【補足】ロックファイルのスキーマ番号と、リトライ・バッファ関連の定数。
+// O_NOFOLLOW: シンボリックリンクを辿らずに開く（リンク差し替え攻撃の防止）。
+// O_NONBLOCK: FIFO などを開いたときにブロックしない。Windows では定義が無いので `?? 0` で無効化する。
 const LEGACY_LOCK_SCHEMA_VERSION = 1;
 const LOCK_SCHEMA_VERSION = 2;
 const MANAGED_LOCK_SCHEMA_VERSION = 3;
@@ -40,6 +54,8 @@ const TRANSCRIPT_APPEND_FLAGS =
   TRANSCRIPT_NO_FOLLOW_FLAG |
   TRANSCRIPT_NONBLOCK_FLAG;
 
+// 【補足】ロックファイルを置くディレクトリを開いたハンドルと、その同一性（dev/ino）。
+// ロックの作成・削除後にディレクトリ自体を fsync してメタデータ変更を永続化するために保持する。
 interface DurableLockDirectory {
   path: string;
   handle: fs.FileHandle;
@@ -48,6 +64,9 @@ interface DurableLockDirectory {
   inodeVerifiable: boolean;
 }
 
+// 【補足】ロックディレクトリを開き、「開いたもの」と「パスが今指すもの」が同じディレクトリかを確認する。
+// 途中でディレクトリがシンボリックリンクや別物に差し替えられていれば失敗させる（TOCTOU 対策）。
+// 失敗はすべて SessionWriterUnavailableError（503 相当）に変換する。
 async function openDurableLockDirectory(
   directory: string,
 ): Promise<DurableLockDirectory> {
@@ -87,6 +106,9 @@ async function openDurableLockDirectory(
   }
 }
 
+// 【補足】ディレクトリを fsync して、ロックファイルの rename/unlink をディスクに確定させる。
+// 前後でディレクトリの同一性を再確認する。Windows はディレクトリの fsync を
+// EACCES/EINVAL/EPERM で拒否することがあるため、その場合だけ無視する。
 async function syncDurableLockDirectory(
   directory: DurableLockDirectory,
 ): Promise<void> {
@@ -132,6 +154,7 @@ async function syncDurableLockDirectory(
 }
 const debugLogger = createDebugLogger('SESSION_WRITER_LEASE');
 
+// 【補足】デバッグログ用にエラーを「名前: メッセージ code=XXX」形式の文字列にする。
 function describeError(error: unknown): string {
   if (!(error instanceof Error)) return String(error);
   const code = (error as NodeJS.ErrnoException).code;
@@ -145,6 +168,8 @@ function describeDiagnosticError(error: unknown): string {
     : description;
 }
 
+// 【補足】ロックを持つプロセスの種類（対話 CLI / ACP / daemon）。ロックファイルに記録され、
+// 競合時に「どこで開かれているか」を診断するのに使う。ユニオン型は Java の enum に近い使い方。
 export type SessionWriterProcessKind =
   | 'interactive'
   | 'acp'
@@ -157,6 +182,12 @@ export type SessionWriterErrorKind =
   | 'session_transcript_changed'
   | 'session_writer_unavailable';
 
+// 【補足】書き込みリース関連エラーの基底クラス。各サブクラスは JSON-RPC エラーコード（ACP 応答用）、
+// 種別文字列、HTTP ステータス（daemon の REST 応答用）を持つ。
+// - conflict（409）: 別プロセスが既に開いている
+// - lost（409）: 取得済みだった所有権を失った（ロックが奪われた・消えた）
+// - transcript_changed（409）: トランスクリプトが外部で変更された
+// - unavailable（503）: 所有権を検証できない（I/O エラー、ファイルシステムの制約など）
 export abstract class SessionWriterError extends Error {
   abstract readonly rpcCode: number;
   abstract readonly errorKind: SessionWriterErrorKind;
@@ -206,6 +237,10 @@ export class SessionTranscriptChangedError extends SessionWriterError {
 export class SessionWriterUnavailableError extends SessionWriterError {
   // Widened from the literal type so the subclass below can redeclare `name`.
   // Narrowing this back to a literal makes that subclass fail to compile.
+  //
+  // 日本語
+  // 下のサブクラスが `name` を再宣言できるよう、リテラル型ではなく string 型に広げている。
+  // リテラル型に戻すとサブクラスがコンパイルできなくなる。
   override readonly name: string = 'SessionWriterUnavailableError';
   readonly rpcCode = SESSION_WRITER_RPC_CODES.session_writer_unavailable;
   readonly errorKind = 'session_writer_unavailable';
@@ -219,6 +254,8 @@ export class SessionWriterUnavailableError extends SessionWriterError {
   }
 }
 
+// 【補足】inode 番号が 0 を返すファイルシステム（一部のネットワーク/仮想ドライブ等）では
+// ファイルの同一性を検証できないため、書き込みリースを提供できないことを表すエラー。
 export class SessionTranscriptIdentityUnavailableError extends SessionWriterUnavailableError {
   override readonly name = 'SessionTranscriptIdentityUnavailableError';
 
@@ -235,6 +272,11 @@ export class SessionTranscriptIdentityUnavailableError extends SessionWriterUnav
   }
 }
 
+// 【補足】ロックファイル（JSON）に書かれる所有者情報。スネークケースなのはディスク上の形式だから。
+// - process_start_identity: PID 再利用を見分けるためのプロセス起動時刻 ID（例: linux:<boot_id>:<start_ticks>）
+// - pid_namespace_id: コンテナ等で PID 名前空間が違う場合の誤判定を防ぐ
+// 以下、スキーマ 1（旧形式）、スキーマ 2 の active/sealed、スキーマ 3（Managed）の active/sealed を
+// 判別可能なユニオン型（discriminated union）で表している。`schema_version` と `state` が判別キー。
 interface SessionWriterOwnerRecord {
   session_id: string;
   owner_id: string;
@@ -256,6 +298,8 @@ interface ActiveSessionWriterLockRecord extends SessionWriterOwnerRecord {
   state: 'active';
 }
 
+// 【補足】封印時点のトランスクリプトの「証明」: 相対パス、存在有無、バイト長、全内容の SHA-256。
+// 次の取得者はこれと実ファイルを照合し、封印後に誰も書き換えていないことを確かめる。
 interface SealedTranscriptProof {
   relative_path: string;
   exists: boolean;
@@ -274,6 +318,13 @@ interface SealedSessionWriterLockRecord extends SessionWriterOwnerRecord {
  * The commit position a Managed authority pins into its sealed lock. A new
  * authority compares it against the scanned log before accepting a takeover,
  * so a seal proof never silently adopts a log that drifted after sealing.
+ *
+ * 日本語
+ * Managed の権限者（authority）が封印済みロックに固定するコミット位置。新しい権限者は
+ * 引き継ぎを受け入れる前に、これを走査したログと比較する。これにより、封印後にずれたログを
+ * 封印証明が黙って受け入れてしまうことを防ぐ。
+ * 【補足】last_commit_sequence は最後にコミットされた連番、committed_prefix_hash はそこまでの
+ * ログ先頭部分のハッシュ（16 進 64 桁 = SHA-256）。
  */
 export interface SessionWriterCommitProof {
   last_commit_sequence: number;
@@ -317,6 +368,12 @@ type SealedLockRecord =
   | SealedSessionWriterLockRecord
   | SealedManagedSessionWriterLockRecord;
 
+// 【補足】SessionWriterLease.acquire() の引数。
+// - runtimeBaseDir: ロックファイルを置くランタイムディレクトリの基点
+// - transcriptPath: 書き込み対象の JSONL トランスクリプト
+// - reclaimPolicy: 'local' なら同一ホスト上で死んだプロセスの古いロック（stale）を回収する。'never' は回収しない
+// - takeoverPolicy: 'certified' なら封印（sealed）済みロックを証明照合のうえ引き継ぐ
+// - onOwnershipAcquired: 所有権を得た直後に呼ばれるコールバック
 export interface AcquireSessionWriterLeaseOptions {
   runtimeBaseDir: string;
   sessionId: string;
@@ -331,22 +388,32 @@ export interface AcquireSessionWriterLeaseOptions {
    * refuse to write, which is the barrier that keeps a Managed log closed to
    * them. Sealing such a lease requires the authority's commit proof, and a
    * sealed schema-3 lock may only be taken over by a schema-3 acquirer.
+   *
+   * 日本語
+   * ロック記録を Managed スキーマ（3）で書き、書き込み側が話すログ形式を固定する。
+   * 古いバイナリは未知のスキーマを不正（malformed）として書き込みを拒否する。これが
+   * Managed ログを古いバイナリから閉ざす障壁になる。このリースを封印するには権限者の
+   * コミット証明が必要で、封印済みスキーマ 3 のロックはスキーマ 3 の取得者しか引き継げない。
    */
   lockSchema?: {
     readonly schemaVersion: 3;
     readonly formatVersion: number;
-    /** Local snapshot readers promote a certified seal before replacement. */
+    /** Local snapshot readers promote a certified seal before replacement. （ローカルのスナップショット読み取り側は、置き換え前に証明済みの封印を昇格させる。） */
     readonly resumeFormatVersion?: number;
   };
   onOwnershipAcquired?: (lease: SessionWriterLease) => void;
 }
 
+// 【補足】封印済み Managed ロックを一時的に保持してメンテナンス（整理・掃除）するための限定リース。
 export interface SealedManagedMaintenanceLease {
   assertOwnedAndUnchanged(): Promise<void>;
   assertCleanupOwned(): void;
   release(): Promise<void>;
 }
 
+// 【補足】既存ロックファイルを読んだ結果の分類:
+// missing=無い / live=生きた所有者がいる / stale=所有者プロセスが死んでいる /
+// sealed=封印済み / malformed=解釈できない（未知スキーマ含む）。
 type ExistingLockState =
   | { kind: 'missing' }
   | { kind: 'live'; record: ActiveLockRecord; raw: string }
@@ -354,6 +421,8 @@ type ExistingLockState =
   | { kind: 'sealed'; record: SealedLockRecord; raw: string }
   | { kind: 'malformed' };
 
+// 【補足】トランスクリプトの stat 情報から作る「指紋」。dev/ino でファイルの同一性、
+// mode/uid/gid/nlink で権限やハードリンクの変化、各タイムスタンプで内容変更の兆候を見る。
 interface TranscriptFingerprint {
   dev: number;
   ino: number;
@@ -374,6 +443,7 @@ type TranscriptState =
       fingerprint: TranscriptFingerprint;
     };
 
+// 【補足】トランスクリプトの状態と、ここまでの内容のハッシュ計算器（Hash は追記分だけ update できる）。
 interface TranscriptSnapshot {
   state: TranscriptState;
   hasher: Hash;
@@ -386,6 +456,8 @@ interface OpenTranscriptProof {
   readonly handle?: fs.FileHandle;
 }
 
+// 【補足】シグナル 0 を送ってプロセスの生存を確認する（実際には何も送らない）。
+// ESRCH（該当プロセス無し）以外のエラー（EPERM: 権限不足など）は「生きている」と見なす安全側の判定。
 function isProcessAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -395,6 +467,8 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
+// 【補足】外部コマンドを 1 秒タイムアウトで実行し、標準出力（trim 済み）を返す。失敗・空出力は null。
+// コールバック API を Promise で包み、await で使えるようにしている。
 async function execFileText(
   file: string,
   args: readonly string[],
@@ -422,6 +496,12 @@ async function execFileText(
   });
 }
 
+// 【補足】PID が再利用されても同一プロセスか見分けられるよう、OS ごとに起動時刻を取得して文字列化する。
+// - Linux: /proc/<pid>/stat の 22 番目のフィールド（starttime、起動からの tick）とブート ID
+//   （プロセス名に空白や括弧が含まれうるため、最後の ')' 以降を分割している）
+// - macOS: `ps -o lstart=`（ロケール・タイムゾーンを固定して出力を安定化）
+// - Windows: PowerShell で StartTime の Ticks
+// 取得できなければ null。
 async function readProcessStartIdentity(pid: number): Promise<string | null> {
   if (process.platform === 'linux') {
     try {
@@ -466,6 +546,9 @@ async function readProcessStartIdentity(pid: number): Promise<string | null> {
   return null;
 }
 
+// 【補足】以下の is* 関数群は、ディスクから読んだ JSON（unknown）を検査する型ガード。
+// 戻り値型 `value is T` により、true の分岐で TypeScript が値を T として扱える
+// （Java の instanceof 後のキャストに相当するが、構造を実行時に手書きで検査する点が異なる）。
 function hasValidOwnerFields(
   record: Record<string, unknown>,
 ): record is Record<string, unknown> & SessionWriterOwnerRecord {
@@ -511,6 +594,8 @@ function isSealedTranscriptProof(
   );
 }
 
+// 【補足】スキーマ番号ごとに必要なフィールドが揃っているか検査する。未知のスキーマ番号は false
+// （= malformed 扱い）。これにより古いバイナリは新しいスキーマのロックを奪えない。
 function isLockRecord(value: unknown): value is SessionWriterLockRecord {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
@@ -588,6 +673,11 @@ function parseLinuxProcessStartBootId(
   return match?.[1]?.toLowerCase() ?? null;
 }
 
+// 【補足】active なロック記録の所有者が生きているか（live）死んでいるか（stale）を判定する。
+// 判定は安全側（迷ったら live）に倒す。live と判定されたロックは奪えないため、誤って
+// 生きている別プロセスのトランスクリプトに同時書き込みする事故を防ぐ。
+// 手順: 1) 別ホストなら live  2) Linux では同じブート・同じ PID 名前空間でなければ live
+//       3) PID が存在しなければ stale  4) 起動時刻 ID が記録と違えば PID 再利用とみなし stale
 async function lockStateForRecord(
   record: ActiveLockRecord,
   raw: string,
@@ -599,6 +689,13 @@ async function lockStateForRecord(
     // without them, or from another boot or namespace, may belong to a live
     // writer sharing this filesystem (same-hostname machines, mounted homes,
     // sibling containers), so it is fenced rather than reclaimed.
+    //
+    // 日本語
+    // 回収（reclaim）は同じローカル識別ドメイン内でのみ行う。ブート ID と PID 名前空間の
+    // 両方が記録されており、かつこの読み取り側と一致していなければならない。それらが無い記録や、
+    // 別ブート・別名前空間の記録は、このファイルシステムを共有する生きた書き込み側
+    // （同じホスト名のマシン、マウントされたホーム、兄弟コンテナ）のものかもしれないため、
+    // 回収せずに遮断（fence）する。
     const localBootId = readLocalBootId()?.toLowerCase() ?? null;
     const localNamespaceId = readPidNamespaceId();
     if (
@@ -662,6 +759,20 @@ function assertVerifiableTranscriptIdentity(
  * directories, so a volume that cannot number one cannot number the other.
  * If nothing can be stat'd, the probe declines rather than failing a session
  * on a guess, and the first append keeps its own check.
+ *
+ * 日本語
+ * トランスクリプトに対して検証可能な inode 識別子を提供できないファイルシステム上では、
+ * 取得（acquire）を失敗させる。
+ *
+ * 既に存在するトランスクリプトは直接調べる。そこへの経路はすべて
+ * {@link transcriptStateFromStat} を通るためである。新規セッションにはまだ stat する
+ * ファイルが無いので、この処理が無いと「最初の」`appendJsonLine` で初めて `ino === 0` が
+ * 発覚する。つまりセッションは正常に始まったように見え、ターンの途中で記録が止まってしまう。
+ *
+ * まだ作られていないトランスクリプトの代わりに、存在する最も近い祖先ディレクトリを使う。
+ * `ino` はファイルとディレクトリで同じファイルシステムドライバーから来るため、片方に番号を
+ * 振れないボリュームはもう片方にも振れない。何も stat できなければ、推測でセッションを
+ * 失敗させるのではなく判定を見送り、最初の追記が自前のチェックを行う。
  */
 async function assertTranscriptFilesystemProvidesIdentity(
   transcriptPath: string,
@@ -683,6 +794,11 @@ async function assertTranscriptFilesystemProvidesIdentity(
   }
 }
 
+// 【補足】状態比較の 3 段階:
+// - sameFileIdentity: dev+ino が同じ（同じ実体ファイル）。ino=0 は検証不能なので常に不一致扱い
+// - sameHardTranscriptState: 存在・サイズ・同一性・権限系メタデータが同じ（タイムスタンプは見ない）
+// - sameTranscriptState: さらにタイムスタンプ（birth/ctime/mtime）まで同じ
+// タイムスタンプはカーネルの粗い時計で揺れうるため、用途に応じて厳しさを使い分けている。
 function sameFileIdentity(
   left: TranscriptFingerprint,
   right: TranscriptFingerprint,
@@ -746,6 +862,7 @@ function transcriptStateFromStat(
   };
 }
 
+// 【補足】2 つの状態で異なるフィールド名の一覧を返す（デバッグログでどこが変わったかを示すため）。
 function transcriptStateChangedFields(
   left: TranscriptState,
   right: TranscriptState,
@@ -773,6 +890,7 @@ function transcriptStateChangedFields(
   return fields;
 }
 
+// 【補足】Hash.digest() は一度しか呼べないため、copy() した複製で比較し、元の計算器は使い続けられるようにする。
 function transcriptHashesEqual(left: Hash, right: Hash): boolean {
   return left.copy().digest().equals(right.copy().digest());
 }
@@ -789,6 +907,11 @@ async function assertTranscriptPathMissing(filePath: string): Promise<void> {
   });
 }
 
+// 【補足】開いているハンドルとパスの両方を stat し、同じ通常ファイルを指しているか検証する。
+// さらに末尾 1 バイトが改行（0x0a）であることを確認する。JSONL は 1 行 1 レコードなので、
+// 末尾が改行でなければ途中書き・外部改変とみなす。
+// invalidPathIsChange=true のとき、ファイル消失や非通常ファイル化を「外部変更」エラーとして扱う。
+// `Extract<T, U>` は T のユニオンから U に合致する型だけを取り出すユーティリティ型。
 async function getOpenTranscriptState(
   filePath: string,
   handle: fs.FileHandle,
@@ -866,6 +989,9 @@ async function inspectTranscriptPath(
   return transcriptStateFromStat(stat);
 }
 
+// 【補足】読み取り用に開く。lstat で通常ファイル（シンボリックリンクでない）ことを確認し、
+// 期待状態があればそれと一致することを確認してから O_NOFOLLOW 付きで開く。
+// ファイルが無ければ undefined を返す。
 async function openTranscriptForRead(
   filePath: string,
   expectedState: TranscriptState | undefined,
@@ -896,6 +1022,9 @@ async function openTranscriptForRead(
   }
 }
 
+// 【補足】追記用に開く。期待状態と一致することを確認し、ファイルが未作成なら
+// O_CREAT|O_EXCL（既存なら失敗）で新規作成する。権限 0o600 は所有者のみ読み書き可。
+// EEXIST/ENOENT/ELOOP は「誰かが同時に作成・削除・リンク化した」ので外部変更として扱う。
 async function openTranscriptForAppend(
   filePath: string,
   expectedState: TranscriptState,
@@ -923,6 +1052,8 @@ async function openTranscriptForAppend(
   }
 }
 
+// 【補足】ハッシュを取らずに現在の状態だけを調べる軽量版。SessionWriterError 以外の例外は
+// SessionWriterUnavailableError に包み直し、ハンドルは finally で必ず閉じる。
 async function getTranscriptState(
   filePath: string,
   expectedState: TranscriptState | undefined,
@@ -946,6 +1077,13 @@ async function getTranscriptState(
   }
 }
 
+// 【補足】トランスクリプト全体を読んで SHA-256 を計算し、一貫したスナップショットを得る。
+// 手順（最大 TRANSCRIPT_SNAPSHOT_ATTEMPTS 回）:
+// 1. 読む前の状態を取得（期待状態と食い違えば外部変更）
+// 2. 最大 1MiB のバッファで先頭から順に読み、ハッシュに流し込む（短い読み取りは内側ループで補う）
+// 3. 読んだ後の状態を取得。同一性・サイズが変わっていれば外部変更、
+//    タイムスタンプまで同じなら成功。タイムスタンプだけ揺れたら再試行。
+// shouldAbort() はリース喪失時に長い読み取りを途中で打ち切るためのコールバック。
 async function captureOpenTranscriptSnapshot(
   filePath: string,
   handle: fs.FileHandle,
@@ -1056,6 +1194,8 @@ async function captureTranscriptSnapshot(
   }
 }
 
+// 【補足】封印証明に記録するため、ランタイム基点からの相対パス（区切りは常に '/'）を求める。
+// 基点の外（'..' で始まる・絶対パス）にあるトランスクリプトは対象外としてエラーにする。
 function getTranscriptRelativePath(
   runtimeBaseDir: string,
   transcriptPath: string,
@@ -1074,6 +1214,10 @@ function getTranscriptRelativePath(
   return relativePath.split(path.sep).join('/');
 }
 
+// 【補足】封印済みロックを引き継ぐ際に、現在のトランスクリプトのハッシュを計算して証明を作る。
+// 読み取り前後で状態が変わっていないことを確認し、成功時はハンドルを開いたまま返す
+// （後で validateOpenTranscriptProof() で同じファイルのままか再確認するため）。
+// 返却後に finally で閉じないよう、`handle = undefined` で所有権を呼び出し側へ移している。
 async function openTranscriptProof(
   filePath: string,
 ): Promise<OpenTranscriptProof> {
@@ -1219,6 +1363,8 @@ async function closeTranscriptProof(proof: OpenTranscriptProof): Promise<void> {
   await proof.handle?.close().catch(() => {});
 }
 
+// 【補足】封印記録の証明（パス・存在・長さ・ハッシュ）と実ファイルの証明が一致しなければ、
+// 封印後に誰かが書き換えたとみなして引き継ぎを拒否する。
 function assertSealedProofMatches(
   sealed: SealedLockRecord,
   relativePath: string,
@@ -1235,6 +1381,8 @@ function assertSealedProofMatches(
   }
 }
 
+// 【補足】一時的に退避（rename）したロックを元のパスへ戻す。link は既存パスがあれば EEXIST で
+// 失敗するため、その間に別の誰かが新しいロックを置いていたら上書きせずに退避分を捨てる。
 async function restoreMovedLock(
   movedPath: string,
   lockPath: string,
@@ -1253,6 +1401,8 @@ async function restoreMovedLock(
   await fs.unlink(movedPath).catch(() => {});
 }
 
+// 【補足】Managed（スキーマ 3）でログ形式バージョン 2 以上のロックのときだけ、
+// ロックディレクトリを fsync して作成を永続化する（それ以外は従来どおり何もしない）。
 async function syncSnapshotLockDirectory(
   lockPath: string,
   raw: string,
@@ -1268,6 +1418,12 @@ async function syncSnapshotLockDirectory(
   }
 }
 
+// 【補足】ロックファイルを原子的に作成する中核処理。
+// 1. `<lock>.<ownerId>.tmp` に 'wx'（排他作成）で JSON を書き、fsync する
+// 2. fs.link() でロックパスにハードリンクする。link は既存パスがあると EEXIST で失敗するため、
+//    複数プロセスが同時に試みても成功するのは 1 つだけ（排他制御の要）
+// 3. link がエラーでも、実はリンクが作られていた（ネットワーク FS 等）場合に備えて内容を照合する
+// 戻り値: true=取得成功 / false=他者が既に保持。一時ファイルは finally で必ず削除する。
 async function installLockRecord(
   lockPath: string,
   record: SessionWriterLockRecord,
@@ -1310,6 +1466,10 @@ async function installLockRecord(
   }
 }
 
+// 【補足】死んだ所有者（stale）のロックを回収する際、複数プロセスが同時に回収しないための
+// 「回収ガード」ファイル `<lock>.reclaim.<staleOwnerId>` を取得する。
+// ガード自体が stale なら、その所有者 ID を付けた次のガードパスで再試行する。
+// ガードが live/sealed/malformed なら他者が回収中なので unavailable で諦める。
 async function acquireReclaimGuard(
   lockPath: string,
   staleOwnerId: string,
@@ -1337,6 +1497,7 @@ async function acquireReclaimGuard(
   throw new SessionWriterUnavailableError();
 }
 
+// 【補足】自分（ownerId）が所有する active ロックであることを確認してから削除する。違えば所有権喪失。
 async function removeOwnedLock(
   lockPath: string,
   ownerId: string,
@@ -1362,6 +1523,8 @@ async function assertPathMissing(candidatePath: string): Promise<void> {
   });
 }
 
+// 【補足】ファイル内容が期待した文字列と完全一致するときだけ削除する（他者のファイルを消さないため）。
+// 既に無ければ何もしない。内容が違えば所有権喪失。
 async function removeExactRecord(
   candidatePath: string,
   expectedRaw: string,
@@ -1386,6 +1549,9 @@ async function removeExactRecord(
   }
 }
 
+// 【補足】inspectExactRecord() の結果: exact=期待どおりの内容 / missing=無い /
+// other=別の内容や通常ファイル以外 / unknown=I/O エラーで判定不能。
+// RecordInspection<State extends string> はジェネリクスで状態の文字列ユニオンを差し替えられるようにしている。
 type ExactRecordState = 'exact' | 'missing' | 'other' | 'unknown';
 
 interface RecordInspection<State extends string> {
@@ -1413,6 +1579,9 @@ async function inspectExactRecord(
   }
 }
 
+// 【補足】「遷移クレーム（transition claim）」は、ロックの状態遷移（封印・引き継ぎ・解放など）の間、
+// 主ロックの横に置く予約ファイル。遷移が失敗したら、主ロックが元に戻っていることを確認できた場合に
+// 限りクレームを削除する。戻っていなければクレームを残し、他者が誤って進めないようにする。
 async function removeTransitionClaimAfterFailure(
   lockPath: string,
   expectedPrimaryRaw: string,
@@ -1433,6 +1602,7 @@ async function removeTransitionClaimAfterFailure(
   await removeExactRecord(claimPath, claimRaw);
 }
 
+// 【補足】遷移完了後に自分のクレームを削除する。内容が自分のものでなければ触らない。
 async function releaseTransitionClaim(
   claimPath: string,
   claimRaw: string,
@@ -1459,6 +1629,8 @@ async function releaseTransitionClaim(
   }
 }
 
+// 【補足】遷移中に主ロックパスを調べた結果: source=遷移元として期待した内容 /
+// candidate=同じセッションのスキーマ 2 active ロック（並行する取得者の候補）/ missing / other / unknown。
 type ClaimedPrimaryState =
   | 'source'
   | 'candidate'
@@ -1519,6 +1691,8 @@ async function waitForClaimedPrimaryCandidate(attempt: number): Promise<void> {
   await delay(MALFORMED_RETRY_DELAY_MS);
 }
 
+// 【補足】クレームを保持していることを毎回確認しながら、sourcePath を主ロックパスへハードリンクする。
+// 並行する取得者の候補ロックが一時的に居座っている場合は、それが自主的に消えるのを待って再試行する。
 async function linkClaimedPrimary(
   lockPath: string,
   sourcePath: string,
@@ -1548,6 +1722,12 @@ async function linkClaimedPrimary(
         // A schema-v2 acquirer can pass its first claim check immediately
         // before this transition creates the claim. It must remove its primary
         // candidate after the second check, so keep the predecessor and wait.
+        //
+        // 日本語
+        // スキーマ v2 の取得者は、この遷移がクレームを作る直前に 1 回目のクレーム確認を
+        // 通過している可能性がある。その取得者は 2 回目の確認後に主ロック候補を削除するはずなので、
+        // 先行ロック（predecessor）を保持したまま待つ。
+        // 【補足】acquireInternal() の「install 前後の 2 回の assertPathMissing(claimPath)」と対になる。
         await waitForClaimedPrimaryCandidate(++candidateWaitAttempts);
         continue;
       }
@@ -1559,6 +1739,7 @@ async function linkClaimedPrimary(
   }
 }
 
+// 【補足】クレーム保持下で、主ロックが期待どおりの内容（source）であるときだけ削除する。
 async function removeClaimedPrimary(
   lockPath: string,
   sourceRaw: string,
@@ -1605,6 +1786,11 @@ async function removeClaimedPrimary(
   }
 }
 
+// 【補足】主ロックを新しい内容へ置き換える（例: active → sealed）。
+// 1. 現在の主ロックを retiredPath へ rename して退避（失敗時は実際にどこにあるか確認して判断）
+// 2. 置き換え用ファイル（replacementPath）を主ロックパスへ link する
+// 3. 2 が失敗したら退避したロックを元に戻す。戻すのも失敗したら両方のエラーを
+//    AggregateError（複数エラーをまとめる標準クラス）に包んで unavailable を投げる
 async function transitionExactPrimary(
   lockPath: string,
   expectedRaw: string,
@@ -1667,6 +1853,7 @@ async function transitionExactPrimary(
   }
 }
 
+// 【補足】transitionExactPrimary() の取り消し: 置き換え後の主ロックを消し、退避していた元のロックを戻す。
 async function rollbackExactTransition(
   lockPath: string,
   replacementRaw: string,
@@ -1706,6 +1893,9 @@ async function rollbackExactTransition(
   }
 }
 
+// 【補足】ロックファイルのパス: `<runtimeBaseDir>/tmp/session-writer-locks/<エンコード済み sessionId>.lock`。
+// 派生ファイルとして `.claim`（遷移クレーム）、`.released.<ownerId>`（退避）、`.reclaim.<id>`（回収ガード）、
+// `.<ownerId>.tmp`（作成用一時ファイル）が同じディレクトリに置かれる。
 export function getSessionWriterLockPath(
   runtimeBaseDir: string,
   sessionId: string,
@@ -1718,6 +1908,13 @@ export function getSessionWriterLockPath(
   );
 }
 
+// 【補足】書き込みリース本体。インスタンスは static acquire() でのみ生成する（コンストラクタは private）。
+// 主な状態:
+// - expectedTranscriptState / expectedTranscriptHasher: 自分が最後に書いた時点のトランスクリプト状態と
+//   累積ハッシュ。次の書き込み前にこれと実ファイルを照合し、外部変更を検出する
+// - operationTail: 書き込み・解放などの操作を直列化するための Promise チェーン（簡易ミューテックス）
+// - terminalOperation / terminalPromise: release または seal（終端操作）を一度だけ実行するための記録
+// - lockFileIdentity: 自分のロックファイルの dev/ino（bigint）。差し替え検出用
 export class SessionWriterLease {
   readonly ownerId: string;
   readonly sessionId: string;
@@ -1757,6 +1954,7 @@ export class SessionWriterLease {
     this.claimPath = `${lockPath}.claim`;
   }
 
+  // 【補足】取得時点でトランスクリプトが既に存在したか（新規セッションか再開か）を返す。
   get transcriptExistedAtAcquire(): boolean {
     if (!this.expectedTranscriptState) {
       throw new SessionWriterUnavailableError();
@@ -1769,6 +1967,13 @@ export class SessionWriterLease {
    * over. The accepting authority verifies its scanned log against this before
    * advancing the session; absent when the lease did not take over a Managed
    * seal.
+   *
+   * 日本語
+   * このリースが封印済み Managed ロックを引き継いだとき、そのロックが持っていたコミット証明。
+   * 受け入れ側の権限者は、セッションを進める前に走査したログをこれと照合する。
+   * Managed の封印を引き継いでいない場合は undefined。
+   * 【注意: 実装との差異】このコメントは直下の managedJournalFormatVersion（Managed ログ形式の
+   * バージョンを返す getter）ではなく、その次の takeoverCommitProof の説明になっている。
    */
   get managedJournalFormatVersion(): number | undefined {
     return this.managedFormatVersion;
@@ -1778,6 +1983,10 @@ export class SessionWriterLease {
     return this.takenOverCommitProof;
   }
 
+  // 【補足】公開エントリポイント。実処理は acquireInternal() に任せ、失敗時は診断ログ
+  // （ロックパス・トランスクリプトパス・エラー種別）と復旧方法の案内を出してから再送出する。
+  // 呼び出し元: packages/core/src/services/chatRecordingService.ts、sessionService.ts、
+  // packages/core/src/managed-runtime/local-managed-session-writer.ts など。
   static async acquire(
     options: AcquireSessionWriterLeaseOptions,
   ): Promise<SessionWriterLease> {
@@ -1810,6 +2019,12 @@ export class SessionWriterLease {
     }
   }
 
+  // 【補足】封印済み Managed ロックを書き換えずに、メンテナンス用のクレーム（`.claim`）だけを取る。
+  // 返すオブジェクトのメソッド:
+  // - assertCleanupOwned(): 主ロックとクレームが取得時と同じ実体・内容のままか同期的に確認
+  // - assertOwnedAndUnchanged(): 上記に加え、トランスクリプトが封印証明と一致し続けているか確認
+  // - release(): クレームを削除して終了
+  // 内部状態（released など）はクロージャ変数で保持している（Java の匿名クラスのフィールドに近い）。
   static async acquireSealedManagedMaintenance(options: {
     runtimeBaseDir: string;
     sessionId: string;
@@ -1910,6 +2125,13 @@ export class SessionWriterLease {
     }
   }
 
+  // 【補足】取得処理の本体。
+  // 1. パスを絶対化し、ロックディレクトリ（0o700）を作成・検証する
+  // 2. 自プロセスの起動時刻 ID・PID 名前空間を含む active ロック記録を組み立てる
+  // 3. 最大 ACQUIRE_ATTEMPTS 回ループ:
+  //    - クレームが無いことを確認 → installLockRecord() 成功なら再度クレーム確認して finishAcquisition()
+  //    - 失敗したら既存ロックを調べ、missing=再試行 / live=競合エラー / malformed=unavailable /
+  //      sealed=証明付き引き継ぎ / stale=回収、のいずれかへ分岐する
   private static async acquireInternal(
     options: AcquireSessionWriterLeaseOptions,
   ): Promise<SessionWriterLease> {
@@ -2042,6 +2264,10 @@ export class SessionWriterLease {
       // A Managed lock may only be continued by a writer that speaks its
       // schema: reclaiming or taking it over with a baseline writer would
       // silently downgrade the record and drop the sealed commit proof.
+      //
+      // 日本語
+      // Managed ロックは、そのスキーマを話せる書き込み側しか継続できない。通常（baseline）の
+      // 書き込み側で回収・引き継ぎすると、記録が黙って格下げされ、封印のコミット証明が失われる。
       if (
         isManagedLockRecord(state.record) &&
         normalizedOptions.lockSchema === undefined
@@ -2056,6 +2282,11 @@ export class SessionWriterLease {
       // takeover: reclaiming a stale active lock from a newer format would
       // rewrite the durable record at this binary's lower format and append
       // records the newer binary's reader then refuses.
+      //
+      // 日本語
+      // 形式の障壁は、封印の引き継ぎと同様にここでも双方向である。より新しい形式の stale な
+      // active ロックを回収すると、永続記録をこのバイナリの低い形式で書き直し、新しいバイナリの
+      // 読み取り側が拒否する記録を追記してしまう。
       if (
         isManagedLockRecord(state.record) &&
         normalizedOptions.lockSchema !== undefined &&
@@ -2071,6 +2302,10 @@ export class SessionWriterLease {
         throw new SessionWriterConflictError();
       }
 
+      // 【補足】ここから stale（所有者が死んだ）ロックの回収。
+      // - Managed 形式 2 以上: クレームを置き、transitionExactPrimary() で主ロックを原子的に置き換える
+      // - それ以外: 主ロックを `.stale.<pid>.<uuid>` へ rename → 中身が本当に同じ stale か再確認 →
+      //   削除 → 自分のロックを install。途中失敗時は退避したロックを戻し、作ったロック・ガードを消す
       const staleOwnerId = state.record.owner_id;
       const reclaimPath = await acquireReclaimGuard(
         lockPath,
@@ -2159,6 +2394,7 @@ export class SessionWriterLease {
           normalizedOptions,
         );
         // finishAcquisition now owns exact-record cleanup for this primary lock.
+        // （この主ロックの後始末は、ここからは finishAcquisition が担当する。）
         primaryInstalled = false;
         const lease = await finishingLease;
         await removeOwnedLock(reclaimPath, lockRecord.owner_id).catch(() => {});
@@ -2187,9 +2423,21 @@ export class SessionWriterLease {
     lockRecord: ActiveLockRecord,
     options: AcquireSessionWriterLeaseOptions,
   ): Promise<SessionWriterLease> {
+    // 【補足】封印済みロックの「証明付き引き継ぎ（certified takeover）」。手順:
+    // 1. スキーマ・形式バージョンの互換性を確認（下の 2 つの英語コメント参照）
+    // 2. 現在のトランスクリプトのハッシュ証明を作り、封印記録の証明と一致するか確認
+    // 3. クレームを置き、主ロックが観測時と同じ封印記録のままか再確認
+    // 4. transitionExactPrimary() で主ロックを自分の active 記録に置き換える
+    // 5. finishAcquisition() でリースを完成させ、Managed ならコミット証明を引き継ぐ
+    // 失敗時は進捗フラグ（claimAcquired / transitionStarted / transitionCommitted）に応じて巻き戻す。
+    //
     // A sealed Managed lock carries the authority's commit proof; continuing
     // it with a baseline writer would drop that proof and downgrade the
     // record, so only a schema-3 acquirer may take it over.
+    //
+    // 日本語
+    // 封印済み Managed ロックは権限者のコミット証明を持つ。通常の書き込み側で継続すると
+    // その証明が失われ記録が格下げされるため、スキーマ 3 の取得者だけが引き継げる。
     if (
       isManagedLockRecord(observed.record) &&
       options.lockSchema === undefined
@@ -2204,6 +2452,11 @@ export class SessionWriterLease {
     // from a newer format and downgrade the record (the newer binary would
     // then fail reading its own log and an aborted takeover deletes the
     // lock entirely). A newer acquirer continues an older seal fine.
+    //
+    // 日本語
+    // この障壁は双方向である。古いバイナリは新しい形式の封印を採用して記録を格下げしては
+    // ならない（そうすると新しいバイナリが自分のログを読めなくなり、中断された引き継ぎは
+    // ロックを丸ごと削除してしまう）。新しい取得者が古い封印を継続するのは問題ない。
     if (
       isManagedLockRecord(observed.record) &&
       options.lockSchema !== undefined &&
@@ -2349,6 +2602,13 @@ export class SessionWriterLease {
     }
   }
 
+  // 【補足】ロックファイル設置後の仕上げ。
+  // 1. ロックファイルの dev/ino を記録し、onOwnershipAcquired コールバックを呼ぶ
+  // 2. トランスクリプト全体のスナップショット（状態+ハッシュ）を取り、以後の照合基準にする
+  //    新規なら、ファイルシステムが inode 識別子を提供できるか事前に確認する
+  // 3. 引き継ぎ時は、証明で確認した状態（requiredTranscriptState）と一致することを確認
+  // 失敗時はロックを解放してから元のエラーを投げる（解放も失敗したら AggregateError）。
+  // ただし Managed 形式 2 以上はロックを残したまま投げる（呼び出し側の巻き戻し処理に任せる）【推測】。
   private static async finishAcquisition(
     lockPath: string,
     lockRecord: ActiveLockRecord,
@@ -2409,6 +2669,11 @@ export class SessionWriterLease {
     }
   }
 
+  // 【補足】既存ロックファイルを読み、ExistingLockState に分類する。
+  // 書き込み途中の不完全な JSON を読む可能性があるため、解釈できなければ 50ms 間隔で
+  // 最大 MALFORMED_RETRY_COUNT 回読み直し、それでもダメなら malformed とする。
+  // 別セッションの記録が入っていたら異常として unavailable。
+  // `Awaited<ReturnType<typeof fs.lstat>>` は「fs.lstat の戻り値 Promise の中身の型」を表す型演算。
   private static async inspectExistingLock(
     lockPath: string,
     expectedSessionId: string,
@@ -2461,6 +2726,9 @@ export class SessionWriterLease {
     return { kind: 'malformed' };
   }
 
+  // 【補足】自分のロックがまだ有効か非同期に検証する。dev/ino が取得時と同じ・内容が自分の記録と
+  // 完全一致・読む前後で差し替えられていない、をすべて満たさなければ SessionWriterLostError。
+  // bigint: true は inode 番号が Number の安全範囲を超える環境でも正確に比較するため。
   private async readOwnedLock(): Promise<ActiveLockRecord> {
     if (this.released) throw new SessionWriterLostError();
     let stat: BigIntStats;
@@ -2519,6 +2787,9 @@ export class SessionWriterLease {
     return record;
   }
 
+  // 【補足】ロックファイルを O_NOFOLLOW で開いて fstat し、パス側の lstat と同一実体であることを
+  // 内容読み取りの前後で確認したうえで dev/ino を返す（同期 API 版。プロセス終了時の後始末など
+  // await できない場面からも呼べるようにするため【推測】）。
   private readVerifiedLockIdentity(): { dev: bigint; ino: bigint } {
     let descriptor: number;
     try {
@@ -2581,7 +2852,7 @@ export class SessionWriterLease {
     }
   }
 
-  /** Verify ownership after the transcript snapshot intentionally changes. */
+  /** Verify ownership after the transcript snapshot intentionally changes. （トランスクリプトのスナップショットを意図的に変えた後で、所有権を検証する。） */
   assertCleanupOwned(): void {
     if (this.released) throw new SessionWriterLostError();
     const expected = this.lockFileIdentity;
@@ -2592,10 +2863,13 @@ export class SessionWriterLease {
     }
   }
 
+  // 【補足】所有権とトランスクリプト未改変を検証する公開メソッド。runExclusive() で他の操作と直列化する。
   assertOwnedAndUnchanged(): Promise<void> {
     return this.runExclusive(() => this.assertOwnedAndUnchangedOnce());
   }
 
+  // 【補足】検証の段階: 1) 状態（タイムスタンプ含む）が完全一致なら高速パスで OK
+  // 2) 同一性・サイズ等が違えば外部変更 3) タイムスタンプだけ違えば内容を再ハッシュして比較する。
   private async assertOwnedAndUnchangedOnce(): Promise<void> {
     await this.readOwnedLock();
     const expectedState = this.expectedTranscriptState;
@@ -2619,10 +2893,15 @@ export class SessionWriterLease {
     await this.reconcileTranscriptMetadata(transcriptState);
   }
 
+  // 【補足】値を JSON 化して 1 行としてトランスクリプトへ追記する主要 API。
+  // chatRecordingService.ts の記録書き込みから呼ばれる。runExclusive() で他の操作と直列化される。
   appendJsonLine(value: unknown): Promise<void> {
     return this.runExclusive(() => this.appendJsonLineOnce(value));
   }
 
+  // 【補足】所有権と未改変を確認したうえでトランスクリプト全文を読む。読んだ内容のハッシュが
+  // 自分の累積ハッシュと一致しなければ外部変更とみなす。`!`（非 null 表明）は
+  // 直前の検証で hasher が存在することが保証されているため。
   readTranscript(): Promise<string> {
     return this.runExclusive(async () => {
       await this.assertOwnedAndUnchangedOnce();
@@ -2647,6 +2926,10 @@ export class SessionWriterLease {
     });
   }
 
+  // 【補足】トランスクリプト全体を text で置き換える（通常ロック用）。expectedSha256 は
+  // 呼び出し側が「置き換え前はこの内容だった」と主張するハッシュで、楽観的排他制御
+  // （compare-and-swap）の役割を果たす。replaceManagedTranscript() は Managed 形式 2 用で、
+  // 置き換え後に verify コールバックで追加検証する。
   replaceTranscript(text: string, expectedSha256: string): Promise<void> {
     return this.runExclusive(() =>
       this.replaceTranscriptOnce(text, expectedSha256, false),
@@ -2663,6 +2946,14 @@ export class SessionWriterLease {
     );
   }
 
+  // 【補足】原子的置き換えの手順:
+  // 1. 所有権・未改変を確認し、ロック種別と期待ハッシュが合うか検査
+  // 2. 同じディレクトリに隠し一時ファイル `.<uuid>.jsonl.tmp` を作り、元の権限ビットを引き継いで
+  //    内容を書き込み fsync → ディレクトリも fsync
+  // 3. 直前に再度所有権を確認してから rename で本番パスへ差し替える（rename は同一 FS 内で原子的）
+  // 4. 差し替え後の内容を再ハッシュして text と一致するか確認し、照合基準を更新
+  // Managed で差し替えを試みた後に失敗した場合は replacementFailure を記録し、
+  // 以後の全操作を runExclusive() で拒否する（状態が不確かなまま書き続けないため）。
   private async replaceTranscriptOnce(
     text: string,
     expectedSha256: string,
@@ -2747,6 +3038,16 @@ export class SessionWriterLease {
    * torn tail by editing it: `acquire` would reject the result as changed
    * outside its writer. The retained prefix must already be verified by the
    * caller — this method checks ownership and identity, not meaning.
+   *
+   * 日本語
+   * この所有者が「一度もコミットされていない」と証明した末尾のバイト範囲を破棄し、
+   * その後トランスクリプトの証明を固定し直す。
+   *
+   * ファイルを変更できるのはアクティブな書き込み側だけなので、呼び出し側がファイルを直接
+   * 編集して途切れた末尾（torn tail）を修復することはできない。そうすると `acquire` が
+   * 「書き込み側の外で変更された」として拒否する。残す先頭部分は呼び出し側が事前に
+   * 検証しておく必要がある。このメソッドが確認するのは所有権と同一性であり、内容の意味ではない。
+   * 【補足】例: クラッシュで最終行が途中までしか書かれていない JSONL を、最後の完全な行の末尾まで切り詰める。
    */
   truncateTo(byteLength: number): Promise<void> {
     return this.runExclusive(() => this.truncateToOnce(byteLength));
@@ -2797,6 +3098,10 @@ export class SessionWriterLease {
 
       // The rolling hash covers the discarded bytes and cannot be rewound, so
       // the retained prefix is re-read to rebuild it.
+      //
+      // 日本語
+      // 逐次（rolling）ハッシュは破棄したバイトまで含んでおり巻き戻せないので、
+      // 残した先頭部分を読み直してハッシュを作り直す。
       const snapshot = await captureTranscriptSnapshot(
         this.transcriptPath,
         afterState,
@@ -2832,6 +3137,14 @@ export class SessionWriterLease {
     }
   }
 
+  // 【補足】追記処理の本体:
+  // 1. JSON.stringify（循環参照などで失敗・undefined になる値は unavailable）+ 改行を UTF-8 バイト列にする
+  // 2. 所有権・未改変を確認し、追記用に開く。タイムスタンプだけ揺れていれば内容を再ハッシュして整合させる
+  // 3. 累積ハッシュの複製に追記分を足した「候補ハッシュ」を作る（書き込み成功まで本体は更新しない）
+  // 4. 書き込み → fsync → サイズ・同一性・権限が期待どおりか確認
+  // 5. パス側から再取得した状態も一致するか確認。タイムスタンプがずれていたら全体を再ハッシュし、
+  //    候補ハッシュと一致すればコミット、違えば外部変更
+  // 6. 照合基準（expectedTranscriptState / Hasher）を更新
   private async appendJsonLineOnce(value: unknown): Promise<void> {
     let serialized: string | undefined;
     try {
@@ -2888,6 +3201,11 @@ export class SessionWriterLease {
       // went through `transcriptStateFromStat`, which asserts. Kept so the
       // last statement before the write is the one that guarantees no bytes
       // land on an unverifiable identity.
+      //
+      // 日本語
+      // 多層防御（defence in depth）のためだけのもの。`beforeState` を生成する経路はすべて
+      // 既に `transcriptStateFromStat` を通っており、そこで検査済みである。それでも、書き込み直前の
+      // 最後の文が「検証不能な同一性のファイルには 1 バイトも書かない」ことを保証するよう残している。
       assertVerifiableTranscriptIdentity(beforeState.fingerprint);
       await handle.writeFile(bytes);
       await handle.sync();
@@ -2985,6 +3303,9 @@ export class SessionWriterLease {
     }
   }
 
+  // 【補足】サイズ・同一性は同じだがタイムスタンプだけ変わった場合の「低速パス」。
+  // 全内容を再ハッシュし、期待ハッシュと一致すれば（=内容は変わっていない）新しい状態を
+  // 照合基準として採用する。例: バックアップツールや touch がファイルの mtime だけを更新したケース。
   private async reconcileTranscriptMetadata(
     observedState: TranscriptState,
     handle?: fs.FileHandle,
@@ -3035,6 +3356,11 @@ export class SessionWriterLease {
     );
   }
 
+  // 【補足】ロックを解放する（終端操作）。
+  // - 既に seal 中/済みならその Promise を返す
+  // - Managed 形式 2 以上のリースは解放ではなく封印かアクティブなまま残す必要があるので拒否する
+  // - 同じ Promise を terminalPromise に保持し、二重呼び出しでも 1 回だけ実行する（メモ化）
+  // - 再試行可能な失敗なら terminalPromise をクリアして、次の release() で再実行できるようにする
   release(): Promise<void> {
     if (this.terminalOperation === 'seal') return this.terminalPromise!;
     if ((this.managedFormatVersion ?? 0) >= 2 && !this.released) {
@@ -3069,6 +3395,12 @@ export class SessionWriterLease {
    * Seals the writer for a later certified takeover. A lease writing Managed
    * (schema 3) records must seal with the authority's commit proof; a
    * baseline lease ignores it.
+   *
+   * 日本語
+   * 後で証明付き引き継ぎができるよう、書き込み側を封印する。Managed（スキーマ 3）の記録を
+   * 書くリースは権限者のコミット証明付きで封印しなければならない。通常のリースはそれを無視する。
+   * 【補足】封印はロックを消す release() と違い、ロックファイルを「sealed」状態の記録に置き換えて残す。
+   * 次のプロセスは takeOverSealed() でこの証明と実ファイルを照合して安全に引き継げる。
    */
   sealForHandoff(commitProof?: SessionWriterCommitProof): Promise<void> {
     if (this.terminalOperation === 'release') return this.release();
@@ -3083,6 +3415,12 @@ export class SessionWriterLease {
       // unsealed (released === false), so the retry re-runs it. The
       // terminal operation resets with it, or a later release() would
       // read a cleared promise as a seal in flight.
+      //
+      // 日本語
+      // 再試行可能な封印失敗をいつまでもメモ化してはならない。後の close() は、失敗を再生する
+      // のではなく封印を再試行する（レビュー第 14 ラウンド R14-4）。巻き戻された封印は書き込み側を
+      // 未封印（released === false）のまま残すので、再試行で再実行される。終端操作の種別も一緒に
+      // リセットする。そうしないと、後の release() がクリア済みの Promise を「封印実行中」と誤読する。
       if (
         this.releaseRetryable &&
         !this.released &&
@@ -3106,6 +3444,12 @@ export class SessionWriterLease {
     return this.releaseDurabilityPending;
   }
 
+  // 【補足】非同期操作を 1 つずつ順番に実行するための簡易キュー（Java の synchronized に相当する役割）。
+  // operationTail に「前の操作の完了」を表す Promise を連結していき、新しい操作はその後に走る。
+  // then(checked, checked) で前の操作が失敗しても次は実行され、operationTail 自体は
+  // 常に成功で終わるよう then(() => undefined, () => undefined) で失敗を握りつぶしている
+  // （呼び出し元には pending を返すので、個々のエラーはちゃんと伝わる）。
+  // Managed の置き換え失敗（replacementFailure）が記録されていれば、以後の操作はすべて拒否する。
   private runExclusive<T>(operation: () => Promise<T>): Promise<T> {
     const checked = () => {
       if (this.replacementFailure) {
@@ -3123,6 +3467,12 @@ export class SessionWriterLease {
     return pending;
   }
 
+  // 【補足】解放の本体:
+  // 1. ロックディレクトリを開き、ロックがまだ自分のものか確認
+  // 2. ロックを `.released.<ownerId>` へ rename（この時点で他者が新規取得可能になる）
+  //    失敗時は主ロック・退避先の状態を調べ、既に無くなっていれば解放済み扱いにする
+  // 3. 退避ファイルを削除し、ディレクトリを fsync して永続化
+  // fsync 前に失敗した場合は releaseDurabilityPending=true のまま残り、再呼び出しで fsync だけやり直す。
   private async releaseOnce(): Promise<void> {
     if (this.released) {
       if (this.releaseDurabilityPending) {
@@ -3185,6 +3535,12 @@ export class SessionWriterLease {
     await directory?.handle.close().catch(() => undefined);
   }
 
+  // 【補足】封印の本体:
+  // 1. ロック所有を確認し、Managed ならコミット証明の妥当性を検査
+  // 2. トランスクリプトのハッシュ証明を作り、スキーマに応じた sealed 記録を組み立てる
+  // 3. `.sealed-candidate.<ownerId>` に sealed 記録を書き、クレームを取得
+  // 4. transitionExactPrimary() で主ロックを sealed 記録に置き換える（旧 active は `.handoff.<ownerId>` へ退避）
+  // 5. 失敗時は進捗フラグに応じて巻き戻し、active のまま残す
   private async sealForHandoffOnce(
     commitProof?: SessionWriterCommitProof,
   ): Promise<void> {
@@ -3348,6 +3704,8 @@ export class SessionWriterLease {
       } catch (cleanupError) {
         cleanupFailures.push(cleanupError);
       }
+      // 【補足】後始末の結果、主ロックが自分の active 記録に戻っていなければ、
+      // このリースはもう書けないので released 扱いにする。
       if (
         (await inspectExactRecord(this.lockPath, this.lockRecordRaw)).state !==
         'exact'
@@ -3371,6 +3729,8 @@ export class SessionWriterLease {
     }
   }
 
+  // 【補足】解放・封印前の所有確認。一時的な I/O エラー（unavailable）に限り
+  // 50ms 間隔で RELEASE_PRECHECK_ATTEMPTS 回まで再試行する。所有権喪失は即座に投げる。
   private async readOwnedLockForRelease(): Promise<ActiveLockRecord> {
     for (let attempt = 0; attempt < RELEASE_PRECHECK_ATTEMPTS; attempt++) {
       try {
@@ -3388,6 +3748,8 @@ export class SessionWriterLease {
     throw new SessionWriterUnavailableError();
   }
 
+  // 【補足】解放時の rename 失敗後に、指定パスのファイルが自分の記録（owned）か、無い（missing）か、
+  // 他者のもの（other）か、判定不能（unknown）かを調べる。
   private async inspectReleasePath(
     candidatePath: string,
   ): Promise<'owned' | 'missing' | 'other' | 'unknown'> {

@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: settings.json のモデルプロバイダー設定 `customHeaders` の値に書かれた
+// 実行時プレースホルダー（現状は `${session_id}` 系のみ）を、リクエストごとに実際のセッション ID へ
+// 展開する。プライバシー保護のため、設定 `outboundCorrelation.allowDynamicHeaderValues` が有効な
+// ときだけ展開し、無効・解決不能ならヘッダー自体を送らない（フェイルクローズ）。
+// 主な呼び出し元:
+// - ./outbound-session-id.ts の wrapFetchWithSessionId()（OpenAI 互換・Anthropic 等の fetch ラッパー）
+// - ./llm-content-generator/llm-content-generator.ts（Gemini 経路で expandDynamicHeaders() を使用）
 import type { Config } from '../config/config.js';
 import { createDebugLogger } from '../utils/debugLogger.js';
 
@@ -26,6 +33,19 @@ const debugLogger = createDebugLogger('OUTBOUND_CORRELATION');
  * a reviewed privacy story; this is not a general environment- or
  * process-state interpolation facility, and it should not grow into one
  * without the same review.
+ *
+ * 日本語
+ * ユーザーが `customHeaders` の値に書けるプレースホルダー。例:
+ * （上の JSON 例のように `"x-opencode-session": "${session_id}"` と書く）
+ *
+ * `customHeaders` はすでに、ユーザーが `baseUrl` を選んだ 1 つのモデルプロバイダー設定に
+ * スコープされている。そのためプレースホルダー独自のホスト許可リストは不要: 「どのホストが
+ * 受け取ってよいか」はヘッダーが付くプロバイダーによって、「どのプロバイダーが必要とするか」は
+ * どの設定がそもそもヘッダーを持つかによって決まる。
+ *
+ * 意図的に閉じた集合にしている。各エントリはプライバシー面のレビュー済みのセッション単位識別子
+ * である。これは環境変数やプロセス状態を汎用的に埋め込む仕組みではなく、同等のレビュー無しに
+ * そのような機能へ拡張すべきではない。
  */
 const PLACEHOLDERS: ReadonlyArray<{
   readonly token: string;
@@ -34,6 +54,10 @@ const PLACEHOLDERS: ReadonlyArray<{
 
 // Normalize equivalent runtime session spellings before applying the consent
 // gate so settings interpolation cannot turn one into an unguarded static value.
+// （同意ゲートを適用する前に、実行時セッション ID の同等な表記ゆれを正規化する。これにより、
+// 設定ファイルの変数展開がそれをゲートを経ない静的な値に変えてしまうことを防ぐ）
+// 【補足】`$session_id` / `${session_id}` / `$QWEN_CODE_SESSION_ID` / `${QWEN_CODE_SESSION_ID}`
+// （大文字小文字無視）を検出する。`(?!\w)` は直後が単語文字でないことを要求する否定先読み。
 const SESSION_ID_PLACEHOLDER_PATTERN =
   /\$(?:session_id|QWEN_CODE_SESSION_ID)(?!\w)|\$\{(?:session_id|QWEN_CODE_SESSION_ID)\}/gi;
 
@@ -50,6 +74,21 @@ const SESSION_ID_PLACEHOLDER_PATTERN =
  *
  * Never throws: it is called while building a provider client, and a
  * partial `Config` must not be able to break client construction.
+ *
+ * 日本語
+ * 設定されたプレースホルダーを現在ゲートが拒否している場合に、異なるヘッダー集合ごとに 1 回だけ
+ * コンソールへ警告を出す。
+ *
+ * この機能の発端の issue（#10995）は、プロバイダー設定にプレースホルダーを書くこと自体を
+ * オプトインとみなしている。そのため、ドキュメントに従ったユーザーがゲートを無効のまま
+ * ここに到達するのは自然なことである。警告が無ければ、症状は「ゲートウェイが全リクエストを
+ * 拒否し、その理由が何も示されない」ことになる。失敗時には切り替えるべきスイッチ名を示す必要があり、
+ * 通常は無効なデバッグログでは不十分。
+ *
+ * 決して例外を投げない: プロバイダークライアントの構築中に呼ばれるため、不完全な `Config` が
+ * クライアント構築を壊してはならない。
+ * 【補足】warnedGateOff はモジュールスコープの Set で、プロセス内で同じヘッダー名の組み合わせに
+ * 対して警告を重複させないためのもの。
  */
 const warnedGateOff = new Set<string>();
 export function warnIfDynamicHeadersDisabled(
@@ -77,10 +116,11 @@ export function warnIfDynamicHeadersDisabled(
     );
   } catch {
     // A Config that cannot answer is not worth failing client construction.
+    // （応答できない Config のためにクライアント構築を失敗させる価値は無い）
   }
 }
 
-/** True when `value` asks for at least one runtime-resolved placeholder. */
+/** True when `value` asks for at least one runtime-resolved placeholder. （`value` が実行時に解決するプレースホルダーを 1 つ以上含むなら true） */
 export function hasDynamicPlaceholder(value: string): boolean {
   return value.search(SESSION_ID_PLACEHOLDER_PATTERN) !== -1;
 }
@@ -101,6 +141,22 @@ export function hasDynamicPlaceholder(value: string): boolean {
  *
  * A value with no placeholder is returned untouched, so this is a no-op
  * for every existing `customHeaders` entry.
+ *
+ * 日本語
+ * ユーザーが設定した 1 つのヘッダー値のプレースホルダーを展開する。ヘッダーを一切送っては
+ * ならない場合は `undefined` を返す。
+ *
+ * 次の 3 つのケースでフェイルクローズし、誤った値を送るのではなくヘッダーを落とす:
+ *
+ * - `outboundCorrelation.allowDynamicHeaderValues` ゲートが無効（既定値）。このゲートは
+ *   `${session_id}` を稼働中のプロセス状態から展開してよいかを制御する。設定のマージ後には
+ *   ヘッダーの出所（どの設定ファイル由来か）を復元できないため、ゲートで一律に判断する。
+ * - プレースホルダーが何にも解決されない（まだセッションが無い）。
+ * - `Config` がそもそも応答できない。
+ *
+ * プレースホルダーを含まない値はそのまま返すので、既存の `customHeaders` エントリには影響しない。
+ * 【補足】展開手順: 表記ゆれを正規化して `${session_id}` に統一 → PLACEHOLDERS の各トークンを
+ * resolve() の結果で置換（split/join で全置換）。
  */
 export function resolveDynamicHeaderValue(
   value: string,
@@ -143,6 +199,13 @@ export function resolveDynamicHeaderValue(
  * OpenAI-compatible and Anthropic request passes through per request —
  * the SDK clients bake `customHeaders` in at construction, so this is
  * where a value that must change per request gets its chance.
+ *
+ * 日本語
+ * 送信する `Headers` オブジェクトのうち、プレースホルダーを含むエントリをその場で書き換える。
+ * 共有の fetch ラッパー（outbound-session-id.ts の wrapFetchWithSessionId）から使われる。そこは
+ * OpenAI 互換・Anthropic のリクエストがリクエストごとに必ず通る唯一の地点である。SDK クライアントは
+ * `customHeaders` を構築時に焼き込んでしまうため、リクエストごとに変わるべき値を差し込めるのはここになる。
+ * 【補足】forEach 中に Headers を変更しないよう、対象を pending に集めてから書き換えている。
  */
 export function applyDynamicHeaderValues(
   headers: Headers,
@@ -168,6 +231,12 @@ export function applyDynamicHeaderValues(
  * the SDK client options rather than passing through a fetch wrapper;
  * re-emitting just this subset at request level overrides the stale
  * client-level copy.
+ *
+ * 日本語
+ * `customHeaders` のうちプレースホルダーを含むものだけを、このリクエスト用に展開して返す。
+ * Gemini 経路（llm-content-generator.ts）で使われる。Gemini では `customHeaders` が fetch ラッパーを
+ * 通らず SDK クライアントのオプションに保持されるため、この部分集合だけをリクエスト単位で
+ * 再設定することで、クライアント単位の古い（未展開の）値を上書きする。
  */
 export function expandDynamicHeaders(
   customHeaders: Record<string, string> | undefined,

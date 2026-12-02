@@ -16,23 +16,40 @@ import {
   rebuildUserAutoMemoryIndex,
 } from './indexer.js';
 
+// 【補足】このファイルの役割: エージェントが write_file / edit ツールでメモリファイル
+// （管理対象の自動メモリ: プロジェクト用・ユーザー用）や QWEN.md 等のコンテキストファイルを
+// 書き換えた後に、メモリ索引（MEMORY.md 等のインデックス）の再構築と、システムプロンプトに
+// 埋め込まれた階層メモリ（hierarchical memory）の再読み込みを行う「書き込み後リフレッシュ」処理。
+// 主な呼び出し元:
+//   - packages/cli/src/ui/hooks/use-llm-stream.ts（対話 UI のツール実行完了後）
+//   - packages/cli/src/acp-integration/session/Session.ts（ACP セッションのツール実行完了後）
+//   - packages/cli/src/services/interactive-mod-tool-observer.ts
+// 関連: ./indexer.ts（索引の再構築）、./memory-scoped-agent-config.ts（パスがメモリ領域か判定）。
+
 const debugLogger = createDebugLogger('AUTO_MEMORY_REFRESH');
 
+// 【補足】実行済みツール呼び出し 1 件分の情報。「メモリへの書き込みだったかもしれない候補」として
+// 呼び出し元（CLI 側）が組み立てて渡す。status が省略された場合は成功扱いになる（isSuccessfulWrite 参照）。
 export interface MemoryWriteCandidate {
   toolName: string;
   args?: Record<string, unknown>;
   status?: string;
 }
 
+// 【補足】logContext はデバッグログの接頭辞（例: "ACP"）。どの経路からの呼び出しかを識別するため。
 export interface RefreshMemoryAfterWriteOptions {
   logContext?: string;
 }
 
+// 【補足】メモリ書き込みとみなすツール名の集合。ファイルを変更するツールは write_file と edit のみ。
 const WRITE_TOOL_NAMES = new Set<string>([
   ToolNames.WRITE_FILE,
   ToolNames.EDIT,
 ]);
 
+// 【補足】ツール引数から対象ファイルパスを取り出す。ツールやモデルによって引数名が
+// file_path / path / target_file と揺れるため、順に `??`（null 合体演算子）で探す。
+// 空文字や文字列以外なら undefined を返す。
 function candidateFilePath(
   args: Record<string, unknown> | undefined,
 ): string | undefined {
@@ -40,10 +57,13 @@ function candidateFilePath(
   return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
+// 【補足】相対パスならプロジェクトルート基準で絶対パスに解決する（絶対パスはそのまま）。
 function resolveCandidatePath(filePath: string, projectRoot: string): string {
   return path.resolve(projectRoot, filePath);
 }
 
+// 【補足】成功した書き込み系ツール呼び出しかを判定する。status 未指定は成功扱い。
+// canonicalToolName でエイリアス（旧名・別名）を正規名に揃えてから比較する。
 function isSuccessfulWrite(candidate: MemoryWriteCandidate): boolean {
   if (candidate.status !== undefined && candidate.status !== 'success') {
     return false;
@@ -57,6 +77,12 @@ function logPrefix(
   return options?.logContext ? `${options.logContext}: ` : '';
 }
 
+// 【補足】書き込み先がどのメモリスコープかを分類する。戻り値はユニオン型（文字列リテラル型の和）で、
+// Java の enum に近いが実体はただの文字列。
+//   1. 成功した書き込みでなければ undefined
+//   2. 対象パスが（プロジェクト or ユーザー）メモリ領域外なら undefined
+//   3. ユーザーメモリを除外した判定でも許可されれば 'project'、そうでなければ 'user'
+// owner はプロジェクトメモリの所有者情報（git ルート単位/ワークスペース単位の分割に使う）。
 function classifyWrittenMemoryScope(
   candidate: MemoryWriteCandidate,
   projectRoot: string,
@@ -83,6 +109,7 @@ function classifyWrittenMemoryScope(
     : 'user';
 }
 
+// 【補足】候補のうち 1 件でも管理対象メモリ（プロジェクト/ユーザー）への書き込みがあれば true。
 export function didWriteManagedMemory(
   candidates: readonly MemoryWriteCandidate[],
   projectRoot: string,
@@ -94,6 +121,9 @@ export function didWriteManagedMemory(
   );
 }
 
+// 【補足】プロジェクトルート直下のコンテキストファイル（QWEN.md など getAllMemoryFilenames() が返す名前）
+// への成功した書き込みがあったかを判定する。CLI 側ではこれが true のとき、管理メモリの
+// リフレッシュが走らなかった場合でもシステム指示（system instruction）の再読込を行う。
 export function didWriteProjectContextFile(
   candidates: readonly MemoryWriteCandidate[],
   projectRoot: string,
@@ -118,6 +148,10 @@ export function didWriteProjectContextFile(
   });
 }
 
+// 【補足】書き込まれたスコープ（project / user）ごとに索引を再構築する。
+// `||=` は「左辺が falsy のときだけ代入」する論理代入演算子（一度 true になれば維持）。
+// 2 つの再構築は Promise.all で並行実行し、各々の失敗は catch で警告ログに留める
+// （片方の失敗でもう片方や後続のシステム指示リフレッシュを止めないため）。
 async function rebuildWrittenMemoryIndexes(
   candidates: readonly MemoryWriteCandidate[],
   projectRoot: string,
@@ -153,6 +187,11 @@ async function rebuildWrittenMemoryIndexes(
   ]);
 }
 
+// 【補足】メモリ内容をシステムプロンプトへ反映し直す 2 段階処理。
+//   1. config.refreshHierarchicalMemory(): QWEN.md や自動メモリ等の階層メモリをディスクから再読込
+//   2. LLM クライアントの refreshSystemInstruction(): 再読込結果でシステム指示を作り直す
+// どちらも失敗しても例外を投げずに警告ログのみ（ツール実行の流れを止めない「ベストエフォート」）。
+// `getLlmClient()?.` のオプショナルチェーンにより、クライアント未初期化時は何もしない。
 export async function refreshMemoryInstruction(
   config: Config,
   options?: Pick<RefreshMemoryAfterWriteOptions, 'logContext'>,
@@ -174,12 +213,18 @@ export async function refreshMemoryInstruction(
   }
 }
 
+// 【補足】本ファイルの主要エントリポイント。ツール実行結果の候補群を受け取り、
+// 管理メモリへの書き込みがあれば「索引再構築 → システム指示リフレッシュ」を行う。
+// 戻り値 true は「リフレッシュを実施した」ことを表し、呼び出し元はこれを見て
+// 二重リフレッシュ（didWriteProjectContextFile 経由）を避ける。全体を try/catch で包み、
+// どんな失敗でも false を返すだけにして呼び出し元へ例外を伝播させない。
 export async function refreshMemoryAfterManagedWrite(
   config: Config,
   candidates: readonly MemoryWriteCandidate[],
   options: RefreshMemoryAfterWriteOptions = {},
 ): Promise<boolean> {
   try {
+    // 【補足】typeof チェックはテスト用モック Config 等でメソッドが無い場合への防御。
     if (typeof config.isManagedMemoryAvailable !== 'function') {
       return false;
     }

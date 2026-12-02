@@ -4,9 +4,60 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: SSH ワークスペース（リモートホスト上の作業ディレクトリ）で
+// ファイル操作・検索・コマンド実行を行う Python 3 スクリプトを文字列定数として提供する。
+// packages/core/src/services/ssh-workspace.ts の SshWorkspaceClient.request() が
+// `ssh <host> python3 -c '<このスクリプト>'` の形で 1 リクエストごとにリモートで起動し、
+// 標準入力に JSON リクエスト（1 行）を書き込み、標準出力の JSON 応答を読む。
+// さらにその上位の packages/core/src/services/ssh-execution-environment.ts が
+// read_file / write_file / edit / glob / grep / ls / shell の各ツールをこの操作に対応付ける。
+// 注意: 下のテンプレートリテラルの中身は実行時の文字列（Python コード）なので、
+// 中に日本語コメントを追加すると送信されるスクリプト自体が変わる。説明はすべてこの外側に書く。
+
 import { getQwenIgnoreFileNames } from '../utils/qwenIgnoreParser.js';
 
 // Sent as a Python -c argument; requests arrive on stdin, never in shell text.
+// Python の -c 引数として送られる。リクエスト内容は標準入力で届き、シェルのコマンド文字列には決して含めない。
+//
+// 【補足】`String.raw` タグ付きテンプレートは、`\0` や `\n` などのバックスラッシュを
+// エスケープとして解釈せず、そのまま Python 側へ渡すために使っている（Python 側で解釈させる）。
+// `${JSON.stringify(getQwenIgnoreFileNames())}` の部分だけはモジュール読み込み時に TS 側で埋め込まれ、
+// 既定の Qwen 用 ignore ファイル名一覧（例: .qwenignore）が Python のリストリテラルになる。
+//
+// 【補足】Python スクリプトの構成（テンプレート内の主な関数）:
+//   - 定数: MAX_BYTES（ファイル読み書き上限 16 MiB）、MAX_ENTRIES（一覧・検索の件数上限）、
+//     MAX_SEARCH_BYTES（検索結果・git 出力の上限 4 MiB）、DIR_FLAGS（シンボリックリンクを辿らずに
+//     ディレクトリを開くフラグ O_NOFOLLOW | O_DIRECTORY）。
+//   - WorkspaceError / fail(): エラーコード付き例外。最後に {'ok': False, 'error': {...}} として返る。
+//   - normalized(): パスを正規化し、`..` を禁止したうえでワークスペースルート配下かを検査する
+//     （ルート外は path_outside_workspace）。
+//   - child_directory() / open_directory() / parent(): ルートからファイルディスクリプタ（fd）で
+//     1 階層ずつ openat 相当（dir_fd=）で辿る。途中にシンボリックリンクがあれば symlink_escape で拒否し、
+//     パス検査と実際のアクセスの間に差し替えられる TOCTOU 攻撃でもルート外へ出られないようにしている。
+//   - read_data(): 通常ファイルのみ読み取り（上限超過は file_too_large、truncate=True なら切り詰め）。
+//   - git_output(): GIT_* 環境変数を除去し、フック無効・fsmonitor 無効・ロック無し・10 秒タイムアウトで
+//     git を安全に実行する（selectors で stdout/stderr を同時に読み、サイズ上限を監視）。
+//   - search_files(): Git 管理下なら `git ls-files` で .gitignore と Qwen ignore を反映した候補を得る。
+//     Git 外では自前で再帰走査し、ignore ファイルがあれば unsupported_ignore で拒否する（誤って
+//     無視対象を返さないため）。戻り値の incomplete は「権限エラー等で一部を見られなかった」ことを示す。
+//   - matches(): `**` 対応の簡易 glob マッチ（メモ化付き再帰）。ブレース展開・拡張 glob は非対応。
+//   - dispatch(): operation ごとの処理。probe / execute / stat / gitUntrackedStats / read / readBytes /
+//     list / mkdir / write / glob / grep。
+//       * execute: 対象ディレクトリへ fchdir し `bash -c` を新しいセッション（プロセスグループ）で起動。
+//         出力は {'stream','data'(base64)} の JSON 行として逐次 print し、最後に exitCode を返す。
+//         Python 側のコメント "Keeping SSH stdin open makes disconnect/cancel observable on Linux and macOS."
+//         の訳: 「SSH の標準入力を開いたままにしておくと、Linux と macOS で切断・キャンセルを検知できる」。
+//         （watchStdin が true のとき stdin を監視し、EOF＝接続切断なら cancelled で失敗させる。）
+//         正常終了しなかった場合は finally でプロセスグループに SIGTERM、2 秒後に SIGKILL を送る。
+//         Python 側のコメント "Do not reap the leader before killing children that ignored TERM." の訳:
+//         「TERM を無視した子プロセスを kill する前にリーダープロセスを回収（wait）しない」
+//         （先に wait するとプロセスグループ ID が再利用されうるため、SIGKILL を送ってから wait する）。
+//       * write: 楽観的排他（expectedHash と現在内容の sha256 が一致しなければ hash_mismatch）。
+//         ルートの fd に flock で排他ロックを掛け、一時ファイル（.qwen-write-<uuid>）に書いて fsync し、
+//         create は link（既存があれば失敗）、overwrite/replace は rename でアトミックに置き換える。
+//   - 末尾のトップレベル処理: stdin から 1 行（最大 32 MiB）の JSON を読み、root を検証して開き、
+//     dispatch の結果を {'ok': True, 'result': ...} で出力する。例外は errno などから
+//     path_not_found / permission_denied / io_error 等のコードへ変換して {'ok': False, ...} で出力する。
 export const SSH_WORKSPACE_SCRIPT = String.raw`
 import base64, errno, fcntl, fnmatch, hashlib, json, os, re, selectors, signal, stat, subprocess, sys, time, uuid
 

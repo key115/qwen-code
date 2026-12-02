@@ -18,19 +18,43 @@ import {
 import type { StatsData } from '../utils/statsDataService.js';
 import { t } from '../../i18n/index.js';
 
+// 【補足】このファイルの役割: 統計ダイアログ（`/stats` の対話 UI）の「Efficiency（効率）」タブを描画する。
+// - 呼び出し元: packages/cli/src/ui/components/StatsDialog.tsx（activeTab === 'efficiency' のとき）。
+// - データ: ui/utils/statsDataService.ts が過去の使用記録（usage records / ledger）を集計して作る StatsData。
+//   現在セッションだけでなく、選択期間（all/month/week/today）全体の集計値を表示する。
+// - 表示内容: (1) キャッシュヒット率・ツール成功率・平均レイテンシの 3 枚のカードと前期間比（delta）、
+//   (2) ツールランキング（tool leaderboard）、(3) モデル比較表、(4) コード変更量（Code Impact）。
+// - 書式化・色分けのヘルパーは stats-helpers.ts（fmtTokens, getCacheColor など）にある。
+
+// 【補足】`React.FC<{...}>` は「この props 型を受け取る関数コンポーネント」という型。
+// props の型をインラインのオブジェクト型リテラルで書いている（Java なら引数用クラスを別定義するところ）。
 export const EfficiencyTab: React.FC<{
   data: StatsData;
   bodyWidth: number;
   /** When set, only the top N models are listed (the rest collapse into a
-   * "+N more" line). Used when the tab is embedded in a height-limited view. */
+   * "+N more" line). Used when the tab is embedded in a height-limited view.
+   *
+   * 日本語
+   * 指定時は上位 N 個のモデルのみを表示し、残りは「+N more」の 1 行にまとめる。
+   * 高さに制限のあるビューにこのタブを埋め込むときに使う。 */
   maxModelRows?: number;
   /** When set, only the top N tools are listed (the rest collapse into a
    * "+N more" line). Used when the tab is embedded in a height-limited view so
-   * a long tool leaderboard cannot overflow the host dialog. */
+   * a long tool leaderboard cannot overflow the host dialog.
+   *
+   * 日本語
+   * 指定時は上位 N 個のツールのみを表示し、残りは「+N more」の 1 行にまとめる。
+   * 高さ制限のあるビューに埋め込む際、長いツールランキングがホストのダイアログから
+   * はみ出さないようにするために使う。 */
   maxToolRows?: number;
 }> = ({ data, bodyWidth, maxModelRows, maxToolRows }) => {
   const SERIES_COLORS = getSeriesColors();
+  // 【補足】3 枚のカードを横並びにするための 1 枚あたりの幅。
+  // カード間の marginLeft（1 × 2）と余白分として 4 を引いてから 3 等分している。
   const cardWidth = Math.floor((bodyWidth - 4) / 3);
+  // 【補足】モデルを総トークン数の降順に並べる。Object.entries() は [キー, 値] の配列を返し、
+  // b[1].totalTokens - a[1].totalTokens で降順ソートになる（Java の Comparator と同じ考え方）。
+  // `maxModelRows != null` は null と undefined の両方を除外する慣用表現（!= は緩い比較）。
   const allModelEntries = Object.entries(data.report.models).sort(
     (a, b) => b[1].totalTokens - a[1].totalTokens,
   );
@@ -46,9 +70,13 @@ export const EfficiencyTab: React.FC<{
       : data.toolLeaderboard;
   const hiddenToolCount = data.toolLeaderboard.length - toolEntries.length;
 
+  // 【補足】delta は前期間（同じ長さの直前期間）との差分。比較できる前期間データがなければ null。
+  // `data.delta?.cacheRate != null` はオプショナルチェーンで、delta が null でも例外にならず undefined を返す。
+  // キャッシュ率・成功率は上昇（▲ ▲）が良い変化なので緑、平均レイテンシは低下（▼ ▼）が良い変化なので
+  // 比較条件が逆（<= 0 で緑）になっている点に注意。'—' は値が無いときのダッシュ（—）。
   return (
     <Box flexDirection="column">
-      {/* Performance Cards Row */}
+      {/* Performance Cards Row （性能指標カードの行） */}
       <Box flexDirection="row" marginBottom={1}>
         <Box
           width={cardWidth}
@@ -128,7 +156,7 @@ export const EfficiencyTab: React.FC<{
         </Box>
       </Box>
 
-      {/* Tool Leaderboard */}
+      {/* Tool Leaderboard （ツールランキング: 呼び出し回数・合計時間・成功率） */}
       {data.toolLeaderboard.length > 0 && (
         <Box flexDirection="column" marginBottom={1}>
           <Text bold color={theme.text.primary}>
@@ -184,7 +212,7 @@ export const EfficiencyTab: React.FC<{
         </Box>
       )}
 
-      {/* Model Comparison Table */}
+      {/* Model Comparison Table （モデル比較表: リクエスト数・入出力トークン・思考トークン・キャッシュ率・レイテンシ） */}
       {modelEntries.length > 0 && (
         <Box flexDirection="column" marginBottom={1}>
           <Text bold color={theme.text.primary}>
@@ -205,6 +233,9 @@ export const EfficiencyTab: React.FC<{
             ]}
           />
           {modelEntries.map(([name, m], i) => {
+            // 【補足】キャッシュ率 = キャッシュ済み入力トークン / 入力トークン。
+            // 平均レイテンシ = 合計レイテンシ / リクエスト数（秒表示）。データが無ければ「—」。
+            // 行頭の ● の色は、系列色パレット SERIES_COLORS をインデックス i で循環させて割り当てる。
             const cacheRate =
               m.inputTokens > 0 ? (m.cachedTokens / m.inputTokens) * 100 : 0;
             const latency =
@@ -256,7 +287,7 @@ export const EfficiencyTab: React.FC<{
         </Box>
       )}
 
-      {/* Code Impact */}
+      {/* Code Impact （コードへの影響: 追加行数 / 削除行数 / 差し引き） */}
       {(data.report.files.linesAdded > 0 ||
         data.report.files.linesRemoved > 0) && (
         <Box>

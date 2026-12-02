@@ -1788,7 +1788,7 @@ export interface BackgroundNotificationQueueItem {
   toolUseId?: string;
   todoWorkChainId?: string;
   label?: string;
-  /** Structured fields for i18n rendering on the frontend. */
+  /** Structured fields for i18n rendering on the frontend. （フロントエンドで多言語（i18n）表示するための構造化フィールド） */
   structured?: {
     description?: string;
     commandLabel?: string;
@@ -1815,6 +1815,13 @@ interface QueuedBackgroundNotification extends BackgroundNotificationQueueItem {
  * is always false and eviction is plain oldest-unprotected-first. Both the
  * admission decision and the dropped tally run on this projection, so pulse
  * priority takes effect on its own if that filter is ever relaxed.
+ *
+ * 日本語
+ * キュー済みのバックグラウンド通知を、共通の受け入れ（admission）ルールが参照する部分だけに射影する。
+ * `interim` はモニターの途中経過（pulse）を表し、ルールは最終結果より先にこれを追い出す。ACP では
+ * pulse はキューに入る前に捨てられる（`#registerBackgroundNotificationCallbacks` のモニター
+ * コールバック参照）ので現状は常に false で、追い出しは単純に「保護されていない最古のものから」となる。
+ * 受け入れ判定と破棄数の集計はどちらもこの射影に基づくので、将来そのフィルタを緩めても pulse の優先度が自然に効く。
  */
 function toAdmissibleNotification(
   item: QueuedBackgroundNotification,
@@ -1828,7 +1835,9 @@ function toAdmissibleNotification(
 }
 
 /** The slice of `CronJob` a fire delivers to this session. Structural, not the
- * imported type, so core stays a type-only dependency of the fire path. */
+ * imported type, so core stays a type-only dependency of the fire path.
+ * （cron 発火時にこのセッションへ渡される `CronJob` の一部。import した型ではなく構造的に定義し、
+ * 発火経路で core を型のみの依存に留める。TypeScript は構造的型付けなので、同じ形なら互換になる） */
 interface CronFire {
   id?: string;
   boundSessionId?: string;
@@ -1839,13 +1848,15 @@ interface CronFire {
   missed?: boolean;
   /** The minute this fire was stamped for. The scheduler assigns it before
    * calling `onFire` and writes the run record under the same value, so it
-   * identifies this fire's entry in `runs[]`. */
+   * identifies this fire's entry in `runs[]`.
+   * （この発火に割り当てられた分（minute）。スケジューラーは `onFire` 呼び出し前に設定し、
+   * 同じ値で実行記録を書くので、`runs[]` 内のこの発火のエントリを特定できる） */
   lastFiredAt?: number;
   sessionMode?: 'persistent' | 'per_run';
   modelServiceId?: string;
   groupId?: string;
   name?: string;
-  /** A gated fire's task prompt; `prompt` is then the gate's delivered text. */
+  /** A gated fire's task prompt; `prompt` is then the gate's delivered text. （ゲート付き発火のタスクプロンプト。この場合 `prompt` はゲートが渡したテキストになる） */
   taskPrompt?: string;
   delivery?: CronTaskDelivery;
   todoWorkChainId?: string;
@@ -1896,7 +1907,7 @@ interface AgentResponseCapture {
   };
   recordingService?: ChatRecordingService;
   agentOutput: AgentOutputMessageCapture;
-  /** The turn the session's Mods hear, for a prompt that starts one. */
+  /** The turn the session's Mods hear, for a prompt that starts one. （ターンを開始するプロンプトについて、セッションの Mod に通知されるターン） */
   modTurn?: AcpModTurn;
 }
 
@@ -1909,6 +1920,11 @@ interface ChannelDeliveryResponseBlock {
    * for turns without a channel delivery — the delivery needs the full text,
    * and capped turns would otherwise retain a multi-megabyte answer in full
    * just to keep a truncated prefix.
+   *
+   * 日本語
+   * 設定時は `chars` が上限に達したら蓄積を止める。確定時にターン結果の上限を超える長さを見て
+   * 切り詰めフラグを立てる。チャネル配信の無いターンだけに設定する（配信には全文が要る）。
+   * 上限なしだと、切り詰めた先頭部分を残すためだけに数 MB の回答全体を保持してしまうため。
    */
   capChars?: number;
 }
@@ -2041,6 +2057,8 @@ export function resolveHomeLoopResolverRoots({
 } = {}): { homeConfineRoot: string; homeQwenDir: string } {
   // qwenHome truthy → QWEN_HOME is itself the global dir, so confine within
   // homeQwenDir; the homeDir param is only consulted when qwenHome is unset.
+  // qwenHome が設定されていれば QWEN_HOME 自体がグローバルディレクトリなので homeQwenDir 内に閉じ込める。
+  // homeDir 引数は qwenHome が未設定のときだけ参照される。
   return {
     homeConfineRoot:
       (qwenHome ? homeQwenDir : homeDir) || path.dirname(homeQwenDir),
@@ -2141,6 +2159,23 @@ function collectMcpServerMentionRefs(
  * daemon serves from its bootstrap registry — that panel lists workspace
  * tools, and a daemon-only tool that exists per session is deliberately not
  * one.
+ *
+ * 日本語
+ * デーモンセッションのツールレジストリに `create_sub_session` を登録する。core 側の
+ * `Config.createToolRegistry` のゲートでは扱えない唯一のレジストリで、`config.initialize()` が
+ * {@link Session} のコンストラクタがサブセッション生成器を配線する前にこれを作ってしまうため。
+ * 後から作られるレジストリ（サブエージェント用・上書き再構築）はそのゲートからツールを得る。
+ * `copyDiscoveredToolsFrom` は組み込みツールを運ばない。
+ *
+ * 生成器が配線されている場合のみ登録する（配線するのはデーモン接続セッションだけ。
+ * {@link Session.#registerSubSessionSpawner} 参照）。単体の `--acp` セッションの相手はエディタで、
+ * ブリッジの `qwen/control/*` メソッドを実装していないため、そこで宣言すると全呼び出しが
+ * JSON-RPC -32601 で失敗する操作を宣伝するだけになる。
+ *
+ * ゲートと同じ登録状態チェックを適用する。無効化されたツールはレジストリに入れず、権限待ちで遅延
+ * されるツールはこの遅い登録経路で露出させず ToolSearch + ToolCall の裏に置いたままにする。
+ * セッション単位のツールなので、デーモンが起動時レジストリから返すワークスペースのツール一覧には
+ * 現れない（そのパネルはワークスペースのツールを列挙するもので、セッションごとのデーモン専用ツールは意図的に含めない）。
  */
 export async function registerCreateSubSessionTool(
   config: Config,
@@ -2177,6 +2212,14 @@ export async function registerCreateSubSessionTool(
   // operator threshold is ≤ 0 / non-finite), so an unpinned reveal would
   // silently drop the tool from the declarations on the first `/clear` in
   // those configurations.
+  //
+  // 日本語
+  // この登録は `config.initialize()` → `startChat()` がチャットのツール宣言をスナップショットした
+  // 後に行われ、しかもツールは遅延（deferred）扱いなので、露出させるまで宣言から除外されたまま。
+  // そこで露出させてスナップショットを更新し、このセッションでモデルに実際に提示されるようにする。
+  // さらに露出を固定（pin）して、`/clear` 型の `startChat` 再実行でも再宣言されるようにする。
+  // 起動時のプリロードはスキーマサイズ予算に対して全部か無しか（閾値が 0 以下や非有限なら完全に無効）
+  // なので、固定しないとその設定では最初の `/clear` でツールが黙って宣言から消えてしまう。
   toolRegistry.revealDeferredTool(ToolNames.CREATE_SUB_SESSION);
   toolRegistry.pinDeferredToolReveal(ToolNames.CREATE_SUB_SESSION);
   await config.getLlmClient().setTools();
@@ -2282,6 +2325,9 @@ export async function buildAvailableCommandsSnapshot(
           // not the command registry) can recognize an aliased command and avoid
           // tagging it. _meta is ACP's extension point; omitted when there are none
           // so command entries without aliases stay byte-identical on the wire.
+          // 別名（alias）も載せる。チャネル側の消費者は通信上のスナップショットしか見られず
+          // コマンドレジストリを持たないため、別名コマンドを認識してタグ付けを避けられるようにする。
+          // _meta は ACP の拡張ポイント。別名が無いときは省略し、別名なしのエントリを通信上バイト単位で不変に保つ。
           ...(cmd.altNames && cmd.altNames.length > 0
             ? { altNames: cmd.altNames }
             : {}),
@@ -2342,6 +2388,10 @@ export async function buildAvailableCommandsSnapshot(
   // slashCommands loop above also adds bundled skills to `skillDetailsByName`;
   // a `??=` would leave bundled skills in details but missing from the name
   // list whenever skillManager succeeded.
+  // 名前一覧は常に詳細マップから導出し、両者を同期させる。skillManager は自分のスキルしか
+  // `availableSkills` に入れないが、上の slashCommands ループはバンドル済みスキルも
+  // `skillDetailsByName` に加える。`??=` だと skillManager 成功時にバンドル済みスキルが詳細には
+  // あるのに名前一覧から漏れてしまう。
   availableSkills = availableSkillDetails?.map((skill) => skill.name);
 
   return {
@@ -2359,6 +2409,13 @@ export async function buildAvailableCommandsSnapshot(
 // degrades to internal error, never to a false refusal. `[\s\S]`, not
 // `.`: a model id can carry a newline, which `.` refuses to match — that
 // would degrade a definite caller-caused refusal into an internal error.
+//
+// 日本語
+// 呼び出し側に原因がある `switchModel` の拒否 2 種: そのモデルが認証種別に登録されていない、または
+// メディア専用でメインモデルになれない。それ以外の `switchModel` の例外はデーモン側の障害
+// （認証更新・資格情報・I/O）なので内部エラーのままにする。core は素の Error を投げるため
+// メッセージで判定する。文言が変わっても内部エラーに格下げされるだけで、誤って拒否扱いにはならない。
+// `.` ではなく `[\s\S]` を使うのは、モデル ID に改行が含まれうるため（`.` は改行に一致しない）。
 function isCallerCausedModelRefusal(error: Error): boolean {
   return (
     /^Model '[\s\S]+' not found for authType '[\s\S]+'$/.test(error.message) ||
@@ -2375,6 +2432,20 @@ function isCallerCausedModelRefusal(error: Error): boolean {
  * - ToolCallEmitter for tool-related session updates
  * - PlanEmitter for todo/plan updates
  * - SubAgentTracker for tracking sub-agent tool calls
+ *
+ * 日本語
+ * Session は AI モデルとの進行中の会話セッションを表す。イベントを一貫して送出するために
+ * 次のモジュール化された部品を使う:
+ * - HistoryReplayer: 過去の会話の再生
+ * - ToolCallEmitter: ツール関連のセッション更新通知
+ * - PlanEmitter: todo/plan の更新通知
+ * - SubAgentTracker: サブエージェントのツール呼び出し追跡
+ *
+ * 【補足】ACP の 1 セッションにつき 1 インスタンス。acpAgent.ts の createAndStoreSession() で生成され、
+ * session/prompt リクエストごとに prompt() が呼ばれる。`implements SessionContext` は ./types.ts の
+ * インターフェースで、emitter 群がこのセッションを参照するための窓口。`#` で始まるメンバーは
+ * JavaScript のネイティブ private（Java の private に近いが実行時にも強制される）、`private` は
+ * TypeScript の型検査上だけの private。
  */
 export class Session implements SessionContext {
   private readonly mcpAppCalls = new Map<string, AbortController>();
@@ -2388,6 +2459,11 @@ export class Session implements SessionContext {
    * before the previous prompt's tool results have been added —
    * a race condition that causes malformed history on Windows where
    * process termination is slow.
+   *
+   * 日本語
+   * 現在のプロンプトの完了を追跡し、次のプロンプトがそれを await できるようにする。前のプロンプトの
+   * ツール結果が追加される前に新しいプロンプトが履歴を読むのを防ぐ（プロセス終了が遅い Windows で
+   * 履歴が壊れる競合状態の対策）。
    */
   private pendingPromptCompletion: Promise<void> | null = null;
   private automaticDrainRetry: Promise<void> | null = null;
@@ -2396,6 +2472,11 @@ export class Session implements SessionContext {
    * generation. Aborted on the top of the next `prompt()` and on
    * `cancelPendingPrompt()` so a stale suggestion never lands after the
    * user has moved on. Null when no suggestion generation is in flight.
+   *
+   * 日本語
+   * 投げっぱなし（fire-and-forget）で行う「次の発言候補（follow-up suggestion）」生成用の、ターンごとの
+   * AbortController。次の `prompt()` の冒頭と `cancelPendingPrompt()` で中断し、ユーザーが先に
+   * 進んだ後に古い候補が届かないようにする。生成中でなければ null。
    */
   private followupAbort: AbortController | null = null;
   private turn: number = 0;
@@ -2407,6 +2488,10 @@ export class Session implements SessionContext {
   /**
    * Running cumulative usage for this session, snapshotted onto each todo/plan
    * update by PlanEmitter so the web-shell can show per-task token/API spend.
+   *
+   * 日本語
+   * このセッションの累積使用量。PlanEmitter が todo/plan 更新のたびにスナップショットを添付し、
+   * Web Shell がタスクごとのトークン・API 消費量を表示できるようにする。
    */
   readonly cumulativeUsage: CumulativeUsage = {
     promptTokens: 0,
@@ -2416,6 +2501,7 @@ export class Session implements SessionContext {
   };
   private readonly runtimeBaseDir: string;
   // Cron scheduling state
+  // cron（定期実行）スケジューリングの状態
   private cronQueue: CronQueueItem[] = [];
   private cronProcessing = false;
   private pendingCronChildren = 0;
@@ -2425,6 +2511,9 @@ export class Session implements SessionContext {
   // compaction (see #sendMessageStreamWithAutoCompression) and it is rebuilt if
   // the working dir changes (e.g. /cd) so it always reads the current project's
   // loop.md.
+  // 発火時に `<<loop.md>>` / `<<loop.md-dynamic>>` 番兵を解決する。最初のループティックで遅延生成し、
+  // 内容キャッシュは圧縮時にリセット（#sendMessageStreamWithAutoCompression 参照）、作業ディレクトリが
+  // 変わったら（/cd など）作り直して、常に現在のプロジェクトの loop.md を読むようにする。
   private loopTickResolver: LoopTickResolver | null = null;
   private loopTickResolverRoot: string | null = null;
   private cronCompletion: Promise<void> | null = null;
@@ -2433,42 +2522,59 @@ export class Session implements SessionContext {
   private lastPromptTokenCountChat: LlmChat | null = null;
   // Private ACP fallback cache, bounded like LlmChat without exposing a
   // cross-package route resolver just for this closeout.
+  // ACP 専用の代替キャッシュ。LlmChat と同様にサイズを制限するが、この後始末のためだけに
+  // パッケージ横断のルート解決器を公開することはしない。
   private readonly lastPromptTokenCountsByRouteKey = new Map<string, number>();
   // The model route that produced `lastPromptTokenCount` (Config
   // .getModelRouteIdentity). ACP model switches keep the same LlmChat, so
   // the chat-instance check alone never invalidates the count on a route
   // change (#9529, follow-up to #9454/#9506).
+  // `lastPromptTokenCount` を生んだモデルルート（Config.getModelRouteIdentity）。ACP のモデル切替では
+  // 同じ LlmChat を使い続けるので、チャットインスタンスの比較だけではルート変更時にトークン数が無効化されない。
   private lastPromptTokenCountRouteKey: string | undefined = undefined;
   private midTurnDrainUnavailable = false;
   private midTurnDrainTimeoutStrikes = 0;
   // ACP can continue one logical conversation through prompt, cron, and
   // background loops, so keep this with the session instead of a single
   // runToolCalls invocation.
+  // ACP では 1 つの論理的な会話がプロンプト・cron・バックグラウンドループをまたいで続くので、
+  // 単一の runToolCalls 呼び出しではなくセッションに持たせる。
   private readonly duplicateProviderToolCallResponseIds = new Set<string>();
   // Messages from a drain that the daemon answered but we timed out waiting for
   // (the daemon already spliced + SSE-published them). Re-injected on the next
   // batch so a transient stall can't silently lose them. See
   // `#drainMidTurnUserMessages`.
+  // デーモンは応答したがこちらが待ちきれずタイムアウトしたドレインのメッセージ（デーモン側では既に
+  // 差し込み・SSE 配信済み）。一時的な停滞で黙って失われないよう次のバッチで再注入する。
   private midTurnRecoveredMessages: DrainedMidTurnMessage[] = [];
   // The turn the user asked to send queued input now for. Cleared whenever a
   // drain request goes out, since that request takes everything queued before
   // it; a request left over from an earlier turn never matches a later one.
+  // ユーザーが「キュー済み入力を今すぐ送る」と指示した対象ターン。ドレイン要求を送るたびにクリアする
+  // （その要求がそれ以前のキューをすべて取るため）。前のターンの指示が後のターンに一致することはない。
   private midTurnSendNowFor: AbortSignal | undefined;
   private midTurnHandoff?: Promise<Record<string, unknown>>;
   // Pulls queued input for the model response currently open to interruption.
+  // 現在割り込み可能なモデル応答のために、キュー済み入力を取り込む関数。
   private pullForOpenResponse: (() => void) | undefined;
   // Whether the response for the given turn has started a tool call.
+  // 指定ターンの応答がツール呼び出しを開始したかを返す関数。
   private openResponseHasToolCall:
     | ((signal: AbortSignal) => boolean)
     | undefined;
   // The turn whose last response called tools, until that tool batch settles.
+  // 最後の応答がツールを呼んだターン（そのツールバッチが確定するまで保持）。
   private midTurnToolPhaseFor: AbortSignal | undefined;
   // Drain requests awaiting the host's answer.
+  // ホストの応答待ちのドレイン要求数。
   private midTurnDrainsInFlight = 0;
   // Running foreground shells of the turn's tool batch, by call id: a
   // send-now request moves them to the background instead of ending them.
+  // ターンのツールバッチで実行中のフォアグラウンドシェル（呼び出し ID ごと）。「今すぐ送る」要求では
+  // 終了させずバックグラウンドへ移す。
   private readonly movableShells = new Map<string, MovableShell>();
   // How many calls of the turn's running tool batch have not settled.
+  // 実行中ツールバッチのうち、まだ確定していない呼び出しの数。
   private openToolCalls: { turn: AbortSignal; count(): number } | undefined;
   private midTurnShellWait:
     | {
@@ -2480,15 +2586,20 @@ export class Session implements SessionContext {
   // Shells moved to the background for a message, by the turn that moved
   // them, until that turn settles: a Stop before then stops them, even once
   // a newer prompt superseded the turn.
+  // メッセージのためにバックグラウンドへ移したシェルを、移したターンごとに、そのターンが確定するまで保持する。
+  // それまでに Stop されたら、新しいプロンプトがターンを置き換えた後でもこれらを止める。
   private readonly shellsMovedFor = new Map<
     AbortSignal,
     { admission: AbortSignal | undefined; shells: MovableShell[] }
   >();
   // A drain started for an open response and still awaiting its answer. Later
   // drains wait for it, so the messages it takes are never stranded.
+  // 開いている応答のために開始され、まだ応答待ちのドレイン。後続のドレインはこれを待つので、
+  // 取り込んだメッセージが宙に浮くことはない。
   private earlyMidTurnDrain: Promise<void> | undefined;
   // Messages such a drain took, so the turn that took them can keep them in
   // the conversation if it ends before sending them.
+  // そのようなドレインが取ったメッセージ。取ったターンが送信前に終わっても会話に残せるようにする。
   private readonly earlyDrainedMidTurnMessages =
     new WeakSet<DrainedMidTurnMessage>();
   private readonly todoStopGuard: DaemonTodoStopGuard;
@@ -2503,15 +2614,22 @@ export class Session implements SessionContext {
 
   // Background notification drain state. ACP does not have the TUI's idle
   // hook, so the session serializes registry callbacks through this queue.
+  // バックグラウンド通知のドレイン状態。ACP には TUI のアイドルフックが無いため、セッションが
+  // レジストリのコールバックをこのキューで直列化する。
   private notificationQueue: QueuedBackgroundNotification[] = [];
   /**
    * Notifications lost to queue overflow since the last drain. Reported as one
    * summary on the next notification turn rather than per loss, so an overflow
    * burst cannot itself flood the session.
+   *
+   * 日本語
+   * 前回のドレイン以降にキューあふれで失われた通知。失うたびではなく次の通知ターンで 1 件の
+   * 要約として報告し、あふれの連発自体がセッションを埋め尽くさないようにする。
    */
   private readonly droppedNotifications = new DroppedNotificationTally();
   private notificationProcessing = false;
   // Admission only: cwd restoration must still drain executing turns.
+  // 新規受け入れだけを止めるフラグ。cwd 復元中も実行中のターンは最後まで処理させる。
   private cwdRestorePending = false;
   private backgroundTurn: BackgroundNotificationTurn | undefined;
   private lastCompletedRpcPromptId: string | undefined;
@@ -2533,6 +2651,12 @@ export class Session implements SessionContext {
    * without one, so those turns keep their workflows in the foreground.
    * In memory only: a reloaded session relearns it on its next channel
    * prompt.
+   *
+   * 日本語
+   * このセッションで最初に認証済みチャネルのプロンプトを受けた時に設定する。そのようなセッションの
+   * cron・バックグラウンド通知・ランタイム Goal のターンにはチャネル起動元が無く、チャネルは起動元の無い
+   * バックグラウンドワークフロー結果を捨ててしまうので、それらのターンではワークフローをフォアグラウンドで動かす。
+   * メモリ上のみ: 再読み込みしたセッションは次のチャネルプロンプトで改めて学習する。
    */
   private servesChannel = false;
   private readonly persistedBackgroundNotificationTaskIds = new Set<string>();
@@ -2552,6 +2676,8 @@ export class Session implements SessionContext {
   private lastGoalPublicationKey?: string;
   // Set only when runtime recovery selected a Goal that initial replay hid.
   // Keep that Goal private through activation and later progress updates.
+  // ランタイム復元が「初回再生で隠した Goal」を選んだ場合のみ設定する。その Goal は有効化時も
+  // 以後の進捗更新でも非公開のままにする。
   private suppressedRecoveredGoalId?: string;
   private goalPublicationTail: Promise<void> = Promise.resolve();
 
@@ -2560,6 +2686,9 @@ export class Session implements SessionContext {
   // #drainCronQueue after the session has already been disposed (e.g. /clear
   // or session reload), which would otherwise execute orphaned cron prompts
   // on a session whose registries are already unregistered.
+  // dispose() で true になる。#drainNotificationQueue の finally が、セッション破棄後（/clear や
+  // セッション再読み込みなど）に #drainCronQueue を起動してしまう競合から両ドレインを守る。
+  // これが無いと、レジストリ登録解除済みのセッションで孤立した cron プロンプトが実行されてしまう。
   private disposed = false;
   private closing = false;
   private closeAbortReason = SESSION_DISPOSE_ABORT_REASON;
@@ -2579,7 +2708,8 @@ export class Session implements SessionContext {
   private requestLifecycleSessionId: string;
   private readonly requestLifecycleExecutions = new Set<string>();
   /** The exact status-change callback this Session installed, so dispose can
-   *  retract its own and nobody else's. */
+   *  retract its own and nobody else's.
+   *  （この Session が設定したステータス変更コールバックそのもの。dispose 時に他者のものではなく自分のものだけを外せるよう保持する） */
   #statusChangeCallback: (() => void) | undefined;
   #workflowStatusChangeCallback: ((entry?: WorkflowTask) => void) | undefined;
   private workflowHistory: WorkflowSnapshot[];
@@ -2587,12 +2717,20 @@ export class Session implements SessionContext {
    * R7-5: runIds whose snapshot write this session has observed. Latches
    * `#rememberWorkflowHistory` off so a post-persistence status emission
    * cannot resurrect a sibling-deleted run. See that method.
+   *
+   * 日本語
+   * このセッションがスナップショット書き込みを観測した runId。`#rememberWorkflowHistory` を
+   * 無効化（ラッチ）し、永続化後のステータス通知が、他セッションで削除された実行を復活させないようにする。
    */
   private readonly persistedWorkflowRunIds = new Set<string>();
   /**
    * R7-4: every runId the last `refreshWorkflowHistory` merged, BEFORE the
    * MAX_RETAINED_SNAPSHOTS cap. `workflowHistory` is the display window;
    * this is what deletion tests membership against.
+   *
+   * 日本語
+   * 直近の `refreshWorkflowHistory` がマージした全 runId（MAX_RETAINED_SNAPSHOTS で切る前）。
+   * `workflowHistory` は表示用の窓で、削除時の所属判定はこちらで行う。
    */
   private mergedWorkflowRunIds = new Set<string>();
   private readonly unpersistedWorkflowHistory = new Map<
@@ -2608,6 +2746,13 @@ export class Session implements SessionContext {
    * until the next refresh. Keyed by runId so a later re-run of the same
    * id (a retry reuses it) is not suppressed: its sequence predates that
    * refresh's mark.
+   *
+   * 日本語
+   * 削除の順序番号。更新処理が「ディスク読み取り開始後に削除された実行」を判別できるようにする。
+   * `refreshWorkflowHistory` はディレクトリを読んでから権利（claim）を持たずにマージするが、削除は
+   * claim を持つ。読み取りとマージの間に削除が入ると古い一覧で上書きされ、次の更新まで実行が復活して
+   * 見えてしまう。runId をキーにするので、同じ ID の再実行（リトライは ID を再利用）は抑制されない
+   * （その順序番号は更新の印より前になるため）。
    */
   private workflowDeletionSeq = 0;
   private readonly workflowDeletionSeqByRunId = new Map<string, number>();
@@ -2622,6 +2767,7 @@ export class Session implements SessionContext {
   private todoPlanRevisionGeneration = 0;
 
   // Modular components
+  // モジュール化された部品
   private readonly historyReplayer: HistoryReplayer;
   private readonly toolCallEmitter: ToolCallEmitter;
   private readonly planEmitter: PlanEmitter;
@@ -2649,10 +2795,20 @@ export class Session implements SessionContext {
    * for the equivalent UX hint and headless prepends to the single shot
    * prompt; all three modes share the `restoreWorktreeContext` helper
    * that produces this string.
+   *
+   * 日本語
+   * フェーズ C のワークツリー復元通知。再開したセッションに有効なワークツリーのサイドカーがある場合に
+   * acpAgent.loadSession が設定し、次の #executePrompt 呼び出しで <system-reminder> として先頭に付けて
+   * からクリアする。
+   *
+   * 意図的に 1 回限り: 最初のプロンプト以降はワークツリーのパスが既に会話コンテキストにある
+   * （送った reminder と後続のツール呼び出し）ので、毎ターン再注入しても情報は増えず履歴が散らかるだけ。
+   * TUI は同等の UX ヒントに historyManager.addItem(INFO) を、headless は単発プロンプトへの前置を使い、
+   * 3 モードともこの文字列を作る `restoreWorktreeContext` ヘルパーを共有する。
    */
   pendingWorktreeNotice: string | null = null;
 
-  /** One-shot model notice for background agents restored with the session. */
+  /** One-shot model notice for background agents restored with the session. （セッションと共に復元されたバックグラウンドエージェントについての、1 回限りのモデル向け通知） */
   pendingRecoveredAgentsNotice: string | null = null;
 
   /**
@@ -2662,12 +2818,19 @@ export class Session implements SessionContext {
    * writing the record does not touch `LlmChat` history; resume already gets
    * the same text from the record itself via `appendApiHistoryRecord`, and
    * this map lives only in memory, so the two never double up.
+   *
+   * 日本語
+   * セッションのマルチエージェント機能: メインモデルの直近の通常ターン以降に書かれた `agent_mention` /
+   * `agent_message` レコードのモデル向けテキスト。次のターンに差し込まれる（`appendExternalRecord` 参照）。
+   * レコードを書いても `LlmChat` の履歴には触れないため、ライブの履歴にはこれが必要。再開時は
+   * `appendApiHistoryRecord` 経由でレコード自体から同じテキストを得るが、このマップはメモリ上にしか
+   * ないので二重にはならない。
    */
   pendingExternalAgentContext = new Map<string, string>();
 
-  /** recordKey -> record uuid of external records this process wrote. */
+  /** recordKey -> record uuid of external records this process wrote. （recordKey → このプロセスが書いた外部レコードの uuid） */
   readonly #externalRecordIds = new Map<string, string>();
-  /** recordKey -> in-flight write, so a retried request does not write twice. */
+  /** recordKey -> in-flight write, so a retried request does not write twice. （recordKey → 書き込み中の処理。再送された要求で二重に書かないため） */
   readonly #externalRecordWrites = new Map<
     string,
     Promise<{ recordId: string; created: boolean; deferred?: boolean }>
@@ -2679,6 +2842,12 @@ export class Session implements SessionContext {
    * bypasses the scheduler, so `runTool` applies the scheduler's partial-edit
    * guard itself. Keyed by identity: the call `runTool` gets must be the object
    * the stream emitted.
+   *
+   * 日本語
+   * 各呼び出しの元になったモデル応答と、それが出力上限で切れたかどうか（`turn.ts` が
+   * `wasOutputTruncated` に載せる事実）。この実行器はスケジューラーを経由しないので、`runTool` が
+   * スケジューラーの部分編集ガードを自前で適用する。キーはオブジェクトの同一性（WeakMap）なので、
+   * `runTool` が受け取る呼び出しはストリームが出したオブジェクトそのものでなければならない。
    */
   readonly #callResponses = new WeakMap<FunctionCall, ModelResponseFacts>();
 
@@ -2688,16 +2857,22 @@ export class Session implements SessionContext {
    * an unattended timeout / session close, or an abort of the restore wait,
    * does NOT persist the fabricated decline — the transcript keeps the
    * dangling call so a later load can re-hang it again.
+   *
+   * 日本語
+   * 現在の復元ターンが再度保留（re-hang）している ask_user_question の呼び出し ID。設定中は、
+   * ブリッジが無人タイムアウト／セッション終了として解決した権限キャンセルや、復元待機の中断があっても、
+   * 捏造された「辞退」を永続化しない。記録には未完了の呼び出しを残し、後の読み込みで再度保留できるようにする。
    */
   private restoringAskUserQuestionCallIds: Set<string> | undefined;
-  /** Once any restored call is unattended-terminated, remaining batch skips follow. */
+  /** Once any restored call is unattended-terminated, remaining batch skips follow. （復元された呼び出しが 1 つでも無人終了したら、バッチの残りも永続化をスキップする） */
   private restoredAskUserQuestionSkipPersistence = false;
 
   // Implement SessionContext interface
+  // SessionContext インターフェースの実装
   readonly sessionId: string;
   private mods?: AcpModSession;
   private modsInstalled = false;
-  /** The end of the session's Mods, which `dispose` starts. */
+  /** The end of the session's Mods, which `dispose` starts. （`dispose` が開始するセッションの Mod 終了処理の完了 Promise） */
   modsClosed?: Promise<void>;
   private sessionReasoningSelection?: ReasoningSelection;
   private pendingWorkspaceModelPreferences?: NonNullable<
@@ -2711,6 +2886,12 @@ export class Session implements SessionContext {
    * connection that every session on it multiplexes onto, so a connection-wide
    * queue makes unrelated sessions inherit the wait behind a question nobody
    * is going to answer. Mirrors `promptQueue`, which is per session bridge-side.
+   *
+   * 日本語
+   * このセッションの権限確認キューの末尾（Promise チェーン）。直列化の単位は `AgentSideConnection`
+   * ではなくセッション: 1 つのデーモン子プロセスは 1 本の接続を持ち、その上に全セッションが多重化
+   * されるため、接続単位のキューだと誰も答えない質問の後ろに無関係なセッションまで待たされてしまう。
+   * ブリッジ側でセッション単位の `promptQueue` と同じ考え方。
    */
   private permissionRequestTail: Promise<void> = Promise.resolve();
 
@@ -2726,6 +2907,10 @@ export class Session implements SessionContext {
      * Invoked whenever work this Session owns may have started or finished.
      * The owner (one reporter per ACP channel) coalesces these and republishes
      * a full snapshot; the Session itself keeps no reporting state.
+     *
+     * 日本語
+     * この Session が所有する作業が開始・終了したかもしれない時に呼ばれる。所有者（ACP チャネルごとに
+     * 1 つの報告者）がまとめて全体スナップショットを再発行する。Session 自体は報告状態を持たない。
      */
     private readonly onActiveWorkChanged?: () => void,
     workflowHistory: readonly WorkflowSnapshot[] = [],
@@ -2734,6 +2919,11 @@ export class Session implements SessionContext {
      * still-settling registry entry for the run. Every session here shares
      * one on-disk workflow store but keeps a private registry, so history
      * deletion must consult all of them, not just this session's.
+     *
+     * 日本語
+     * このプロセス内の別セッションが、その実行のライブまたは確定処理中のレジストリエントリを持つかを返す。
+     * 全セッションがディスク上のワークフローストアを共有しつつ個別のレジストリを持つので、履歴削除では
+     * 自セッションだけでなく全セッションを確認する必要がある。
      */
     private readonly isWorkflowRunLiveInSiblingSession: (
       runId: string,
@@ -2741,12 +2931,13 @@ export class Session implements SessionContext {
     private readonly onPeerDeliveriesExpired?: (
       deliveries: PeerQueuedDelivery[],
     ) => void,
-    /** The Mod row sites the client draws. */
+    /** The Mod row sites the client draws. （クライアントが描画する Mod 行の表示位置） */
     private readonly modRowSites: readonly ModRenderSite[] = [],
   ) {
     this.sessionId = id;
     this.requestLifecycleSessionId = id;
     // Config releases the restore projection after this Session is created.
+    // Config はこの Session 生成後に復元用の射影を解放するので、ここで先に取得しておく。
     this.restoredHistoryGaps = config.getSessionRestoreRuntime?.()?.historyGaps;
     this.workflowHistory = [...workflowHistory];
     this.requiresManagedConversationBinding =
@@ -2788,6 +2979,15 @@ export class Session implements SessionContext {
     // (the workspaceSessionWorkflow UI write and the workspaceReload
     // re-derivation, both via applySessionWorkflowOverrideToLiveSessions),
     // which re-pin the provider and run the per-session side effects.
+    //
+    // 日本語
+    // 設定由来のゲート値は、ライブの設定ビューを追わず「一度だけ」取得する。このセッションの
+    // LoadedSettings は裏でディスクから再読み込みされる（例: workspaceSkillsRefresh 中の
+    // `reloadSkillSettings`）ため、それで Session Workflow ゲートが変更イベントもプラン改訂の後始末も
+    // 無しに黙って反転してはならない。ゲート変更はデーモンの明示的な書き込み経路（UI からの
+    // workspaceSessionWorkflow 書き込みと workspaceReload の再導出。どちらも
+    // applySessionWorkflowOverrideToLiveSessions 経由）だけを通り、そこでプロバイダの再固定と
+    // セッションごとの副作用を実行する。
     const sessionWorkflowEnabledFromSettings =
       this.settings.merged.experimental?.sessionWorkflow === true;
     this.config.setSessionWorkflowEnabledProvider?.(
@@ -2798,6 +2998,7 @@ export class Session implements SessionContext {
       this.#captureTodoStopGuardBackgroundBaseline();
 
     // Initialize modular components with this session as context
+    // このセッションをコンテキストとしてモジュール部品を初期化する
     this.toolCallEmitter = new ToolCallEmitter(this);
     this.planEmitter = new PlanEmitter(this);
     this.historyReplayer = new HistoryReplayer(this);
@@ -2945,6 +3146,14 @@ export class Session implements SessionContext {
    * another `_meta.goalState` update. The retained turn host survives the
    * switch, but the subscription and the publication de-duplication state
    * belong to the old runtime and have to be rebuilt.
+   *
+   * 日本語
+   * `/clear` 後にこのセッションを Goal ランタイムへ再接続する。
+   *
+   * `Config.startNewSession()` は古いランタイムを破棄して新しいものを作るので、`#bindGoalRuntime` が
+   * 設定した `subscribe` コールバック（`MessageEmitter.emitGoalState` に届く唯一の経路）は放棄された
+   * インスタンスに残ったままになり、クライアントは二度と `_meta.goalState` 更新を受け取れなくなる。
+   * 保持しているターンホストは切替後も生きるが、購読と公開の重複排除状態は古いランタイムに属するので作り直す必要がある。
    */
   rebindGoalRuntimeForNewSession(): void {
     if (this.disposed || this.closing) return;
@@ -2959,6 +3168,8 @@ export class Session implements SessionContext {
     // `/clear` starts a new transcript chain under this long-lived Session:
     // agent text queued for the old chain must not reach the next model turn,
     // and record ids from the finalized chain must not answer a re-send.
+    // `/clear` はこの長寿命の Session の下で新しい記録チェーンを始める。古いチェーン向けに溜めた
+    // エージェントテキストを次のモデルターンに届けてはならず、確定済みチェーンのレコード ID で再送に応答してもならない。
     this.pendingExternalAgentContext.clear();
     this.#externalRecordIds.clear();
     const expired = this.takeQueuedPeerDeliveries(this.config.getSessionId());
@@ -2985,6 +3196,20 @@ export class Session implements SessionContext {
    * recovered and the replay ended on a running card a build before #7895
    * wrote, the card would otherwise be the last word on a Goal nothing
    * drives; see `legacyGoalSupersession` for when that applies.
+   *
+   * 日本語
+   * 履歴再生の後に、復元した Goal 状態を 1 回だけ公開する。
+   *
+   * Goal の復元は `Config` のコンストラクタで（この Session ができるずっと前に）走るため、`restore()` の
+   * 訂正通知は聞き手ゼロに届き、再生は記録をそのまま流す。ここで再公開すると、正となる状態が再生された
+   * カードの「後」に来る。これが重要な順序。`#publishGoalState` は `(cause, snapshot)` で重複排除するので、
+   * 購読で既に届いていれば何もしない。
+   *
+   * 状態の代わりに末尾の `cleared` カードを出す場合が 2 つある。(1) 復元自体が失敗した場合（不正または
+   * 未来スキーマの `goal_state` レコードで `recoverGoalFromRecords` が `unsupported` を返す）。公開する状態が
+   * 無く、劣化した `/goal` は原因を示さず答えるのでセッション内コマンドでもストリームを訂正できない。
+   * (2) 何も復元されず、再生が #7895 以前のビルドが書いた running カードで終わった場合。放置すると、
+   * 誰も駆動していない Goal についてそのカードが最終状態になってしまう（`legacyGoalSupersession` 参照）。
    */
   async publishRecoveredGoalState(
     replayedRecords?: readonly ChatRecord[],
@@ -3019,6 +3244,13 @@ export class Session implements SessionContext {
    * Goal is already published, and a restore still pending behind the
    * session writer cannot recover anything from a page that ends on a
    * legacy card.
+   *
+   * 日本語
+   * ページが #7895 以前のビルドの running カードで終わり、このセッションが Goal を駆動していない場合に、
+   * ライブ再生が末尾に付ける `cleared` カード。それ以外は空（`legacyGoalSupersession` 参照）。
+   *
+   * ランタイムを待たず現状のまま読む: ライブセッションの Goal は既に公開済みで、セッションの
+   * 書き込み処理の後ろで保留中の復元も、旧形式カードで終わるページからは何も復元できないため。
    */
   renderLegacyGoalSupersession(
     replayedRecords: readonly ChatRecord[],
@@ -3087,6 +3319,10 @@ export class Session implements SessionContext {
    *
    * Emitted, not recorded: the transcript keeps its `set` card, so a later
    * resume that can recover the goal still finds it.
+   *
+   * 日本語
+   * 保存状態をランタイムが読めなかったアクティブな Goal について、末尾の `cleared` カードを送出する。
+   * 送出するだけで記録はしない: 記録には `set` カードが残るので、後で Goal を復元できる再開時にはまだ見つかる。
    */
   async #supersedeUnrestorableGoal(
     replayedRecords?: readonly ChatRecord[],
@@ -3190,6 +3426,14 @@ export class Session implements SessionContext {
       // goal hangs in `claimGoalTurn` behind the leaked permit. Settling is
       // safe to repeat -- it no-ops once the permit is no longer current,
       // and it swallows its own errors.
+      //
+      // 日本語
+      // `prompt()` は、ターンを確定させる finally を持つ try に到達する前に reject しうる
+      // （`assertCanStartTurn` の 'Session is closing' や、記録の書き込みバリアの例外）。その時点で
+      // ターンは既に `goalQueue` から取り出されているので、ここで確定させないとランタイムは
+      // `currentPermit` と `activity: 'running'` を永遠に持ち続け、継続がスケジュールされず、アクティブな
+      // Goal を持つ以後のプロンプトはすべて漏れた許可の後ろで `claimGoalTurn` に詰まる。確定は繰り返しても
+      // 安全（許可がもう現在のものでなければ何もせず、自分のエラーは握りつぶす）。
       await this.#settleGoalTurn(
         turn,
         undefined,
@@ -3216,6 +3460,7 @@ export class Session implements SessionContext {
 
   #waitForMidTurnHandoff(): void {
     // Let the old turn finish while the host resolves and runs queued prompts.
+    // ホストがキュー済みプロンプトを解決・実行する間に、古いターンを終わらせる。
     const handoff = this.client.extMethod(MID_TURN_GOAL_HANDOFF_METHOD, {
       sessionId: this.sessionId,
     });
@@ -3238,10 +3483,22 @@ export class Session implements SessionContext {
    * degraded-persistence fallback settles a model-started turn through
    * `releaseTurn`, and only this confirmation keeps that turn's objective
    * announcement from rolling back and re-firing on the next continuation.
+   *
+   * 日本語
+   * 継続（continuation）のプロンプトがモデルに届いたことを確定させる。
+   *
+   * `startGoalTurn` はキュー投入時点で解決するので、ランタイムは確定時に「届いたターン」と
+   * 「キューにあるだけのターン」を区別できない。`#settleGoalTurn` の永続化劣化時フォールバックは
+   * モデル開始済みのターンを `releaseTurn` で確定させるが、この確認があって初めて、そのターンの目的
+   * 告知が巻き戻されて次の継続で再送されるのを防げる。
    */
   /**
    * The Goal turn's model request went out: `#settleGoalTurn` finishes it
    * rather than releasing it, and a continuation's objective was delivered.
+   *
+   * 日本語
+   * Goal ターンのモデルリクエストが送信された: `#settleGoalTurn` はこれを解放ではなく完了として扱い、
+   * 継続の目的（objective）は届いたものとみなす。
    */
   #markGoalModelStarted(turn: AcpGoalTurn): void {
     turn.modelStarted = true;
@@ -3275,6 +3532,8 @@ export class Session implements SessionContext {
       if (!turn.modelStarted) {
         // A blocked Managed session refuses every turn before the model, so
         // a continuation would be refused again at once, without end.
+        // ブロックされた Managed セッションはモデル呼び出し前に全ターンを拒否するので、継続しても
+        // 即座に再拒否され、それが終わりなく続いてしまう。
         const managedSessionBlock = this.config.getManagedSessionBlock?.();
         const pauseReason =
           turn.controller.signal.reason === SESSION_DISPOSE_ABORT_REASON
@@ -3320,6 +3579,12 @@ export class Session implements SessionContext {
       // the runtime's current permit, hanging every later goal turn. The
       // headless path (`failClosedActiveGoalTurn`) already isolates the
       // same flush for the same reason.
+      //
+      // 日本語
+      // 確定処理は flush の失敗に耐えなければならない。`ChatRecordingService` は書き込み失敗
+      // （例: 記録ファイルのリースを他者に取られた）を永続的にラッチし、以後すべての `flush()` で再 throw する。
+      // ここで例外が出ると finishTurn/pause/releaseTurn が飛ばされ、ランタイムの現在の許可が取り残されて
+      // 以後の Goal ターンがすべて止まる。headless 側（`failClosedActiveGoalTurn`）も同じ理由で同じ flush を隔離している。
       try {
         await this.config.getChatRecordingService()?.flush();
       } catch (error) {
@@ -3341,6 +3606,13 @@ export class Session implements SessionContext {
       // pure timing. Without this, the same user action persists the goal as
       // either active-with-handoff or paused depending on where the abort
       // landed, and the paused branch silently stops the autonomous loop.
+      //
+      // 日本語
+      // 新しく届いたユーザープロンプトに先取りされたターンは失敗ではなく引き継ぎ（handoff）。Goal ターン
+      // 実行中は `this.pendingPrompt` がそのターン自身のコントローラーなので、新プロンプトは
+      // NEW_PROMPT_ABORT_REASON でこれを中断する。その中断がきれいな `cancelled` 停止理由として出るか、
+      // モデル通信の await からの例外として出るかは単なるタイミング次第。この判定が無いと、同じユーザー操作でも
+      // 中断の着地点によって Goal が「引き継ぎ付きでアクティブ」か「一時停止」かに分かれ、後者では自律ループが黙って止まる。
       const interruptedForUserInput =
         turn.controller.signal.reason === MID_TURN_SEND_NOW_ABORT_REASON;
       const supersededByNewPrompt =
@@ -3354,6 +3626,14 @@ export class Session implements SessionContext {
       // that list pause alike but do not read alike: the interrupted abort
       // reason means the client or host cancelled the prompt, so only a user
       // cancel may name the user.
+      //
+      // 日本語
+      // リストは 2 つでなく 1 つ: 一時停止するかを決める原因と、一時停止の名目になる原因は同じもの。
+      // 別々に列挙すると、5 つ目の原因がコンパイルを通り正しく一時停止しつつ失敗側の分岐に落ち、
+      // ジャーナル・`_meta.goalState` 更新・カードで停止理由を誤表示しても、テストでは検出できない。
+      // リスト内の 2 種のキャンセルは一時停止の仕方は同じだが表記が違う: interrupted の中断理由は
+      // クライアントまたはホストがプロンプトをキャンセルしたことを意味するので、「ユーザー」と名乗れるのは
+      // ユーザーキャンセルだけ。
       const pauseReason = supersededByNewPrompt
         ? undefined
         : cancelledTurn
@@ -3374,6 +3654,13 @@ export class Session implements SessionContext {
       // `running`, so every later prompt hangs in `claimGoalTurn`. Fall back
       // to the in-memory-only `releaseTurn`; a turn that was meant to pause
       // must not be requeued when persisting that pause fails.
+      //
+      // 日本語
+      // 上の flush と同じ「書き込み失敗ラッチ」の危険が 1 段後ろにある: `pause` も `finishTurn` も
+      // `appendRecordStrict` で永続化し、ラッチされた失敗を永遠に再 throw する。それを外へ逃がすと
+      // `currentPermit` が残りランタイムが `running` のままになり、以後のプロンプトが `claimGoalTurn` で詰まる。
+      // そこでメモリ上だけの `releaseTurn` にフォールバックする。一時停止するはずだったターンは、
+      // その永続化に失敗しても再キューしてはならない。
       try {
         if (
           pauseReason !== undefined &&
@@ -3436,7 +3723,7 @@ export class Session implements SessionContext {
     }
   }
 
-  /** The reason a Goal turn that failed pauses with. */
+  /** The reason a Goal turn that failed pauses with. （失敗した Goal ターンが一時停止する際の理由） */
   #goalFailurePauseReason(failure: string): string {
     return this.config.getManagedSessionBlock?.()
       ? GOAL_PAUSE_REASON_MANAGED_SESSION_BLOCKED
@@ -3448,6 +3735,11 @@ export class Session implements SessionContext {
    * under its permit. The round's own signal is the Goal signal, so the
    * client leaves a cancelled or cut-short round to `#settleGoalTurn`, and
    * pauses a Goal itself only when the round fails, loops or hits a cap.
+   *
+   * 日本語
+   * Goal ターンのモデルラウンドを、その許可（permit）の下で共有ループ上で走らせるための送信オプション。
+   * ラウンド自身のシグナルは Goal のシグナルなので、クライアントはキャンセル・打ち切りされたラウンドを
+   * `#settleGoalTurn` に任せ、自分で Goal を一時停止するのはラウンドが失敗・ループ・上限到達した時だけ。
    */
   #sharedGoalRoundOptions(
     turn: AcpGoalTurn,
@@ -3473,6 +3765,11 @@ export class Session implements SessionContext {
    * Pauses the canonical runtime, the way the TUI's interrupted-exit path
    * does: left active, `finishTurn` would mint the next continuation and a
    * Stop hook that always blocks would loop the session forever.
+   *
+   * 日本語
+   * Stop フックのブロック回数上限に達したとき、自律 Goal ループを止める。
+   * TUI の中断終了経路と同様に正規のランタイムを一時停止する。アクティブのままだと `finishTurn` が次の
+   * 継続を作り、常にブロックする Stop フックによってセッションが永遠にループしてしまう。
    */
   async #pauseGoalForStopHookCap(): Promise<void> {
     try {
@@ -3537,6 +3834,8 @@ export class Session implements SessionContext {
         : buildPermissionRequestContent(confirmationDetails);
     // Resolves against the parent session's registry; per-agent MCP tools
     // fall back to the bare tool name (the mcp details still carry serverName).
+    // 親セッションのレジストリで解決する。エージェント固有の MCP ツールは素のツール名に
+    // フォールバックする（mcp の詳細情報には serverName が残る）。
     const { title, locations, kind } = this.toolCallEmitter.resolveToolMetadata(
       approval.name,
       rawArgs,
@@ -3724,6 +4023,13 @@ export class Session implements SessionContext {
    * unless only shells moved to the background were left: their batch ends
    * and its tool boundary brings the input into this turn.
    * Ignored between turns, where the host promotes the queue itself.
+   *
+   * 日本語
+   * キュー済みのターン途中入力を「今すぐ届けて」というホストからの要求。割り込み可能なモデル応答なら
+   * 即座に取り込む。ツール呼び出しを始めた応答やその呼んだツールはツール境界でしか取り込めないので、
+   * 代わりにターンを終了し、ホストが入力を次のプロンプトとして送る。ただし残っているのがバックグラウンドへ
+   * 移したシェルだけなら、そのバッチが終わりツール境界で入力がこのターンに入る。
+   * ターンとターンの間は無視する（その場合はホスト自身がキューを繰り上げる）。
    */
   sendMidTurnInputNow(): void {
     const pending = this.pendingPrompt;
@@ -3735,6 +4041,9 @@ export class Session implements SessionContext {
     // ends and the tool boundary brings the input into this turn. Only a turn
     // whose tool phase takes Send now moves its shells; a channel turn keeps
     // tool-boundary delivery.
+    // 実行中のフォアグラウンドシェルはバックグラウンドで動き続け、そのツール呼び出しは即座に確定する。
+    // そうしたシェルしか残っていなければバッチが終わり、ツール境界で入力がこのターンに入る。シェルを
+    // 移すのは「ツールフェーズが Send now を受けた」ターンだけで、チャネルのターンはツール境界での配信のまま。
     const moving =
       this.midTurnToolPhaseFor === pending.signal
         ? this.#moveShellsToBackground(pending.signal)
@@ -3745,6 +4054,10 @@ export class Session implements SessionContext {
     // promoted when the turn ends; a drain still out brings it into this
     // turn. Input a timed-out drain handed over late waits for the tool
     // boundary, and the newer input with it, so the two stay in order.
+    // ホストがこの要求を送るのはユーザー入力を保持している間だけで、入力を取ったドレインがすべて応答した
+    // 後に、同じ順序保証付き接続上で送る。出ているドレインが無ければ入力はまだホストにあり、ターン終了時に
+    // 繰り上げられる。出ているドレインがあればそれが入力をこのターンに持ち込む。タイムアウトしたドレインが
+    // 遅れて渡した入力はツール境界まで待ち、より新しい入力もそれと一緒に待つので順序が保たれる。
     const shouldInterrupt = () =>
       this.pendingPrompt === pending &&
       this.midTurnDrainsInFlight === 0 &&
@@ -3757,6 +4070,7 @@ export class Session implements SessionContext {
         : undefined;
     // With no call left, the batch ends and its tool boundary brings the
     // input in, unless drains are off and the boundary takes nothing.
+    // 呼び出しが残っていなければバッチが終わり、ツール境界で入力が入る（ドレインが無効で境界が何も取らない場合を除く）。
     const boundaryTakesInput = () =>
       !this.midTurnDrainUnavailable && batch?.count() === 0;
     const waiting = this.midTurnShellWait;
@@ -3773,11 +4087,13 @@ export class Session implements SessionContext {
     }
     // A later Send now can move a shell that just started. It supersedes
     // the previous wait and keeps waiting for the shells moved earlier.
+    // 後からの Send now は起動直後のシェルも移せる。それは前の待機を置き換え、先に移したシェルも引き続き待つ。
     const shells = new Set([...(previous?.shells ?? []), ...moving]);
     const wait = { turn: pending.signal, batch, shells };
     this.midTurnShellWait = wait;
     // Once the shells' calls settle, other calls still running would hold
     // the input, so the turn is interrupted instead.
+    // シェルの呼び出しが確定した後も他の呼び出しが動いていれば入力が止まってしまうので、代わりにターンを中断する。
     void Promise.all(Array.from(shells, (shell) => shell.settled)).then(() => {
       if (this.midTurnShellWait !== wait) return;
       this.midTurnShellWait = undefined;
@@ -3817,7 +4133,7 @@ export class Session implements SessionContext {
     shell.settle();
   }
 
-  /** A settled tool batch leaves no shell of its turn movable. */
+  /** A settled tool batch leaves no shell of its turn movable. （確定したツールバッチのターンには、移動可能なシェルを残さない） */
   #settleMovableShells(turn: AbortSignal): void {
     for (const [callId, shell] of this.movableShells) {
       if (shell.turn === turn) this.#settleMovableShell(callId);
@@ -3825,7 +4141,8 @@ export class Session implements SessionContext {
   }
 
   /** Moves the turn's running foreground shells to the background; returns
-   * every shell moved and not settled yet, including earlier moves. */
+   * every shell moved and not settled yet, including earlier moves.
+   * （ターンの実行中フォアグラウンドシェルをバックグラウンドへ移す。以前に移したものも含め、移動済みで未確定のシェルをすべて返す） */
   #moveShellsToBackground(turn: AbortSignal): MovableShell[] {
     const moving: MovableShell[] = [];
     for (const shell of this.movableShells.values()) {
@@ -3837,6 +4154,7 @@ export class Session implements SessionContext {
         let moved = this.shellsMovedFor.get(turn);
         if (!moved) {
           // Only the current prompt's turn moves shells.
+          // シェルを移すのは現在のプロンプトのターンだけ。
           moved = { admission: this.pendingPromptAdmissionSignal, shells: [] };
           this.shellsMovedFor.set(turn, moved);
         }
@@ -3859,7 +4177,9 @@ export class Session implements SessionContext {
 
   /** A Stop (not Send now) stops the shells moved by the turns it stops
    * that have not settled yet: every such turn without `admission`, else the
-   * turn of that prompt admission. */
+   * turn of that prompt admission.
+   * （Stop（Send now ではない）は、止めるターンが移した未確定のシェルを止める。`admission` 未指定なら
+   * そうしたターンすべて、指定時はそのプロンプト受付のターンが対象） */
   #stopMovedShells(admission?: AbortSignal): void {
     for (const [turn, moved] of this.shellsMovedFor) {
       if (admission && moved.admission !== admission) continue;
@@ -3958,6 +4278,7 @@ export class Session implements SessionContext {
         : undefined;
     // Only the Guard claim borrows the waiting prompt's ownership. Background
     // tools must keep their independent invocation context.
+    // 待機中プロンプトの所有権を借りるのは Guard の取得だけ。バックグラウンドツールは独立した呼び出しコンテキストを保つ。
     const ownerPromptId =
       background?.active && background.sessionId === this.sessionId
         ? background.turn.turnId
@@ -4219,6 +4540,19 @@ export class Session implements SessionContext {
    * A tool-initiated request runs while the caller's turn is suspended in the
    * tool await — safe because the ACP channel supports concurrent bidirectional
    * in-flight requests and prompts serialize per-session, not per-child.
+   *
+   * 日本語
+   * サブセッション生成器を ACP の `extMethod` リクエスト経路でデーモンに配線する。呼び出し元は
+   * `create_sub_session` ツール（モデル起点）。デーモン接続セッションでのみ配線する: デーモンは生成する
+   * 子プロセスすべてに `QWEN_CODE_SERVE=1` を付ける（`acp-bridge/src/spawnChannel.ts` と
+   * `serve/channel-worker-supervisor.ts` 参照）。単体の `--acp` セッション（同じコマンドラインを起動する
+   * エディタ連携）は相手がエディタで、ブリッジの `qwen/control/*` を実装していないため、生成器があっても
+   * 全呼び出しが JSON-RPC -32601 で失敗するツールを動かすだけになる。対話 TUI / headless はそもそも
+   * Session を作らない。生成器が無い場合、{@link registerCreateSubSessionTool} と core 側のゲートは、
+   * 永遠に動かないツールを宣言する代わりにモデルの行動空間から外す。
+   *
+   * ツール起点の要求は呼び出し元のターンがツールの await で停止している間に走る。ACP チャネルは
+   * 双方向の同時実行中リクエストに対応し、プロンプトは子プロセス単位ではなくセッション単位で直列化されるので安全。
    */
   #registerSubSessionSpawner(): void {
     if (process.env[QWEN_CODE_SERVE_ENV] !== '1') {
@@ -4235,6 +4569,7 @@ export class Session implements SessionContext {
         });
       } catch (error) {
         // The daemon's refusal reason arrives as the RPC error's data.details.
+        // デーモンの拒否理由は RPC エラーの data.details として届く。
         const details =
           isRecord(error) && isRecord(error['data'])
             ? error['data']['details']
@@ -4270,6 +4605,7 @@ export class Session implements SessionContext {
         if (req.completion === 'sent') {
           // The completion arrives under this id, so the Todo Stop Guard
           // links it to the work that asked for it.
+          // 完了通知はこの ID で届くので、Todo Stop Guard はそれを依頼元の作業と結び付けられる。
           this.relatedAgentIds.add(
             typeof resp['taskId'] === 'string' && resp['taskId']
               ? resp['taskId']
@@ -4377,6 +4713,7 @@ export class Session implements SessionContext {
       }
       // A daemon that predates gated tasks echoes no `gate`; cron_create
       // reads the absence as a dropped gate.
+      // ゲート付きタスク以前のデーモンは `gate` を返さない。cron_create はその欠落を「ゲートが落とされた」と解釈する。
       const gate = resp['gate'];
       return {
         id: resp['id'],
@@ -4573,10 +4910,16 @@ export class Session implements SessionContext {
    * cron_delete for the whole first turn and unfired while the session
    * idles before any prompt — the TUI equivalent enables durable cron on
    * mount.
+   *
+   * 日本語
+   * セッション生成時に cron スケジューラーを開始する。永続タスクはディスク上にあり、最初のプロンプトの
+   * 終わり（prompt() 末尾のターン内開始）まで待つと、最初のターン中ずっと cron_list / cron_delete から
+   * 見えず、プロンプト前のアイドル中にも発火しない。TUI 側でもマウント時に永続 cron を有効化している。
    */
   startCronScheduler(): void {
     if (this.#isAutomaticWorkHeld()) return;
     // Best-effort: a cron startup failure must not break session creation.
+    // ベストエフォート: cron の起動失敗でセッション生成を失敗させてはならない。
     this.#startCronSchedulerInRuntime().catch((error) => {
       debugLogger.warn(
         `Cron scheduler startup failed [session ${this.sessionId}]: ${error}`,
@@ -4612,17 +4955,24 @@ export class Session implements SessionContext {
         // projection visible. Once persistence is observed the entry is
         // retired via the snapshot-persisted callback, so absence here
         // afterwards means the run was deleted and must stay gone.
+        // 未永続化（書き込み保留中か失敗）: キャッシュした射影を表示し続ける。永続化を観測したら
+        // スナップショット永続化コールバックでエントリを退役させるので、その後ここに無ければ実行は
+        // 削除済みであり、消えたままにしなければならない。
         byRunId.set(runId, snapshot);
       } else {
         // A persisted copy is the newer authoritative projection: the
         // runId settled (possibly re-run in another session), so a stale
         // cache must not shadow it.
+        // 永続化済みのコピーがより新しい正の射影: その runId は確定済み（別セッションで再実行された
+        // 可能性もある）なので、古いキャッシュで覆い隠してはならない。
         this.unpersistedWorkflowHistory.delete(runId);
       }
     }
     // R7-4: the returned/stored history is the capped display window, but
     // deletion must reason about the whole merged set — keep it before the
     // slice rather than making callers re-derive it.
+    // 返却・保存する履歴は上限で切った表示用の窓だが、削除はマージした全体集合で判断する必要がある。
+    // 呼び出し側に再導出させず、切り取る前にここで保持しておく。
     this.mergedWorkflowRunIds = new Set(byRunId.keys());
     this.workflowHistory = [...byRunId.values()]
       .sort((a, b) => b.startTime - a.startTime)
@@ -4666,6 +5016,14 @@ export class Session implements SessionContext {
     // undeletable. `deleteWorkflowSnapshot` already tolerates an absent
     // target, so widening the gate cannot delete something that is not
     // there.
+    //
+    // 日本語
+    // 所属判定は上限で切った窓ではなく、クライアントが「見える」ものすべてに対して行う。
+    // `buildSessionTasksStatus` はレジストリの全エントリを無条件に送るが、`refreshWorkflowHistory` は
+    // startTime 順に MAX_RETAINED_SNAPSHOTS で切り詰める。そのため、新しい実行が約 30 件始まった後に
+    // 確定した長時間実行はレジストリ経由では一覧に残るのに窓からは外れ、上限付きの判定は永遠に
+    // `{changed: false}` を返していた（終了済み・ハンドル無し・他セッションでも非稼働なのに、窓のせいだけで
+    // 削除不能だった）。`deleteWorkflowSnapshot` は対象が無くても許容するので、判定を広げても存在しないものを消すことはない。
     if (
       !this.mergedWorkflowRunIds.has(runId) &&
       registry.get(runId) === undefined &&
@@ -4678,6 +5036,9 @@ export class Session implements SessionContext {
     // on whether the run is still active here — so `false` for an entry
     // that exists means the run re-registered and must not be reported
     // deleted; a persisted-only run has no entry to retire.
+    // ストアに触る前にレジストリのエントリを退役させる。`removeTerminal` は稼働中またはハンドル保持中の
+    // エントリを拒否する（ここで実行がまだ有効かについてのレジストリ自身の最終判断）。よってエントリが
+    // あるのに `false` なら、その実行は再登録されたので削除済みと報告してはならない。永続化のみの実行には退役させるエントリが無い。
     if (registry.get(runId) !== undefined && !registry.removeTerminal(runId)) {
       return false;
     }
@@ -4705,6 +5066,15 @@ export class Session implements SessionContext {
    *
    * The R7-5 persisted latch is deliberately kept: a late terminal
    * emission for the deleted run must still not re-insert it.
+   *
+   * 日本語
+   * 別セッションが共有ストアから `runId` を削除した。削除順序の印は Session 単位（このセッションが
+   * 発行した削除を記録する）だが、ストアと削除の入口はプロセス全体で共有される。これが無いと、
+   * 別セッションの削除が反映される前にディレクトリ読み取りを始めたこちらの更新が古い一覧をマージし、
+   * 相手のクライアントが「消えた」と告げられたばかりの実行を再公開してしまう。相手のタスク変更 claim の
+   * 下で呼ばれ、レジストリの `removeTerminal` 一掃と対称になっている。
+   *
+   * R7-5 の永続化ラッチは意図的に維持する: 削除された実行の遅れた終了通知で再挿入させないため。
    */
   noteExternalWorkflowDeletion(runId: string): void {
     this.workflowDeletionSeqByRunId.set(runId, ++this.workflowDeletionSeq);
@@ -4724,6 +5094,9 @@ export class Session implements SessionContext {
       // (a retry/resume reuses it), so its next settlement must be
       // remembered again — release the R7-5 latch here rather than
       // wiring a second registry callback for it.
+      // アクティブ状態に戻った＝この runId が新たに登録された（リトライ・再開は ID を再利用する）ので、
+      // 次の確定は再び記憶しなければならない。そのための 2 つ目のレジストリコールバックを配線する代わりに、
+      // ここで R7-5 のラッチを解除する。
       this.persistedWorkflowRunIds.delete(entry.runId);
       return;
     }
@@ -4740,6 +5113,16 @@ export class Session implements SessionContext {
     // the life of the session. Released at the top of this method when
     // the runId comes back non-terminal (a retry/resume re-registers it)
     // so a genuine re-run of the same runId is remembered again.
+    //
+    // 日本語
+    // R7-5: 退役は 1 回限りではなくラッチ。レジストリのディスパッチ排出コールバック（onAgentCompleted /
+    // onBudgetUpdated / onDispatchSettled）は終了済みエントリにもステータスによる絞り込み無しで変更通知を
+    // 出し、実行中のディスパッチはスナップショット書き込みをまたいで排出を続ける。そのため終了通知は
+    // `notifySnapshotPersisted` がキャッシュを退役させた「後」に来るのが普通。このガードが無いと遅れた通知の
+    // たびに実行が「未永続化」として再挿入され、別セッションの削除が次の更新で取り消されていた（ディスクに
+    // 無くキャッシュにあると保留中の書き込みに見えるため、削除した実行が再公開されセッションの間ずっと残る）。
+    // runId が非終了状態で戻ってきたら（リトライ・再開で再登録）このメソッド冒頭で解除し、同じ runId の
+    // 本当の再実行は再び記憶する。
     if (this.persistedWorkflowRunIds.has(entry.runId)) return;
     const snapshot = toSnapshot(entry);
     this.unpersistedWorkflowHistory.set(snapshot.runId, snapshot);
@@ -4870,6 +5253,9 @@ export class Session implements SessionContext {
         // poisoning the activation would outlive it, so the next commit
         // retries. Any terminal refusal (the host is shutting down, the
         // binding is broken) stays poisoned.
+        // エンジン隔離による拒否は停止が証明されれば解除される。有効化を失敗状態（poisoned）にすると
+        // それより長く残ってしまうので、次のコミットで再試行させる。終端的な拒否（ホストが終了中、
+        // バインディングが壊れている）は失敗状態のままにする。
         if (isManagedEngineQuarantineRefusal(error)) {
           activation.state = 'pending';
           activation.error = undefined;
@@ -5109,6 +5495,21 @@ export class Session implements SessionContext {
    * settles them itself, so its own count is both authoritative and strictly
    * wider than anything reported from here (it covers prompts still waiting in
    * the FIFO, which the child cannot see).
+   *
+   * 日本語
+   * この Session の現在の「アクティブな作業ホールド（デーモンにセッションを回収させないための保持）」を、
+   * 呼び出しのたびに導出して返す。
+   *
+   * 実作業と並行して管理する帳簿は一切ない: エージェントのホールドはレジストリの未確定集合から、通知の
+   * ホールドはキューと受付・継続の実行中状態から直接得る。よってホールドが対象の作業より長く残ることはなく、
+   * デーモン側のキャッシュは所有者の実際の状態に収束する。
+   *
+   * エージェント区分には意図的に `hasRunningTasks()` ではなく `hasUnfinalizedTasks()` の判定を使う:
+   * キャンセルされたエージェントもまだ終了のタスク通知を出す義務があり、終わったものと扱うとデーモンが
+   * cancel → finalizeCancelled() の間に Session を回収し、その通知が宙に浮いてしまう。
+   *
+   * プロンプトは設計上含めない。デーモン自身がプロンプトを受付・キュー・配信・確定するので、その数が
+   * 正であり、ここから報告できるものより厳密に広い（子プロセスからは見えない FIFO 待ちも含む）。
    */
   collectActiveWorkHolds(
     options?:
@@ -5165,6 +5566,11 @@ export class Session implements SessionContext {
     // asked for it. The hold releases itself: registration takes over
     // with the entry's running hold, and a failed or cancelled start
     // drops the reservation via `releaseStart`.
+    // 予約済みだが未登録の実行（スクリプト読み込み中、ジャーナル再生中）は `list()` にまだ無いが、
+    // レジストリの hasRunningEntries() や削除・キャンセルの生存判定は既に稼働中として数える。ここで
+    // ホールドを読まないと、デーモン起点の条件付きクローズがセッションを破棄し、依頼したばかりの
+    // クライアントの下で開始を中断してしまう。このホールドは自然に外れる: 登録されればエントリの
+    // running ホールドに引き継がれ、開始の失敗・キャンセルでは `releaseStart` が予約を取り消す。
     for (const runId of workflowRegistry.listStartingRunIds?.() ?? []) {
       holds.push({ category: 'workflow', id: runId });
     }
@@ -5172,6 +5578,8 @@ export class Session implements SessionContext {
       // Mirror the registry's hasRunningEntries(): a paused run executes
       // nothing and no backstop would ever release the hold, so it must
       // not pin the session the way executing work does.
+      // レジストリの hasRunningEntries() と同じ判定: 一時停止中の実行は何も実行せず、ホールドを解放する
+      // 安全策も無いので、実行中の作業のようにセッションを固定してはならない。
       if (task.status === 'running' || task.status === 'pausing') {
         holds.push({ category: 'workflow', id: task.runId });
       }
@@ -5199,6 +5607,9 @@ export class Session implements SessionContext {
     // snapshots must keep their existing meaning. Registered durable tasks are
     // paused/restored by session archive/unarchive and must not block archiving
     // an idle session; only active/queued scheduled work holds the close.
+    // この保持が要るのは条件付きクローズだけで、アイドル・再読み込みやアクティブ作業のスナップショットは
+    // 従来の意味を保つ。登録済みの永続タスクはセッションのアーカイブ/解除で一時停止・復元されるので、
+    // アイドルセッションのアーカイブを妨げてはならない。クローズを止めるのは実行中・キュー済みの予定作業だけ。
     if (includeScheduledTasks && this.config.isCronEnabled?.() !== false) {
       const scheduler = this.config.getCronScheduler?.();
       const hasScheduledWork =
@@ -5231,6 +5642,8 @@ export class Session implements SessionContext {
   #hasActiveTurn(): boolean {
     // Task captures wait for queued turns; a temporary close gate must drain
     // only executing turns so it can reopen and let those queues progress.
+    // タスクのキャプチャはキュー済みターンを待つ。一時的なクローズゲートは実行中ターンだけを排出し、
+    // 再び開いてそれらのキューを進められるようにする。
     return Boolean(
       this.mcpAppCalls.size > 0 ||
         this.pendingPrompt ||
@@ -5332,6 +5745,10 @@ export class Session implements SessionContext {
         // Yield a macrotask, not just microtasks: these flags can be cleared by
         // work queued behind this loop, and re-reading them before that runs
         // would miss the settle.
+        // マイクロタスクだけでなくマクロタスク 1 つ分譲る。これらのフラグはこのループの後ろに積まれた
+        // 処理でクリアされうるので、それが走る前に読み直すと確定を見逃してしまう。
+        // 【補足】Promise の then はマイクロタスク、setImmediate はマクロタスク（イベントループの次の
+        // check フェーズ）。Java の Thread.yield() に近いが、ここでは同一スレッド上のキュー順序の話。
         await new Promise<void>((resolve) => setImmediate(resolve));
       } else {
         await new Promise<void>((resolve) =>
@@ -5451,6 +5868,9 @@ export class Session implements SessionContext {
     // prompts, but tick() would still mark durable fires (deleting
     // one-shots from disk without executing them) and the held lock
     // would block another session from taking over.
+    // スケジューラーも止める: dispose 後はドレインのガードが発火したプロンプトを捨てるが、tick() は
+    // 永続タスクの発火を記録し続け（単発タスクを実行せずにディスクから削除してしまう）、保持したロックが
+    // 他セッションの引き継ぎを妨げてしまう。
     if (this.config.isCronEnabled()) {
       this.#stopCronSchedulerInRuntime();
     }
@@ -5483,6 +5903,10 @@ export class Session implements SessionContext {
     // recreating history a sibling session just deleted. Abort BEFORE the
     // callbacks are cleared so the cancellation still reaches this
     // session's own bookkeeping.
+    // R7-10: 上のエージェントレジストリと同じ扱いにする。これが無いとワークフローがセッション削除後も
+    // 生き残る（close/kill/shutdown は強制的な意味論で、バックグラウンド実行は切り離されたコントローラーを
+    // 持つ）。誰にも見えない孤児がスナップショットを書き続け、別セッションが削除したばかりの履歴を
+    // 再作成してしまう。キャンセルがこのセッション自身の帳簿に届くよう、コールバックをクリアする前に中断する。
     this.config.getWorkflowRunRegistry().abortAll();
     this.config.getWorkflowRunRegistry().setCompletionCallback(undefined);
     this.config
@@ -5513,6 +5937,10 @@ export class Session implements SessionContext {
   /**
    * Load the session's Mods. Must be called AFTER history replay, so that
    * they do not hear historical messages.
+   *
+   * 日本語
+   * セッションの Mod を読み込む。過去のメッセージを Mod に聞かせないよう、必ず履歴再生の「後」に呼ぶこと。
+   * 【補足】`??=` は「左辺が null/undefined のときだけ代入」する演算子（2 回目以降の呼び出しでは何もしない）。
    */
   installMods(): void {
     this.mods ??= AcpModSession.create(
@@ -5525,7 +5953,7 @@ export class Session implements SessionContext {
     this.modsInstalled = true;
   }
 
-  /** Answers a Mod row the client draws. */
+  /** Answers a Mod row the client draws. （クライアントが描画する Mod 行の問い合わせに答える） */
   async askModRow(
     component: unknown,
     props: unknown,
@@ -5534,6 +5962,7 @@ export class Session implements SessionContext {
     if (!parseAcpModRow(component, props)) return { status: 'unhooked' };
     // The Mods start once the history is replayed; a session that started
     // without them keeps none, whatever the settings say later.
+    // Mod は履歴再生後に開始する。Mod 無しで始まったセッションは、後で設定が何であれ Mod を持たない。
     return {
       status:
         !this.modsInstalled && modsWanted(this.settings)
@@ -5545,6 +5974,12 @@ export class Session implements SessionContext {
   /**
    * Replays conversation history to the client using modular components.
    * Delegates to HistoryReplayer for consistent event emission.
+   *
+   * 日本語
+   * モジュール部品を使って会話履歴をクライアントへ再生する。一貫したイベント送出のため HistoryReplayer に委譲する。
+   * 【注意: 実装との差異】このコメントは再生処理の説明だが、直後の primeTurnFromHistory() は記録から
+   * ターン番号とバックグラウンド通知タスク ID を収集するだけ。HistoryReplayer への委譲は少し下の
+   * replayHistory() が行う（コメントの位置が実装とずれている）。
    */
   primeTurnFromHistory(records: ChatRecord[]): void {
     const turnState = collectSessionTurnState(
@@ -5585,6 +6020,8 @@ export class Session implements SessionContext {
         // Explicit caller options win: the daemon passes
         // `skipFinalizeCallIds: undefined` when it declined the re-hang, so
         // the replay finalizes the trailing question instead of skipping it.
+        // 呼び出し側の明示オプションが優先: デーモンは再保留を断ったとき `skipFinalizeCallIds: undefined` を
+        // 渡すので、再生は末尾の質問をスキップせず確定させる。
         ...options,
       });
     } finally {
@@ -5592,6 +6029,9 @@ export class Session implements SessionContext {
       // belong to finished cycles; only live updates may bind the next
       // exit_plan_mode approval, so a replayed session starts text-only —
       // even when the replay fails part-way.
+      // 再生された plan 更新も sendUpdate でリビジョンを付け直すが、それらは終わったサイクルのもの。
+      // 次の exit_plan_mode 承認に結び付けてよいのはライブの更新だけなので、再生したセッションは
+      // （再生が途中で失敗しても）テキストのみの状態から始める。
       this.clearActiveTodoPlanRevision();
     }
   }
@@ -5635,6 +6075,8 @@ export class Session implements SessionContext {
     // `getRewindCutPoint` already returns -1 when the recorder cannot resolve
     // this promptId, so a negative `recordingTurnIndex` never reaches here on
     // its own.
+    // 記録側がこの promptId を解決できなければ `getRewindCutPoint` が既に -1 を返すので、負の
+    // `recordingTurnIndex` が単独でここに来ることはない。
     if (!promptId || apiTruncateIndex < 0) {
       throw RequestError.invalidParams(
         undefined,
@@ -5651,6 +6093,8 @@ export class Session implements SessionContext {
     // Rewinding discards the timeline the active-todo reminder described:
     // clear the chain head so the next turn starts fresh instead of
     // continuing work that was rewound away.
+    // 巻き戻しはアクティブ todo のリマインダーが記述していたタイムラインを捨てる。チェーンの先頭をクリアし、
+    // 次のターンが巻き戻された作業を続けず新しく始まるようにする。
     this.activeTodoWorkChainPromptId = undefined;
     const preserveQueuedPromptPriority = this.todoStopGuardQueuedPromptPriority;
     const shouldDrainAutomaticQueues =
@@ -5672,6 +6116,16 @@ export class Session implements SessionContext {
     //
     // The file path keeps the target snapshot: the agent restores files by
     // promptId after this returns, so that snapshot must still be findable.
+    //
+    // 日本語
+    // あらゆる巻き戻し経路はこの配列の位置でターンを解決する（`getRewindSnapshots` が index を渡し、
+    // エージェントは promptId を `findIndex` で解決する）。よって位置は現在の履歴のターン番号と一致し続ける
+    // 必要がある。会話のみの巻き戻しは `FileHistoryService.rewind`（自前で包含的に切り詰める）を通らずに
+    // 後続ターンを捨てるので、ここで切り詰める必要がある。これが無いと次の巻き戻しが履歴にもう無いターンに
+    // 解決されて別のターンを切ってしまい、記録された分岐とライブ表示が食い違う。
+    //
+    // ファイル巻き戻しの場合は対象のスナップショットを残す: これが返った後にエージェントが promptId で
+    // ファイルを復元するので、そのスナップショットはまだ見つけられる必要がある。
     const survivingSnapshots = rewindFiles
       ? snapshotsBeforeRewind.slice(0, targetTurnIndex + 1)
       : snapshotsBeforeRewind.slice(0, targetTurnIndex);
@@ -5802,6 +6256,8 @@ export class Session implements SessionContext {
       return -1;
     // Read-only resolve. The snapshot listing calls this once per row, and
     // capturing here would overwrite the boundary `restoreHistory` compares.
+    // 読み取り専用の解決。スナップショット一覧は行ごとにこれを呼ぶので、ここで境界を取得すると
+    // `restoreHistory` が比較する境界を上書きしてしまう。
     const history = this.config.getLlmClient()!.getChat().getHistoryShallow();
     return findApiHistoryPromptIndex(
       history,
@@ -5832,6 +6288,8 @@ export class Session implements SessionContext {
     // Hash `restored`, not `history`: the wire echo carries a string
     // `rewindId` the captured boundary never had, and `restored` is the
     // transport-stripped form that gets installed.
+    // `history` ではなく `restored` をハッシュする: 通信で返ってきたものには取得時の境界に無かった
+    // 文字列 `rewindId` が付いており、`restored` は通信用の付加情報を除いた、実際に設定される形だから。
     if (
       this.historySnapshotBoundary?.hash ===
       createHash('sha256').update(JSON.stringify(restored)).digest('hex')
@@ -5846,6 +6304,8 @@ export class Session implements SessionContext {
     // Restoring history discards the timeline the active-todo reminder
     // described: clear the chain head so the next turn starts fresh instead
     // of continuing work the restore removed.
+    // 履歴の復元はアクティブ todo リマインダーが記述したタイムラインを捨てる。チェーンの先頭をクリアし、
+    // 次のターンが復元で消えた作業を続けず新しく始まるようにする。
     this.activeTodoWorkChainPromptId = undefined;
     this.#clearTodoStopGuardTrustAndDrainAutomaticQueues();
   }
@@ -5862,6 +6322,8 @@ export class Session implements SessionContext {
     const reason = this.#classifyPromptCancelAbortReason(requestedReason);
     // AbortSignal.reason cannot change once aborted; retain later human intent
     // on this admission only, without transferring it to another prompt.
+    // AbortSignal.reason は一度中断すると変更できない。後から来た人間の意図はこの受付にだけ保持し、
+    // 別のプロンプトには引き継がない。
     if (
       reason === USER_CANCEL_ABORT_REASON &&
       !this.userPromptCancellations.has(controller.signal)
@@ -5884,7 +6346,9 @@ export class Session implements SessionContext {
   }
 
   /** `userStop` marks the user's Stop, which also stops the shells Send now
-   * moved to the background. */
+   * moved to the background.
+   * （`userStop` はユーザーの Stop 操作を示し、その場合は Send now でバックグラウンドへ移したシェルも止める）
+   * 【補足】ACP の session/cancel 要求で呼ばれ、実行中プロンプトの AbortController を中断する。 */
   async cancelPendingPrompt(
     requestedAbortReason: string = USER_CANCEL_ABORT_REASON,
     userStop = false,
@@ -5933,6 +6397,7 @@ export class Session implements SessionContext {
     }
 
     // Cancel any in-progress cron execution
+    // 実行中の cron 処理があればキャンセルする
     if (this.cronAbortController) {
       this.cronAbortController.abort();
       this.cronAbortController = null;
@@ -5981,6 +6446,7 @@ export class Session implements SessionContext {
     this.#activeWorkChanged();
 
     // Stop scheduler and emit exit summary
+    // スケジューラーを止め、終了サマリーを送出する
     const scheduler = this.config.isCronEnabled()
       ? this.config.getCronScheduler()
       : null;
@@ -6009,6 +6475,13 @@ export class Session implements SessionContext {
     }
   }
 
+  // 【補足】prompt() は ACP の session/prompt 要求の入口（acpAgent.ts から呼ばれる）。大まかな流れ:
+  //   1. 呼び出しコンテキスト・セッション状態（closing、履歴変更中など）の検証
+  //   2. 前のプロンプト・cron・バックグラウンド通知ターンを中断し、その完了を await（履歴の整合性確保）
+  //   3. 新しい AbortController を pendingPrompt に設定（session/cancel の対象にする）
+  //   4. #executePrompt → #executePromptInner でモデルへの送信・ツール実行ループを回す
+  //   5. finally で後始末（キュー済み cron/通知のドレイン、cron スケジューラー起動、完了 Promise の解決）
+  // 戻り値 PromptResponse の stopReason（end_turn / cancelled など）がクライアントに返る。
   async prompt(
     params: PromptRequest,
     invocationContext?: InvocationContextV1,
@@ -6112,6 +6585,13 @@ export class Session implements SessionContext {
       // aborted this turn is a real failure that must surface the same way.
       // A cancel that left a Managed Runtime call's outcome unknown blocked
       // the session: that is a failure, not a cancellation.
+      //
+      // 日本語
+      // 送信ループの「制御されたキャンセル」の約束事に合わせる。後続プロンプトによる中断は、エラーが
+      // 中断そのものである場合にだけ cancelled として確定する。送信ループは NEW_PROMPT を意図的に制御された
+      // キャンセルから除外し、基盤の障害がキャンセルに紛れないようにしている。後続がこのターンを中断した後に
+      // 届いた中断以外のエラーは本物の失敗で、同じく表に出す必要がある。Managed Runtime 呼び出しの結果を
+      // 不明にしたキャンセルはセッションをブロックしたので、キャンセルではなく失敗として扱う。
       const managedOutcomeUnknown =
         error instanceof RequestError &&
         (error.data as { errorKind?: unknown } | undefined)?.errorKind ===
@@ -6196,6 +6676,8 @@ export class Session implements SessionContext {
     while (true) {
       // Registry completion and notification enqueue happen in the same turn.
       // Let both settle before interpreting an empty work set as terminal.
+      // レジストリの完了と通知のキュー投入は同じターン内で起きる。作業集合が空であることを終了と
+      // 解釈する前に、両方を確定させる。
       await new Promise<void>((resolve) => setImmediate(resolve));
       if (
         capture.daemonPromptId &&
@@ -6204,6 +6686,8 @@ export class Session implements SessionContext {
       ) {
         // The daemon FIFO cannot admit the queued prompt until this request
         // settles; its priority also keeps background notifications queued.
+        // この要求が確定するまでデーモンの FIFO はキュー済みプロンプトを受け付けられない。その優先度により
+        // バックグラウンド通知もキューに留まる。
         capture.controller.abort(NEW_PROMPT_ABORT_REASON);
       }
       if (capture.signal.aborted || this.disposed) {
@@ -6321,6 +6805,11 @@ export class Session implements SessionContext {
           // queued cron and notification work -- the release above promotes
           // the reservation, and the runtime mints a fresh continuation once
           // this prompt settles.
+          // キュー済みだが未開始のランタイム継続はランタイムの許可を握っており、`#drainGoalQueue` は
+          // このプロンプトの `pendingPrompt` で止められている。つまりドレインはこちらが終わるまで継続を
+          // 始められず、こちらは許可が空くまで始められない（デッドロック）。到着したプロンプトがキュー済みの
+          // cron・通知作業を捨てるのと同じく、これも捨てる。上の release が予約を昇格させ、このプロンプトの
+          // 確定後にランタイムが新しい継続を作る。
           for (const queued of this.goalQueue.splice(0)) {
             queued.controller.abort(NEW_PROMPT_ABORT_REASON);
             await runtime.releaseTurn(queued.turnKey);
@@ -6333,6 +6822,8 @@ export class Session implements SessionContext {
     // After writer admission, install this prompt's AbortController before
     // awaiting the previous prompt so a session/cancel during that wait
     // targets us. A cancel during admission cannot target this pending prompt.
+    // 書き込み受付の後、前のプロンプトを待つ前にこのプロンプトの AbortController を設定し、待機中の
+    // session/cancel がこちらを対象にするようにする。受付中のキャンセルはこの保留中プロンプトを対象にできない。
     this.pendingPrompt?.abort(NEW_PROMPT_ABORT_REASON);
     const pendingSend = goalTurn?.controller ?? new AbortController();
     if (turnRecording) turnRecording.abortController = pendingSend;
@@ -6389,11 +6880,14 @@ export class Session implements SessionContext {
     // generation (if any). Mirrors `pendingPrompt?.abort()` above —
     // a fresh prompt arriving means any pending suggestion would be
     // stale before it could ever render.
+    // 前のターンで生成中の follow-up 候補があれば中断する。上の `pendingPrompt?.abort()` と同様、
+    // 新しいプロンプトが来た以上、保留中の候補は表示される前に古くなっている。
     if (this.followupAbort) {
       this.followupAbort.abort();
       this.followupAbort = null;
     }
     // Abort any in-progress cron execution (user prompt takes priority)
+    // 実行中の cron 処理を中断する（ユーザーのプロンプトが優先）
     if (this.cronAbortController) {
       this.cronAbortController.abort();
       this.cronAbortController = null;
@@ -6405,22 +6899,27 @@ export class Session implements SessionContext {
         await this.cronCompletion;
       } catch {
         // Expected: cron was aborted
+        // 想定内: cron は中断された
       }
       this.cronCompletion = null;
     }
 
     // Wait for the previous prompt to finish so chat history is consistent.
+    // チャット履歴の整合性のため、前のプロンプトの終了を待つ。
     if (this.pendingPromptCompletion) {
       try {
         await this.pendingPromptCompletion;
       } catch {
         // Expected: previous prompt was cancelled or errored
+        // 想定内: 前のプロンプトはキャンセルまたはエラーで終わった
       }
     }
 
     // A background notification turn mutates the same chat history as a user
     // prompt. Abort it before awaiting the drain so user input is not blocked
     // behind notification tool calls.
+    // バックグラウンド通知ターンはユーザープロンプトと同じチャット履歴を変更する。ドレインを待つ前に中断し、
+    // ユーザー入力が通知のツール呼び出しの後ろで待たされないようにする。
     if (this.notificationAbortController) {
       this.notificationAbortController.abort();
       this.notificationAbortController = null;
@@ -6431,6 +6930,7 @@ export class Session implements SessionContext {
         await this.notificationCompletion;
       } catch {
         // Notification errors are surfaced through the session stream.
+        // 通知のエラーはセッションのストリーム経由で表に出る。
       }
     }
 
@@ -6477,6 +6977,7 @@ export class Session implements SessionContext {
     }
 
     // Cancelled while waiting for the previous prompt to finish.
+    // 前のプロンプトの終了待ちの間にキャンセルされた場合。
     if (pendingSend.signal.aborted) {
       // Release whether or not the claim got as far as building `goalTurn`.
       // `claimGoalTurn` refuses an already-aborted signal, but the abort can
@@ -6486,6 +6987,11 @@ export class Session implements SessionContext {
       // without ever running. The runtime then stays `running` forever and
       // every later goal turn blocks behind it. Releasing an unclaimed
       // reservation is a no-op, so the wider guard costs nothing.
+      // 取得が `goalTurn` の構築まで進んだかどうかに関係なく解放する。`claimGoalTurn` は中断済みシグナルを
+      // 拒否するが、許可付きで解決してからここで確認するまでのマイクロタスクの隙間に中断が入りうる。その経路では
+      // 旧来の `!goalTurn` ガードが解放を飛ばし、一度も走らず `cancelled` を返すターンが許可を握ったままになって
+      // いた。するとランタイムは永遠に `running` のままで、以後の Goal ターンがすべてその後ろで詰まる。
+      // 未取得の予約の解放は何もしないので、ガードを広げても損はない。
       if (reservedGoalRuntime && reservedGoalTurnKey) {
         await reservedGoalRuntime.releaseTurn(reservedGoalTurnKey);
       }
@@ -6530,8 +7036,18 @@ export class Session implements SessionContext {
     // loop-detected rejection and the repeated-failure guard. The ACP
     // boundary strips the channel-prompt key from untrusted callers, so
     // both decisions see only trusted values.
+    //
+    // 日本語
+    // サーバー側でのチャネル分類は 1 回だけ行い、下の拒否ゲートと #executePromptInner のガードモード選択の
+    // 両方で使う。ターンを分類するのは認証済みのチャネルプロンプト印だけ: 配信メタは呼び出し側が要求した
+    // 副作用にすぎず（応答は下の end_turn でちゃんと配信される）、それで分類させると任意の呼び出し側が自分の
+    // ターンをループ検出時の拒否や繰り返し失敗ガードから外せてしまう。ACP の境界は信頼できない呼び出し側から
+    // チャネルプロンプトのキーを除去するので、両判断とも信頼できる値だけを見る。
 
     // Track this prompt's completion for the next prompt to await
+    // 次のプロンプトが await できるよう、このプロンプトの完了を追跡する
+    // 【補足】`let resolveCompletion!:` の `!` は「確定代入アサーション」。Promise のコンストラクタ内で
+    // 代入されることをコンパイラに伝え、未初期化エラーを抑える（実行時の意味は無い）。
     let resolveCompletion!: () => void;
     this.pendingPromptCompletion = new Promise<void>((resolve) => {
       resolveCompletion = resolve;
@@ -6572,6 +7088,11 @@ export class Session implements SessionContext {
         // turns bypass the bridge entirely, so a rejection there would
         // settle the turn as failed and pause the goal without any
         // turn_error ever being published.
+        // チャネルのターンは非対話の配信: cron・バックグラウンド通知・Goal のターンと同様、穏当な end-turn 処理を
+        // 保ち、集めた応答テキストを配信できるようにする。対象はチャネルブリッジが送る認証済み
+        // CHANNEL_PROMPT_META_KEY のターンだけで、配信メタだけでは配信は予約されるがフォアグラウンドの拒否は残る。
+        // Goal ターンはブリッジを完全に迂回するので、そこで拒否するとターンが失敗として確定し、turn_error が
+        // 一度も公開されないまま Goal が一時停止してしまう。
         !channelPromptTurn && goalTurn === undefined,
         goalTurn,
         channelPromptTurn,
@@ -6637,6 +7158,8 @@ export class Session implements SessionContext {
       }
       releasePendingSend();
       // Drain any cron prompts that queued while the prompt was active
+      // プロンプト実行中にキューに溜まった cron プロンプトを処理する
+      // 【補足】`void promise` は「結果を待たずに投げっぱなしにする」意図の明示（lint の未処理 Promise 警告回避）。
       void this.#drainCronQueue();
       void this.#drainNotificationQueue();
       // Refresh the process-global cache-safe slot at the turn boundary.
@@ -6649,6 +7172,14 @@ export class Session implements SessionContext {
       // suggestion generated from a transcript missing that turn. Mirrors the
       // interactive path, which captures on every main turn in
       // `LlmClient.sendMessageStream`.
+      //
+      // 日本語
+      // ターン境界でプロセス全体共有の cache-safe スロットを更新する。`#recordPromptCompletionEffects` は
+      // managed auto-memory 有効時の新規ユーザーターンでしか取得しないが、スロットのもう 1 つの利用者である
+      // `generatePromptSuggestion`（下の `#maybeEmitFollowupSuggestion` から到達）は鮮度確認をせず、渡された
+      // ライブ履歴の末尾よりスロットを優先する。これが無いと、`end_turn` で終わる continue/retry ターンで、
+      // そのターンを欠いた記録から候補が生成されてしまう。対話経路が `LlmClient.sendMessageStream` で
+      // メインターンごとに取得しているのと同じ。
       if (completedResult.stopReason === 'end_turn') {
         this.config.getLlmClient().captureCacheSafeParams();
       }
@@ -6677,6 +7208,8 @@ export class Session implements SessionContext {
       // Preserve error.cause (e.g. UND_ERR_SOCKET: other side closed) across
       // ACP JSON-RPC; raw Error instances lose their cause when the SDK maps
       // them to Internal error with only error.message in data.details.
+      // ACP の JSON-RPC 越しに error.cause（例: UND_ERR_SOCKET: other side closed）を保持する。素の Error は
+      // SDK が Internal error に変換する際に data.details へ error.message だけを入れ、cause が失われるため。
       if (
         !(error instanceof RequestError) &&
         error instanceof Error &&
@@ -6718,6 +7251,8 @@ export class Session implements SessionContext {
         // Loop-detected turns resolved end_turn (and drained) before loop
         // stops became rejections; keep that invariant on the new path so
         // queued cron/notification work is not stranded.
+        // ループ停止が拒否扱いになる前は、ループ検出ターンは end_turn で解決して（ドレインもして）いた。
+        // 新しい経路でもその不変条件を保ち、キュー済みの cron・通知作業を取り残さない。
         rejectedByLoopProtection ||
         todoStopGuardPreparation.drainSupersededAutomaticQueues ||
         this.todoStopGuardDrainAutomaticQueuesWhenIdle ||
@@ -6730,6 +7265,8 @@ export class Session implements SessionContext {
       // The success path drains after releasePendingSend; mirror that on the
       // error path so a background-shell completion that queued mid-turn is
       // not stranded when the turn ends with a provider error.
+      // 成功経路は releasePendingSend の後でドレインする。エラー経路でも同じことを行い、ターン途中にキューに
+      // 入ったバックグラウンドシェルの完了通知が、プロバイダーエラーでのターン終了時に取り残されないようにする。
       if (shouldDrainAutomaticQueues || stillOwnsPendingPrompt) {
         void this.#drainCronQueue();
         void this.#drainNotificationQueue();
@@ -6748,6 +7285,10 @@ export class Session implements SessionContext {
       // hasPendingWork/disposed/disabled, so it only starts when a wakeup (or
       // cron job) is actually pending — otherwise the loop dies silently on
       // any post-arm error.
+      // スケジューラーは成功経路ではなく finally で開始する: ターンは LoopWakeup で wakeup を予約した後、
+      // 後のステップで例外を投げることがあるため。hasPendingWork/disposed/disabled で絞っているので、
+      // 実際に wakeup（または cron ジョブ）が保留中のときだけ開始する。そうしないと予約後のエラーで
+      // ループが黙って死ぬ。
       void this.#startCronSchedulerInRuntime();
       resolveCompletion();
       this.pendingPromptCompletion = null;
@@ -6782,10 +7323,14 @@ export class Session implements SessionContext {
 
     // Limit meaningful history while retaining trailing notifications for replay.
     // The authoritative re-detection inside prompt() uses full history to strip.
+    // 末尾の通知は再生用に残しつつ、意味のある履歴に限定する。prompt() 内の正式な再検出は
+    // 除去のために全履歴を使う。
     const chat = this.#getCurrentChat();
     // A trailing restorable ask_user_question is awaiting its restore
     // prompt, not an interruption to close: `interrupted_turn` would answer
     // the re-hung question with a synthesized failure functionResponse.
+    // 末尾の復元可能な ask_user_question は、閉じるべき中断ではなく復元プロンプト待ち。
+    // `interrupted_turn` 扱いにすると、再保留した質問に合成の失敗 functionResponse で答えてしまう。
     if (
       this.config.getRestoreAskUserQuestion?.() === true &&
       findRestorableAskUserQuestion(chat.peekLastHistoryEntry()) !== undefined
@@ -6830,6 +7375,19 @@ export class Session implements SessionContext {
     // `channelTaskCaptures.size === 0`, which `assertCanStartTurn()` does NOT
     // reject, so taking it wholesale would suppress recovery while a channel
     // task capture is queued for no admission-side reason.
+    //
+    // 日本語
+    // ターンがまだ実行中なので、継続できる確定済みターンは無い。`pendingPrompt` だけでは自動ターンを
+    // 見逃す: 通知・cron のターンは `notificationAbortController` / `cronAbortController` の下で独自の
+    // ストリーミングループを回し、pendingPrompt を設定しない。そこで受け入れるのは中立ではない——ブリッジは
+    // 受け入れた継続を通常のプロンプト受付で駆動し、それが両コントローラーを中断するので、復旧ボタンが
+    // 健全に動いているターンを殺してしまう。
+    //
+    // `isTurnIdle()` を採用せず `closing` を並べて確認する理由: クローズゲート保持中（`beginClose()` /
+    // `dispose()`）は `#hasActiveTurn()` のどのメンバーも立っていないが、`assertCanStartTurn()` は先に
+    // それで拒否する。そこで受け入れるのは、このガードが防ぐはずの往復をただ後で失敗させるだけ。また
+    // `isTurnIdle()` は `channelTaskCaptures.size === 0` も要求するが `assertCanStartTurn()` はそれを拒否しないので、
+    // 丸ごと使うとチャネルタスクのキャプチャがキューにあるだけで、受付側に理由が無いのに復旧を抑止してしまう。
     return {
       kind: recoveryPlan?.kind ?? 'clean',
       canContinue:
@@ -6874,6 +7432,15 @@ export class Session implements SessionContext {
    * prompt-admission path (`sendPrompt` with the trusted continue meta) so it is
    * tracked like any other prompt; `prompt()` then re-detects/strips
    * authoritatively. Powers `qwen/control/session/continue`.
+   *
+   * 日本語
+   * 未完了の前ターン（モデルが応答しなかった中断プロンプト、または未完了のツール呼び出しが残ったターン）を、
+   * 合成の「continue」ユーザーメッセージを注入せずに再開できるかを分類する。永続化された履歴から分類する。
+   * 前ターンがきれいに終わった場合やプロンプトが既に実行中の場合は冪等な no-op（accepted:false）。
+   *
+   * これは受け入れ/拒否の事前確認だけで、ターンは発火しない。受け入れた場合、デーモンブリッジが通常の
+   * プロンプト受付経路（信頼された continue メタ付きの `sendPrompt`）で継続を駆動し、他のプロンプトと
+   * 同様に追跡する。その後 `prompt()` が正式に再検出・除去する。`qwen/control/session/continue` の実体。
    */
   async continueLastTurn(confirmCancellation?: string): Promise<{
     accepted: boolean;
@@ -6889,6 +7456,11 @@ export class Session implements SessionContext {
       // `getRecoveryStatus()` to stay off the per-poll
       // `buildSessionContextStatus` path, and gated on a non-clean kind so
       // the ordinary "nothing to continue" no-op stays quiet.
+      // 発動した拒否理由を記録する。`canContinue` は `closing` と `#hasActiveTurn()` の各メンバーを 1 つの真偽値に
+      // まとめ、唯一の UI 利用者はそれに何も表示しないので、これが無いと漏れたフラグ（以後セッション中ずっと
+      // 復旧不能）と、健全な自動ターン実行中とを区別できない。ポーリングごとの `buildSessionContextStatus`
+      // 経路を避けるため `getRecoveryStatus()` ではなくここで記録し、通常の「継続するものが無い」no-op では
+      // 静かにするため clean 以外の種別に限る。
       debugLogger.debug('[Session] recovery canContinue vetoed', {
         kind: recovery.kind,
         closing: this.closing,
@@ -6944,6 +7516,22 @@ export class Session implements SessionContext {
    * errors. A failed suggestion is invisible to the user; a thrown
    * error here would propagate up through `prompt()` and break the
    * primary response path.
+   *
+   * 日本語
+   * 直前に完了したターンについてサーバー側で「次の発言候補（follow-up suggestion）」を生成し、デーモンの
+   * `qwen/notify/session/prompt-suggestion` 拡張通知で接続中のクライアントへ送る。CLI の `AppContainer.tsx`
+   * の統合と同じ: 同じ `generatePromptSuggestion` 呼び出し、同じ `enableCacheSharing` フラグの受け渡し、
+   * 同じ厳選された履歴末尾（`getHistoryTail(40, true)`）を使う。
+   *
+   * CLI との違い:
+   *   - `stopReason === 'end_turn'`（デーモンでの「アシスタントがきれいに終わった」）のときだけ発動する。
+   *     キャンセル・エラーのターンには候補を出さない。
+   *   - チャネルのターンはスキップする（対話 CLI にはそもそも存在しない）。
+   *   - `this.followupAbort` で中断し、次の `prompt()` と `cancelPendingPrompt()` でリセットされる。
+   *   - 除外理由のログだけを出す。採用/却下のテレメトリはクライアント側（CLI のフック）が担う。
+   *
+   * 意図的に投げっぱなし: await しない即時実行関数（IIFE）で、自分のエラーは握りつぶす。候補の失敗は
+   * ユーザーには見えないが、ここで例外が出ると `prompt()` まで伝播し本来の応答経路を壊すため。
    */
   #maybeEmitFollowupSuggestion(
     result: PromptResponse,
@@ -6952,6 +7540,8 @@ export class Session implements SessionContext {
     if (result.stopReason !== 'end_turn') return;
     // The turn answered a relayed message, not the person's prompt: a
     // suggestion after every relayed event would add a model call to each.
+    // このターンは本人のプロンプトではなく中継メッセージに答えたもの。中継イベントごとに候補を出すと
+    // そのたびにモデル呼び出しが 1 回増えてしまう。
     if (channelTurn) return;
     if (
       this.todoStopGuard.blocksUnrelatedAutomaticTurns ||
@@ -6962,6 +7552,8 @@ export class Session implements SessionContext {
     // Enabled by default — only an explicit `false` opts out. The schema
     // `default: true` isn't applied at runtime by `mergeSettings`, so an unset
     // value must be treated as enabled here.
+    // 既定で有効。明示的な `false` だけが無効化する。スキーマの `default: true` は `mergeSettings` で実行時に
+    // 適用されないので、未設定値はここで有効として扱う必要がある。
     if (this.settings.merged.ui?.enableFollowupSuggestions === false) return;
     if (this.config.getApprovalMode() === ApprovalMode.PLAN) return;
 
@@ -6994,6 +7586,9 @@ export class Session implements SessionContext {
             // is `undefined` and a `=== true` gate left the cache-aware fork
             // as dead code unless the flag was explicitly set (#9230). Mirrors
             // AppContainer — only an explicit `false` opts out.
+            // 既定で有効: スキーマは `default: true` だが `mergeSettings` はスキーマ既定値を適用しないため、未設定値は
+            // `undefined` になり、`=== true` の判定だとフラグを明示しない限りキャッシュ対応の分岐が死んだコードに
+            // なっていた（#9230）。AppContainer と同じく、明示的な `false` だけが無効化する。
             enableCacheSharing:
               this.settings.merged.ui?.enableCacheSharing !== false,
           },
@@ -7012,6 +7607,7 @@ export class Session implements SessionContext {
         } else if (r.filterReason) {
           // Mirror the CLI's suppression analytics path so server-side
           // generations are observable in the same telemetry stream.
+          // CLI の抑止分析の経路と同じにし、サーバー側の生成も同じテレメトリストリームで観測できるようにする。
           logPromptSuggestion(
             this.config,
             new PromptSuggestionEvent({
@@ -7058,6 +7654,11 @@ export class Session implements SessionContext {
     // subprocesses (and hooks) read the CURRENT session's ID instead of
     // the process-global env slot, which in daemon mode only ever holds
     // the first session created in this process.
+    // AsyncLocalStorage でこのターンをセッション ID に結び付け、シェルのサブプロセス（とフック）が
+    // プロセス全体の環境変数スロット（デーモンモードではこのプロセスで最初に作られたセッションの ID しか
+    // 持たない）ではなく「現在の」セッション ID を読むようにする。
+    // 【補足】AsyncLocalStorage は Node.js の非同期コンテキスト伝播機構で、Java の ThreadLocal に相当する
+    // ものを async/await の連鎖に対して提供する。
     const channelWorkflowOrigin = channelTurn
       ? parseChannelWorkflowOrigin(
           params._meta?.[CHANNEL_WORKFLOW_ORIGIN_META_KEY],
@@ -7068,6 +7669,9 @@ export class Session implements SessionContext {
     // background workflow to; neither has a runtime goal turn of a session
     // a channel drives. A user's own prompt from another client keeps
     // background runs: that client receives their results.
+    // 有効な起動元を持たないチャネルプロンプトには、バックグラウンドワークフローを報告するチャットが無い。
+    // チャネルが駆動するセッションのランタイム Goal ターンも同様。別クライアントからのユーザー自身の
+    // プロンプトはバックグラウンド実行を維持する（そのクライアントが結果を受け取る）。
     const backgroundWorkflowBlocked = channelTurn
       ? !channelWorkflowOrigin
       : this.servesChannel && goalTurn?.origin === 'runtime';
@@ -7131,6 +7735,7 @@ export class Session implements SessionContext {
       const result = await applyPendingGoalProposal(runtime, proposal);
       // The automatic queue remains blocked until this prompt releases its
       // completion. Cancellation during persistence must pause before then.
+      // 自動キューはこのプロンプトが完了を解放するまでブロックされたまま。永続化中のキャンセルはそれより前に一時停止させる必要がある。
       if (result.applied && (!ownsTurn() || proposal.approvalSignal?.aborted)) {
         try {
           await runtime.dispatch({
@@ -7212,6 +7817,7 @@ export class Session implements SessionContext {
         }
         if (goalTurn?.origin !== 'runtime') this.notificationsPaused = false;
         // Increment turn counter for each user prompt
+        // ユーザープロンプトごとにターンカウンタを増やす
         this.turn += 1;
 
         const promptId = this.config.getSessionId() + '########' + this.turn;
@@ -7236,6 +7842,8 @@ export class Session implements SessionContext {
           // propose_goal is natively deferred: the key arms only inside a
           // prompt, so without the reveal it would be filtered out of every
           // announcement and never be discoverable in ACP/daemon sessions.
+          // propose_goal は元から遅延（deferred）ツール: キーはプロンプト内でしか有効にならないので、露出させないと
+          // 全てのツール告知から除外され、ACP/デーモンセッションでは決して発見されない。
           this.config
             .getToolRegistry()
             .revealDeferredTool(ToolNames.PROPOSE_GOAL);
@@ -7266,6 +7874,14 @@ export class Session implements SessionContext {
         // (use-llm-stream.ts / nonInteractiveCli.ts); ACP had no equivalent.
         // enterWith (not run) so the 500-line turn body below stays unnested;
         // the binding dies with this async scope.
+        //
+        // 日本語
+        // このターンの残りの間プロンプト ID を結び付ける（#executePrompt の sessionIdContext.run ラッパーと同様）。
+        // シェルのサブプロセスは getShellContextEnvVars（QWEN_CODE_PROMPT_ID）でこれを読む。これが無いと
+        // `qwen review fetch-pr` がワークツリーのリースを記録できず、中断した /review がレビュー用ワークツリーを
+        // 残してしまう。TUI と headless はプロンプトの入口（use-llm-stream.ts / nonInteractiveCli.ts）でこの
+        // コンテキストに入るが、ACP には相当物が無かった。下の 500 行のターン本体を入れ子にしないよう run ではなく
+        // enterWith を使う。結び付けはこの非同期スコープと共に消える。
         promptIdContext.enterWith(promptId);
         const parentContext = extractDaemonTraceContext(params);
 
@@ -7287,6 +7903,7 @@ export class Session implements SessionContext {
           },
           async (): Promise<PromptResponse> => {
             // Extract text from all text blocks to construct the full prompt text for logging
+            // ログ用に全テキストブロックからテキストを抽出し、プロンプト全文を組み立てる
             const promptText = params.prompt
               .filter((block) => block.type === 'text')
               .map((block) => (block.type === 'text' ? block.text : ''))
@@ -7310,6 +7927,7 @@ export class Session implements SessionContext {
                 : [{ type: 'text', text: modelPrompt }];
 
             // Log user prompt
+            // ユーザープロンプトをテレメトリに記録する
             logUserPrompt(
               this.config,
               new UserPromptEvent(
@@ -7324,6 +7942,8 @@ export class Session implements SessionContext {
             // history (no dangling user message from the failed attempt).
             // Also skip recordUserMessage to avoid duplicating the user
             // turn in the JSONL transcript.
+            // リトライ: 孤立したユーザーエントリを取り除き、モデルにきれいな履歴（失敗した試行のぶら下がった
+            // ユーザーメッセージが無い）を見せる。JSONL 記録でユーザーターンが重複しないよう recordUserMessage も省く。
             const isRetry =
               (params as { retry?: boolean }).retry === true ||
               (params as { _meta?: Record<string, unknown> })._meta?.[
@@ -7338,6 +7958,11 @@ export class Session implements SessionContext {
             // `interrupted_turn` closes dangling tool calls with synthesized
             // error responses. Mirrors the stream-json path in
             // nonInteractiveCli.ts so both surfaces behave identically.
+            // 中断された前ターンを、合成ユーザーメッセージ無しで継続する。全履歴から分類する（除去処理は末尾の
+            // ユーザー連続部分を丸ごと取り除くので、検出はその全体を見る必要がある）:
+            // `interrupted_prompt` は孤立したユーザー連続部分を除去してから再送する（履歴は重複も欠落もしない）。
+            // `interrupted_turn` はぶら下がったツール呼び出しを合成のエラー応答で閉じる。
+            // nonInteractiveCli.ts の stream-json 経路と同じにし、両者の振る舞いを揃える。
             const isContinue =
               (params as { _meta?: Record<string, unknown> })._meta?.[
                 DAEMON_CONTINUE_META_KEY
@@ -7364,6 +7989,10 @@ export class Session implements SessionContext {
               // per-turn bookkeeping — todo work chains, file-history
               // snapshots, `conversation_finished` — so each such no-op
               // restore doesn't persist phantom records.
+              // 復元プロンプトは投げっぱなしで、再確認する状態と競合する: 末尾の質問は既に回答済みかもしれない
+              // （あるいは直接の ACP クライアントがメタキーを偽装したかもしれない）。ターンごとの帳簿処理
+              // （todo 作業チェーン、ファイル履歴スナップショット、`conversation_finished`）より前に抜け、
+              // そうした no-op の復元が幻のレコードを永続化しないようにする。
               return { stopReason: 'end_turn' };
             }
             if (
@@ -7403,6 +8032,8 @@ export class Session implements SessionContext {
               this.settings.merged.enableDelegatedPromptHooks === true;
             // Opted-in delegated text enters message admission, where hooks
             // can block it or add context before any model request.
+            // オプトインした委譲テキストはメッセージ受付を通る。そこでフックがモデルリクエスト前にブロックしたり
+            // コンテキストを追加したりできる。
             const isSlashInput =
               !checkDelegatedPrompt &&
               !isContinue &&
@@ -7417,6 +8048,9 @@ export class Session implements SessionContext {
             // user run from history before re-sending it. If the send then
             // throws before re-pushing it, the orphan would be permanently lost
             // — so hold it (and a push-count snapshot) to restore on that path.
+            // `interrupted_prompt` の継続では、再送前に孤立したユーザー連続部分を履歴から取り除く。再投入前に
+            // 送信が例外を投げると孤立部分が永久に失われるので、その経路で復元できるよう保持する（push 回数の
+            // スナップショットも）。
             let strippedOrphanEntries: Content[] | null = null;
             let orphanPushCountSnapshot = 0;
             const userTurn: UserTurnInput = { promptId };
@@ -7439,12 +8073,16 @@ export class Session implements SessionContext {
                 // History moved between continueLastTurn()'s accept and this
                 // re-detection (e.g. a concurrent turn settled it). Nothing to
                 // continue; log so an abandoned continuation is diagnosable.
+                // continueLastTurn() の受け入れからこの再検出までの間に履歴が動いた（例: 並行ターンが確定させた）。
+                // 継続するものは無い。放棄された継続を診断できるようログを残す。
                 debugLogger.warn(
                   `[Session] continue ${promptId}: no interrupted turn on re-detection, nothing to continue`,
                 );
                 // This early return sits before the send-loop try/finally that
                 // emits conversation_finished, so emit it here too — otherwise a
                 // no-op continuation silently drops turn-level telemetry.
+                // この早期 return は conversation_finished を送る送信ループの try/finally より前にあるので、
+                // ここでも送る。そうしないと no-op の継続でターン単位のテレメトリが黙って欠ける。
                 logConversationFinishedEvent(
                   this.config,
                   new ConversationFinishedEvent(
@@ -7479,9 +8117,11 @@ export class Session implements SessionContext {
             if (goalTurn?.origin === 'runtime') {
               // The automatic Goal turn was recorded above with its runtime
               // provenance and must not also appear as real user input.
+              // 自動の Goal ターンは上でランタイム由来として記録済みなので、実際のユーザー入力として重ねて記録しない。
             } else if (isContinue || isRestoreAskUserQuestion) {
               // The orphaned content is already persisted; recording a new user
               // message would duplicate the turn in the transcript.
+              // 孤立した内容は既に永続化済み。新しいユーザーメッセージを記録すると記録上ターンが重複する。
             } else if (isRetry) {
               retrySessionId = this.config.getSessionId();
               strippedRetryEntries =
@@ -7491,6 +8131,7 @@ export class Session implements SessionContext {
             } else if (!deferSlashRecording) {
               // /clear rotates the recorder, so record it before its action.
               // Private command candidates wait until command resolution.
+              // /clear は記録器を切り替えるので、その処理より前に記録する。非公開コマンドの候補はコマンド解決まで待つ。
               const attachmentReferences = readDaemonAttachmentReferences(
                 promptMetadata?.[DAEMON_ATTACHMENT_REFERENCES_META_KEY],
               );
@@ -7549,9 +8190,12 @@ export class Session implements SessionContext {
             } else if (isContinue) {
               // Non-null here: the `none` case returned early above, and both
               // interruption branches assign a concrete part list.
+              // ここでは非 null: `none` の場合は上で早期 return 済みで、2 つの中断分岐はどちらも具体的な parts を代入する。
+              // 【補足】末尾の `!` は非 null アサーション（コンパイラへの宣言のみで実行時チェックは無い）。
               parts = continuationParts!;
             } else if (isSlashInput) {
               // Handle slash command in ACP mode using capability-based filtering
+              // ACP モードのスラッシュコマンドを、機能（capability）ベースの絞り込みで処理する
               const slashCommandResult = await handleSlashCommand(
                 inputText,
                 pendingSend,
@@ -7561,6 +8205,8 @@ export class Session implements SessionContext {
                   // `/clear` swaps in a new Goal runtime under this
                   // long-lived Session; without this the goal-state
                   // subscription stays on the disposed instance.
+                  // `/clear` はこの長寿命の Session の下で新しい Goal ランタイムに差し替える。これが無いと Goal 状態の
+                  // 購読が破棄済みインスタンスに残ったままになる。
                   startNewSession: () => {
                     this.mods?.invalidateTools();
                     this.rebindGoalRuntimeForNewSession();
@@ -7582,6 +8228,7 @@ export class Session implements SessionContext {
                 this.slashCommandPolicy,
               );
               // `/clear` gave the Config a new session id.
+              // `/clear` によって Config に新しいセッション ID が割り当てられたので Mod 側も同期する。
               await this.mods?.syncSession();
 
               if (
@@ -7602,6 +8249,7 @@ export class Session implements SessionContext {
 
               // A custom command shadowing a private built-in keeps its
               // transcript records.
+              // 非公開の組み込みコマンドを上書きしたカスタムコマンドは、記録を残す。
               const resolvedCommandInfo = slashCommandResult.resolvedCommand;
               const shouldRecordSlashCommand = !(
                 resolvedCommandInfo?.kind === CommandKind.BUILT_IN &&
@@ -7654,6 +8302,7 @@ export class Session implements SessionContext {
 
               // If parts is null, the command was fully handled (e.g., /summary completed)
               // Return early without sending to the model
+              // parts が null ならコマンドが完全に処理済み（例: /summary 完了）なので、モデルへ送らず早期 return する
               if (parts === null) {
                 logConversationFinishedEvent(
                   this.config,
@@ -7668,6 +8317,8 @@ export class Session implements SessionContext {
               // Normal processing for non-slash commands. promptLast keeps the
               // user's instruction the final, prominent part when referenced
               // file/editor content is appended (issue: ACP + local qwen).
+              // スラッシュコマンド以外の通常処理。参照ファイルやエディタ内容が付け足されても、promptLast により
+              // ユーザーの指示が最後の目立つ部分になるようにする。
               parts = await this.#resolvePrompt(
                 modelPromptBlocks,
                 pendingSend.signal,
@@ -7695,6 +8346,10 @@ export class Session implements SessionContext {
             // unique-match resolver would then refuse the turn. The strip
             // comes back in history order and the recorder keys the retried
             // turn by its newest id, so only the last dead id is this turn's.
+            // 残った履歴にもう存在しない ID だけを貸し直す。ツール周回の間にキャンセルされたターンは、残った
+            // プロンプトエントリと同じ ID の継続を残す。それを再度貸すと 2 つ目のエントリに印が付き、一意一致の
+            // 解決器がターンを拒否してしまう。除去結果は履歴順に返り、記録器はリトライしたターンを最新 ID で
+            // 識別するので、このターンのものは最後の死んだ ID だけ。
             const survivingHistory = this.#getCurrentChat().getHistoryShallow();
             const lastStrippedId = strippedPromptIds.at(-1);
             const historyPromptId = isFreshUserTurn
@@ -7706,6 +8361,7 @@ export class Session implements SessionContext {
                 ? lastStrippedId
                 : undefined;
             // Channel prompts still omit the submitted_prompt provenance field.
+            // チャネルのプロンプトは引き続き submitted_prompt の由来フィールドを省く。
             const isUserSubmissionTurn = isFreshUserTurn && !channelTurn;
             const isNewUserPrompt =
               isFreshUserTurn &&
@@ -7734,11 +8390,22 @@ export class Session implements SessionContext {
             // read-only refusal; the Agent Host invocation guard stays on the
             // session Config and is evaluated by the scheduler at its
             // execution boundary.
+            //
+            // 日本語
+            // `experimental.unifiedAgentLoop`（統合エージェントループ）有効時: プロンプトはモデルラウンドを共有
+            // エージェントループのラウンド上で `LlmClient` 経由で送る。新規プロンプト（チャネル・Goal ターン含む）は
+            // UserQuery、リトライ・継続・復元は Retry、Goal ランタイムの継続はその許可の下での Goal ラウンドとして送る。
+            // その場合、現行経路がここで行っている処理を `LlmClient` 自身が行う: 受け付け判定時の UserPromptSubmit、
+            // メモリ想起、UserQuery 向けのシステムリマインダーとワークフロー意図、そして Stop フックと停止ポリシーに
+            // よる継続。ACP 側はファイル履歴スナップショット付きのユーザーターンとインタラクションのスパンを保持する。
+            // ツールバッチは共有ループのバッチ上で、ライブツールの信頼と読み取り専用拒否付きで走る。Agent Host の
+            // 呼び出しガードはセッションの Config に残り、スケジューラーが実行境界で評価する。
             const sharedModelRound =
               this.config.isUnifiedAgentLoopEnabled?.('acp') === true;
             logAgentLoopEntry(this.config, 'acp');
             // A retry, a continue or a restore re-enters a turn: its first
             // round is a Retry.
+            // リトライ・継続・復元はターンに再突入するので、最初のラウンドは Retry になる。
             const firstRoundType = isRuntimeContinuation
               ? SendMessageType.Goal
               : isFreshUserTurn
@@ -7746,6 +8413,7 @@ export class Session implements SessionContext {
                 : SendMessageType.Retry;
             // Loop protection that ends a Goal turn on the shared loop pauses
             // the Goal, as the client does when its own guard stops a round.
+            // 共有ループ上で Goal ターンを終わらせるループ保護は、クライアント自身のガードがラウンドを止めたときと同様に Goal を一時停止させる。
             const pauseGoalForLoopStop = () => {
               if (sharedModelRound && goalTurn) goalTurn.loopStopped = true;
             };
@@ -7756,6 +8424,10 @@ export class Session implements SessionContext {
             // boundary. With the switch off the turn never reaches LlmClient
             // at all: it sends through the session's own chat, so no client
             // guard or reminder can run twice.
+            // 全セッションのツールバッチは共有ループのバッチ上で走る。バッチのホストがライブツールの信頼と
+            // 読み取り専用拒否を担い、Agent Host の呼び出しガードはセッションの Config に残ってスケジューラーが
+            // 実行境界で評価する。スイッチが off ならターンは LlmClient に一切到達せずセッション自身のチャットで
+            // 送るので、クライアントのガードやリマインダーが二重に走ることはない。
             const sharedToolBatch = sharedModelRound;
             let promptAdmission: UserPromptAdmission | undefined;
             if (sharedModelRound && isNewUserPrompt) {
@@ -7768,6 +8440,7 @@ export class Session implements SessionContext {
                 });
               if (promptAdmission.blocked) {
                 // The first round reports the block without sending anything.
+                // 最初のラウンドは何も送らずにブロックを報告する。
                 debugLogger.debug(
                   `round in its own runAgentLoop call (prompt ${promptId})`,
                 );
@@ -7829,6 +8502,10 @@ export class Session implements SessionContext {
               // the same reason as there — but never when the prompt resolved
               // to no parts, where the append is the only thing keeping the
               // request non-empty (`toParts` rejects an empty array).
+              // フックからの追加コンテキストを、ユーザーが書いたテキストと区別できるよう予約タグで包んで
+              // リクエストに加える（対話経路と同じ形）。セッション履歴に同じ内容が既にあれば、対話経路と同じ理由で
+              // スキップする。ただしプロンプトが空の parts に解決された場合は除く（その場合は追加分だけがリクエストを
+              // 空でなくしているため。`toParts` は空配列を拒否する）。
               const additionalContext = decision?.additionalContext;
               if (additionalContext) {
                 const alreadyDelivered =
@@ -7839,6 +8516,7 @@ export class Session implements SessionContext {
                 if (alreadyDelivered) {
                   // A compaction inside this send replaces the history entry
                   // holding the block's only copy; the send re-appends it then.
+                  // この送信中の圧縮は、ブロックの唯一のコピーを持つ履歴エントリを置き換えてしまう。その場合は送信側が付け直す。
                   suppressedHookContext = additionalContext;
                   debugLogger.debug(
                     'UserPromptSubmit context already delivered; not appending it again',
@@ -7853,12 +8531,15 @@ export class Session implements SessionContext {
             }
 
             // On the shared round `LlmClient` starts the recall itself.
+            // 共有ラウンドでは `LlmClient` 自身がメモリ想起（recall）を開始する。
             managedMemoryRecallStarted = isFreshUserTurn;
             if (isFreshUserTurn && !sharedModelRound) {
               // Mirror LlmClient.sendMessageStream: commit a prepared
               // legacy->structured recall transition before the per-turn
               // reset, so ACP sessions leave legacy mode once migration
               // completes instead of re-scanning the corpus every turn.
+              // LlmClient.sendMessageStream と同じく、ターンごとのリセット前に準備済みの「旧形式→構造化」想起移行を
+              // 確定させる。こうして ACP セッションも移行完了後は旧モードを抜け、毎ターンのコーパス再走査をやめる。
               await this.config
                 .getLlmClient()
                 .activatePreparedMemoryRecallTransition();
@@ -7877,6 +8558,8 @@ export class Session implements SessionContext {
             // has unfinished items (todo_write deletes it on completion):
             // continue that chain instead of discarding its context with the
             // very turn that may be asking about it (#10953).
+            // リマインダーが登録済み＝前のチェーンのプランに未完了項目がある（todo_write は完了時に削除する）。
+            // それについて尋ねているかもしれないこのターンでコンテキストを捨てず、そのチェーンを継続する。
             const continuesTodoWorkChain =
               continuesCurrentWorkChain ||
               (this.activeTodoWorkChainPromptId !== undefined &&
@@ -7907,6 +8590,11 @@ export class Session implements SessionContext {
             // indexes snapshots by user-turn position, so skip them. Taken
             // here on the shared round too: a prompt cancelled before its
             // first send still keeps its user turn.
+            // このターンの前にファイル状態をスナップショットする（LlmClient.sendMessageStream の makeSnapshot と同じ）。
+            // ローカルで処理したコマンドが幻のスナップショットを作ってインデックスをずらさないよう、スラッシュコマンドと
+            // フックによる早期 return の後に置く。復元の継続はユーザーメッセージを記録せず、rewindToTurn() は
+            // ユーザーターンの位置でスナップショットを索引するので、それらはスキップする。共有ラウンドでもここで取る:
+            // 最初の送信前にキャンセルされたプロンプトもユーザーターンは残るため。
             if (!isRestoreAskUserQuestion) {
               try {
                 const fileHistoryService = this.config.getFileHistoryService();
@@ -7955,6 +8643,9 @@ export class Session implements SessionContext {
             // plan mode in ACP has no effect because the model never learns it
             // should avoid edits.
             // The client adds them to a UserQuery, not to a Retry.
+            // セッションレベルのシステムリマインダー（plan モード／サブエージェント／arena）を先頭に付け、モデルに
+            // 見せる。CLI/TUI 経路の `LlmClient.sendMessageStream` と同じ挙動。これが無いと、モデルが編集を避けるべき
+            // ことを知らないので ACP の plan モードが効かない。クライアントはこれを UserQuery に付け、Retry には付けない。
             const systemReminders =
               sharedModelRound && isFreshUserTurn
                 ? []
@@ -7991,6 +8682,7 @@ export class Session implements SessionContext {
             }
             // The legacy round bypasses LlmClient's reminder injection.
             // Resolve here before the interrupted-prompt reminder deduplication.
+            // 旧来のラウンドは LlmClient のリマインダー注入を経由しないので、中断プロンプトのリマインダー重複排除の前にここで解決する。
             const workflowIntent = sharedModelRound
               ? null
               : resolveWorkflowIntent(this.config, workflowHumanInput);
@@ -8010,6 +8702,7 @@ export class Session implements SessionContext {
               workflowReminder ? [workflowReminder] : [],
             );
             // Retry replays its original envelope without consuming a fresh turn.
+            // リトライは新しいターンを消費せず、元のエンベロープ（包み）を再生する。
             for (const entry of strippedRetryEntries) {
               for (const { text } of entry.parts ?? []) {
                 if (
@@ -8041,6 +8734,9 @@ export class Session implements SessionContext {
               // (and, if approval mode changed since, conflicting) reminders, so
               // skip when one is already present — mirrors the
               // `hasSystemReminderPart` guard in nonInteractiveCli.ts.
+              // `interrupted_prompt` の継続では、再生される孤立ユーザー部分に元の送信時に付けたリマインダーが既に
+              // 含まれていることがある。再挿入するとモデルに重複した（承認モードが変わっていれば矛盾する）リマインダーを
+              // 見せてしまうので、既にあればスキップする（nonInteractiveCli.ts の `hasSystemReminderPart` ガードと同じ）。
               const alreadyHasReminder =
                 isContinue && parts.some(isWrappedSystemReminderPart);
               if (!alreadyHasReminder) {
@@ -8048,6 +8744,8 @@ export class Session implements SessionContext {
                 // tool-result continuation (interrupted_turn) keeps tool_result
                 // blocks first, as Anthropic-compatible backends require. With
                 // no leading functionResponses this is equivalent to prepending.
+                // 先頭の functionResponse 群の後ろに挿入し、ツール結果の継続（interrupted_turn）で tool_result
+                // ブロックが先頭に来るようにする（Anthropic 互換バックエンドの要件）。先頭に functionResponse が無ければ前置と同じ。
                 parts = insertAfterFunctionResponses(parts, systemReminders);
               }
             }
@@ -8066,6 +8764,16 @@ export class Session implements SessionContext {
             // replaces nextMessage with the functionResponse), so leave the
             // notice pending until that post-answer message is built.
             // A continue whose message is dropped unsent re-arms it.
+            //
+            // 日本語
+            // フェーズ C: 1 回限りのワークツリー復元通知。セッションのワークツリーがまだ有効なとき、acpAgent が
+            // --resume / loadSession で設定する。ちょうど 1 回挿入してクリアし、以後のターンで繰り返さない。上の
+            // リマインダーと同じ「functionResponse の後に挿入」ヘルパーを使う（ぶら下がったツール呼び出しを閉じる継続は
+            // functionResponse で始まり、その前にテキストを置くと tool_result 先頭の順序に違反する）。リマインダーを
+            // 先に挿入するので、そうした継続での順序は `[...functionResponses, worktreeNotice, ...systemReminders, ...]`
+            // となり、Session.worktree.test.ts がこの順序を固定している。ask_user_question の復元はこの `parts` を送らない
+            // （nextMessage を functionResponse に置き換える）ので、回答後のメッセージが組み立てられるまで通知は保留のまま。
+            // メッセージが未送信で捨てられた continue は、通知を再度有効にする。
             let takenWorktreeNotice: string | null = null;
             if (this.pendingWorktreeNotice && !isRestoreAskUserQuestion) {
               const noticePart = {
@@ -8096,6 +8804,10 @@ export class Session implements SessionContext {
             // rebuilds from the records. Taken once, here.
             // TODO(multi-agent): a turn that fails after this point drops the
             // context from live history (resume restores it from the record).
+            // 前のターン以降に書かれたセッションのマルチエージェント用コンテキスト（エージェントの返信、@メンション）。
+            // ゲート条件は上の通知と同じ。各テキストは既に完全なエンベロープなので、system-reminder で包まずそのまま
+            // 入れる（こうするとライブ履歴が、再開時に記録から再構築されるものと一致する）。ここで 1 回だけ取り出す。
+            // TODO(multi-agent): この時点以降に失敗したターンはライブ履歴からこのコンテキストを落とす（再開時は記録から復元される）。
             if (
               this.pendingExternalAgentContext.size > 0 &&
               !isContinue &&
@@ -8126,6 +8838,15 @@ export class Session implements SessionContext {
             // tool-result and Agent-result paths, without splicing
             // model-authored plan text ahead of the user's own text into
             // append-only history on every turn.
+            //
+            // 日本語
+            // 復元ターンはリマインダーを「取って」はならない: `take` はリマインダーを消費して更新カウンタをリセットし、
+            // 復元分岐は `parts` を捨てるので、リマインダーが消えた上に、本当に必要な回答後の継続で
+            // ACTIVE_TODO_REMINDER_REFRESH_TURNS の間抑止されてしまう。
+            // ターン開始時の注入は機械的な継続向け（core のゲート packages/core/src/core/client.ts の
+            // Retry | Cron | Notification | Teammate と同じ）。通常のユーザーターンはチェーンを登録したままにして、
+            // ツール結果・Agent 結果の経路でリマインダーを有効に保つ。毎ターン、モデルが書いたプランのテキストを
+            // ユーザー自身のテキストより前に追記専用の履歴へ差し込むことはしない。
             const isMachineContinuation =
               isRetry || isContinue || isRuntimeContinuation;
             const activeTodoReminder =
@@ -8151,12 +8872,22 @@ export class Session implements SessionContext {
             // continuation later carries the same id (the entry belongs to
             // this turn), but only this prompt entry starts it, and the
             // resolver treats that one as the turn's anchor.
+            //
+            // 日本語
+            // 無条件に印を付ける: 新規ターンの送信経路での印付け（llm-chat.ts の markApiHistoryPrompt）は送信前に
+            // 中断・キャンセルされると走らないが、ループ先頭の中断処理と #preserveUnsentMessageHistory はそれでも
+            // `nextMessage` をモデル履歴に積む。印が無いと、以後セッション中ずっと巻き戻し不能になる。
+            // markApiHistoryPrompt は文字列以外の ID を無視するので二重付与にはならない。ツール周回の継続も後で同じ ID を
+            // 持つ（そのエントリはこのターンに属する）が、ターンを開始するのはこのプロンプトエントリだけで、解決器は
+            // これをターンの基準点として扱う。
             let nextMessage: Content | null = { role: 'user', parts };
             markApiHistoryPrompt(nextMessage, historyPromptId);
             let turnCount = 0;
             // Puts a continue's stripped user run back while no request has
             // re-pushed it. A later send's push leaves the counter advanced,
             // so it cannot restore twice.
+            // どのリクエストもまだ再投入していない間に、continue で除去したユーザー部分を戻す。後の送信で積まれると
+            // カウンタが進んだままになるので、二重に復元されることはない。
             const restoreStrippedOrphans = () => {
               if (
                 !strippedOrphanEntries ||
@@ -8174,6 +8905,8 @@ export class Session implements SessionContext {
             // On the shared round, a continue whose first request never went
             // out leaves history as it found it, and the notices its dropped
             // message took stay pending.
+            // 共有ラウンドで、最初のリクエストが送られなかった continue は履歴を元のまま残し、捨てたメッセージが
+            // 取っていた通知は保留のままにする。
             const putBackUnsentContinue = () => {
               if (!restoreStrippedOrphans()) return false;
               if (takenWorktreeNotice && !this.pendingWorktreeNotice) {
@@ -8183,18 +8916,24 @@ export class Session implements SessionContext {
             };
             // A continuation the client starts follows the usage of the
             // response it continues, as on the current path.
+            // クライアントが始める継続は、現行経路と同様に、継続元の応答の使用量（usage）に従う。
             let emitResponseUsage = async () => {};
             // Input the round's response took, which the round answers next.
+            // ラウンドの応答が受け取った入力（ラウンドが次に回答する）があるか。
             let roundTookInput = async () => false;
             // Keeps the turn with the session once its round's response
             // finished, to answer the input the round took.
+            // ラウンドの応答終了後もターンをセッション側に留め、受け取った入力に回答させる。
             let roundKeepTurnForInput = () => {};
             // Marks the round's Goal turn model-started once its request is
             // in history.
+            // リクエストが履歴に入ったら、ラウンドの Goal ターンを「モデル開始済み」にする。
             let roundMarkGoalModelStarted = () => {};
             // The client paused the Goal and released the turn's permit when
             // the Stop hook reached its cap. A round that still answers input
             // taken then runs outside the Goal.
+            // Stop フックが上限に達したとき、クライアントが Goal を一時停止してターンの許可を解放した。その後も
+            // 受け取った入力に答えるラウンドは Goal の外で走る。
             let goalPermitReleasedByClient = false;
             let toolLoopState = createDaemonToolLoopState();
             const resetToolLoopState = () => {
@@ -8203,6 +8942,7 @@ export class Session implements SessionContext {
             let stopHookCapped = false;
             // The shared round's stop point is the client's: the Stop hook,
             // then the Todo Stop Guard.
+            // 共有ラウンドの停止判定はクライアント側のもの: まず Stop フック、次に Todo Stop Guard。
             const todoStopGuardPolicy = sharedModelRound
               ? this.#todoStopGuardStopPolicy(
                   () => emitResponseUsage(),
@@ -8214,6 +8954,7 @@ export class Session implements SessionContext {
                   },
                   // A Goal proposal is not settled from a turn that gave
                   // way, as the session's own Stop loop blocks it.
+                  // 道を譲ったターンからは Goal 提案を確定させない（セッション自身の Stop ループがそれをブロックするのと同じ）。
                   () => this.#blockGoalProposalSettlement(responseCapture),
                 )
               : undefined;
@@ -8226,6 +8967,8 @@ export class Session implements SessionContext {
                         // under the same permit, so the client must not
                         // finish the turn at this stop: the round ends, and
                         // the turn stays with the session.
+                        // 入力を受け取った Goal ターンは同じ許可の下でそれへの回答に進むので、クライアントはこの停止点で
+                        // ターンを終えてはならない。ラウンドは終わり、ターンはセッション側に留まる。
                         continueAt: async (stop: {
                           promptId: string;
                           signal: AbortSignal;
@@ -8233,6 +8976,8 @@ export class Session implements SessionContext {
                           // The client finishes the Goal turn right after its
                           // stop policies, so delivery is marked here, not on
                           // a later model event that may never come.
+                          // クライアントは停止ポリシーの直後に Goal ターンを終えるので、来ないかもしれない後のモデルイベントでは
+                          // なく、ここで配信済みの印を付ける。
                           roundMarkGoalModelStarted();
                           const parts =
                             await todoStopGuardPolicy.continueAt(stop);
@@ -8247,6 +8992,7 @@ export class Session implements SessionContext {
               : undefined;
             // Whether the client ran the turn's memory tasks, which it does
             // when a round's response stops on its own.
+            // クライアントがターンのメモリタスクを実行したか（ラウンドの応答が自発的に止まったときに実行する）。
             let memoryTasksRanInClient = false;
             let restorePostAnswerNoticesAttached = false;
 
@@ -8260,8 +9006,17 @@ export class Session implements SessionContext {
             // (use-llm-stream.ts, which only emits in YOLO) this is
             // intentionally emitted for every mode.
             // The loop call of the turn's latest round on the shared batch.
+            //
+            // 日本語
+            // conversation_finished はターンのあらゆる終了経路（ask_user_question の復元、下のループのキャンセル／
+            // 中断／ストリーム無しによる早期 return、API エラーの throw）で発火させる必要があるので、送出は Stop フック
+            // ループだけでなくターン全体を包む finally に置く。デーモンのターンはどの承認モードでも自律的に走る（承認は
+            // このループを止めるのではなく ACP クライアントが仲介する）ので、YOLO でしか送らない CLI 側
+            // （use-llm-stream.ts）と違い、意図的に全モードで送出する。
+            // roundLoop: 共有バッチ上でのターン最新ラウンドの runAgentLoop 呼び出し。
             let roundLoop: SharedLoopRound | undefined;
             // A prompt that runs UserPromptSubmit is a turn the Mods hear.
+            // UserPromptSubmit を実行するプロンプトは、Mod に通知されるターンになる。
             const modTurn =
               !isContinue && !isRestoreAskUserQuestion && !isRuntimeContinuation
                 ? this.mods?.startTurn(
@@ -8293,6 +9048,7 @@ export class Session implements SessionContext {
                 // The permission-timeout persistence skip only needs to
                 // cover the run itself — the durable record is written on
                 // runToolCalls' return path.
+                // 権限タイムアウト時の永続化スキップは実行そのものだけを覆えばよい（永続レコードは runToolCalls の戻り経路で書かれる）。
                 let toolRun: RunToolResult;
                 this.midTurnToolPhaseFor = pendingSend.signal;
                 try {
@@ -8357,6 +9113,8 @@ export class Session implements SessionContext {
                   // `parts` with the tool responses, so plan-mode / arena
                   // reminders built above would otherwise never reach the
                   // model on the post-answer continuation.
+                  // 通常の送信経路と同じにする: 復元ターンは `parts` をツール応答で置き換えるので、これが無いと上で作った
+                  // plan モード／arena のリマインダーが回答後の継続でモデルに届かない。
                   nextMessage = {
                     ...nextMessage,
                     parts: insertAfterFunctionResponses(
@@ -8413,6 +9171,10 @@ export class Session implements SessionContext {
                     // is answered inside this turn — stamping either with the
                     // transport id would duplicate a turn's mark (and make it
                     // unresolvable) or promote a takeover to a rewind anchor.
+                    // ターン ID を付けるのはツール周回の継続だけ（ターンに属するがターンを開始しないエントリ）。印の無い
+                    // プロンプトエントリは、上でこのターンが既に印を付けたプロンプトか、ターン内で回答されるターン途中の
+                    // 割り込み入力のどちらか。それに通信用 ID を付けると、ターンの印が重複して（解決不能になる）か、割り込みを
+                    // 巻き戻しの基準点に昇格させてしまう。
                     if (isToolLapContinuation(nextMessage)) {
                       markApiHistoryPrompt(nextMessage, responseCapture.turnId);
                     }
@@ -8431,6 +9193,7 @@ export class Session implements SessionContext {
                 );
                 // The shared round's request reaches history inside the
                 // client; until then a cut would drop the message it carries.
+                // 共有ラウンドのリクエストはクライアント内部で履歴に入る。それまでに打ち切ると、運んでいるメッセージが失われる。
                 let requestUnsent = () => false;
                 const hasToolCall = () =>
                   functionCalls.length > 0 || preparationTracker.hasToolCall;
@@ -8453,6 +9216,8 @@ export class Session implements SessionContext {
                 // The send result assigns this before any read; null-stream
                 // paths return before the record site, so a pre-send route
                 // computation here would only be discarded.
+                // 送信結果が読み出し前に代入する。ストリーム無しの経路は記録箇所の前に return するので、ここで送信前に
+                // ルートを計算しても捨てられるだけ。
                 let requestRouteKey = '';
 
                 if (sharedModelRound) {
@@ -8463,11 +9228,14 @@ export class Session implements SessionContext {
                   // re-entered turn found it: a retry's stripped attempt is put
                   // back when the prompt ends, and a continue's orphaned
                   // entries are put back here.
+                  // 送られなかった最初のリクエストは、再突入したターンが見つけたままの履歴を残す: リトライで除去した試行は
+                  // プロンプト終了時に戻し、continue の孤立エントリはここで戻す。
                   const keepUnsent = (unsent: Content, full: boolean) => {
                     if (restoresOriginalRetry) return;
                     if (turnCount === 1 && putBackUnsentContinue()) return;
                     this.#preserveUnsentMessageHistory(unsent, full);
                     // A restore's notices now sit in history with its answer.
+                    // 復元の通知は、今は回答と共に履歴に入っている。
                     if (
                       full &&
                       turnCount === 1 &&
@@ -8478,6 +9246,7 @@ export class Session implements SessionContext {
                   };
                   // Input taken while a response streamed is user text at a
                   // model boundary.
+                  // 応答のストリーミング中に受け取った入力は、モデル境界でのユーザーテキストとして扱う。
                   const roundType =
                     turnCount === 1
                       ? firstRoundType
@@ -8486,6 +9255,7 @@ export class Session implements SessionContext {
                         : SendMessageType.Steer;
                   // A Goal turn's model started once its request went out,
                   // before the client can finish the turn at its stop point.
+                  // Goal ターンのモデルは、リクエストが送られた時点（クライアントが停止点でターンを終え得る前）に開始済みとみなす。
                   const markGoalModelStarted = () => {
                     if (!goalTurn || goalTurn.modelStarted || requestUnsent()) {
                       return;
@@ -8504,6 +9274,7 @@ export class Session implements SessionContext {
                       ...(turnCount === 1 && { userTurn }),
                       // Every round: the client schedules the turn's memory
                       // work at whichever round's stop ends it.
+                      // 毎ラウンド指定する: クライアントは、ターンを終わらせたラウンドの停止点でターンのメモリ作業をスケジュールする。
                       ...(channelTurn && { skipMemoryExtraction: true }),
                       ...(roundType === SendMessageType.UserQuery && {
                         workflowModeEligible,
@@ -8514,6 +9285,7 @@ export class Session implements SessionContext {
                         // Recall searches the user's words, as the current
                         // path does, not the resolved files and notices
                         // `parts` carries.
+                        // 想起（recall）は現行経路と同様にユーザーの言葉で検索し、`parts` が持つ解決済みファイルや通知では検索しない。
                         memoryRecallQuery: promptText,
                         ...(workflowHumanInput && {
                           humanInput: workflowHumanInput,
@@ -8558,6 +9330,7 @@ export class Session implements SessionContext {
                     // A first request in history replaces what the turn
                     // stripped and carries the restore's notices, even when
                     // its response then fails.
+                    // 履歴に入った最初のリクエストは、ターンが除去したものを置き換え、復元の通知を運ぶ（その後応答が失敗しても）。
                     onSettled: (pushed) => {
                       if (!pushed || turnCount !== 1) return;
                       if (restoresOriginalRetry) retryHistoryReplaced = true;
@@ -8571,6 +9344,8 @@ export class Session implements SessionContext {
                       // The client has already paused the Goal for its guard;
                       // this covers a pause or release that failed there, so
                       // `#settleGoalTurn` still pauses with the loop reason.
+                      // クライアントは自身のガードのために既に Goal を一時停止している。これはそこでの一時停止・解放が
+                      // 失敗した場合の保険で、`#settleGoalTurn` が確実にループ理由で一時停止するようにする。
                       pauseGoalForLoopStop();
                       if (rejectOnLoopDetected) {
                         throw createLoopDetectedTurnError({
@@ -8594,6 +9369,7 @@ export class Session implements SessionContext {
                     // The client's Goal stop finishes the turn before its
                     // memory tasks, so a round under the permit leaves them
                     // to the session.
+                    // クライアントの Goal 停止はメモリタスクより先にターンを終えるので、許可の下のラウンドはそれらをセッションに任せる。
                     (!goalTurn || goalPermitReleasedByClient);
                 } else {
                   try {
@@ -8608,6 +9384,11 @@ export class Session implements SessionContext {
                     // a completed iteration — a phantom turn on the goal's
                     // count and a checkpoint recording work that never ran.
                     // Re-assigning on later loop laps is harmless.
+                    // ターン冒頭ではなく、モデルリクエストを実際に発行する場所で設定する。`#settleGoalTurn` は
+                    // `modelStarted` を見て `releaseTurn`（何も起きていない、許可を返す）か `finishTurn`（1 反復完了、数える）かを
+                    // 決める。ターン冒頭とここの間には中断確認とプロンプト組み立て全体があるので、早く立てるとモデルに届く前に
+                    // 先取りされたターンが完了反復として確定してしまう（Goal の回数に幻のターンが加わり、実行されていない作業を
+                    // チェックポイントが記録する）。後のループ周回で再代入しても害はない。
                     if (goalTurn) this.#markGoalModelStarted(goalTurn);
                     const sendResult =
                       await this.#sendMessageStreamWithAutoCompression(
@@ -8647,6 +9428,8 @@ export class Session implements SessionContext {
                       // history before the send, so dropping it here on a
                       // non-cancelled failure would lose the orphaned turn the
                       // user never got an answer to.
+                      // 継続の場合は（functionResponse の parts だけでなく）メッセージ全体を保持する: その内容は送信前に履歴から
+                      // 除去されているので、キャンセル以外の失敗でここで捨てると、ユーザーが回答を得ていない孤立ターンが失われる。
                       const preserveFullMessage =
                         isContinue || sendResult.stopReason === 'cancelled';
                       if (
@@ -8675,6 +9458,7 @@ export class Session implements SessionContext {
                       return { stopReason: sendResult.stopReason };
                     }
                     // LlmChat pushes the user entry before returning a stream.
+                    // LlmChat はストリームを返す前にユーザーエントリを履歴へ積む。
                     if (restoresOriginalRetry) retryHistoryReplaced = true;
                     if (restorePostAnswerNoticesAttached) {
                       this.#clearPendingRestoreNotices();
@@ -8773,6 +9557,7 @@ export class Session implements SessionContext {
                           // In-send compression rewrote the shared history;
                           // invalidate every retained route count (the
                           // pre-send hook never sees this path).
+                          // 送信中の圧縮が共有履歴を書き換えたので、保持している全ルートのトークン数を無効化する（送信前フックはこの経路を見ない）。
                           this.#recordCompressionTokenCount(
                             resp.info,
                             requestRouteKey,
@@ -8802,6 +9587,9 @@ export class Session implements SessionContext {
                     // the core Retry restore in client.ts — so we only restore
                     // when the content never landed (a later tool-loop send
                     // throwing leaves the counter advanced → no double-restore).
+                    // 再投入前に送信が例外を投げたら、除去した孤立部分を戻す（上のストリーム無し経路は保持済みだが、例外はそれを
+                    // 迂回する）。client.ts の core の Retry 復元と同じく push カウンタで判定し、内容が一度も入らなかった場合だけ
+                    // 戻す（後のツールループ送信の例外ではカウンタが進んでいるので二重復元しない）。
                     restoreStrippedOrphans();
                     responseCapture.modTurn?.fail();
 
@@ -8809,11 +9597,15 @@ export class Session implements SessionContext {
                     // the turn itself is stopped meanwhile, and the turn's
                     // abort reason then decides; otherwise `watch` absorbs
                     // whatever it throws once cut.
+                    // キュー済み入力で打ち切られた応答がここに来るのは、その間にターン自体が止められた場合だけで、そのときは
+                    // ターンの中断理由で決まる。それ以外では、打ち切り後に投げられたものは `watch` が吸収する。
                     return this.#endFailedModelRound(error, pendingSend.signal);
                   } finally {
                     // Deliver is_final (skipped on abort) and drain before the
                     // turn proceeds, on every exit: normal end-of-stream,
                     // cancellation returns, and thrown stream errors alike.
+                    // ターンが先へ進む前に、すべての出口（正常なストリーム終了、キャンセルによる return、ストリームエラーの
+                    // throw）で is_final を届け（中断時は省略）、出力を排出する。
                     await messageDisplay?.finish();
                   }
                 }
@@ -8824,6 +9616,7 @@ export class Session implements SessionContext {
                   functionCalls.length > 0,
                 );
                 // The shared loop's own events already finished the response.
+                // 共有ループの場合は、そのループ自身のイベントが既に応答を終えている。
                 if (!sharedModelRound)
                   responseCapture.modTurn?.finishStream(
                     usageMetadata ?? undefined,
@@ -8843,6 +9636,7 @@ export class Session implements SessionContext {
                 if (functionCalls.length === 0) {
                   // Input taken while the response streamed, which may have
                   // cut it short, is answered within this turn.
+                  // 応答ストリーミング中に受け取った入力（それで応答が打ち切られた可能性もある）には、このターン内で回答する。
                   nextMessage =
                     await responseInterrupt.takeInput(onFullTurnModel);
                 }
@@ -8935,6 +9729,7 @@ export class Session implements SessionContext {
 
               // The shared round's stop point ran in the client, so its turn
               // ends here; otherwise fire the session's Stop hook loop.
+              // 共有ラウンドの停止点はクライアントで実行済みなのでターンはここで終わる。それ以外はセッションの Stop フックループを発火する。
               const result = sharedModelRound
                 ? {
                     stopReason: getAbortAwareEndTurnStopReason(
@@ -8967,6 +9762,7 @@ export class Session implements SessionContext {
               void modTurn?.complete(pendingSend.signal.aborted);
               // A turn that left before handing its round the batch ends the
               // round's loop call.
+              // ラウンドにバッチを渡す前に抜けたターンは、ラウンドのループ呼び出しを終了させる。
               void roundLoop?.close();
               logConversationFinishedEvent(
                 this.config,
@@ -8983,6 +9779,11 @@ export class Session implements SessionContext {
               // whole turns, so unlike the TUI's per-continuation
               // submitQuery this can never fire mid-review. No-op when the
               // lease was already cleared by `qwen review cleanup`.
+              // このプロンプト中にリースされ、スキル自身の後始末で解放されなかったレビュー用ワークツリーを削除する。
+              // これが無いとキャンセル・エラーになった /review が `.qwen/tmp/review-pr-<n>` とそのブランチを残す。
+              // headless の finally（nonInteractiveCli.ts）と同様に無条件: ACP のターンループはターン全体を回すので、
+              // TUI の継続ごとの submitQuery と違いレビュー途中で発火することはない。`qwen review cleanup` で既に
+              // リースが消えていれば何もしない。
               cleanupReviewWorktreeLeases({
                 sessionId: this.config.getSessionId(),
                 promptId,
@@ -9014,6 +9815,11 @@ export class Session implements SessionContext {
    * `LlmClient` and the continuations the client sends at its stop point,
    * shown, counted and kept in history as the session's own rounds are. The
    * turn around it runs the tool batch and decides what is sent next.
+   *
+   * 日本語
+   * 共有エージェントループ上のターンの 1 ラウンド: `LlmClient` 経由のリクエストと、クライアントが停止点で送る
+   * 継続から成り、セッション自身のラウンドと同じように表示・集計・履歴保持される。それを囲むターンが
+   * ツールバッチを実行し、次に何を送るかを決める。
    */
   async #runSharedRound(round: SharedRound): Promise<SharedRoundResult> {
     debugLogger.debug(
@@ -9053,6 +9859,8 @@ export class Session implements SessionContext {
     // sends another request within the round, and its response
     // starts its own facts, capture and usage, as a new send
     // does on the current path.
+    // 応答が答える対象のユーザー内容の push 番号。継続はラウンド内で別のリクエストを送り、その応答は
+    // 現行経路の新規送信と同様に独自の facts・キャプチャ・使用量を持つ。
     let responsePushCount: number | undefined;
     let loopStop: ({ loopType: LoopType } & LoopStopDetail) | undefined;
     let roundStop: AgentLoopStopReason | undefined;
@@ -9060,12 +9868,15 @@ export class Session implements SessionContext {
     let responseOpened = false;
     // A response cut short for queued input is given up, as
     // `responseInterrupt.watch` gives it up on the current path.
+    // キュー済み入力のために打ち切られた応答は放棄する（現行経路で `responseInterrupt.watch` が放棄するのと同じ）。
     const cutForInput = () =>
       responseInterrupt.signal.aborted && !signal.aborted;
     // The error a response reported, thrown once the client has
     // finished the round.
+    // 応答が報告したエラー。クライアントがラウンドを終えた後に throw する。
     let streamError: StructuredError | undefined;
     // A background turn shows each response as one message once it ended.
+    // バックグラウンドターンは各応答を、終了後に 1 つのメッセージとして表示する。
     let shownResponseBlock: ChannelDeliveryResponseBlock | undefined;
     const showBackgroundResponse = async () => {
       if (
@@ -9081,6 +9892,7 @@ export class Session implements SessionContext {
       );
     };
     // The usage of a response the round continues past.
+    // ラウンドがその先へ継続した応答の使用量を送出する。
     const emitResponseUsage = async () => {
       await showBackgroundResponse();
       if (!usageMetadata) return;
@@ -9095,6 +9907,7 @@ export class Session implements SessionContext {
     round.onOpen?.({ requestUnsent, emitResponseUsage });
     // A round on the shared batch runs with its batch in one `runAgentLoop`
     // call, which the turn takes to hand the batch over.
+    // 共有バッチ上のラウンドは、バッチと共に 1 回の `runAgentLoop` 呼び出しで走る。ターンはその呼び出しを受け取ってバッチを引き渡す。
     const sendRound: typeof runModelRound = round.sharedToolBatch
       ? (_client, request, roundSignal, host) => {
           debugLogger.debug(
@@ -9107,6 +9920,7 @@ export class Session implements SessionContext {
               config: this.config,
               signal: roundSignal,
               // Each result is recorded as the batch settles it.
+              // 各結果はバッチが確定させた時点で記録する。
               deferRecording: false,
               useEventBus:
                 this.config.isEventBusAgentLoopEnabled?.('acp') === true,
@@ -9119,8 +9933,10 @@ export class Session implements SessionContext {
       : runModelRound;
     // Open from the send, as `watch` is open once the request is
     // out: input sent before the model answers cuts the wait.
+    // 送信時点から開く（`watch` がリクエスト送信後に開いているのと同じ）: モデルが答える前に送られた入力は待機を打ち切る。
     responseInterrupt.begin();
     // Whether the round's request reached history, on every exit.
+    // ラウンドのリクエストが履歴に入ったか（どの出口でも参照する）。
     let pushed = false;
     try {
       ({ stop: roundStop } = await sendRound(
@@ -9143,6 +9959,7 @@ export class Session implements SessionContext {
             // A Goal turn's model started once its request went out, before
             // the client can finish the turn at its stop point; the host
             // checks.
+            // Goal ターンのモデルはリクエスト送信時点（クライアントが停止点でターンを終え得る前）に開始済みとする。判定はホスト側。
             round.onModelStarted?.();
             if (signal.aborted) return;
             responseCapture?.modTurn?.saw(event);
@@ -9164,6 +9981,8 @@ export class Session implements SessionContext {
             // next model response, not by hook diagnostics. The
             // first response event also takes input that arrived
             // before the request went out.
+            // 応答が終わったら閉じ、次のモデル応答で開く（フックの診断イベントでは開かない）。最初の応答イベントは
+            // リクエスト送信前に届いた入力も取り込む。
             if (event.type === LlmEventType.Finished) {
               responseOpened = false;
               responseInterrupt.end();
@@ -9184,6 +10003,7 @@ export class Session implements SessionContext {
               case LlmEventType.Content:
                 if (!event.value) break;
                 // A background response is shown once it ended.
+                // バックグラウンドの応答は終了後にまとめて表示する（ここでは逐次表示しない）。
                 if (!responseCapture.backgroundResponse) {
                   void this.emitModelText(event.value, modelTextAttempt);
                 }
@@ -9281,6 +10101,7 @@ export class Session implements SessionContext {
                 round.onContinuation?.();
                 // Reported from the second block on, as the
                 // session's own Stop loop does.
+                // セッション自身の Stop ループと同様、2 回目のブロックから報告する。
                 if (event.value.iterationCount > 1) {
                   await this.messageEmitter.emitStopHookLoop(
                     event.value.iterationCount,
@@ -9303,6 +10124,7 @@ export class Session implements SessionContext {
       streamFailed = true;
       if (!cutForInput()) {
         // Keep an unsent round's message as the stops below do.
+        // 下の停止処理と同様に、送られなかったラウンドのメッセージを保持する。
         if (requestUnsent()) {
           if (signal.aborted) {
             markApiHistoryPrompt(message, responseCapture.turnId);
@@ -9331,6 +10153,8 @@ export class Session implements SessionContext {
       // A round that stopped, such as on the client's tool-call
       // cap, runs none of the calls it already yielded. They are
       // skipped, as ACP's own cap skips them.
+      // 停止したラウンド（例: クライアントのツール呼び出し上限）は、既に出した呼び出しを 1 つも実行しない。
+      // ACP 自身の上限と同様にスキップ扱いにする。
       if (roundStop === 'loop_detected' && !streamFailed && !signal.aborted) {
         await this.#emitLoopSkippedToolCalls(
           preparationTracker.takePending().map(({ callId, toolName }) => ({
@@ -9348,6 +10172,7 @@ export class Session implements SessionContext {
     }
     // A round that stopped before its request pushed the message
     // keeps it in history, as a send the current path drops does.
+    // リクエストがメッセージを積む前に止まったラウンドは、現行経路で捨てられた送信と同様にそれを履歴に残す。
     if (signal.aborted) {
       this.todoStopGuard.suspend();
       if (!pushed) {
@@ -9392,6 +10217,7 @@ export class Session implements SessionContext {
       channelDeliveryResponseBlock,
       // The client runs the turn's memory tasks when a response stops on
       // its own.
+      // 応答が自発的に止まったとき、クライアントがターンのメモリタスクを実行する。
       stoppedOnItsOwn:
         roundType !== SendMessageType.Steer &&
         functionCalls.length === 0 &&
@@ -9408,11 +10234,17 @@ export class Session implements SessionContext {
    * continue it at its stop point; input is taken at a tool boundary as
    * today. The session keeps the turn's message, its record and its
    * settlement.
+   *
+   * 日本語
+   * 共有エージェントループ上の cron またはバックグラウンド通知のターン: ラウンドは `LlmClient` を通り、ツール
+   * バッチはプロンプトと同様に走り、停止点はクライアント側（セッションの停止ポリシーとして Todo Stop Guard を使う）。
+   * キュー済み入力が応答を打ち切ったり停止点で継続させたりはせず、従来どおりツール境界で取り込む。ターンの
+   * メッセージ・記録・確定はセッションが保持する。
    */
   async #runAutomaticTurnOnSharedLoop(turn: {
     message: Content;
     type: SendMessageType.Cron | SendMessageType.Notification;
-    /** The send options of the turn's first round. */
+    /** The send options of the turn's first round. （ターン最初のラウンドの送信オプション） */
     options: Partial<SendMessageOptions>;
     interactionSpan?: SendMessageOptions['interactionSpan'];
     promptId: string;
@@ -9422,13 +10254,16 @@ export class Session implements SessionContext {
     /**
      * Called once the turn's message reached history: sent, before its
      * response is recorded, or kept whole when it was not.
+     *
+     * 日本語
+     * ターンのメッセージが履歴に入った時点で 1 回呼ばれる: 送信された場合は応答の記録前、送信されなかった場合は丸ごと保持した時点。
      */
     onMessageKept?: (sent: boolean) => void;
-    /** Called as each round starts. */
+    /** Called as each round starts. （各ラウンドの開始時に呼ばれる） */
     onRound?: () => void;
   }): Promise<{
     stopReason: PromptResponse['stopReason'];
-    /** Loop protection or a declined approval stopped the turn. */
+    /** Loop protection or a declined approval stopped the turn. （ループ保護または承認拒否でターンが止まった） */
     stoppedShort?: boolean;
   }> {
     const { promptId, signal, responseCapture } = turn;
@@ -9456,6 +10291,7 @@ export class Session implements SessionContext {
     let nextMessage: Content | null = turn.message;
     let rounds = 0;
     // The loop call of the turn's latest round on the shared batch.
+    // 共有バッチ上でのターン最新ラウンドのループ呼び出し。
     let roundLoop: SharedLoopRound | undefined;
     try {
       while (nextMessage !== null) {
@@ -9468,6 +10304,7 @@ export class Session implements SessionContext {
           this.todoStopGuard.suspend();
           // The results of the tools that ran stay in history, as a
           // cancelled prompt keeps them.
+          // キャンセルされたプロンプトと同様、実行済みツールの結果は履歴に残す。
           this.#preserveUnsentMessageHistory(message, true);
           if (first) keepMessage(false);
           return { stopReason: 'cancelled' };
@@ -9520,6 +10357,7 @@ export class Session implements SessionContext {
           },
           // Kept as the first event of its response arrives, before the
           // client records the response.
+          // 応答の最初のイベントが届いた時点（クライアントが応答を記録する前）でメッセージを保持する。
           onModelStarted: () => {
             if (first && !requestUnsent()) keepMessage(true);
           },
@@ -9595,8 +10433,10 @@ export class Session implements SessionContext {
     } finally {
       // A turn that left before handing its round the batch ends the round's
       // loop call.
+      // ラウンドにバッチを渡す前に抜けたターンは、ラウンドのループ呼び出しを終了させる。
       void roundLoop?.close();
       // The client started a cron turn's memory recall.
+      // cron ターンのメモリ想起はクライアントが開始したので、ここで終了させる。
       if (turn.type === SendMessageType.Cron) {
         this.config.getLlmClient().finishManagedAutoMemoryRecall();
       }
@@ -9611,6 +10451,13 @@ export class Session implements SessionContext {
    * infrastructure failures are not hidden as cancellations. A failure fires
    * StopFailure (fire-and-forget, in place of Stop, as `use-llm-stream.ts`
    * handleFinishedWithErrorEvent does) and is thrown.
+   *
+   * 日本語
+   * モデルラウンドが例外を投げたターンを終わらせる。ユーザーまたは Mod によるキャンセルとセッション破棄は
+   * 制御された中断であり、ブリッジから転送された中断トークン、そして cron・通知ターンのシグナルの中断（セッション
+   * しか中断しない）も同様。それ以外の AbortError は、基盤の障害がキャンセルに紛れないよう表に出す。失敗時は
+   * StopFailure を（Stop の代わりに、投げっぱなしで。`use-llm-stream.ts` の handleFinishedWithErrorEvent と同じ）
+   * 発火してから throw する。
    */
   #endFailedModelRound(
     error: unknown,
@@ -9688,15 +10535,20 @@ export class Session implements SessionContext {
     const stopHookBlockingCap = this.config.getStopHookBlockingCap();
     // Foreground prompts only: cron and background turns run without external
     // hooks, and channel turns deliver each response block as it ends.
+    // フォアグラウンドのプロンプトだけ: cron とバックグラウンドのターンは外部フック無しで走り、チャネルのターンは
+    // 応答ブロックを終わるたびに配信する。
     const interruptible = allowExternalHooks && !channelTurn;
     let stopHookIterationCount = 0;
     // Whether the turn reaching the next Stop check was forced by a blocking
     // Stop hook. Kept apart from the iteration count, which also drives the
     // consecutive-block cap and continuation prompt ids.
+    // 次の Stop 判定に到達するターンが、ブロックする Stop フックによって強制されたものか。反復回数（連続ブロック上限と
+    // 継続のプロンプト ID にも使う）とは分けて保持する。
     let stopHookForcedTurn = false;
     let stopHookReasons: string[] = [];
     // Queued user input a continuation answered after cutting its response
     // short replaces the turn, as input drained before a Stop check does.
+    // 継続が応答を打ち切って答えたキュー済みユーザー入力は、Stop 判定前にドレインした入力と同様にターンを置き換える。
     let continuationAnsweredUserInput = false;
     const onUserInputAnswered = () => {
       continuationAnsweredUserInput = true;
@@ -9803,6 +10655,8 @@ export class Session implements SessionContext {
           // User input replaces the turn: it is not hook-forced, and the
           // consecutive-block count restarts (an intervening allow may have
           // been discarded by the post-hook drain).
+          // ユーザー入力がターンを置き換える: フック強制ではなく、連続ブロック数もやり直す（間の allow がフック後の
+          // ドレインで捨てられた可能性があるため）。
           stopHookForcedTurn = false;
           stopHookIterationCount = 0;
           stopHookReasons = [];
@@ -9923,6 +10777,8 @@ export class Session implements SessionContext {
             // User input replaces the turn before this Stop decision is
             // applied: not hook-forced, and the consecutive-block count
             // restarts. Each such reset needs real queued user input.
+            // この Stop 判定を適用する前にユーザー入力がターンを置き換える: フック強制ではなく、連続ブロック数もやり直す。
+            // こうしたリセットには毎回、本物のキュー済みユーザー入力が必要。
             stopHookForcedTurn = false;
             stopHookIterationCount = 0;
             stopHookReasons = [];
@@ -9995,6 +10851,9 @@ export class Session implements SessionContext {
           // continuations, and after exhaustion a non-blocking allow exits the
           // loop (!externalReason && !guardContinuation), so the reset cannot
           // remove the ceiling on consecutive Stop-hook blocks.
+          // 有限であることの根拠: ガードの TODO_STOP_GUARD_MAX_ATTEMPTS がガード継続の総数を制限し、使い切った後は
+          // ブロックしない allow でループを抜ける（!externalReason && !guardContinuation）ので、このリセットで Stop フックの
+          // 連続ブロック上限が無くなることはない。
           stopHookIterationCount = 0;
           stopHookReasons = [];
           stopHookCount = 1;
@@ -10098,12 +10957,14 @@ export class Session implements SessionContext {
       );
       if (continuation.supersededAutomaticContinuation) {
         // Queued user input replaced the continuation.
+        // キュー済みユーザー入力が継続を置き換えた。
         stopHookForcedTurn = false;
       }
       if (
         continuation.supersededAutomaticContinuation &&
         externalReason &&
         // Already restarted by the input the continuation answered.
+        // 継続が答えた入力によって既にやり直し済み。
         !continuationAnsweredUserInput
       ) {
         stopHookIterationCount--;
@@ -10131,14 +10992,18 @@ export class Session implements SessionContext {
       rejectOnLoopDetected?: boolean;
       goalTurn?: AcpGoalTurn;
       channelTurn?: boolean;
-      /** Let queued user input cut its model responses short. */
+      /** Let queued user input cut its model responses short. （キュー済みユーザー入力がモデル応答を打ち切れるようにする） */
       interruptible?: boolean;
-      /** Called when the continuation answers user input it cut in for. */
+      /** Called when the continuation answers user input it cut in for. （継続が割り込んだユーザー入力に回答したときに呼ばれる） */
       onUserInputAnswered?: () => void;
       /**
        * Ledger membership for the continuation sends. Defaults to true; a
        * background notification's stop-hook/todo-guard continuation passes
        * false so it stays out of the foreground ledger (R15 deferred).
+       *
+       * 日本語
+       * 継続送信を台帳（ledger）に含めるか。既定は true。バックグラウンド通知の stop-hook / todo-guard 継続は
+       * false を渡し、フォアグラウンドの台帳に入らないようにする（R15 は保留）。
        */
       isSessionTurn?: boolean;
     } = {},
@@ -10164,6 +11029,8 @@ export class Session implements SessionContext {
     // A skipped send that yields to a queued user prompt (or to an
     // unreliable queue read) is not a normally-finished turn for a parked
     // Goal proposal; the loop-level exits already block settlement there.
+    // キュー済みユーザープロンプト（または信頼できないキュー読み取り）に譲ってスキップした送信は、保留中の Goal 提案に
+    // とって正常終了したターンではない。ループレベルの出口では既に確定をブロックしている。
     const blockGoalProposalSettlement = () =>
       this.#blockGoalProposalSettlement(options.responseCapture);
 
@@ -10234,6 +11101,7 @@ export class Session implements SessionContext {
       // The send result assigns this before any read; null-stream paths
       // return before the record site, so a pre-send route computation here
       // would only be discarded.
+      // 送信結果が読み出し前に代入する。ストリーム無しの経路は記録箇所の前に return するので、送信前の計算は捨てられるだけ。
       let requestRouteKey = '';
 
       try {

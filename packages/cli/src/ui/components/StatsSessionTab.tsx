@@ -24,16 +24,27 @@ import {
 } from '../utils/displayUtils.js';
 import { t } from '../../i18n/index.js';
 
+// 【補足】このファイルの役割: 統計ダイアログ（StatsDialog）の「Session」タブを描画する。
+// - 呼び出し元: packages/cli/src/ui/components/StatsDialog.tsx（activeTab === 'session' のとき）。
+// - 他タブ（Activity / Efficiency）が過去の使用記録を非同期に集計した StatsData を使うのに対し、
+//   このタブは SessionContext の現在セッションのメトリクスだけを同期的に読むため、props も読み込み待ちも無い。
+// - 表示内容は StatsDisplay.tsx（履歴に残る /stats パネル）とほぼ同じ項目に、生成速度
+//   （TTFT: 最初のトークンまでの時間、TPS: 毎秒トークン数）とトークン集計・モデル一覧を加えたもの。
+
 export const SessionTab: React.FC = () => {
   const SERIES_COLORS = getSeriesColors();
   const { stats } = useSessionStats();
   const { metrics } = stats;
   const computed = computeSessionStats(metrics);
+  // 【補足】経過時間（Wall Time）はセッション開始時刻から「描画した時点」までの差。
+  // 再描画されるたびに new Date() で再計算される。
   const now = new Date();
   const wallDuration = stats.sessionStartTime
     ? now.getTime() - stats.sessionStartTime.getTime()
     : 0;
 
+  // 【補足】全モデル分の入力（prompt）・出力（candidates）・キャッシュ済みトークンを合算し、
+  // キャッシュ率（キャッシュ済み / 入力）を求める。
   let totalInput = 0;
   let totalOutput = 0;
   let totalCached = 0;
@@ -43,6 +54,9 @@ export const SessionTab: React.FC = () => {
     totalCached += m.tokens.cached;
   }
   const cacheRate = totalInput > 0 ? (totalCached / totalInput) * 100 : 0;
+  // 【補足】generation は生成速度のメトリクス（計測できたリクエストがない場合は undefined の可能性がある）。
+  // computeGenerationRates()（ui/utils/computeStats.ts）が、最新リクエストの TPS、平均 TTFT、
+  // セッション全体の TPS（トークン数で重み付け）を返す。計算できない値は undefined になり、表示では「—」。
   const generation = metrics.generation;
   const lastGeneration = generation?.last;
   const { lastTps, averageTtft, sessionTps } =
@@ -57,11 +71,13 @@ export const SessionTab: React.FC = () => {
     yellow: USER_AGREEMENT_RATE_MEDIUM,
   });
 
+  // 【補足】ラベル列の固定幅。字下げされたサブ項目（» 付き）は paddingLeft=2 なので幅 26 を使い、
+  // 値の開始位置をそろえている。
   const labelWidth = 28;
 
   return (
     <Box flexDirection="column">
-      {/* Session ID */}
+      {/* Session ID （セッション ID） */}
       <Box>
         <Box width={labelWidth}>
           <Text color={theme.text.secondary}>{t('Session ID:')}</Text>
@@ -69,7 +85,7 @@ export const SessionTab: React.FC = () => {
         <Text color={theme.text.primary}>{stats.sessionId}</Text>
       </Box>
 
-      {/* Interaction Summary */}
+      {/* Interaction Summary （対話サマリー: ツール呼び出し・成功率・ユーザー同意率・コード変更） */}
       <Box flexDirection="column" marginTop={1}>
         <Text bold color={theme.text.primary}>
           {t('Interaction Summary')}
@@ -123,7 +139,7 @@ export const SessionTab: React.FC = () => {
         )}
       </Box>
 
-      {/* Performance */}
+      {/* Performance （パフォーマンス: 経過時間・エージェント稼働時間とその内訳） */}
       <Box flexDirection="column" marginTop={1}>
         <Text bold color={theme.text.primary}>
           {t('Performance')}
@@ -238,7 +254,7 @@ export const SessionTab: React.FC = () => {
         </Box>
       )}
 
-      {/* Token Summary */}
+      {/* Token Summary （トークン集計） */}
       <Box flexDirection="column" marginTop={1}>
         <Text bold color={theme.text.primary}>
           {t('Tokens')}
@@ -271,7 +287,7 @@ export const SessionTab: React.FC = () => {
         )}
       </Box>
 
-      {/* Models */}
+      {/* Models （モデル別のリクエスト数・入出力トークン） */}
       {Object.keys(metrics.models).length > 0 && (
         <Box flexDirection="column" marginTop={1}>
           <Text bold color={theme.text.primary}>

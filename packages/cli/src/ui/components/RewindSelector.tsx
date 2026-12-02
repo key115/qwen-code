@@ -16,6 +16,16 @@ import { isRewindableUserTurn } from '../utils/historyMapping.js';
 import { t } from '../../i18n/index.js';
 import type { FileHistoryService, DiffStats } from '@qwen-code/qwen-code-core';
 
+// 【補足】このファイルの役割: `/rewind`（または Esc 2 回押し等のショートカット）で開く
+// 「巻き戻し」選択 UI。過去のユーザーターン（自分が送ったプロンプト）を一覧から選び、
+// その時点まで会話とファイル変更を戻す。
+// - 開閉と巻き戻しの実処理は packages/cli/src/ui/AppContainer.tsx（openRewindSelector /
+//   handleRewindConfirm）、描画は packages/cli/src/ui/components/DialogManager.tsx。
+// - ファイル変更の差分統計は core の FileHistoryService（ファイルチェックポイント機能）から取得する。
+// 画面は 3 つのフェーズを持つ（下の RewindSelector の JSDoc 参照）。
+
+// 【補足】復元方法: 'both'（コードと会話）/ 'conversation'（会話のみ）/ 'code'（コードのみ）/
+// 'cancel'（やめる）。呼び出し元（AppContainer）の onRewind にそのまま渡される。
 export type RestoreOption = 'both' | 'conversation' | 'code' | 'cancel';
 
 export interface RewindSelectorProps {
@@ -26,8 +36,12 @@ export interface RewindSelectorProps {
   fileHistoryService: FileHistoryService;
 }
 
+// 【補足】一覧に同時表示するターン数の上限。これを超えるとスクロールする。
 const MAX_VISIBLE_ITEMS = 7;
 
+// 【補足】履歴から「巻き戻し先にできるユーザーターン」だけを抽出する。
+// isRewindableUserTurn（../utils/historyMapping.ts）は promptId または rewindId を持つ
+// 本物のユーザー入力だけを true にする（ID が無いと会話記録と対応付けられないため）。
 function getUserTurns(history: HistoryItem[]): HistoryItem[] {
   return history.filter(isRewindableUserTurn);
 }
@@ -43,6 +57,7 @@ interface TurnItemViewProps {
   turnNumber: number;
 }
 
+// 【補足】一覧の 1 行（「#番号 プロンプト冒頭」）を描画する。先頭/末尾行にはスクロール可能を示す ↑/↓ を付ける。
 function TurnItemView({
   item,
   isSelected,
@@ -100,6 +115,10 @@ interface RestoreOptionItem {
   detail?: string;
 }
 
+// 【補足】差分統計から、表示する復元方法の選択肢を組み立てる。
+// ファイル変更がある場合だけ「コードと会話」「コードのみ」を出し、詳細に
+// 「(+追加行 -削除行 in N files)」を添える。変更が無ければ「会話のみ」と「やめる」だけになる。
+// `diffStats!` は「hasChanges が true ならここは undefined でない」ことをコンパイラに伝える非 null アサーション。
 function getRestoreOptions(
   diffStats: DiffStats | undefined,
 ): RestoreOptionItem[] {
@@ -151,6 +170,15 @@ function getRestoreOptions(
  * 1. Pick list — choose which user turn to rewind to
  * 2. Restore options — choose what to restore (when file checkpointing enabled)
  * 3. Confirm — Y/N confirm (when file checkpointing disabled, legacy fallback)
+ *
+ * 日本語
+ * 複数フェーズからなる巻き戻しセレクター:
+ * 1. 選択リスト — どのユーザーターンまで巻き戻すかを選ぶ
+ * 2. 復元オプション — 何を復元するかを選ぶ（ファイルチェックポイントが有効な場合）
+ * 3. 確認 — Y/N で確認する（ファイルチェックポイントが無効な場合の旧来のフォールバック）
+ * 【補足】どのフェーズかは state で決まる: restoreItem が非 null ならフェーズ 2、
+ * confirmItem が非 null ならフェーズ 3、どちらも null ならフェーズ 1。
+ * キーハンドラーもフェーズごとに 3 つ登録し、isActive で現在のフェーズのものだけを有効にしている。
  */
 export function RewindSelector({
   history,
@@ -162,10 +190,13 @@ export function RewindSelector({
   const { columns: width, rows: height } = useTerminalSize();
   const userTurns = useMemo(() => getUserTurns(history), [history]);
 
+  // 【補足】初期選択は最新（最後）のターン。
   const [selectedIndex, setSelectedIndex] = useState(userTurns.length - 1);
   // Legacy confirm (when file checkpointing is off)
+  // 旧来の確認フェーズ用（ファイルチェックポイントが無効な場合）
   const [confirmItem, setConfirmItem] = useState<HistoryItem | null>(null);
   // Restore option phase (when file checkpointing is on)
+  // 復元オプションフェーズ用（ファイルチェックポイントが有効な場合）
   const [restoreItem, setRestoreItem] = useState<HistoryItem | null>(null);
   const [restoreOptionIndex, setRestoreOptionIndex] = useState(0);
   const [diffStats, setDiffStats] = useState<DiffStats | undefined>(undefined);
@@ -175,6 +206,8 @@ export function RewindSelector({
   const boxWidth = width - 4;
   const maxVisibleItems = Math.min(MAX_VISIBLE_ITEMS, userTurns.length);
 
+  // 【補足】選択行がなるべく表示範囲の中央に来るようにスクロール位置を計算し、
+  // 0 〜 (総数 − 表示数) の範囲に丸める。
   const scrollOffset = useMemo(() => {
     if (userTurns.length <= maxVisibleItems) return 0;
     const halfVisible = Math.floor(maxVisibleItems / 2);
@@ -197,6 +230,10 @@ export function RewindSelector({
   );
 
   // Load diff stats when entering restore option phase
+  // 復元オプションフェーズに入ったときに差分統計を読み込む
+  // 【補足】選んだターンの promptId を鍵に、そのターン以降のファイル変更量を非同期に計算する。
+  // promptId が無ければ差分なし扱い。cancelled フラグで古い結果による上書きを防ぐ。
+  // `as HistoryItemUser` は型アサーション（実行時変換ではなくコンパイラへの型の指示）。
   useEffect(() => {
     if (!restoreItem || !fileCheckpointingEnabled) return;
     const promptId = (restoreItem as HistoryItemUser).promptId;
@@ -229,6 +266,9 @@ export function RewindSelector({
   }, [restoreItem, fileCheckpointingEnabled, fileHistoryService]);
 
   // Legacy confirm handler
+  // 旧来の確認フェーズのハンドラー
+  // 【補足】onRewind は同期関数の型だが、実際には Promise を返しうるため Promise.resolve() で包み、
+  // 完了（成功・失敗とも）まで isRestoring で「復元中…」表示とキー入力の無視を行う。
   const handleConfirmSelect = useCallback(
     (confirmed: boolean) => {
       if (confirmed && confirmItem) {
@@ -244,6 +284,7 @@ export function RewindSelector({
   );
 
   // Pick-list key handler
+  // 選択リストのキーハンドラー（Esc/Ctrl+C で閉じる、Enter で次フェーズへ、↑↓で移動）
   useKeypress(
     (key) => {
       const { name, ctrl } = key;
@@ -280,6 +321,7 @@ export function RewindSelector({
   );
 
   // Restore option key handler
+  // 復元オプションのキーハンドラー（Esc で選択リストへ戻る。差分計算中は Enter と移動を無視する）
   useKeypress(
     (key) => {
       if (isRestoring) return;
@@ -326,6 +368,7 @@ export function RewindSelector({
   );
 
   // Legacy confirm key handler
+  // 旧来の確認フェーズのキーハンドラー（Enter/Y で確定、Esc/N で戻る）
   useKeypress(
     (key) => {
       if (isRestoring) return;
@@ -370,6 +413,7 @@ export function RewindSelector({
   }
 
   // Restore option phase
+  // 復元オプションフェーズの描画
   if (restoreItem) {
     const promptPreview = truncateText(
       restoreItem.text || '(empty)',
@@ -447,6 +491,13 @@ export function RewindSelector({
                   // "Restore code" path is not actionable for this turn —
                   // surface that explicitly so the user is not left
                   // wondering why the option is missing.
+                  //
+                  // 日本語
+                  // ファイル復元の選択肢が出ていない。考えられる原因はおそらく、
+                  // (a) 選んだターンに記録された編集が無い、または (b) そのターンがこの
+                  // プロセスより前のもの／スナップショットが復元されていない再開セッション由来のもの、
+                  // のどちらか。いずれにせよ、このターンでは「コードを復元」は実行できない —
+                  // 選択肢が無い理由をユーザーが悩まないよう、明示的に表示する。
                   <Box marginTop={1}>
                     <Text color={theme.text.secondary} dimColor>
                       {t(
@@ -472,6 +523,7 @@ export function RewindSelector({
   }
 
   // Legacy confirm phase (when file checkpointing is off)
+  // 旧来の確認フェーズの描画（ファイルチェックポイントが無効な場合）
   if (confirmItem) {
     const promptPreview = truncateText(
       confirmItem.text || '(empty)',
@@ -520,6 +572,7 @@ export function RewindSelector({
   }
 
   // Pick-list phase
+  // 選択リストフェーズの描画
   return (
     <Box
       flexDirection="column"
@@ -535,7 +588,7 @@ export function RewindSelector({
         height={height - 1}
         overflow="hidden"
       >
-        {/* Header */}
+        {/* Header （ヘッダー: タイトルとターン数） */}
         <Box paddingX={1}>
           <Text bold color={theme.text.primary}>
             {t('Rewind Conversation')}
@@ -546,12 +599,12 @@ export function RewindSelector({
           </Text>
         </Box>
 
-        {/* Separator */}
+        {/* Separator （区切り線） */}
         <Box>
           <Text color={theme.border.default}>{'─'.repeat(boxWidth - 2)}</Text>
         </Box>
 
-        {/* Turn list */}
+        {/* Turn list （ターン一覧） */}
         <Box flexDirection="column" flexGrow={1} paddingX={1} overflow="hidden">
           {visibleTurns.map((item, visibleIndex) => {
             const actualIndex = scrollOffset + visibleIndex;
@@ -571,12 +624,12 @@ export function RewindSelector({
           })}
         </Box>
 
-        {/* Separator */}
+        {/* Separator （区切り線） */}
         <Box>
           <Text color={theme.border.default}>{'─'.repeat(boxWidth - 2)}</Text>
         </Box>
 
-        {/* Footer */}
+        {/* Footer （フッター: 操作ヒント） */}
         <Box paddingX={1}>
           <Text color={theme.text.secondary}>
             {t('↑↓ to navigate · Enter to select · Esc to cancel')}

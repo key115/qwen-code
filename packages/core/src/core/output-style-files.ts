@@ -25,9 +25,16 @@ import {
   type OutputStyleSource,
 } from './output-styles.js';
 
+// 【補足】このファイルの役割: 「出力スタイル（output style）」をユーザー/プロジェクトの Markdown ファイル
+// （`~/.qwen/output-styles/*.md`、`<project>/.qwen/output-styles/*.md`）から読み込み、組み込みスタイル
+// （output-styles.ts の BUILT_IN_OUTPUT_STYLES）と合わせたカタログを作る。スタイル本文はシステム
+// プロンプトにそのまま注入されるため、シンボリックリンク/ハードリンク経由の情報持ち出し防止、
+// サイズ上限、バイナリ判定、制御文字の除去などセキュリティ上の防御を多く含む。
+// 主な呼び出し元: packages/cli/src/config/config.ts、packages/cli/src/ui/commands/output-style-utils.ts
+// （/output-style コマンドのピッカー）。
 const debugLogger = createDebugLogger('OUTPUT_STYLE_FILES');
 
-/** Directory name, under `~/.qwen` and a project's `.qwen`, that holds style files. */
+/** Directory name, under `~/.qwen` and a project's `.qwen`, that holds style files. （`~/.qwen` とプロジェクトの `.qwen` の下で、スタイルファイルを置くディレクトリ名） */
 export const OUTPUT_STYLES_DIR_NAME = 'output-styles';
 
 /**
@@ -35,12 +42,18 @@ export const OUTPUT_STYLES_DIR_NAME = 'output-styles';
  * The bound matches `LOOP_TASK_FILE_MAX_BYTES`, the house bound for file text
  * injected into the system prompt — a style file this size already costs
  * roughly 6k tokens on every request in the session.
+ *
+ * 日本語
+ * これより大きいスタイルファイルはスキップする（スタイルはプロンプトであって文書ではない）。
+ * この上限は、システムプロンプトに注入されるファイルテキストの社内標準上限である
+ * `LOOP_TASK_FILE_MAX_BYTES` と同じ。このサイズのスタイルファイルでも、セッション中の毎リクエストで
+ * 約 6k トークンを消費する。
  */
 const MAX_OUTPUT_STYLE_FILE_BYTES = 25_000;
 const MAX_OUTPUT_STYLE_NAME_LENGTH = 64;
 const MAX_DERIVED_DESCRIPTION_LENGTH = 120;
 
-/** Frontmatter keys a style file may carry; anything else is reported and ignored. */
+/** Frontmatter keys a style file may carry; anything else is reported and ignored. （スタイルファイルが持てるフロントマター（先頭の YAML ブロック）のキー。それ以外は警告して無視する） */
 const KNOWN_FRONTMATTER_KEYS = new Set([
   'name',
   'description',
@@ -50,6 +63,11 @@ const KNOWN_FRONTMATTER_KEYS = new Set([
 /**
  * The frontmatter fence, tolerant of the variants a hand-written Markdown file
  * carries: trailing whitespace on either fence, and an empty block.
+ *
+ * 日本語
+ * フロントマターを囲む `---` 区切り（フェンス）の正規表現。手書きの Markdown にありがちな揺れ
+ * （どちらかのフェンスの末尾空白、空のブロック）を許容する。
+ * 【補足】キャプチャ 1 がフロントマター本文、キャプチャ 2 がその後ろの本文（プロンプト）。
  */
 const FRONTMATTER_FENCE =
   /^---[ \t]*\n([\s\S]*?)\n?---[ \t]*(?:\n|$)([\s\S]*)$/;
@@ -58,6 +76,11 @@ const FRONTMATTER_FENCE =
  * Whether a fenced block is frontmatter at all, rather than a decorative `---`
  * rule around prose. Frontmatter is a mapping of the keys this loader knows;
  * anything else keeps its text in the prompt instead of silently losing it.
+ *
+ * 日本語
+ * フェンスで囲まれたブロックが本当にフロントマターなのか、それとも本文を飾る `---` 罫線なのかを
+ * 判定する。フロントマターとは、このローダーが知っているキーのマッピングである。それ以外の場合は、
+ * テキストを黙って失わないよう、プロンプト本文に残す。
  */
 function isFrontmatterBlock(block: string): boolean {
   let sawKey = false;
@@ -65,10 +88,13 @@ function isFrontmatterBlock(block: string): boolean {
     const trimmed = line.trimStart();
     // A blank line, or a YAML comment -- which a Markdown heading also looks
     // like, so a block of nothing else is prose rather than frontmatter.
+    // （空行、または YAML コメント行。Markdown の見出しも同じ見た目なので、それしか無いブロックは
+    // フロントマターではなく本文として扱う（最後の sawKey 判定で false になる））
     if (!trimmed || trimmed.startsWith('#')) {
       continue;
     }
     // An indented line continues the value of the key above it.
+    // （インデントされた行は、上のキーの値の続き）
     if (/^\s/.test(line)) {
       if (!sawKey) {
         return false;
@@ -95,6 +121,19 @@ function isFrontmatterBlock(block: string): boolean {
  *
  * Throws on a file that cannot be a style: an empty body, or a name that is
  * empty, too long, reserved (`default`) or carries control characters.
+ *
+ * 日本語
+ * `*.md` のスタイルファイルを 1 つ解析する。
+ *
+ * ファイルはスタイルのプロンプト本体で、任意で YAML フロントマターを持てる:
+ * `name`（既定はファイル名）、`description`（既定は本文の最初の行）、`keep-coding-instructions`
+ * （既定は同名の組み込みスタイルの宣言値、それが無ければ `false`。つまりカスタムスタイルは、
+ * 明示しない限りコーディング用ではないとみなす）。
+ *
+ * スタイルになり得ないファイルでは例外を投げる: 本文が空、または名前が空・長すぎる・予約語
+ * （`default`）・制御文字を含む場合。
+ * 【補足】`Exclude<OutputStyleSource, 'built-in'>` はユニオン型から 'built-in' を除いた型
+ * （つまり 'user' | 'project'）を表すユーティリティ型。
  */
 export function parseOutputStyleFile(
   content: string,
@@ -109,6 +148,9 @@ export function parseOutputStyleFile(
   // and the sibling `.qwen/rules/` loader already drops them from the same
   // sink. Stripping where the body is cut covers the prompt, the derived
   // description and the empty-body rejection at once.
+  // （HTML コメントは読み手向けのメモであってモデルへの指示ではない。同じ注入先を持つ兄弟の
+  // `.qwen/rules/` ローダーもすでにそれを除去している。本文を切り出す地点で除去すれば、プロンプト・
+  // 導出される説明文・空本文の拒否判定のすべてを一度にカバーできる）
   const body = stripHtmlComments(match ? match[2] : normalized).trim();
 
   const fallbackName = path.basename(filePath).replace(/\.md$/i, '').trim();
@@ -127,6 +169,12 @@ export function parseOutputStyleFile(
   // `name` field already gets -- and the same cap, whether declared or
   // derived. `stripAnsiAndControl` covers C0/C1; `\p{Cf}` covers the format
   // characters that reorder a row (U+202E) or hide text, which it does not.
+  //
+  // 日本語
+  // 説明文のどちらの出所（宣言値・導出値）も信頼できないファイル由来で、ピッカーの行にそのまま
+  // 描画される。そのため兄弟の `name` フィールドと同じ処理を施し、宣言・導出を問わず同じ長さ上限を
+  // 適用する。`stripAnsiAndControl` は C0/C1 制御文字を除去し、`\p{Cf}` は行の表示順を入れ替える
+  // 書式文字（U+202E 等）や文字を隠す書式文字を除去する（前者ではカバーされない）。
   const declaredDescription = sanitizeDescription(
     typeof frontmatter['description'] === 'string'
       ? frontmatter['description']
@@ -164,6 +212,15 @@ export function parseOutputStyleFile(
  * counterpart is assumed not to be about coding. A declared value is read in
  * the parser's own terms -- the YAML fallback parser yields strings, so
  * `True` arrives as `'True'` -- and anything else is reported and kept `false`.
+ *
+ * 日本語
+ * このスタイルが、ベースプロンプトのソフトウェアエンジニアリング節を残すかどうかを決める。
+ *
+ * 何も宣言しないファイルは、自身が上書き（shadow）する組み込みスタイルの値を継承する。そのため
+ * `concise.md` を書き換えても、言い回しが変わるだけで検証や忠実な報告に関する指針が黙って消える
+ * ことはない。対応する組み込みスタイルが無いファイルはコーディング用ではないとみなす。宣言値は
+ * パーサー自身の流儀で読む（YAML のフォールバックパーサーは文字列を返すので `True` は `'True'` に
+ * なる）。true/false 以外の値は警告を出して `false` 扱いとする。
  */
 function resolveKeepCodingInstructions(
   frontmatter: Record<string, unknown>,
@@ -190,6 +247,10 @@ function resolveKeepCodingInstructions(
  * Makes a description safe to render in a terminal row: no escape sequences,
  * no control or format characters, one line, and never longer than the cap
  * the derived description already used.
+ *
+ * 日本語
+ * 説明文をターミナルの 1 行として安全に描画できる形にする: エスケープシーケンス無し、制御文字・
+ * 書式文字無し、1 行、そして導出された説明文と同じ長さ上限を超えない。
  */
 function sanitizeDescription(description: string): string {
   const flattened = stripAnsiAndControl(description)
@@ -212,6 +273,8 @@ function validateOutputStyleName(name: string): string {
   }
   // The name is echoed into the system prompt heading and the picker, so
   // control and format characters (which can hide or reorder text) are refused.
+  // （名前はシステムプロンプトの見出しとピッカーに表示されるため、文字を隠したり並べ替えたり
+  // できる制御文字・書式文字は拒否する）
   if (/[\p{Cc}\p{Cf}]/u.test(name)) {
     throw new Error('the style name contains control characters');
   }
@@ -221,7 +284,7 @@ function validateOutputStyleName(name: string): string {
   return name;
 }
 
-/** First line of prose in the body, with markdown markers stripped. */
+/** First line of prose in the body, with markdown markers stripped. （本文中の最初の文章行を、Markdown の記号（見出し #、箇条書き、引用 >、番号、強調）を除いて返す。コードフェンス内は飛ばす） */
 function deriveDescription(body: string): string {
   let inFence = false;
   for (const rawLine of body.split('\n')) {
@@ -265,6 +328,23 @@ function deriveDescription(body: string): string {
  * a sensitive file looks like an ordinary regular file, and both confine the
  * canonical path so a symlinked *ancestor* (a checked-in `.qwen -> /outside`,
  * which a final-component `lstat` cannot see) is caught too.
+ *
+ * 日本語
+ * ディレクトリ内の 1 エントリをスタイルファイルとして読んでよいかを判定し、読むべきパスを返す
+ * （読んではいけなければ null）。
+ *
+ * スタイルファイルの本文はシステムプロンプトにそのまま入るため、リンクは情報持ち出し
+ * （exfiltration）の経路になる: `.qwen/output-styles/notes.md -> ~/.aws/credentials` はコミット可能で、
+ * `git clone` 後も残り、ユーザーは CLI を起動するだけで被害を受ける。これは同じ注入先を守る
+ * `readLoopTaskFile` と同じ方針である。
+ *
+ * プロジェクトのファイルはリンクであってはならない。リポジトリ作者はそのマシンのファイルの
+ * 所有者ではなく、それを指すリンクが必要になることはない。ユーザーのファイルはリンクでもよい
+ * （`~/.qwen/output-styles/x.md -> ~/dotfiles/x.md` はよくある構成）が、リンク先はユーザー自身の
+ * ルート内に留まる必要がある。どちらも `nlink > 1` を拒否する（機密ファイルへのハードリンクは
+ * 普通の通常ファイルに見えるため）。また、どちらも正規化パス（realpath）をルート内に閉じ込めるので、
+ * シンボリックリンクになった「祖先」ディレクトリ（チェックインされた `.qwen -> /outside` など。最終要素
+ * への `lstat` では検出できない）も捕捉できる。
  */
 async function resolveStyleFileToRead(
   filePath: string,
@@ -275,6 +355,11 @@ async function resolveStyleFileToRead(
   // component, so a symlink is not a regular file and never reaches the read.
   // The explicit branch below changes no outcome -- it exists so a refused
   // symlink says why instead of disappearing silently.
+  //
+  // 日本語
+  // プロジェクトのファイルに対するガードは `lstat`。これは最終要素のリンクを辿らないので、
+  // シンボリックリンクは通常ファイルと判定されず、読み込みに到達しない。下の明示的な分岐は結果を
+  // 変えない。拒否されたシンボリックリンクが黙って消えるのではなく、理由をログに残すためにある。
   const stat =
     source === 'project' ? await fs.lstat(filePath) : await fs.stat(filePath);
   if (source === 'project' && stat.isSymbolicLink()) {
@@ -303,6 +388,12 @@ async function resolveStyleFileToRead(
  * Reads at most `MAX_OUTPUT_STYLE_FILE_BYTES + 1` bytes: the extra byte is the
  * over-size signal and the only thing needed past the cap, so the bound holds
  * on the bytes actually read rather than on a `stat` the file can outgrow.
+ *
+ * 日本語
+ * 最大 `MAX_OUTPUT_STYLE_FILE_BYTES + 1` バイトだけ読む。余分な 1 バイトはサイズ超過の合図で、
+ * 上限を超えて必要なのはそれだけ。これにより、`stat` 後にファイルが大きくなり得る（TOCTOU）場合でも、
+ * 実際に読んだバイト数に対して上限が保証される。
+ * 【補足】try/finally でファイルハンドルを必ず close する（Java の try-with-resources 相当）。
  */
 async function readBoundedStyleFile(readPath: string): Promise<Buffer> {
   const handle = await fs.open(readPath, 'r');
@@ -311,6 +402,7 @@ async function readBoundedStyleFile(readPath: string): Promise<Buffer> {
     const buffer = Buffer.alloc(cap);
     let total = 0;
     // A single read() can come back short before EOF; loop until full or EOF.
+    // （1 回の read() は EOF 前でも要求より少ないバイト数で戻り得るので、満杯か EOF まで繰り返す）
     while (total < cap) {
       const { bytesRead } = await handle.read(
         buffer,
@@ -337,6 +429,17 @@ async function readBoundedStyleFile(readPath: string): Promise<Buffer> {
  *
  * `confineTo` is the root a style file must resolve inside: the project root
  * for project styles, the user's `~/.qwen` root for user styles.
+ *
+ * 日本語
+ * `dir` 直下のすべての `*.md` ファイルをスタイルとして読み込む。ディレクトリが無ければスタイルは
+ * 0 件。読めない・不正なファイルは警告してスキップし、1 つの不良ファイルが他を隠さないようにする。
+ * ファイルは名前順に読み、先に読んだファイルと同じ名前を持つ後のファイルはスキップする。
+ *
+ * `confineTo` はスタイルファイルが解決先として収まるべきルート: プロジェクトスタイルなら
+ * プロジェクトルート、ユーザースタイルならユーザーのルート。
+ * 【補足】【注意: 実装との差異】コメントではユーザー側を「`~/.qwen` root」としているが、実際の呼び出し
+ * （loadOutputStyleCatalog）では getUserOutputStylesRoot() が返すホームディレクトリ（QWEN_HOME
+ * 指定時のみ ~/.qwen 相当）が渡される。
  */
 export async function loadOutputStylesFromDir(
   dir: string,
@@ -376,6 +479,9 @@ export async function loadOutputStylesFromDir(
       // A UTF-16 file -- what PowerShell's `>` and Notepad write -- decodes as
       // NUL-riddled mojibake that still parses as a style and reaches the
       // system prompt, so the bytes are sniffed before they are decoded.
+      // （UTF-16 のファイル（PowerShell の `>` やメモ帳が書き出す形式）は、NUL だらけの文字化けとして
+      // デコードされるが、それでもスタイルとして解析できてしまいシステムプロンプトに到達する。
+      // そのため、デコード前にバイト列を検査する）
       if (isBinary(buffer)) {
         debugLogger.warn(
           `Skipping output style ${filePath}: it is not UTF-8 text`,
@@ -414,6 +520,11 @@ export function getUserOutputStylesDir(): string {
  * rather than `~/.qwen`, because `~/.qwen/output-styles/x.md ->
  * ~/dotfiles/x.md` is an ordinary dotfiles setup and has to keep working;
  * an explicit `QWEN_HOME` relocates the root with it.
+ *
+ * 日本語
+ * ユーザースタイルファイルの解決先が収まるべきルート。`~/.qwen` ではなくホームディレクトリに
+ * している。`~/.qwen/output-styles/x.md -> ~/dotfiles/x.md` はよくある dotfiles 構成で、動作し続ける
+ * 必要があるため。`QWEN_HOME` を明示した場合はルートもそこへ移る。
  */
 export function getUserOutputStylesRoot(): string {
   const envDir = process.env['QWEN_HOME'];
@@ -433,6 +544,12 @@ export interface OutputStyleCatalogOptions {
    * untrusted workspace: a checked-in style file is a prompt, so it is only
    * read from a project the user has trusted. A project whose style directory
    * is the user's own is skipped, since it would only repeat the user level.
+   *
+   * 日本語
+   * `.qwen/output-styles` を読み込む対象のプロジェクト。信頼されていないワークスペースでは未設定に
+   * すること。チェックインされたスタイルファイルはプロンプトなので、ユーザーが信頼したプロジェクト
+   * からしか読まない。スタイルディレクトリがユーザー自身のものと同じプロジェクト（例: ホームで起動）は、
+   * ユーザーレベルの重複になるだけなのでスキップする。
    */
   projectRoot?: string;
 }
@@ -443,6 +560,15 @@ export interface OutputStyleCatalogOptions {
  * Names are unique, case-insensitively, with project > user > built-in
  * precedence, so a project can override a user style or a built-in name.
  * The returned order is built-in, user, project — the order the picker shows.
+ *
+ * 日本語
+ * 選択可能なスタイルの一覧: 組み込みスタイルに、ユーザーとプロジェクトのファイルを加えたもの。
+ *
+ * 名前は大文字小文字を区別せず一意で、優先順位は プロジェクト > ユーザー > 組み込み。つまり
+ * プロジェクトはユーザースタイルや組み込みの名前を上書きできる。返す順序は 組み込み・ユーザー・
+ * プロジェクト（ピッカーの表示順）。
+ * 【補足】Promise.all で 2 つのディレクトリ読み込みを並行実行する。winners マップは優先度順に
+ * 最初に現れたものを勝者とし、最後の filter で勝者だけを表示順に並べ直す。
  */
 export async function loadOutputStyleCatalog(
   options: OutputStyleCatalogOptions = {},
@@ -452,6 +578,11 @@ export async function loadOutputStyleCatalog(
   // resolves through `QWEN_HOME`, so `projectRoot` vs `os.homedir()` both
   // drops a legitimate project level and lets a relocated `QWEN_HOME` load
   // the user's own files a second time, labelled `(project)`.
+  //
+  // 日本語
+  // 実際に読むことになるディレクトリ同士を比較する。ユーザーレベルは `QWEN_HOME` を通して解決される
+  // ため、`projectRoot` と `os.homedir()` を比較すると、正当なプロジェクトレベルを落としてしまい、かつ
+  // 移設された `QWEN_HOME` ではユーザー自身のファイルを `(project)` ラベルで二重に読み込んでしまう。
   const includeProject =
     projectRoot !== undefined &&
     path.resolve(getProjectOutputStylesDir(projectRoot)) !==
@@ -492,7 +623,7 @@ export async function loadOutputStyleCatalog(
   );
 }
 
-/** Finds a style by name, case-insensitively, in a catalog. */
+/** Finds a style by name, case-insensitively, in a catalog. （カタログから名前でスタイルを探す。大文字小文字は区別しない） */
 export function findOutputStyle(
   styles: readonly OutputStyleDefinition[],
   name: string,
