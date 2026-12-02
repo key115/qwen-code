@@ -322,7 +322,7 @@ function assertPublicKind(
 
 // 【補足】信頼できない入力をエンベロープとして厳密に検証し、凍結（Object.freeze）した値を返す。
 // 手順: キー集合と禁止フィールド → v（=1）→ sequence（1 以上）→ payloadRef（digest のみ）→
-// 各 ID → stream → stream に応じた kind の語彙 → occurredAt → digest。
+// sessionId / tenantId / workspaceId → stream → eventId → stream に応じた kind の語彙 → occurredAt → digest。
 // 不正な場合は ManagedSessionRecordError を投げる。
 export function parseManagedEventEnvelope(
   value: unknown,
@@ -594,7 +594,7 @@ export function managedEventEnvelopeKey(
  * 違っても同じ事実を指しており、パースできないものは何も告知していない（= false）。
  *
  * 【補足】keyOf はパース失敗（ManagedSessionRecordError）のみ null に変換し、それ以外の
- * 予期しない例外はそのまま再スローする（バグを握りつぶさないため）。
+ * 予期しない例外はそのまま再スローする（バグを握りつぶさないため【推測】）。
  */
 export function isManagedEventEnvelopeRedelivered(
   delivered: unknown,

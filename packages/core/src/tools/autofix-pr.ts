@@ -10,6 +10,24 @@
  * doc `docs/design/2026-10-21-autofix-pr-command.md`, Sections 6.12 and
  * 6.13). Its `unattended` command lets the fix agent of a watch the user
  * confirmed run its commands without asking.
+ *
+ * 日本語
+ * autofix_pr ―― 型付きパラメータから `qwen autofix-pr` のヘルパーを 1 つ、シェルを介さずに実行する。
+ * シェルを介さないので、権限ルールでヘルパーを名指しできる（設計文書
+ * `docs/design/2026-10-21-autofix-pr-command.md` の 6.12 節・6.13 節）。`unattended` コマンドは、
+ * ユーザーが確認した監視（watch）の修復エージェントが、確認なしでコマンドを実行できるようにする。
+ *
+ * 【補足】このファイルの役割: /autofix-pr スキル（PR を監視し、CI 失敗やレビュー指摘を自動修正して push・返信する
+ * 機能）が使う専用ツール。モデルは shell ツールではなくこのツールで各ヘルパー（prepare / snapshot / push /
+ * reply / schedule / fix-end など）を呼ぶ。主な構成:
+ *   1. 引数検証（validateAutofixPrParams）と CLI 引数への変換（autofixPrArgs）
+ *   2. CLI 自身（`qwen autofix-pr <command> ...`、実体は packages/cli/src/commands/autofix-pr/）の子プロセス起動
+ *      （runAutofixPrHelper。同一ディレクトリでは直列化）
+ *   3. 権限まわり: shell 経由と同じ deny/ask ルールの適用、`watch:confirmed` などの導出パラメータによるルール照合、
+ *      PR 側の git フックが走る場合の確認、`unattended`（確認なし実行の許可）のユーザー確認
+ *   4. バックグラウンド修復エージェント（試行 attempt）の確定（fix-end）・停止（cleanup）
+ * セッション内の記憶（確認済み監視・許可・タスク）は packages/core/src/tools/autofix-pr-grants.ts がメモリ上で管理する。
+ * 登録は packages/core/src/config/config.ts の registerLazy(ToolNames.AUTOFIX_PR, ...)。
  */
 
 import { accessSync, constants, statSync } from 'node:fs';
@@ -60,6 +78,8 @@ import {
   type ConfirmedWatch,
 } from './autofix-pr-grants.js';
 
+// 【補足】実行できるヘルパー（サブコマンド）の一覧。`as const` で読み取り専用のタプル型にし、
+// 下の AutofixPrCommand 型（要素のユニオン型 'prepare' | 'snapshot' | ...）の元にしている。
 export const AUTOFIX_PR_COMMANDS = [
   'prepare',
   'snapshot',
@@ -78,6 +98,8 @@ export const AUTOFIX_PR_COMMANDS = [
 
 export type AutofixPrCommand = (typeof AUTOFIX_PR_COMMANDS)[number];
 
+// 【補足】モデルから渡される引数。snake_case の名前は CLI の `--kebab-case` オプションに対応する
+// （autofixPrArgs() で変換）。どのコマンドがどのオプションを取るかは下の OPTIONS 表で決まる。
 export interface AutofixPrParams {
   command: AutofixPrCommand;
   pr?: number;
@@ -101,9 +123,11 @@ export interface AutofixPrParams {
   snapshot_round?: string;
 }
 
+// 【補足】`Exclude<keyof T, ...>` は「T のキー名のユニオンから指定キーを除いた型」。ここでは command と pr 以外の
+// オプション名の集合を型として表す。
 type OptionName = Exclude<keyof AutofixPrParams, 'command' | 'pr'>;
 
-/** The options each command takes; any other is a refusal. */
+/** The options each command takes; any other is a refusal. （各コマンドが受け付けるオプション。それ以外を渡すと拒否される） */
 const OPTIONS: Readonly<Record<AutofixPrCommand, readonly OptionName[]>> = {
   prepare: ['repo', 'host', 'take_over', 'in_place', 'watch'],
   snapshot: ['repo', 'host', 'task'],
@@ -120,6 +144,7 @@ const OPTIONS: Readonly<Record<AutofixPrCommand, readonly OptionName[]>> = {
   attended: [],
 };
 
+// 【補足】コマンドごとの必須オプション（`Partial<...>` なので、記載のないコマンドは必須なし）。
 const REQUIRED: Partial<Record<AutofixPrCommand, readonly OptionName[]>> = {
   prepare: ['repo'],
   'ci-log': ['run_id'],
@@ -128,6 +153,7 @@ const REQUIRED: Partial<Record<AutofixPrCommand, readonly OptionName[]>> = {
   'fix-end': ['attempt'],
 };
 
+// 【補足】真偽値オプション（CLI では値なしのフラグ `--name` になる）と整数オプションの集合。型検査に使う。
 const BOOLEAN_OPTIONS = new Set<OptionName>([
   'take_over',
   'in_place',
@@ -144,27 +170,39 @@ const INTEGER_OPTIONS = new Set<OptionName>(['lines', 'every']);
 
 // Shapes a helper would accept anyway; checked here so that no value can
 // read as an option of its own.
+// ヘルパーがどのみち受け付ける形式。どの値も単独でオプション（`-` 始まり等）として読まれないよう、ここで検査する。
 const STRING_SHAPES: Readonly<Partial<Record<OptionName, RegExp>>> = {
   repo: /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/,
   host: /^[A-Za-z0-9][A-Za-z0-9.-]*(?::\d+)?$/,
   task: /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/,
   // A safe integer: the helper reads it as a number.
+  // 安全な整数（Number.MAX_SAFE_INTEGER 以内）: ヘルパーは数値として読むため。
   run_id: /^\d{1,15}$/,
   // The id the session opened a background fix's attempt with.
+  // セッションがバックグラウンド修復の試行を開始したときの ID（16 進 12 桁）。
   attempt: /^[0-9a-f]{12}$/,
   // The roundId printed by the initiating snapshot / fix-end.
+  // ラウンドを開始した snapshot / fix-end が出力した roundId。
   snapshot_round: /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/,
 };
 
-/** Every helper finishes well within this; `push` gives hooks nine minutes. */
+/** Every helper finishes well within this; `push` gives hooks nine minutes. （どのヘルパーもこの時間（10 分）内に十分終わる。`push` は git フックに 9 分を与える） */
 export const AUTOFIX_PR_TIMEOUT_MS = 600_000;
 
+// 【補足】出力の上限: stdout は 8 MiB で打ち切り（先頭を保持）、stderr は末尾 16 Ki 文字だけ保持する
+// （拒否理由の JSON 行は stderr の最後に出るため末尾を残す）。
 const OUTPUT_CAP_BYTES = 8 * 1024 * 1024;
 export const STDERR_CAP_CHARS = 16 * 1024;
 
 /**
  * The reply plan the skill writes beside the PR's worktree, and nothing in
  * it: a file the PR's own tree carries must not speak on the PR.
+ *
+ * 日本語
+ * スキルが PR の worktree の隣に書く返信プラン（reply plan）のパスであり、かつ worktree の内側のものではないこと:
+ * PR 自身のツリーが含むファイルに、PR 上で発言させてはならない。
+ * 【補足】条件: 絶対パスで、末尾が `.qwen/tmp/autofix-pr-<pr>-plan.json`、かつパスのどの要素も
+ * worktree ディレクトリ名 `autofix-pr-<pr>`（大文字小文字を無視）ではない。NUL 文字を含むものは拒否。
  */
 function isPlanPath(plan: string, pr: number | undefined): boolean {
   if (pr === undefined || plan.includes('\0')) return false;
@@ -177,10 +215,16 @@ function isPlanPath(plan: string, pr: number | undefined): boolean {
     parts[n - 2] === 'tmp' &&
     parts[n - 3] === '.qwen' &&
     // Case-folding file systems read AUTOFIX-PR-<n> as the worktree too.
+    // 大文字小文字を区別しないファイルシステムでは AUTOFIX-PR-<n> も worktree として読まれる。
     !parts.some((part) => part.toLowerCase() === `autofix-pr-${pr}`)
   );
 }
 
+// 【補足】引数の検証。問題があればエラーメッセージ、なければ null を返す（AutofixPrTool.validateToolParamValues から呼ばれる）。
+//   1. command が既知か / pr が正の整数か（status 以外は pr 必須）
+//   2. 各オプションがそのコマンドで使えるか（false の真偽値オプションは「既定値」なので無視）と型・形式
+//   3. plan は isPlanPath() を満たすこと
+//   4. 必須オプションの有無、prepare の watch は in_place と併用必須
 export function validateAutofixPrParams(
   params: AutofixPrParams,
 ): string | null {
@@ -200,6 +244,7 @@ export function validateAutofixPrParams(
     if (key === 'command' || key === 'pr' || value === undefined) continue;
     const option = key as OptionName;
     // An option left at its default says nothing, whichever command it is.
+    // 既定値のままのオプションは、どのコマンドであっても何も指定していないのと同じ。
     if (value === false && BOOLEAN_OPTIONS.has(option)) continue;
     if (!allowed.includes(option)) {
       return allowed.length === 0
@@ -243,6 +288,12 @@ export function validateAutofixPrParams(
 /**
  * The helper's arguments, after `autofix-pr`. Options are passed as
  * `--name=value`, so no value is ever read as an option.
+ *
+ * 日本語
+ * `autofix-pr` の後ろに続くヘルパーの引数列。オプションは `--name=value` 形式で渡すので、値がオプションとして
+ * 読まれることは決してない。
+ * 【補足】例: { command: 'ci-log', pr: 12, run_id: '345', lines: 50 } → ['ci-log', '12', '345', '--lines=50']。
+ * 位置引数（run_id, plan）→ 値付きオプション → フラグの順に並べる。getDescription() の表示にも使われる。
  */
 export function autofixPrArgs(params: AutofixPrParams): string[] {
   const args: string[] = [params.command];
@@ -250,6 +301,8 @@ export function autofixPrArgs(params: AutofixPrParams): string[] {
   // The positionals are validated before this (`run_id` is digits, `plan`
   // an absolute path to the plan file); refused here as well, so that no
   // caller can hand the helper a value it would read as an option.
+  // 位置引数はこれより前に検証済み（`run_id` は数字、`plan` はプランファイルの絶対パス）だが、ここでも拒否する。
+  // どの呼び出し元も、ヘルパーがオプションとして読んでしまう値を渡せないようにするため。
   for (const positional of [params.run_id, params.plan]) {
     if (positional === undefined) continue;
     if (positional.startsWith('-')) {
@@ -284,7 +337,7 @@ export function autofixPrArgs(params: AutofixPrParams): string[] {
   return args;
 }
 
-/** The helpers that act on a watch once it is prepared. */
+/** The helpers that act on a watch once it is prepared. （prepare 済みの監視に対して作用するヘルパー群） */
 const WATCH_COMMANDS = new Set<AutofixPrCommand>([
   'snapshot',
   'ci-log',
@@ -311,6 +364,15 @@ export type AutofixPrWatchMatch =
  * `watch:confirmed`, so they let through only the watches the user started
  * or resumed here, while a rule naming `command` alone — a deny rule above
  * all — covers every call of that helper.
+ *
+ * 日本語
+ * `command` に加えて権限ルールが照合する `watch` の値。これは導出値であり、モデルが指定した値ではない:
+ * テイクオーバー（take_over）なら `take-over`。このセッションがツール経由で、このクローンから prepare し、
+ * かつ `status` がまだ同じ監視として一覧に出している監視に対するヘルパーなら `confirmed`、それ以外の監視なら
+ * `unconfirmed`。スキルのルールは `watch:confirmed` を指定するので、ユーザーがここで開始・再開した監視だけを
+ * 通す。一方 `command` だけを指定したルール ―― とりわけ deny ルール ―― は、そのヘルパーのすべての呼び出しに及ぶ。
+ * 【補足】監視に作用しないコマンド（status / unattended / attended）は 'none'。
+ * getPermissionMatchParams() と確認ダイアログの permissionRules で使われる。
  */
 export function autofixPrWatchMatch(
   params: AutofixPrParams,
@@ -321,8 +383,10 @@ export function autofixPrWatchMatch(
   return watchConfirmed ? 'confirmed' : 'unconfirmed';
 }
 
+// 【補足】JavaScript のスクリプトファイル（インタプリタ経由で実行するもの）の拡張子判定。
 const SCRIPT_ENTRY = /\.(?:mjs|cjs|js)$/i;
 
+// 【補足】通常ファイルで、実行権限（X_OK）があるか。例外（存在しない等）は false。
 function isExecutableFile(file: string): boolean {
   try {
     if (!statSync(file).isFile()) return false;
@@ -339,6 +403,13 @@ function isExecutableFile(file: string): boolean {
  * through the JavaScript interpreter, so it needs no execute bit and no
  * shebang, and a Windows `.cmd` shim, which only a shell can run, is
  * skipped. The fallback is the entry this process was started from.
+ *
+ * 日本語
+ * このセッションを動かしている CLI を `{ executable, args }` の形で返す。アプリを再実行するとき常にそうするように、
+ * `QWEN_CODE_CLI` を最優先する。スクリプトのエントリは JavaScript インタプリタ経由で実行するので、実行ビットも
+ * shebang も要らない。シェルでしか実行できない Windows の `.cmd` シムは飛ばす。
+ * 最後の手段は、このプロセスが起動されたときのエントリ（process.argv[1]）。
+ * 【補足】env と argv を引数で受け取れるのはテストで差し替えるため（既定値は process.env / process.argv）。
  */
 export function resolveAutofixPrLaunch(
   env: NodeJS.ProcessEnv = process.env,
@@ -354,6 +425,7 @@ export function resolveAutofixPrLaunch(
         }
       } catch {
         // Missing: fall back below.
+        // 存在しない: 下のフォールバックへ進む。
       }
     } else if (isExecutableFile(entry)) {
       return { executable: entry, args: [] };
@@ -368,35 +440,46 @@ export function resolveAutofixPrLaunch(
   );
 }
 
+// 【補足】解決済みの起動方法のキャッシュ（モジュールスコープ = プロセス内で 1 つ）。
 let launch: { executable: string; args: string[] } | undefined;
 
 /**
  * The CLI to run, found once per process: a later change of the
  * environment (a reloaded `.env`) does not move it.
+ *
+ * 日本語
+ * 実行する CLI。プロセスごとに一度だけ解決する: 後で環境が変わっても（`.env` の再読み込みなど）変わらない。
+ * 【補足】`??=` は未設定のときだけ右辺を評価して代入する演算子（遅延初期化）。
  */
 function autofixPrLaunch(): { executable: string; args: string[] } {
   return (launch ??= resolveAutofixPrLaunch());
 }
 
-/** Test-only: finds the CLI again on the next call. */
+/** Test-only: finds the CLI again on the next call. （テスト専用: 次回呼び出し時に CLI を解決し直させる） */
 export function resetAutofixPrLaunchForTests(): void {
   launch = undefined;
 }
 
+// 【補足】ヘルパー 1 回分の実行結果。exitCode が null なのは、起動失敗やシグナルで終了コードが無い場合。
 export interface AutofixPrRun {
   exitCode: number | null;
   stdout: string;
-  /** stdout went past the cap; what is kept is its start. */
+  /** stdout went past the cap; what is kept is its start. （stdout が上限を超えた。保持しているのは先頭部分） */
   truncated?: boolean;
   stderr: string;
-  /** Why it did not finish on its own: cancelled, timed out, or failed to start. */
+  /** Why it did not finish on its own: cancelled, timed out, or failed to start. （自力で終了しなかった理由: キャンセル、タイムアウト、起動失敗） */
   failure?: string;
 }
 
 // One helper at a time per directory: they share a lock, and one refused
 // for it did nothing.
+// ディレクトリごとに同時に 1 つのヘルパーだけを実行する: ヘルパー同士はロックを共有しており、
+// ロックのせいで拒否されたヘルパーは何もしていない（＝無駄になる）ため。
+// 【補足】キーはディレクトリ、値は「そのディレクトリで最後に積まれた処理の完了 Promise」（Promise チェーンによるキュー）。
 const queues = new Map<string, Promise<unknown>>();
 
+// 【補足】key ごとに run を直列実行する。前の処理（previous）が終わるか、自分の signal が中断されたら順番（turn）が来る。
+// Java でいえばキーごとの単一スレッド Executor に相当するが、ここではスレッドではなく Promise の連鎖で実現している。
 function serialized<T>(
   key: string,
   signal: AbortSignal,
@@ -404,6 +487,7 @@ function serialized<T>(
 ): Promise<T> {
   const previous = queues.get(key) ?? Promise.resolve();
   // A call cancelled while it waits returns at once; `run` sees the signal.
+  // 待機中にキャンセルされた呼び出しは即座に戻る。`run` 側がシグナルを見て処理する。
   const turn = new Promise<void>((resolve) => {
     const go = () => {
       signal.removeEventListener('abort', go);
@@ -416,6 +500,9 @@ function serialized<T>(
   const next = turn.then(run);
   // The next call waits for this one and, if this one was cancelled while
   // it waited, for the one still running before it.
+  // 次の呼び出しはこの呼び出しを待ち、さらにこの呼び出しが待機中にキャンセルされた場合には、その前でまだ
+  // 実行中の呼び出しも待つ。
+  // 【補足】そのため previous と next の両方の決着（allSettled）を次のキューの末尾にする。キューが空になったら Map から削除。
   const settled = Promise.allSettled([previous, next]).then(() => undefined);
   queues.set(key, settled);
   void settled.then(() => {
@@ -424,6 +511,12 @@ function serialized<T>(
   return next;
 }
 
+// 【補足】`qwen autofix-pr <args...>` を子プロセスとして実行し、結果（終了コード・stdout・stderr）を返す。
+// - シェルを介さず ShellExecutionService.executeLaunch() で実行ファイルを直接起動する（引数注入の心配がない）
+// - 環境変数: 子プロセス向けに機密を除いた process.env（sanitizeChildEnv）に、セッション ID などを追加
+// - 中断: 呼び出し元の signal とタイムアウトを AbortSignal.any() で合成
+// - 例外は投げず、起動失敗・タイムアウト・キャンセルは failure に理由を入れて返す
+// このファイル内の execute() / claim() / stopFix() / grant() / listedWatches() から呼ばれる。
 export async function runAutofixPrHelper(
   config: Config,
   args: readonly string[],
@@ -433,6 +526,7 @@ export async function runAutofixPrHelper(
   const cwd = config.getTargetDir();
   // `status` takes no lock and writes nothing, so it waits for no one: the
   // check before a fix agent starts is not held up by a push.
+  // `status` はロックを取らず何も書かないので誰も待たない: 修復エージェント開始前のチェックが push に足止めされない。
   const queue =
     args[0] === 'status'
       ? (run: () => Promise<AutofixPrRun>) => run()
@@ -451,17 +545,23 @@ export async function runAutofixPrHelper(
         // A refusal's coded line is the last on stderr, and only the
         // helper's own output may follow it for `codedRefusal`: a warning
         // Node flushes after the line, in whatever shape, would hide it.
+        // 拒否を表すコード付きの行は stderr の最後の行であり、`codedRefusal` のためにはその後にヘルパー自身の
+        // 出力しか続いてはならない: その行の後に Node が出力する警告は、どんな形であれ、その行を隠してしまう。
         NODE_NO_WARNINGS: '1',
       }).filter(
         (entry): entry is [string, string] => typeof entry[1] === 'string',
       ),
     );
+    // 【補足】undefined の値を除いて Record<string, string> にするため、上で filter の型ガード
+    // （`entry is [string, string]`）を使っている。ここではタイムアウト用シグナルと呼び出し元のシグナルを合成する。
     const timeout = AbortSignal.timeout(timeoutMs);
     const combined = AbortSignal.any([signal, timeout]);
     let stdout = '';
     let stdoutBytes = 0;
     let truncated = false;
     let stderr = '';
+    // 【補足】子プロセスの出力イベントを受け取るコールバック。stderr は末尾 STDERR_CAP_CHARS 文字だけ残し、
+    // stdout は OUTPUT_CAP_BYTES に達したら以降を捨てて truncated を立てる。
     const onOutput = (event: ShellOutputEvent) => {
       if (event.type !== 'data' || typeof event.chunk !== 'string') return;
       if (event.stream === 'stderr') {
@@ -493,6 +593,7 @@ export async function runAutofixPrHelper(
         },
         { streamStdout: true },
       );
+      // 【補足】結果の判定順: 起動エラー → タイムアウト → キャンセル → 正常終了（終了コードはそのまま返す）。
       const result = await handle.result;
       if (result.error) {
         return {
@@ -539,12 +640,19 @@ export async function runAutofixPrHelper(
  * The watch of `pr` this session prepared through the tool from the
  * directory it is in now: after `/cd` to another clone, a watch of that
  * number there is another one.
+ *
+ * 日本語
+ * このセッションが、今いるディレクトリからツール経由で prepare した `pr` の監視。`/cd` で別のクローンへ
+ * 移動した後は、そこにある同じ番号の監視は別物として扱う。
+ * 【補足】記録自体は autofix-pr-grants.ts の confirmedWatch()（メモリ上）。targetDir が一致しなければ undefined。
  */
 function preparedWatch(config: Config, pr: number): ConfirmedWatch | undefined {
   const watch = confirmedWatch(config.getSessionId(), pr);
   return watch?.targetDir === config.getTargetDir() ? watch : undefined;
 }
 
+// 【補足】`autofix-pr status` が出力する監視 1 件分の形。外部プロセス（かつ PR のコードが触れうる状態ファイル）
+// 由来の信頼できないデータなので、全プロパティを unknown として受け、使う箇所で型を確かめる。
 interface WatchStatusLike {
   pr?: unknown;
   repo?: unknown;
@@ -558,7 +666,8 @@ interface WatchStatusLike {
   inPlace?: unknown;
 }
 
-/** Whether `status` lists `watch` as the one `prepared` recorded. */
+/** Whether `status` lists `watch` as the one `prepared` recorded. （`status` が一覧に出した `watch` が、`prepared` に記録したものと同じ監視か） */
+// 【補足】PR 番号・リポジトリ（大文字小文字無視）・ホスト（記録があれば）・preparedAt・worktree の実パスがすべて一致すること。
 function listsPrepared(
   prepared: ConfirmedWatch,
   watch: WatchStatusLike,
@@ -576,12 +685,16 @@ function listsPrepared(
   );
 }
 
+// 【補足】`autofix-pr status <pr> --no-work` を実行し、出力最終行の JSON から監視の一覧を取り出す。
+// 失敗時は `{ refused: 理由 }` を返す（戻り値は「配列か拒否オブジェクト」のユニオン型で、
+// 呼び出し側は Array.isArray() で判別する）。
 async function listedWatches(
   config: Config,
   pr: number,
   signal: AbortSignal,
 ): Promise<WatchStatusLike[] | { refused: string }> {
   // Ownership only: `--no-work` skips the git scan of the worktree.
+  // 所有者の確認だけ: `--no-work` で worktree の git 走査を省く。
   const run = await runAutofixPrHelper(
     config,
     ['status', String(pr), '--no-work'],
@@ -604,6 +717,14 @@ async function listedWatches(
  * file the helper reads sits in reach of a round's code, so it must still
  * name that watch — the repository, `preparedAt`, the worktree — and this
  * session, not ended.
+ *
+ * 日本語
+ * ヘルパー呼び出しが、このセッションが prepare した監視に対して作用するか: ヘルパーが読む状態ファイルは
+ * ラウンドのコード（PR のコード）から手の届く場所にあるので、それが今もその監視 ―― リポジトリ、`preparedAt`、
+ * worktree ―― とこのセッションを指し、終了していないことを確かめなければならない。
+ * 【補足】戻り値: 'confirmed'（確認済みの監視）/ 'unconfirmed'（そうでない）/
+ * 'hooks'（監視は確認済みだが、push/sync で PR 側のコードを実行しうる git フックが走るので確認が必要）。
+ * getDefaultPermission() から呼ばれ、結果は watchConfirmed / prHooks に保存される。
  */
 async function stillPrepared(
   config: Config,
@@ -623,6 +744,8 @@ async function stillPrepared(
     watch.ended !== null ||
     // A git directory the tree can write — a submodule's embedded one, say
     // — hands the helper's git commands a config the PR controls.
+    // ツリーが書き込める git ディレクトリ（たとえばサブモジュールの埋め込み git ディレクトリ）は、
+    // ヘルパーの git コマンドに PR が制御する設定を渡してしまう。
     watch.gitTrusted !== true
   ) {
     return 'unconfirmed';
@@ -632,6 +755,10 @@ async function stillPrepared(
   // unattended fixes answers for the hooks as well: its fix agent already
   // runs the PR's code without asking, so asking for its hooks protects
   // nothing — the one flag means both.
+  // これら（sync / push）は worktree で git フックを実行する。フックが PR のツリーにあるものを実行しうる場合、
+  // 修復のたびに確認を求める監視は、フックについても確認を求めなければならない。確認なしの修復の許可（grant）は
+  // フックについても答えたことになる: その修復エージェントはすでに PR のコードを確認なしで実行しているので、
+  // フックについて確認しても何も守れない ―― 1 つのフラグが両方を意味する。
   return !HOOK_COMMANDS.has(command) ||
     unattendedFixGranted(config.getSessionId(), prepared.worktree) ||
     !(await hooksMayRunPrCode(prepared.worktree, signal))
@@ -639,10 +766,10 @@ async function stillPrepared(
     : 'hooks';
 }
 
-/** The helpers that run git commands with hooks in the worktree. */
+/** The helpers that run git commands with hooks in the worktree. （worktree でフック付きの git コマンドを実行するヘルパー） */
 const HOOK_COMMANDS = new Set<AutofixPrCommand>(['sync', 'push']);
 
-/** The hooks a `push` or a `sync` (fetch, merge, switch) makes git run. */
+/** The hooks a `push` or a `sync` (fetch, merge, switch) makes git run. （`push` や `sync`（fetch・merge・switch）で git が実行するフック） */
 const PUSH_SYNC_HOOKS = [
   'pre-push',
   'post-checkout',
@@ -657,6 +784,19 @@ const PUSH_SYNC_HOOKS = [
  * clone's own hooks directory may be a dispatcher (pre-commit, lefthook,
  * husky 4) that runs what a config file in the tree says. So any such hook
  * counts, wherever it lives. Unknown counts as yes.
+ *
+ * 日本語
+ * `push` や `sync` が、git フックを通じて PR のツリーが制御するコードを実行しうるか。相対パスの
+ * `core.hooksPath`（husky の `.husky` など）は worktree の中に解決されるので、フックはツリーが供給する。
+ * また、クローン自身のフックディレクトリにインストールされたフックも、ツリー内の設定ファイルの指示を実行する
+ * ディスパッチャ（pre-commit、lefthook、husky 4）かもしれない。だから該当するフックはどこにあっても数える。
+ * 不明な場合は「実行しうる（true）」とみなす。
+ * 【補足】判定手順:
+ *   1. `git config --get core.hooksPath` が未設定（終了コード 1・出力なし）→ 共通 git ディレクトリの hooks を見る
+ *   2. 設定あり → `~` を展開して解決し、worktree の内側なら即 true
+ *   3. それ以外のエラー → true
+ *   4. フックディレクトリに PUSH_SYNC_HOOKS のどれかが通常ファイルとして存在すれば true
+ * 安全側に倒す（fail-closed）設計で、例外も true。
  */
 async function hooksMayRunPrCode(
   worktree: string,
@@ -712,6 +852,14 @@ async function hooksMayRunPrCode(
  * still lists it as this session's, not ended, with that worktree. The
  * state file `status` reads is in reach of a round's code, so it only ever
  * narrows what the confirmed watch allows.
+ *
+ * 日本語
+ * 監視の修復を確認なしで実行してよいか: このセッションがツール経由で prepare し、その後 GitHub が PR の作者に
+ * push 権限があると答え、かつ `status` が今もこのセッションの・終了していない・その worktree の監視として
+ * 一覧に出していること。`status` が読む状態ファイルはラウンドのコードの手が届く場所にあるので、確認済みの監視が
+ * 許す範囲を「狭める」方向にしか使わない。
+ * 【補足】戻り値は `{ watch }`（許可）か `{ refused: 理由 }`（拒否）。in-place 監視（ユーザー自身のチェックアウトで
+ * 修復する）は常に確認付き（attended）なので拒否する。grant() と、許可後に定期的に再確認する check コールバックから呼ばれる。
  */
 export async function checkUnattendedWatch(
   config: Config,
@@ -775,6 +923,7 @@ export async function checkUnattendedWatch(
   return { watch: prepared };
 }
 
+// 【補足】`prepare` が出力する JSON の形（信頼できない外部データなので unknown で受ける）。recordPrepared() で使う。
 interface PreparedLike {
   worktreePath?: unknown;
   host?: unknown;
@@ -784,12 +933,16 @@ interface PreparedLike {
   inPlace?: unknown;
 }
 
-/** How long `cleanup` waits for a stopped fix agent to end. */
+/** How long `cleanup` waits for a stopped fix agent to end. （`cleanup` が、停止させた修復エージェントの終了を待つ時間: 15 秒） */
 const FIX_STOP_WAIT_MS = 15_000;
 
 /** A warning Node prints on stderr: its line, the hint it adds, and the
  * frames `--trace-warnings` adds. The helpers this tool runs print none
- * (`NODE_NO_WARNINGS`); this covers one started otherwise. */
+ * (`NODE_NO_WARNINGS`); this covers one started otherwise.
+ *
+ * 日本語
+ * Node が stderr に出す警告: 警告行、それに付くヒント行、`--trace-warnings` が加えるスタックフレーム行。
+ * このツールが起動するヘルパーは（`NODE_NO_WARNINGS` により）何も出さないが、別の方法で起動されたものにも対応する。 */
 const NODE_WARNING = /^\(node:\d+\) |^\(Use `node --trace-|^at /;
 
 /**
@@ -797,6 +950,12 @@ const NODE_WARNING = /^\(node:\d+\) |^\(Use `node --trace-|^at /;
  * `{"refused":"<code>","next":"<step>","message":"…"}` — verbatim, and what
  * it printed before (what git or `gh` said). Null for a helper that did not
  * get as far: an older CLI, or arguments yargs refused.
+ *
+ * 日本語
+ * ヘルパーのコード付き拒否: stderr の最後に出力される JSON 行
+ * `{"refused":"<code>","next":"<step>","message":"…"}` をそのまま（line）と、それより前に出力されたもの
+ * （git や `gh` が言ったこと。before）。そこまで到達しなかったヘルパー ―― 古い CLI や、yargs が引数を拒否した場合 ―― では null。
+ * 【補足】スキルはこの `next` を見て次の手順を決める（ツール説明文でもそう指示している）。
  */
 export function codedRefusal(
   stderr: string,
@@ -805,6 +964,9 @@ export function codedRefusal(
   // The last coded line, followed by nothing but a warning Node printed as
   // the process exited: a line a hook or git printed earlier is not the
   // helper's refusal, even when the helper then died without one.
+  // 最後のコード付き行で、その後には（プロセス終了時に Node が出した警告以外）何も続かないもの: フックや git が
+  // それ以前に出力した行は、たとえヘルパーがその後拒否行なしで異常終了したとしても、ヘルパーの拒否ではない。
+  // 【補足】末尾から走査し、空行と Node の警告は読み飛ばし、`{` で始まらない行に当たったらその時点で null。
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i].trim();
     if (!line.startsWith('{')) {
@@ -822,19 +984,25 @@ export function codedRefusal(
       }
     } catch {
       // Not a coded refusal.
+      // コード付きの拒否ではない。
     }
   }
   return null;
 }
 
 /** A helper's refusal in one line: its coded refusal, else its last line on
- * stderr, or why it did not finish. */
+ * stderr, or why it did not finish.
+ *
+ * 日本語
+ * ヘルパーの拒否を 1 行で: コード付きの拒否があればそれ、なければ stderr の最後の行、それも無ければ終了しなかった理由。 */
 function helperRefusal(command: string, run: AutofixPrRun): string {
   const coded = run.exitCode === 1 ? codedRefusal(run.stderr) : null;
   if (coded) return `autofix-pr ${command} refused: ${coded.line}`;
   // An older CLI prints a helper's error with its stack: the reason is the
   // line that names the error — the last such, as what `gh` or git printed
   // before the helper threw comes first.
+  // 古い CLI はヘルパーのエラーをスタックトレース付きで出力する: 理由はエラー名を含む行（`XxxError: ...`）
+  // ―― そのうち最後のもの。ヘルパーが例外を投げる前に `gh` や git が出力した内容の方が先に来るため。
   const lines = run.stderr.split('\n').map((line) => line.trim());
   const named = lines
     .filter((line) => /^(?:[A-Z]\w*)?Error: /.test(line))
@@ -844,6 +1012,7 @@ function helperRefusal(command: string, run: AutofixPrRun): string {
   return `autofix-pr ${command} refused: ${said || run.failure || `exit ${run.exitCode}`}`;
 }
 
+// 【補足】出力の最終行を JSON として解析する（ヘルパーは結果を最後の 1 行の JSON で出力する約束）。失敗したら undefined。
 function lastJsonLine(out: string): unknown {
   try {
     return JSON.parse(out.trim().split('\n').at(-1) ?? '');
@@ -852,21 +1021,25 @@ function lastJsonLine(out: string): unknown {
   }
 }
 
+// 【補足】1 回の autofix_pr 呼び出し。ツールスケジューラから次の順で呼ばれる:
+//   getDefaultPermission()（権限の下調べ・状態の記録）→ requiresUserInteraction() / getPermissionMatchParams()
+//   → getConfirmationDetails()（確認ダイアログ）→ execute()
+// 下のフィールドは、権限判定の時点で調べた結果を execute() まで持ち越すためのもの。
 class AutofixPrInvocation extends BaseToolInvocation<
   AutofixPrParams,
   ToolResult
 > {
-  /** The `unattended` dialog was answered with a proceed outcome. */
+  /** The `unattended` dialog was answered with a proceed outcome. （`unattended` のダイアログに「続行」系の回答があった） */
   private confirmed = false;
-  /** The watch that dialog named; the grant is made for it alone. */
+  /** The watch that dialog named; the grant is made for it alone. （そのダイアログが示した監視。許可はその監視に対してだけ与える） */
   private shownWatch: ConfirmedWatch | undefined;
-  /** Found when the permission was: the call acts on a watch prepared here. */
+  /** Found when the permission was: the call acts on a watch prepared here. （権限判定時に判明: この呼び出しはここで prepare した監視に作用する） */
   private watchConfirmed = false;
-  /** Found when the permission was: the shell route's rules deny it. */
+  /** Found when the permission was: the shell route's rules deny it. （権限判定時に判明: シェル経由のルールがこれを拒否する。拒否理由の文字列） */
   private shellDenial: string | null = null;
-  /** Found when the permission was: an ask rule of the shell route names it. */
+  /** Found when the permission was: an ask rule of the shell route names it. （権限判定時に判明: シェル経由の ask ルールがこれに該当する） */
   private shellAsks = false;
-  /** Found when the permission was: the PR's own git hooks would run. */
+  /** Found when the permission was: the PR's own git hooks would run. （権限判定時に判明: PR 自身の git フックが実行される） */
   private prHooks = false;
 
   constructor(
@@ -880,7 +1053,7 @@ class AutofixPrInvocation extends BaseToolInvocation<
     return this.params.command === 'unattended';
   }
 
-  /** `attended` only takes a grant away, so it runs nothing and asks nothing. */
+  /** `attended` only takes a grant away, so it runs nothing and asks nothing. （`attended` は許可を取り消すだけなので、何も実行せず何も確認しない） */
   private get isAttended(): boolean {
     return this.params.command === 'attended';
   }
@@ -896,6 +1069,13 @@ class AutofixPrInvocation extends BaseToolInvocation<
   /**
    * Why `unattended` cannot grant anything here, known before any dialog;
    * null when only the user's answer and the watch's status remain.
+   *
+   * 日本語
+   * `unattended` がここで何も許可できない理由（ダイアログを出す前に分かるもの）。残る条件がユーザーの回答と
+   * 監視の状態だけなら null。
+   * 【補足】拒否条件: PLAN モード / stream-json ホスト（プログラムが応答する）/ --input-file / 信頼されていない
+   * フォルダ / セッションエージェントのセッション / この監視を開始・再開していない / PR の作者に push 権限がない。
+   * YOLO モードは許可不要なので null（grant() 側で「記録不要」と返す）。
    */
   private unattendedBlocker(): string | null {
     if (this.yolo()) return null;
@@ -907,6 +1087,7 @@ class AutofixPrInvocation extends BaseToolInvocation<
       this.config.getInputFormat?.() === 'stream-json'
     ) {
       // A program answers there; one that wants this runs in YOLO mode.
+      // そこではプログラムが応答する。これを望むプログラムは YOLO モードで動かすこと。
       return 'a stream-json host answers for no user';
     }
     if (this.config.getInputFile?.()) {
@@ -930,6 +1111,12 @@ class AutofixPrInvocation extends BaseToolInvocation<
    * A rule that denies the shell route of this helper — `Bash`, or one
    * naming `qwen autofix-pr` — denies this call too: it runs the same
    * program, with the repository's git hooks.
+   *
+   * 日本語
+   * このヘルパーのシェル経由の実行を拒否するルール ―― `Bash`、または `qwen autofix-pr` を名指しするもの ――
+   * はこの呼び出しも拒否する: 同じプログラムを、リポジトリの git フック付きで実行するのだから。
+   * 【補足】`qwen autofix-pr ...` という shell ツール呼び出しとして権限ルールを評価し（既定 'ask' から開始）、
+   * deny なら拒否理由を、ask ルールに一致したかを asks で返す。shell ルールの迂回路にさせないための仕組み。
    */
   private async asShell(): Promise<{ denial: string | null; asks: boolean }> {
     const pm = this.config.getPermissionManager?.();
@@ -951,10 +1138,16 @@ class AutofixPrInvocation extends BaseToolInvocation<
           ? `a permission rule denies \`${command}\` as a shell command, so the tool does not run it either`
           : null,
       // An ask rule for it there asks here too: no skill rule overrides it.
+      // そちら（シェル経由）での ask ルールは、ここでも確認を求める: スキルのルールで上書きされることはない。
       asks: pmForcedAsk,
     };
   }
 
+  // 【補足】ツール既定の権限（L3）。'allow' を返すのは「確認すべきことが無い」場合だけ:
+  //   attended（取り消しのみ）/ シェルルールで拒否済み（execute() が拒否を返す）/ status（読み取りのみ）/
+  //   unattended で YOLO または拒否理由あり。
+  // それ以外は 'ask' を返しつつ、監視系コマンドなら stillPrepared() で監視の確認状態を調べて保存する
+  // （その結果 `watch:confirmed` のルールに一致すれば、L4 のルールで自動許可されうる）。
   override async getDefaultPermission(
     signal?: AbortSignal,
   ): Promise<PermissionDecision> {
@@ -965,9 +1158,11 @@ class AutofixPrInvocation extends BaseToolInvocation<
       this.shellAsks = shell.asks;
     }
     // Nothing to ask: execute() gives the refusal.
+    // 確認することは無い: execute() が拒否を返す。
     if (this.shellDenial) return 'allow';
     if (this.params.command === 'status') return 'allow';
     // Nothing to ask: YOLO needs no grant, and a refusal needs no answer.
+    // 確認することは無い: YOLO には許可が不要で、拒否には回答が不要。
     if (this.isUnattended && (this.yolo() || this.unattendedBlocker())) {
       return 'allow';
     }
@@ -977,6 +1172,7 @@ class AutofixPrInvocation extends BaseToolInvocation<
       this.params.take_over !== true &&
       !this.shellAsks &&
       // YOLO asks nothing, and plan mode runs no helper: nothing to find.
+      // YOLO は何も確認せず、プランモードはヘルパーを実行しない: 調べることは何も無い。
       mode !== ApprovalMode.YOLO &&
       mode !== ApprovalMode.PLAN
     ) {
@@ -995,15 +1191,24 @@ class AutofixPrInvocation extends BaseToolInvocation<
   /**
    * `unattended` is confirmed by the user whenever it could grant anything:
    * no rule, no classifier and no host decision stands in for that answer.
+   *
+   * 日本語
+   * `unattended` は、何かを許可しうる場合には必ずユーザーが確認する: どんなルールも、分類器も、ホストの判断も
+   * その回答の代わりにはならない。
    */
   override requiresUserInteraction(): boolean {
     // An ask rule for the shell route asks here too, past any allow rule
     // for the tool and the auto-mode classifier; YOLO ignores ask rules,
     // as it does for the shell.
+    // シェル経由の ask ルールはここでも確認を求め、ツールに対する allow ルールや auto モードの分類器よりも優先する。
+    // YOLO は、シェルの場合と同様に ask ルールを無視する。
     if (this.shellAsks && !this.yolo()) return true;
     // A start lets the watch's rounds push and reply without asking, so in
     // auto mode the classifier does not stand in for the user there — where
     // a user can answer: a headless run keeps its rules, as in default mode.
+    // 監視の開始（prepare）は、その後のラウンドが確認なしで push・返信することを許すので、auto モードでも
+    // 分類器がユーザーの代わりを務めることはない ―― ユーザーが回答できる場合に限る: ヘッドレス実行では
+    // default モードと同様に、そのルールに従う。
     if (
       this.params.command === 'prepare' &&
       this.config.getApprovalMode() === ApprovalMode.AUTO &&
@@ -1014,6 +1219,8 @@ class AutofixPrInvocation extends BaseToolInvocation<
     return this.isUnattended && !this.yolo() && !this.unattendedBlocker();
   }
 
+  // 【補足】権限ルールの照合に使うパラメータ。モデルの指定値に関係なく、`watch` は導出値で必ず上書きする
+  // （モデルが `watch: 'confirmed'` を偽って渡してもルールに一致させないため）。
   getPermissionMatchParams(): Record<string, unknown> {
     return {
       ...this.params,
@@ -1021,6 +1228,11 @@ class AutofixPrInvocation extends BaseToolInvocation<
     };
   }
 
+  // 【補足】確認ダイアログ。unattended は情報ダイアログ（保存できるルールなし、「常に許可」なし）で、
+  // 承認されたら confirmed を立て、ダイアログが示した監視を shownWatch に覚える。
+  // それ以外は exec ダイアログで、`autofix_pr(command:xxx,watch:yyy)` 形式のルールを「常に許可」で保存できる。
+  // ただし毎回確認すべきもの（prepare / schedule / take-over / 未確認の監視 / シェルの ask ルール該当）は
+  // 「常に許可」を隠し、警告文を添える。
   override async getConfirmationDetails(): Promise<ToolCallConfirmationDetails> {
     if (this.isUnattended) {
       const pr = this.params.pr!;
@@ -1040,6 +1252,7 @@ class AutofixPrInvocation extends BaseToolInvocation<
         renderPromptAsPlainText: true,
         hideAlwaysAllow: true,
         // Nothing to save: no rule may stand in for this answer.
+        // 保存するものは無い: この回答の代わりになるルールがあってはならない。
         permissionRules: [],
         onConfirm: async (outcome: ToolConfirmationOutcome) => {
           if (String(outcome).startsWith('proceed_')) this.confirmed = true;
@@ -1051,6 +1264,8 @@ class AutofixPrInvocation extends BaseToolInvocation<
     // A start, a new schedule, a take-over and a helper of a watch not
     // started here are asked each time: a saved rule would let any later
     // one through.
+    // 開始（prepare）、新しいスケジュール、テイクオーバー、ここで開始していない監視へのヘルパーは毎回確認する:
+    // 保存されたルールがあると、それ以降のどの呼び出しも通してしまうため。
     const askedEachTime =
       this.shellAsks ||
       this.params.command === 'prepare' ||
@@ -1076,6 +1291,8 @@ class AutofixPrInvocation extends BaseToolInvocation<
     return details;
   }
 
+  // 【補足】毎回確認するダイアログに添える警告文を、確認が必要になった理由に応じて選ぶ
+  // （シェルの ask ルール / prepare（in-place・take-over の別）/ cleanup のテイクオーバー / schedule / git フック / 未確認の監視）。
   private startsWatchWarning(watch: AutofixPrWatchMatch): string {
     const pr = this.params.pr;
     if (this.shellAsks) {
@@ -1108,6 +1325,12 @@ class AutofixPrInvocation extends BaseToolInvocation<
    * whether this session prepared it through the tool, from this clone, so
    * a round's helpers run on it without asking — and `unattended`: whether
    * its fixes run without asking too, and so in the background.
+   *
+   * 日本語
+   * ヘルパーが出力したとおりの `status` に、各監視について `preparedHere` を付け加える: このセッションが
+   * ツール経由で、このクローンから prepare したか（そうならラウンドのヘルパーは確認なしで実行される）―― さらに
+   * `unattended` も付ける: その修復も確認なしで、したがってバックグラウンドで実行されるか。
+   * 【補足】モデル（スキル）はこの 2 つの値を見て、確認が必要か・バックグラウンド修復かを判断する。
    */
   private annotateStatus(out: string): string {
     const parsed = lastJsonLine(out) as { watches?: unknown } | undefined;
@@ -1121,6 +1344,7 @@ class AutofixPrInvocation extends BaseToolInvocation<
       const here = prepared !== undefined && listsPrepared(prepared, watch);
       watch['preparedHere'] = here;
       // Its fix agent runs without asking, so in the background.
+      // その修復エージェントは確認なしで、したがってバックグラウンドで実行される。
       watch['unattended'] =
         here &&
         unattendedFixGranted(this.config.getSessionId(), prepared.worktree);
@@ -1128,6 +1352,14 @@ class AutofixPrInvocation extends BaseToolInvocation<
     return JSON.stringify(parsed);
   }
 
+  // 【補足】実行の流れ:
+  //   1. unattended → grant()、attended → 許可の取り消しのみ
+  //   2. シェルルールでの拒否、PLAN モード（status 以外）は拒否
+  //   3. バックグラウンド修復（fix）の状態を確定させ、fix-end なら claim()、cleanup なら stopFix()、
+  //      修復エージェントが作業中なら status 以外を拒否
+  //   4. plan のパスが監視の位置と合っているか確認
+  //   5. ヘルパーを実行し、失敗ならコード付き拒否行を先頭にしたエラーを返す
+  //   6. 成功時: prepare は監視を記録、schedule はタスクを記録、status は注釈付け、cleanup は監視を忘れる
   async execute(signal: AbortSignal): Promise<ToolResult> {
     if (this.isUnattended) return this.grant(signal);
     if (this.isAttended) {
@@ -1149,6 +1381,8 @@ class AutofixPrInvocation extends BaseToolInvocation<
     ) {
       // A rule lets a round's helpers through without the dialog plan mode
       // would block, and each of them writes somewhere.
+      // ルールがあると、プランモードならダイアログでブロックされるはずのラウンドのヘルパーがダイアログ無しで通ってしまい、
+      // しかもどれもどこかに書き込む（だからここで明示的に拒否する）。
       const message = `autofix-pr ${this.params.command} changes the PR or the worktree: not in plan mode.`;
       return {
         llmContent: message,
@@ -1157,11 +1391,15 @@ class AutofixPrInvocation extends BaseToolInvocation<
       };
     }
     const sessionId = this.config.getSessionId();
+    // 【補足】settleBackgroundFix() は、その PR のバックグラウンド修復が終了直後なら後始末が落ち着くまで待つ
+    // （autofix-pr-grants.ts）。
     if (this.params.pr !== undefined && this.params.command !== 'status') {
       await settleBackgroundFix({ pr: this.params.pr });
     }
     // By the PR: the session's directory may be a linked worktree of the
     // clone, whose helpers keep the watch beside its main one.
+    // PR 番号で引く: セッションのディレクトリはクローンのリンクされた worktree かもしれず、そのヘルパーは
+    // 監視をメインのクローンの隣に保持するため（ディレクトリでは引けない）。
     const fix =
       this.params.pr === undefined || this.params.command === 'status'
         ? undefined
@@ -1172,6 +1410,7 @@ class AutofixPrInvocation extends BaseToolInvocation<
       if (refused) return refused;
     } else if (fix && !fix.ended) {
       // Its agent works in the worktree: whatever the marker says.
+      // そのエージェントが worktree で作業中: マーカー（ファイル）が何と言っていようとも。
       const message = `A fix agent of PR #${this.params.pr} is working in its worktree (attempt ${fix.attempt}); its round goes on from its completion notification. Nothing but status runs meanwhile.`;
       return {
         llmContent: message,
@@ -1204,6 +1443,8 @@ class AutofixPrInvocation extends BaseToolInvocation<
       // The skill acts on the coded line's `next`: it comes first.
       // Only a helper that refused exits 1 with the line: a crash or a
       // signal is reported as it was.
+      // スキルはコード付き行の `next` に従って動くので、それを先頭に置く。
+      // 拒否したヘルパーだけが、その行を出して終了コード 1 で終わる: クラッシュやシグナルはそのまま報告する。
       const coded =
         !run.failure && run.exitCode === 1 ? codedRefusal(run.stderr) : null;
       const message = [
@@ -1237,6 +1478,14 @@ class AutofixPrInvocation extends BaseToolInvocation<
    * The round claims its background fix's attempt: the agent has ended, and
    * this session holds the attempt. The report adds how the agent ended and
    * what it said, from memory, to what `fix-end` printed.
+   *
+   * 日本語
+   * ラウンドがバックグラウンド修復の試行（attempt）を確定（claim）する: エージェントは終了済みで、このセッションが
+   * その試行を保持している。報告には、`fix-end` が出力した内容に加えて、エージェントがどう終わり何を言ったかを
+   * （メモリ上の記録から）付け加える。
+   * 【補足】手順: 試行 ID の一致と終了済みを確認 → 後始末が落ち着くのを最大 FIX_STOP_WAIT_MS 待つ →
+   * セッションが記録したタスク ID で `fix-end` を実行 → スナップショット喪失なら試行を破棄 →
+   * 確定（fix.claim()）して、エージェントの結果と監視のオプションを JSON で返す。
    */
   private async claim(
     fix: BackgroundFix | undefined,
@@ -1260,9 +1509,12 @@ class AutofixPrInvocation extends BaseToolInvocation<
     }
     // A stopped agent ends when its grace runs out; what its tools were
     // doing gets a little longer to settle before the round acts.
+    // 停止されたエージェントは猶予が切れたときに終了する。そのツールが行っていた処理には、ラウンドが動く前に
+    // 落ち着くための時間を少しだけ多めに与える。
     await fix.waitSettled(FIX_STOP_WAIT_MS);
     const ended = fix.ended;
     // Under the task this session scheduled, whatever the turn copied.
+    // ターンが何をコピーしてきたかに関係なく、このセッションがスケジュールしたタスクの ID で実行する。
     const run = await runAutofixPrHelper(
       this.config,
       autofixPrArgs({ ...this.params, task: fix.task.task }),
@@ -1270,12 +1522,15 @@ class AutofixPrInvocation extends BaseToolInvocation<
     );
     // A refusal leaves the attempt to claim again (a helper busy with the
     // lock), until its deadline.
+    // 拒否された場合（ロックで忙しいヘルパーなど）は、期限まで試行を再度確定できるよう残しておく。
     if (run.failure || run.exitCode !== 0) {
       return refuse(helperRefusal('fix-end', run));
     }
     const printed = lastJsonLine(run.stdout);
     // Its round's snapshot is gone: no claim will ever take it, so it goes
     // stale now, for the next round to discard and redo.
+    // そのラウンドのスナップショットが失われた: どの確定もそれを受け取れないので、今ここで古い（stale）扱いにし、
+    // 次のラウンドが破棄してやり直すようにする。
     if (
       printed !== null &&
       typeof printed === 'object' &&

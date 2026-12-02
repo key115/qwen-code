@@ -357,7 +357,7 @@ function isCronSlotVisibleToTick(
 const generateId = generateCronTaskId;
 
 // 【補足】起床の遅延秒数を [WAKEUP_MIN_SECONDS, WAKEUP_MAX_SECONDS] に丸め込む。NaN/Infinity は既定値。
-// tools/loop-wakeup.ts からも使われる【推測】。
+// packages/core/src/tools/loop-wakeup.ts と packages/cli/src/serve/hosted-loop-session.ts からも使われる。
 export function clampWakeupSeconds(delaySeconds: number): number {
   if (!Number.isFinite(delaySeconds)) return WAKEUP_DEFAULT_SECONDS;
   return Math.min(
@@ -650,6 +650,11 @@ export class CronScheduler {
    * Runs a job's gate command (installed by `Config.getCronScheduler()`).
    * Without one, every gated fire is blocked: a gate that cannot be
    * evaluated must never degrade into "always fire".
+   *
+   * 日本語
+   * ジョブのゲートコマンドを実行する関数（`Config.getCronScheduler()` が設定する）。
+   * これが無い場合、ゲート付きの発火はすべてブロックされる: 評価できないゲートが「常に発火」に
+   * 劣化することがあってはならない。
    */
   private readonly runGate: CronGateRunner | null;
 
@@ -657,22 +662,33 @@ export class CronScheduler {
    * still running is consumed without a second run; delete(), stop() and a
    * disk reload that drops the job abort the controller so a late result
    * delivers nothing. The job rides along for `sessionSize`: a one-shot or
-   * final fire leaves the map before its gate runs. */
+   * final fire leaves the map before its gate runs.
+   * （実行中のゲート（ジョブ ID ごと）。ゲートがまだ実行中のときに一致したスロットは、2 回目の実行をせずに
+   * 消費される。delete()、stop()、およびジョブを落とすディスクからのリロードはコントローラを中断させるので、
+   * 遅れて来た結果は何も届けない。ジョブも一緒に保持しているのは `sessionSize` のため: ワンショットや
+   * final の発火は、ゲートが実行される前にマップから外れてしまう） */
   private readonly gatesInFlight = new Map<
     string,
     { controller: AbortController; job: CronJob }
   >();
 
-  /** See {@link setGateSkippedListener}. */
+  /** See {@link setGateSkippedListener}. （{@link setGateSkippedListener} を参照） */
   private gateSkippedListener: (() => void) | null = null;
 
   /** Gates confirmed for tasks not loaded yet, by task id. See
-   * {@link approveGate}. */
+   * {@link approveGate}.
+   * （まだ読み込まれていないタスクについて確認済みのゲート（タスク ID ごと）。{@link approveGate} を参照） */
   private readonly pendingGateApprovals = new Map<string, string>();
 
   /**
    * Creates a new session-only cron job. Returns the created job.
    * Throws if the max job limit is reached.
+   *
+   * 日本語
+   * セッション限定の新しい cron ジョブを作成し、作成したジョブを返す。
+   * ジョブ数の上限に達している場合は例外を投げる。
+   * 【補足】呼び出し元: packages/core/src/tools/cron-create.ts（durable でない場合）。
+   * createDurable() も内部でこれを使ってジョブを組み立てる。
    */
   create(
     cronExpr: string,
@@ -698,6 +714,7 @@ export class CronScheduler {
       createdAt: now,
       expiresAt: recurring ? now + this.recurringMaxAgeMs : Infinity,
       // Prevent the scheduler from firing during the creation minute
+      // 作成したその分の間にスケジューラーが発火させないようにする（その分の先頭を発火済みとみなす）
       lastFiredAt: now - (now % 60_000),
       jitterMs,
       ...(gate ? { gate } : {}),
@@ -711,6 +728,12 @@ export class CronScheduler {
     // fires once after the configured delay (default 5s), then the normal
     // tick takes over for subsequent fires of recurring jobs. Timers are
     // tracked in testFireTimers and cleared on stop()/destroy().
+    //
+    // 日本語
+    // テスト用の差し込み口: QWEN_CODE_TEST_CRON_FAST が設定されている場合、新しく作成したセッション限定
+    // ジョブの自動発火を予約し、結合テストが壁時計の分の境目まで最大 60 秒待たなくて済むようにする。
+    // タイマーは設定された遅延（既定 5 秒）の後に一度だけ発火し、繰り返しジョブのその後の発火は通常の
+    // tick が引き継ぐ。タイマーは testFireTimers で追跡し、stop()/destroy() でクリアする。
     if (process.env['QWEN_CODE_TEST_CRON_FAST'] === '1' && !job.durable) {
       const delayMs =
         Number(process.env['QWEN_CODE_TEST_CRON_DELAY_MS']) || 5000;
@@ -734,6 +757,13 @@ export class CronScheduler {
    * input falls back to the default heartbeat. The fire time is exact (not
    * minute-rounded) and is not subject to MAX_JOBS. Returns the scheduling
    * outcome for the model (mirrors ScheduleWakeup's output).
+   *
+   * 日本語
+   * 自己ペースの `/loop` 用に、秒単位でセッション限定のワンショット起床を予約する。`delaySeconds` は
+   * [60, 3600] に丸め込み、有限でない入力は既定のハートビートに戻す。発火時刻は正確（分に丸めない）で、
+   * MAX_JOBS の対象外。モデル向けに予約結果を返す（ScheduleWakeup の出力に合わせている）。
+   * 【補足】保留中の起床は常に最大 1 つ: 新しく予約すると既存のものは置き換えられ、replacedId で通知される。
+   * 呼び出し元: packages/core/src/tools/loop-wakeup.ts。
    */
   scheduleWakeup(
     delaySeconds: number,
@@ -750,6 +780,9 @@ export class CronScheduler {
     // scheduler never fires, so a wakeup scheduled here would be a silent
     // zombie. LoopWakeup pre-checks `disabled` for a friendly message; this
     // guards any other caller.
+    // 無効化の不変条件を、それを所有する層で強制する: 無効化されたスケジューラーは決して発火しないので、
+    // ここで予約した起床は黙ったゾンビになってしまう。LoopWakeup は親切なメッセージのために事前に
+    // `disabled` を確認するが、これはそれ以外の呼び出し元に対するガード。
     if (this._disabled) {
       throw new Error(
         'Cannot schedule a loop wakeup: the scheduler is disabled for this ' +
@@ -775,6 +808,8 @@ export class CronScheduler {
     // Drop any prior pending wakeup before the budget check: a rejected
     // re-arm must leave nothing behind, or the stale wakeup (its fireAtMs now
     // in the past) would fire one iteration past the 24h limit it enforces.
+    // 予算チェックの前に保留中の起床を捨てる: 拒否された再設定は何も残してはならない。さもないと
+    // 古い起床（fireAtMs が既に過去）が、まさに強制しようとしている 24 時間の上限を 1 回分超えて発火してしまう。
     this.wakeups.clear();
     if (fireAtMs > this.wakeupChainStartedAt + WAKEUP_CHAIN_MAX_AGE_MS) {
       throw new Error(
@@ -805,7 +840,7 @@ export class CronScheduler {
     };
   }
 
-  /** Cancels a single pending wakeup. Returns true if it existed. */
+  /** Cancels a single pending wakeup. Returns true if it existed. （保留中の起床を 1 つキャンセルする。存在していれば true を返す） */
   cancelWakeup(id: string): boolean {
     const deleted = this.wakeups.delete(id);
     if (deleted) {
@@ -817,6 +852,11 @@ export class CronScheduler {
   /**
    * Cancels every pending wakeup; returns how many were cancelled. The
    * primitive behind a future loop-scoped "cancel all wakeups on abort".
+   *
+   * 日本語
+   * 保留中の起床をすべてキャンセルし、キャンセルした数を返す。将来のループ単位の
+   * 「中断時にすべての起床をキャンセル」を支える基本操作。
+   * 【補足】packages/cli/src/ui/hooks/use-llm-stream.ts から呼ばれている。
    */
   cancelAllWakeups(): number {
     const count = this.wakeups.size;
@@ -829,6 +869,13 @@ export class CronScheduler {
    * Creates a durable cron job: registered like any other job, and
    * persisted under ~/.qwen (per-project) so it survives restarts.
    * Throws if the job can't be persisted.
+   *
+   * 日本語
+   * 永続 cron ジョブを作成する: 他のジョブと同様に登録し、さらに ~/.qwen 配下（プロジェクト単位）に
+   * 保存して再起動後も残るようにする。保存できなければ例外を投げる。
+   * 【補足】処理の流れ: create() でジョブを組み立て → 同じキーの既存ジョブがあれば元に戻して例外 →
+   * キーを永続用（durableTaskKey）に付け替え → pendingAdd で書き込み中のリロードから守りつつ
+   * addCronTask() でファイルに追加 → 失敗したらメモリからも消して例外を再送出。
    */
   async createDurable(
     cronExpr: string,
@@ -840,6 +887,7 @@ export class CronScheduler {
       throw new Error('Durable cron jobs require a project root.');
     }
     // create() installs synchronously, so preserve the incumbent reference.
+    // create() は同期的にマップへ登録するので、既存（incumbent）の参照を控えておく。
     const previousJobs = new Map(this.jobs);
     const job = this.create(cronExpr, prompt, recurring, gate);
     const sessionIncumbent = previousJobs.get(job.id);
@@ -876,6 +924,10 @@ export class CronScheduler {
     return job;
   }
 
+  // 【補足】`#` で始まるメソッドは JavaScript のプライベートメンバー（ECMAScript の真の private。
+  // TypeScript の `private` 修飾子はコンパイル時のみのチェック）。
+  // タスク ID と期待する束縛セッションから、jobs マップのキーとジョブを引く。永続ジョブを優先し、
+  // 未束縛（expectedSessionId が null）の場合だけセッション限定ジョブにフォールバックする。
   #runtimeEntry(
     id: string,
     expectedSessionId: string | null,
@@ -901,6 +953,17 @@ export class CronScheduler {
    * restart. On write failure the job is restored and the error rethrown.
    * Returns false for a missing job or a runtimeOnly durable candidate, even
    * when a runtime entry exists.
+   *
+   * 日本語
+   * ID でジョブを削除する。永続ジョブはディスクからも削除する。ただし、ファイルの観測にこのジョブが
+   * 含まれていなかった呼び出し元が runtimeOnly を使う場合は例外: そのときは新しく登録されたタスクを
+   * 消してしまう危険を冒さず、永続ジョブのメモリ上のエントリはファイル監視による照合に任せる。
+   * 削除の意図は呼び出し元が別途保存する。削除は await される ―― ディスク上のエントリが残りうるのに
+   * 成功を報告すると、タスクが別のセッションや再起動後に復活してしまう。書き込みに失敗したらジョブを
+   * 元に戻し、エラーを再送出する。ジョブが無い場合や runtimeOnly の永続候補の場合は、メモリ上の
+   * エントリが存在していても false を返す。
+   * 【補足】該当ジョブが無く未束縛の場合は、同じ ID の起床（wakeup）のキャンセルも試みる。
+   * 呼び出し元: packages/core/src/tools/cron-delete.ts、デーモンのルートなど。
    */
   async delete(
     id: string,
@@ -909,9 +972,11 @@ export class CronScheduler {
   ): Promise<boolean> {
     const [key, job] = this.#runtimeEntry(id, expectedTaskSessionId);
     // A zero-match file observation must not cancel a newly installed durable.
+    // 一致ゼロのファイル観測が、新しく登録された永続ジョブをキャンセルしてはならない。
     if (options?.runtimeOnly && job?.durable) return false;
     // A gate still running for this job must deliver nothing afterwards:
     // delete takes effect immediately (safe-delete design).
+    // このジョブでまだ実行中のゲートは、その後何も届けてはならない: 削除は即座に効く（安全な削除の設計）。
     this.abortGate(key);
     this.pendingGateApprovals.delete(key);
     if (!job) {
@@ -950,7 +1015,7 @@ export class CronScheduler {
     return true;
   }
 
-  /** Cancel a session-only cron without selecting a durable or wakeup sibling. */
+  /** Cancel a session-only cron without selecting a durable or wakeup sibling. （同じ ID の永続ジョブや起床を巻き込まずに、セッション限定の cron だけをキャンセルする） */
   cancelSessionCron(id: string): boolean {
     this.abortGate(id);
     this.pendingGateApprovals.delete(id);
@@ -961,6 +1026,9 @@ export class CronScheduler {
 
   /**
    * Returns all active jobs.
+   *
+   * 日本語
+   * 有効なジョブをすべて返す（起床も CronJob の形に変換して含める）。
    */
   list(): CronJob[] {
     return [
@@ -971,6 +1039,10 @@ export class CronScheduler {
 
   /**
    * Returns the number of active jobs and wakeups.
+   *
+   * 日本語
+   * 有効なジョブと起床の数を返す。
+   * 【補足】`get size()` はゲッター（プロパティのように `scheduler.size` で読める）。
    */
   get size(): number {
     return this.jobs.size + this.wakeups.size;
@@ -980,17 +1052,26 @@ export class CronScheduler {
    * Returns the number of session-only (non-durable) jobs. Headless mode
    * keys its hold-open loop on this: durable jobs outlive the process by
    * design and never fire without lock ownership, so they must not pin it.
+   *
+   * 日本語
+   * セッション限定（永続でない）ジョブの数を返す。ヘッドレスモードは、プロセスを開いたまま待つループの
+   * 判定にこれを使う: 永続ジョブは設計上プロセスより長生きし、ロックを所有しないと発火しないので、
+   * プロセスを引き止めてはならない。
    */
   get sessionSize(): number {
     // Pending wakeups count: a self-paced loop must hold the headless
     // process open until its wakeup fires (and re-arms), mirroring CC's
     // "call to keep alive / omit to end".
+    // 保留中の起床も数える: 自己ペースのループは、起床が発火する（そして再設定される）まで
+    // ヘッドレスプロセスを開いておかなければならない。CC の「呼べば生かす／呼ばなければ終わる」に合わせている。
     let count = this.wakeups.size;
     for (const job of this.jobs.values()) {
       if (!job.durable) count++;
     }
     // A session-only one-shot or final fire leaves the map before its gate
     // runs; until that gate settles the fire is still this session's work.
+    // セッション限定のワンショットや final の発火は、ゲートが実行される前にマップから外れる。
+    // そのゲートの結果が確定するまでは、その発火はまだこのセッションの仕事である。
     for (const { job } of this.gatesInFlight.values()) {
       if (!job.durable && !this.jobs.has(runtimeJobKey(job))) count++;
     }
@@ -1004,6 +1085,13 @@ export class CronScheduler {
    * though durable jobs otherwise never pin the process.
    * Scoped reads also retain shared/unbound and session-only gates, which may
    * belong to this controller rather than to another bound session.
+   *
+   * 日本語
+   * 永続ジョブも含め、実行中のゲートがあるかどうか。開始したゲートは、このプロセスが既に消費した発火である
+   * ―― 永続の補填発火の記録は、ゲートが判定する前にディスクに書かれている ―― ので、永続ジョブは本来
+   * プロセスを引き止めないが、ヘッドレスモードはこれを待つ。
+   * セッションを指定した問い合わせでも、共有／未束縛のゲートとセッション限定のゲートは対象に含める。
+   * それらは他の束縛先セッションではなく、このコントローラのものである可能性があるため。
    */
   hasGatesInFlight(ownerSessionId?: string): boolean {
     if (ownerSessionId === undefined) {
@@ -1026,6 +1114,19 @@ export class CronScheduler {
    * tasks file in every session — durable tasks are project-level, so
    * cron_list/cron_delete must see them regardless of which session owns
    * the lock. The lock only gates firing.
+   *
+   * 日本語
+   * 永続 cron 対応を有効にする。どのセッションでもディスクからタスクを読み込み、タスクファイルを監視する ――
+   * 永続タスクはプロジェクト単位なので、どのセッションがロックを所有していても cron_list/cron_delete から
+   * 見えなければならない。ロックが制御するのは発火だけ。
+   * 【補足】処理手順:
+   *   1. 前回 stop() の解放処理が残っていれば完了を待つ
+   *   2. ロック取得を試みる（成否で isOwner が決まる）
+   *   3. ファイル監視を開始してから初回読み込み（所有者なら missed/catch-up 処理も行う）
+   *   4. 所有者でなければ LOCK_PROBE_INTERVAL_MS ごとに取得を試み、取れたら missed 処理付きで再読み込み
+   * 各 await の後で durableGeneration を確認し、途中で stop() されていたら後始末して抜ける。
+   * 呼び出し元: packages/cli/src/ui/hooks/use-llm-stream.ts（対話 UI）、
+   * packages/cli/src/acp-integration/session/Session.ts（ACP）、packages/cli/src/nonInteractiveCli.ts（ヘッドレス）。
    */
   async enableDurable(sessionId: string): Promise<void> {
     if (this.durableEnabled) return;
@@ -1051,6 +1152,8 @@ export class CronScheduler {
       if (generation !== this.durableGeneration) {
         // stop() ran during the acquire — it saw isOwner=false and couldn't
         // release this lock, so hand it back here.
+        // 取得中に stop() が実行された ―― stop() は isOwner=false を見たのでこのロックを解放できなかった。
+        // ここで返却する。
         this.releaseLateAcquisition(acquired, projectRoot, sessionId);
         return;
       }
@@ -1063,26 +1166,39 @@ export class CronScheduler {
       // and the watcher's 300ms debounce serializes that reload after this
       // initial load rather than racing it. stop() closes the watcher, so a
       // generation change during the load below is still cleaned up.
+      //
+      // 日本語
+      // 初回読み込みの前に監視を始める: 読み込みのファイル読み取りから監視登録までの間に別のセッションが
+      // 保存したタスクは、こちらが受け取るイベントを発生させず、次の変更か再起動までディスク上で眠ったままに
+      // なってしまう。先に登録しておけば、そのような書き込みはリロードを引き起こし、監視の 300ms デバウンスに
+      // よってそのリロードはこの初回読み込みと競合せず、その後に直列化される。stop() は監視を閉じるので、
+      // 下の読み込み中に世代が変わっても後始末される。
       this.startFileWatcher(projectRoot);
 
       // Missed one-shots and overdue-recurring catch-ups are handled by
       // the owner alone — a non-owner load must not fire (or delete)
       // tasks the live owner is managing.
+      // 期限切れのワンショット（missed）と期限超過の繰り返しジョブの補填（catch-up）は所有者だけが扱う ――
+      // 所有者でない読み込みが、生きている所有者が管理しているタスクを発火（や削除）させてはならない。
       await this.loadFileTasks(this.isOwner);
       if (generation !== this.durableGeneration) {
         // stop() ran during the load (releasing the lock and closing the
         // watcher) — bail before installing the takeover probe.
+        // 読み込み中に stop() が実行された（ロックを解放し監視を閉じた）―― 引き継ぎ用プローブを設定する前に抜ける。
         return;
       }
 
       if (!this.isOwner) {
         // Probe periodically to take over if the owner dies.
         // unref() so this timer doesn't prevent process exit in headless mode.
+        // 所有者が死んだら引き継げるよう、定期的にプローブする。
+        // unref() により、このタイマーがヘッドレスモードでのプロセス終了を妨げないようにする。
         this.lockProbeTimer = setInterval(() => {
           void tryAcquireLock(projectRoot, sessionId, this.lockId)
             .then((acquired) => {
               if (generation !== this.durableGeneration) {
                 // stop() ran while this probe was in flight.
+                // このプローブの実行中に stop() が実行された。
                 this.releaseLateAcquisition(acquired, projectRoot, sessionId);
                 return;
               }
@@ -1096,6 +1212,9 @@ export class CronScheduler {
                 // handling for one-shots that went stale while no owner ran.
                 // Separate promise from the outer .catch chain, so guard its
                 // own rejection — an unhandled one crashes Node >=22.
+                // 既に読み込み済みで監視中 ―― 所有者不在の間に古くなったワンショットのために、missed 処理付きで
+                // 一度だけ再読み込みする。外側の .catch の連鎖とは別の Promise なので、それ自身の reject を
+                // 捕まえる ―― 未処理の reject は Node 22 以降でプロセスをクラッシュさせる。
                 void this.loadFileTasks(true).catch((err) => {
                   debugLogger.warn(`Cron takeover reload failed: ${err}`);
                 });
@@ -1106,6 +1225,9 @@ export class CronScheduler {
               // the lock path); without this handler a transient blip
               // becomes an unhandled rejection and crashes the process.
               // The next probe interval retries.
+              // tryAcquireLock は EEXIST 以外のエラー（ロックパスでの EACCES/EIO）を再送出する。この
+              // ハンドラが無いと一時的な不具合が未処理の reject になり、プロセスがクラッシュする。
+              // 次のプローブ間隔で再試行される。
               debugLogger.warn(`Cron lock probe failed: ${err}`);
             });
         }, LOCK_PROBE_INTERVAL_MS);
@@ -1116,6 +1238,9 @@ export class CronScheduler {
       // the top would turn every later enableDurable() into a no-op for
       // the session's lifetime. Skip if stop() already reset the state
       // (a newer enable may own it by now).
+      // 設定に失敗したら永続モードを中途半端にオンのまま残してはならない: 冒頭のガードによって、
+      // セッションの寿命の間、以降の enableDurable() がすべて何もしなくなってしまう。stop() が既に
+      // 状態をリセットしていればスキップする（今ではより新しい enable が所有しているかもしれない）。
       if (generation === this.durableGeneration) {
         if (this.isOwner) {
           this.pendingRelease = releaseLock(
@@ -1138,6 +1263,11 @@ export class CronScheduler {
    * on this scheduler, in which case the lock is exactly the one it owns
    * (acquisition is idempotent per pid+sessionId+lockId) and releasing
    * would pull it out from under it.
+   *
+   * 日本語
+   * stop() の後に再開した await が取得したロックを返却する ―― ただし、同じセッションに対するより新しい
+   * enableDurable() がこのスケジューラーで既に有効な場合を除く。その場合、そのロックはまさにそちらが
+   * 所有しているもの（取得は pid+sessionId+lockId ごとに冪等）であり、解放すると足元から引き抜いてしまう。
    */
   private releaseLateAcquisition(
     acquired: boolean,
@@ -1149,6 +1279,9 @@ export class CronScheduler {
     this.pendingRelease = releaseLock(projectRoot, sessionId, this.lockId);
   }
 
+  // 【補足】タスクファイルを読み込み、メモリ上の jobs と照合（reconcile）する中心処理。
+  // handleMissed が true（所有者として読み込む場合）なら、所有者不在の間に期限が来たタスクの
+  // 補填発火（missed / catch-up / final）も検出する。enableDurable()、引き継ぎ時、ファイル変更時に呼ばれる。
   private async loadFileTasks(handleMissed: boolean): Promise<void> {
     const projectRoot = this.projectRoot;
     if (!projectRoot) return;
@@ -1168,6 +1301,16 @@ export class CronScheduler {
       // yet — a just-disabled or just-deleted durable task — keeps firing
       // until a later reload succeeds. Rare (needs a read failure exactly
       // between the write and this reload), but otherwise silent.
+      //
+      // 日本語
+      // readCronTasks が [] にするのはファイルが無い場合だけ。ここで投げられるものは本物の読み込み失敗
+      // （EACCES/EIO など）か、壊れたファイル（不正な JSON は空として読まずに例外を投げる）である。
+      // どちらかを空のスケジュールとして扱うと、読み込み済みの永続ジョブがすべて消え、削除がまだ進行中の
+      // pendingRemoval ガードもクリアされてしまう。現在のビューを保持し、後のリロードで再試行させる。
+      //
+      // 手がかり: 以前のビューを保持するということは、まだ読み込まれていない編集 ―― 無効化・削除された
+      // ばかりの永続タスク ―― が、後のリロードが成功するまで発火し続けることを意味する。まれ（書き込みと
+      // このリロードのちょうど間で読み込みに失敗する必要がある）だが、そうでなければ気づかれない。
       if (this.jobs.size > 0) {
         // eslint-disable-next-line no-console -- operator-facing breadcrumb for a silent scheduler/disk divergence
         console.warn(
@@ -1183,6 +1326,9 @@ export class CronScheduler {
       // buffering a missed fire now would plant a ghost that a later
       // start() flushes — delivering (and deleting) work this session
       // already disowned.
+      // 読み込み中に stop() が実行された。副作用を起こす前に抜ける: ここで missed 発火をバッファすると、
+      // 後の start() が吐き出す幽霊を仕込むことになる ―― このセッションが既に手放した作業を配信
+      // （して削除）してしまう。
       return;
     }
     // Entries whose cron no longer parses (hand-edited or corrupted
@@ -1205,6 +1351,24 @@ export class CronScheduler {
     // "always run", with no user edit. Skip these entirely (left on disk, like
     // an unparseable-cron entry) so the removal can never turn a guarded task
     // into a runaway one; the user re-creates it if they still want it.
+    //
+    // 日本語
+    // cron 式がもう解析できないエントリ（手編集や破損したファイル）はスキップするがディスクには残す:
+    // 登録すると tick の matches() がインターバル内で例外を投げてしまい、ファイルから消すとタイプミス
+    // 1 つでユーザーが書いたものを捨ててしまうため。
+    //
+    // 無効化されたタスク（enabled === false）も同様にスキップする ―― 管理 UI のオフスイッチは、タスクの
+    // 設定を失わずに発火を止めなければならない。ここでそれらを「存在しない」と扱うことがトグルを効かせる
+    // 仕組み: 下の照合処理は、この絞り込み後の集合に ID が無くなった生きているジョブを削除するので、オフにすると
+    // ジョブが消え、オンにすると次の監視リロードで再登録される。`enabled` が無い場合は有効とみなすので、
+    // ツール作成のタスクは発火し続ける。
+    // 旧安全ゲート ―― 安全側に倒す（FAIL CLOSED）。旧バージョンが `condition` 前提条件付きの
+    // `runMode: 'isolated'` として書いたタスクは、ガードが YES と評価したときだけ発火していた。そのモードは
+    // もう無く、`durableTaskToJob` は `condition` を引き継がないので、そのようなタスクは今やインラインで
+    // 無条件に発火してしまう ―― ユーザーが何も編集していないのに、安全ゲート（「X のときだけ実行」）が
+    // 「常に実行」に黙って変わってしまう。これらは完全にスキップし（解析できない cron のエントリと同様に
+    // ディスクには残す）、機能の削除によって保護されていたタスクが暴走するタスクに変わることが決して
+    // ないようにする。まだ必要ならユーザーが作り直す。
     const tasks = read.filter((t) => {
       if (!hasParseableCron(t) || t.enabled === false) return false;
       if (taskHasLegacyCondition(t)) {
@@ -1223,6 +1387,9 @@ export class CronScheduler {
       // so it still fires — but no longer in a fresh per-run session; it now
       // accumulates history in its bound session. It runs, but warn once so an
       // operator who relied on the clean slate knows why runs now differ.
+      // 前提条件の無い `runMode: 'isolated'` タスクには安全ゲートが無いので発火は続ける ―― ただし実行ごとの
+      // 新規セッションではなく、束縛先セッションに履歴を蓄積するようになる。実行はするが一度だけ警告し、
+      // まっさらな環境に頼っていた運用者が、なぜ実行結果が変わったのか分かるようにする。
       if (taskHasLegacyRunMode(t) && !this.warnedLegacyRunModeIds.has(t.id)) {
         this.warnedLegacyRunModeIds.add(t.id);
         // eslint-disable-next-line no-console -- operator-facing behavior-change breadcrumb
@@ -1246,11 +1413,21 @@ export class CronScheduler {
     // the lock; an unbound task is caught up only when this session IS the lock
     // owner (`handleMissed`); a task bound to another session is that session's
     // responsibility and skipped.
+    //
+    // 日本語
+    // このセッションが責任を持つタスクについて missed / catch-up の作業を検出する ―― 今ではロック所有の
+    // 有無にかかわらず実行される、範囲を絞った処理。このセッションに束縛されたタスクは、他のセッションが
+    // ロックを持っていてもここで補填される。未束縛のタスクは、このセッションがロック所有者である場合
+    // （`handleMissed`）だけ補填される。他のセッションに束縛されたタスクはそのセッションの責任なのでスキップする。
+    // 【補足】判定: anchor（繰り返しは lastFiredAt か createdAt、ワンショットは createdAt）から次の発火時刻を求め、
+    // それが現在より過去なら期限切れ。ワンショット → missed、期限超過の繰り返し → final、それ以外 → catch-up。
     {
       for (const t of tasks) {
         const key = durableTaskKey(t.id, t.sessionId);
         // A task whose on-disk removal is already in flight (deleted via
         // cron_delete, or a just-delivered fire) is gone, not missed.
+        // ディスク上の削除が既に進行中のタスク（cron_delete で削除されたか、配信されたばかりの発火）は
+        // 消えたのであって、missed ではない。
         if (this.pendingRemoval.has(key)) continue;
         const responsibleForMissed =
           typeof t.sessionId === 'string' && t.sessionId.length > 0
@@ -1264,6 +1441,11 @@ export class CronScheduler {
         // watcher) would otherwise read the stale disk lastFiredAt and fire the
         // same slot a second time. (A catch-up merely buffered then dropped is
         // NOT in this set, so it still re-detects from disk — intended recovery.)
+        // このセッションで既に発火した ―― tick による定刻発火でも補填発火でも ―― が、lastFiredAt の保存が
+        // まだ反映されていないタスクは、再検出してはならない: その非同期書き込みと競合するリロード（例えば
+        // 外部の書き込み ―― 別タスクの手動実行、名前変更、アーカイブ解除 ―― が監視を作動させた場合）は、
+        // そうしないとディスク上の古い lastFiredAt を読み、同じスロットを 2 回発火させてしまう。
+        // （バッファされただけで捨てられた補填はこの集合に入っていないので、ディスクから再検出される ―― 意図した回復動作。）
         if (this.firePersistPending.has(key)) continue;
         const jitter = computeJitter(t.id, t.cron, t.recurring);
         const anchor = t.recurring
@@ -1274,6 +1456,9 @@ export class CronScheduler {
         // A live scheduler may reload after another one-shot rewrites the shared
         // tasks file but before this armed job's next 1s tick. Leave that brief
         // handoff to the tick, but recover it as missed once the slot is stale.
+        // 稼働中のスケジューラーは、別のワンショットが共有タスクファイルを書き換えた後、この準備済みジョブの
+        // 次の 1 秒 tick より前にリロードすることがある。その短い引き渡しは tick に任せ、スロットが古くなって
+        // から missed として回収する。
         if (
           !t.recurring &&
           this.timer !== null &&
@@ -1288,6 +1473,10 @@ export class CronScheduler {
           // gate cron_create runs at scheduling time. Wrapping at
           // delivery covers every consumer — interactive, headless, and
           // ACP enqueue whatever `prompt` holds.
+          // missed のワンショットは、確認を先に求める 1 つのまとまった通知として配信する: タスクファイルは
+          // プロジェクトが制御しうるもので、そこから読んだプロンプトを実行すると、cron_create がスケジュール時に
+          // 行う承認ゲートを迂回してしまう。配信時に包めば、すべての利用側をカバーできる ―― 対話、ヘッドレス、
+          // ACP はいずれも `prompt` に入っているものをそのままキューに入れるため。
           missedOneShots.push(t);
         } else if (now - t.createdAt >= this.recurringMaxAgeMs) {
           // Aged out while overdue — fires raw one final time, then is
@@ -1299,6 +1488,13 @@ export class CronScheduler {
           // rather than debugLogger: debug file logging is usually off
           // in the daemon deployments where this matters, and the
           // deletion is irreversible.
+          //
+          // 日本語
+          // 期限超過のまま期限切れ（max age 超過）になった ―― 最後に一度そのまま発火し、その後削除される
+          // （tick ループでの期限切れ発火と同じ規約）。作成時刻を添えて警告する: recurringMaxAgeMs を下げると
+          // （設定変更や環境変数による上書きの削除）、長期間のタスクがここで遡って期限切れになり、削除されると
+          // 復旧できない ―― このログが唯一の手がかりになる。debugLogger ではなく console を使うのは、
+          // これが問題になるデーモン環境ではデバッグのファイルログは通常オフであり、削除は取り消せないため。
           // eslint-disable-next-line no-console -- operator-facing breadcrumb for an unrecoverable deletion
           console.warn(
             `Durable cron task ${t.id} (created ${new Date(
@@ -1312,6 +1508,8 @@ export class CronScheduler {
           // schedule (claw-code parity: "check my PRs every 30m"
           // restarted after lunch checks promptly instead of waiting
           // for the next aligned window).
+          // 期限超過の繰り返し ―― 今すぐそのまま一度発火させ、通常のスケジュールを再開する（claw-code と同等:
+          // 「30 分ごとに PR を確認」を昼食後に再開したら、次の区切りの時刻を待たずにすぐ確認する）。
           catchUpIds.push(key);
         }
       }
@@ -1320,6 +1518,9 @@ export class CronScheduler {
       // start() flush): removing at detection would lose the task
       // outright if stop() dropped the buffered fire before any onFire
       // existed.
+      // 下の登録ループは pendingRemoval によってこれらをスキップする。ディスク上の削除は配信時
+      // （fireOrBuffer / start() での吐き出し）まで遅らせる: 検出時に削除すると、onFire ができる前に
+      // stop() がバッファされた発火を捨てた場合、タスクをまるごと失ってしまう。
       for (const t of [...missedOneShots, ...finalTasks]) {
         const key = durableTaskKey(t.id, t.sessionId);
         this.pendingRemoval.add(key);
@@ -1328,6 +1529,9 @@ export class CronScheduler {
         // live job — drop it, or the now-owning tick could fire it a
         // second time before the on-disk removal propagates back
         // through the watcher reload.
+        // 以前の所有者でない読み込みが、このタスクを生きたジョブとして登録しているかもしれない ―― それを
+        // 落とす。さもないと、ディスク上の削除が監視リロードを通じて戻ってくる前に、今や所有者となった
+        // tick が 2 回目の発火をさせてしまう。
         this.jobs.delete(key);
       }
     }
@@ -1335,11 +1539,15 @@ export class CronScheduler {
     // Reconcile disk state into the job map. lastFiredAt is carried
     // forward from the in-memory entry — an in-flight persist may not
     // have landed yet, and regressing it would double-fire.
+    // ディスクの状態をジョブマップに照合する。lastFiredAt はメモリ上のエントリから引き継ぐ ――
+    // 進行中の保存がまだ反映されていないかもしれず、値を巻き戻すと二重発火してしまう。
     const diskIds = new Set(
       tasks.map((task) => durableTaskKey(task.id, task.sessionId)),
     );
     // Jobs mid-createDurable are on their way to disk — treat them as
     // present so this reload doesn't delete the live job it can't see yet.
+    // createDurable の途中のジョブはディスクへ書き込まれる途中 ―― 存在するものとして扱い、このリロードが
+    // まだ見えない生きたジョブを削除しないようにする。
     for (const id of this.pendingAdd) diskIds.add(id);
     for (const id of this.restorablePerRunOneShots.keys()) {
       if (!diskIds.has(id) && !this.consumedPerRunOneShots.has(id)) {
@@ -1354,6 +1562,8 @@ export class CronScheduler {
         // Disabled or deleted through the file (another session, the
         // daemon's task controls): the running gate is cancelled like
         // delete() cancels it, not left to finish and be dropped.
+        // ファイル経由で（別セッションやデーモンのタスク操作によって）無効化・削除された: 実行中のゲートは、
+        // 完了させてから捨てるのではなく、delete() と同様にキャンセルする。
         this.abortGate(key);
       }
     }
@@ -1368,6 +1578,14 @@ export class CronScheduler {
     // MAX_SCHEDULED_TASKS (also MAX_JOBS), so a successful create is loadable.
     // A hand-edited/force-committed file with hundreds of durable entries is
     // still bounded here (only brand-new ids count; updates don't grow it).
+    //
+    // 日本語
+    // 永続ジョブの登録数は、ジョブマップ全体ではなく「永続ジョブだけ」の予算で上限を設ける。セッション限定
+    // ジョブ（durable:false の cron_create）が、デーモンのルートが既にディスクへ受け入れた永続タスクを
+    // 押し出してはならない ―― さもないと、201 を返した作成が、たまたまセッション限定ジョブを持つセッションでは
+    // 黙って読み込まれず発火もしなくなる。これはルートの MAX_SCHEDULED_TASKS（これも MAX_JOBS）と一致するので、
+    // 成功した作成は読み込み可能。手編集や強制コミットで数百の永続エントリを持つファイルも、ここで上限が
+    // かかる（数えるのは新規 ID だけで、更新では増えない）。
     let durableJobCount = 0;
     for (const j of this.jobs.values()) if (j.durable) durableJobCount++;
     for (const task of tasks) {
@@ -1382,10 +1600,14 @@ export class CronScheduler {
       }
       // The command changed under a running gate: its result would describe
       // a gate the task no longer has.
+      // 実行中のゲートのコマンドが変更された: その結果は、タスクがもう持っていないゲートについてのものになる。
       if (existing?.gate && existing.gate !== task.gate) {
         this.abortGate(key);
       }
       const job = durableTaskToJob(task, this.recurringMaxAgeMs, existing);
+      // 【補足】読み込み前に approveGate() で承認されていたゲートなら、内容が一致する場合のみ承認済みにする。
+      // 実行中のゲートがあれば、その対象ジョブを新しいオブジェクトに差し替え、runId と承認状態を引き継ぐ。
+      // per-run ワンショットは、ディスパッチ失敗時に復元できるよう元のタスクとファイル内の位置を控えておく。
       const approvedGate = this.pendingGateApprovals.get(key);
       if (approvedGate !== undefined) {
         this.pendingGateApprovals.delete(key);
@@ -1430,6 +1652,9 @@ export class CronScheduler {
     // (processJob skips slots <= lastFiredAt). The stamp is persisted at
     // delivery; until then it's memory-only, so a dropped buffer just
     // means a later enable re-detects the catch-up from disk.
+    // 配信前に、補填ジョブに現在の分を記録しておき、tick ループが補填以前の一致した分を発火させない
+    // ようにする（processJob は lastFiredAt 以下のスロットをスキップする）。この記録は配信時に保存される。
+    // それまではメモリ上だけなので、バッファが捨てられても、後の enable がディスクから補填を再検出するだけで済む。
     if (catchUpIds.length > 0) {
       for (const id of catchUpIds) {
         const job = this.jobs.get(id);
@@ -1450,6 +1675,10 @@ export class CronScheduler {
       // fire, and the consumer renders it as "Triggered at" — or, left
       // undefined, falls back to its own clock at delivery, which a buffered
       // fire makes arbitrarily late.
+      // final ジョブはタスクの記録から作り直されるので、持っている lastFiredAt は「前回の」発火（または null）。
+      // 補填と同じようにこの発火を記録する: CronFire は lastFiredAt をこの発火の分として説明しており、
+      // 利用側はそれを「Triggered at」として表示する ―― 未定義のままだと配信時の自分の時計にフォールバック
+      // するが、バッファされた発火ではそれがいくらでも遅くなりうる。
       this.fireOrBuffer({
         kind: 'final',
         jobs: finalTasks.map((t) => {
@@ -1467,6 +1696,11 @@ export class CronScheduler {
    * final task from disk (and what persists a catch-up stamp) — a
    * buffered fire leaves disk state untouched, so a stop() that drops
    * the buffer loses nothing.
+   *
+   * 日本語
+   * 補填作業を通常の onFire の経路で配信するか、start() がそれを設定するまで保持する。missed や final の
+   * タスクをディスクから削除する（そして補填の記録を保存する）のは配信である ―― バッファされた発火は
+   * ディスクの状態に触れないので、バッファを捨てる stop() があっても何も失われない。
    */
   private fireOrBuffer(pending: PendingFire): void {
     if (this.onFire) {
@@ -1476,6 +1710,9 @@ export class CronScheduler {
     }
   }
 
+  // 【補足】PendingFire の種類ごとに配信処理を行う。switch の default で `never` 型に代入しているのは
+  // 網羅性チェック（exhaustiveness check）: ユニオンに新しい種類が増えて case を書き忘れると
+  // コンパイルエラーになる（Java の sealed + switch パターンマッチの網羅性チェックに相当）。
   private deliverPending(
     pending: PendingFire,
     onFire: (job: CronJob) => void,
@@ -1491,12 +1728,24 @@ export class CronScheduler {
         // run). They are not notified and, critically, left on disk (not
         // in removeMissedFromDisk) so the owning interactive session still
         // surfaces and runs them instead of losing the task permanently.
+        //
+        // 日本語
+        // このロードで missed となったすべてのワンショットについて、まとめて 1 つの通知にする（claw-code と同等）
+        // ―― N 個の別々のプロンプトではなく、1 回のモデルターンと 1 回の確認フローで済む。運び役（carrier）の
+        // ジョブは onFire の形を満たすためだけに存在し、利用側は prompt/missed しか読まない。
+        // catch-up/final と同じスキップ: この利用側が実行できない永続ワンショット（例えばヘッドレス実行での
+        // loop.md センチネル）は分けて除外する。それらは通知されず、そして決定的に重要なことに、ディスクに残される
+        // （removeMissedFromDisk に入れない）ので、所有する対話セッションが引き続き表示・実行でき、タスクを
+        // 永久に失うことがない。
         const skipped: DurableCronTask[] = [];
         const runnable = pending.tasks.filter((t) => {
           const job = durableTaskToJob(t, this.recurringMaxAgeMs);
           // `job.durable &&` mirrors catch-up/final/tick — durableTaskToJob always
           // sets durable, so it's a no-op today, but keeps the four skip sites
           // identical so a future non-durable carrier can't be silently dropped.
+          // `job.durable &&` は catch-up/final/tick に合わせたもの ―― durableTaskToJob は常に durable を
+          // 設定するので今は何の効果もないが、4 つのスキップ箇所を同一に保ち、将来の永続でない運び役が
+          // 黙って落とされないようにしている。
           if (job.durable && this.skipDurableFire?.(job)) {
             debugLogger.debug(
               `Skipping durable job ${t.id} (missed): consumer cannot run it`,
@@ -1511,12 +1760,17 @@ export class CronScheduler {
         // would sit out of BOTH the job map and disk reconciliation forever;
         // cleared, the next loadFileTasks re-installs it (the intended
         // "defer to the owning session" path).
+        // スキップしたセンチネルは対話の所有者のためにディスクに残す（removeMissedFromDisk に入れない）――
+        // なので、その pendingRemoval ガードも外す。設定したままだと、ジョブマップとディスク照合の両方から
+        // 永久に外れてしまう。クリアすれば、次の loadFileTasks が再登録する（意図した「所有セッションに任せる」経路）。
         for (const task of skipped) {
           this.pendingRemoval.delete(durableTaskKey(task.id, task.sessionId));
         }
         if (runnable.length > 0) {
           // The carrier is SYNTHETIC: its prompt is a notification about every
           // task in `runnable`, not the command of any one of them.
+          // 運び役は合成されたもの: その prompt は `runnable` 内のすべてのタスクについての通知であり、
+          // どれか 1 つのタスクの命令ではない。
           const carrier = durableTaskToJob(
             runnable[0]!,
             this.recurringMaxAgeMs,
@@ -1535,12 +1789,14 @@ export class CronScheduler {
         const fired: string[] = [];
         for (const id of pending.ids) {
           const job = this.jobs.get(id);
-          if (!job) continue; // deleted while buffered
+          if (!job) continue; // deleted while buffered （バッファ中に削除された）
           if (job.durable && !this.#shouldFireDurable(job)) continue;
           // Same skip as the tick loop (job.durable && …): a durable job this
           // consumer can't run is not fired and not stamped (left out of
           // persistCatchUpStamps), so its overdue schedule survives for the
           // owning session.
+          // tick ループと同じスキップ（job.durable && …）: この利用側が実行できない永続ジョブは発火も記録も
+          // されない（persistCatchUpStamps から外れる）ので、期限超過のスケジュールは所有セッションのために残る。
           if (job.durable && this.skipDurableFire?.(job)) {
             debugLogger.debug(
               `Skipping durable job ${job.id} (catch-up): consumer cannot run it`,
@@ -1563,12 +1819,16 @@ export class CronScheduler {
           // Same skip as the tick loop (job.durable && …): a skipped durable
           // job is left on disk (not in removeMissedFromDisk) so the owning
           // session still gets its one final fire + delete.
+          // tick ループと同じスキップ（job.durable && …）: スキップした永続ジョブはディスクに残す
+          // （removeMissedFromDisk に入れない）ので、所有セッションが最後の 1 回の発火と削除を引き続き行える。
           if (job.durable && this.skipDurableFire?.(job)) {
             debugLogger.debug(
               `Skipping durable job ${job.id} (final): consumer cannot run it`,
             );
             // Same limbo as the missed branch: a skipped final task stays on
             // disk, so clear its pendingRemoval guard rather than strand it.
+            // missed の分岐と同じ宙ぶらりん状態: スキップした final タスクはディスクに残るので、取り残さないよう
+            // pendingRemoval ガードを外す。
             this.pendingRemoval.delete(runtimeJobKey(job));
             continue;
           }
@@ -1581,6 +1841,7 @@ export class CronScheduler {
       default: {
         // Forces a TS error if PendingFire gains a variant this switch
         // doesn't handle.
+        // PendingFire にこの switch が扱わない種類が増えたら、TypeScript のエラーを強制的に発生させる。
         const _exhaustive: never = pending;
         return _exhaustive;
       }
@@ -1590,6 +1851,9 @@ export class CronScheduler {
   /**
    * Persists the in-memory lastFiredAt stamps of just-delivered catch-up
    * fires so a restart doesn't replay them.
+   *
+   * 日本語
+   * 配信したばかりの補填発火の、メモリ上の lastFiredAt の記録を保存し、再起動で再実行されないようにする。
    */
   private persistCatchUpStamps(ids: string[]): void {
     if (!this.projectRoot || ids.length === 0) return;
@@ -1598,6 +1862,8 @@ export class CronScheduler {
     // A gated catch-up has not reached a session yet: its stamp persists
     // now, its run is booked by the settlement — as 'catch-up', and only
     // when the gate delivers — the way a gated tick fire is.
+    // ゲート付きの補填はまだセッションに届いていない: 記録は今保存するが、実行の記録は結果確定時に行う
+    // ―― 'catch-up' として、しかもゲートが配信したときだけ ―― ゲート付きの tick 発火と同じやり方。
     const gated = new Set<string>();
     for (const id of ids) {
       const job = this.jobs.get(id);
@@ -1609,6 +1875,8 @@ export class CronScheduler {
     // Guard the just-delivered ids against re-detection by any reload that
     // races this async write (which still reads the stale disk lastFiredAt).
     // Cleared once the write lands, after which the disk anchor is current.
+    // 配信したばかりの ID を、この非同期書き込みと競合するリロード（まだディスク上の古い lastFiredAt を読む）
+    // による再検出から守る。書き込みが反映されたら解除する。その後はディスク上の基準時刻が最新になっている。
     const guarded = [...stamps.keys()];
     this.markFirePersistPending(guarded);
     this.trackPersist(
@@ -1624,6 +1892,11 @@ export class CronScheduler {
           // cross-process race firePersistPending can't see). Overwriting it with
           // the older catch-up minute would re-open the manually-covered slots.
           // Mirrors the tick persist's guard.
+          // lastFiredAt を決して巻き戻さない（`===` だけでなく `>=`）: この補填が配信された後に、より新しい記録が
+          // 反映されているかもしれない ―― 主にデーモンプロセスでの手動 POST /run が lastFiredAt=now を書き、
+          // その間この束縛セッションの非同期補填保存がまだ進行中という場合（firePersistPending からは見えない
+          // プロセス間の競合）。それを古い補填の分で上書きすると、手動実行で済んだスロットが再び開いてしまう。
+          // tick の保存のガードと同じ。
           if (stamp === undefined) return t;
           if (gated.has(key)) {
             if ((t.lastFiredAt ?? 0) >= stamp) return t;
@@ -1639,6 +1912,8 @@ export class CronScheduler {
           if (alreadyRecorded) return { ...t, lastFiredAt: stamp };
           // Late fire (overdue while no session owned the schedule) — record it
           // as 'catch-up' so the history distinguishes it from an on-time fire.
+          // 遅れた発火（スケジュールを所有するセッションが無い間に期限超過した）―― 'catch-up' として記録し、
+          // 履歴上で定刻の発火と区別できるようにする。
           return {
             ...t,
             lastFiredAt: Math.max(stamp, t.lastFiredAt ?? 0),
@@ -1659,7 +1934,7 @@ export class CronScheduler {
     );
   }
 
-  /** Launches the on-disk removal of missed/final tasks just delivered. */
+  /** Launches the on-disk removal of missed/final tasks just delivered. （配信したばかりの missed/final タスクの、ディスクからの削除を開始する） */
   private removeMissedFromDisk(
     delivered: Array<Pick<DurableCronTask, 'id' | 'sessionId'>>,
   ): void {
@@ -1686,6 +1961,11 @@ export class CronScheduler {
    * lock only after it lands. Failures are logged but not retried — same
    * best-effort contract as a fire-and-forget persist; the fire was
    * already delivered, so a failed stamp degrades to at-least-once.
+   *
+   * 日本語
+   * バックグラウンドの書き込みを pendingPersist に連結し、stop() がそれの完了後にだけロックを解放するようにする。
+   * 失敗はログに出すが再試行はしない ―― 結果を待たない保存と同じベストエフォートの規約。発火は既に配信済み
+   * なので、記録に失敗しても「少なくとも 1 回（at-least-once）」の配信に劣化するだけ。
    */
   private trackPersist(write: Promise<unknown>): void {
     const settled = write.then(
@@ -1699,6 +1979,9 @@ export class CronScheduler {
     this.pendingPersist = this.pendingPersist.then(() => settled);
   }
 
+  // 【補足】タスクファイルのあるディレクトリを fs.watch で監視し、変更があれば FILE_DEBOUNCE_MS 後に
+  // loadFileTasks(false) で再読み込みする（短時間に連続する通知を 1 回にまとめるデバウンス）。
+  // persistent: false で、監視がプロセスの終了を妨げないようにしている。
   private startFileWatcher(projectRoot: string): void {
     if (this.fileWatcher) return;
     const filePath = getCronFilePath(projectRoot);
@@ -1708,6 +1991,9 @@ export class CronScheduler {
     // Watch the directory instead of the file — the file may not exist yet.
     // When it's created or modified, we reload. Non-owners reload too, so
     // their view tracks tasks the owner fires/removes.
+    // ファイルではなくディレクトリを監視する ―― ファイルがまだ存在しないかもしれないため。
+    // 作成・変更されたらリロードする。所有者でないセッションもリロードするので、そのビューは所有者が
+    // 発火・削除したタスクに追随する。
     try {
       fsSync.mkdirSync(dir, { recursive: true });
       this.fileWatcher = fsSync.watch(
@@ -1729,6 +2015,7 @@ export class CronScheduler {
       });
     } catch {
       // Directory doesn't exist or can't be watched — fine
+      // ディレクトリが存在しないか監視できない ―― 問題ない
     }
   }
 
@@ -1738,6 +2025,12 @@ export class CronScheduler {
    * persist, so their durable schedule is left intact for an owning session that
    * can run them. Set before `start()` so a buffered catch-up flush also honors
    * it. A no-op for session-only jobs.
+   *
+   * 日本語
+   * 現在の利用側が実行できない永続ジョブを判定する述語を設定する（`skipDurableFire` フィールド参照）。
+   * そのようなジョブは発火・保存の前にスキップされるので、永続スケジュールは、それを実行できる所有セッションの
+   * ためにそのまま残る。バッファされた補填の吐き出しでもこれが守られるよう、`start()` の前に設定すること。
+   * セッション限定ジョブには何の影響もない。
    */
   setSkipDurableFire(predicate: (job: CronJob) => boolean): void {
     this.skipDurableFire = predicate;
@@ -1753,13 +2046,23 @@ export class CronScheduler {
    * final fire whose gate stays quiet, or a durable catch-up whose task is
    * deleted mid-gate, would otherwise pin the process with no work left.
    * Replaces any previous listener; null removes.
+   *
+   * 日本語
+   * ゲートが発火を配信せずに結果確定したときに呼ばれるリスナーを設定する: quiet のゲート、連続失敗を開始も
+   * 変化もさせない失敗やブロック、ジョブが消えていたために捨てられた結果、delete() やディスクのリロード
+   * （stop() ではない）によってキャンセルされたゲート。このような結果確定はどの利用側にも届かないので、
+   * ヘッドレス実行はここからプロセスを開いておくかどうかを再確認する ―― そうしないと、ゲートが quiet のままの
+   * ワンショットや final の発火、ゲートの途中でタスクが削除された永続の補填が、仕事が残っていないのに
+   * プロセスを引き止めてしまう。既存のリスナーは置き換えられ、null で削除される。
    */
   setGateSkippedListener(listener: (() => void) | null): void {
     this.gateSkippedListener = listener;
   }
 
   /** Removes a durable task from disk whether or not this scheduler has
-   * loaded it yet, as for a task another component just wrote. */
+   * loaded it yet, as for a task another component just wrote.
+   * （このスケジューラーが既に読み込んでいるかどうかにかかわらず、永続タスクをディスクから削除する。
+   * 別のコンポーネントが書いたばかりのタスクなどに使う） */
   async removeDurable(
     id: string,
     expectedTaskSessionId: string | null = null,
@@ -1767,6 +2070,7 @@ export class CronScheduler {
     const [, job] = this.#runtimeEntry(id, expectedTaskSessionId);
     const deleted = await this.delete(id, expectedTaskSessionId);
     // A wakeup or session-only deletion is not the durable file commit.
+    // 起床やセッション限定ジョブの削除は、永続ファイルへの確定にはならない（なので別途ファイルから消す）。
     if (this.projectRoot && !(deleted && job?.durable === true)) {
       const key = durableTaskKey(id, expectedTaskSessionId);
       await updateCronTasks(
@@ -1788,6 +2092,12 @@ export class CronScheduler {
    * so this scheduler's job for it may run the gate unattended, like a job it
    * created itself. Applies at once when the job is loaded, otherwise on the
    * reload that installs it, and only while the task's gate is that command.
+   *
+   * 日本語
+   * 別のコンポーネント（デーモンの現在セッション用作成処理）がディスクに書き込むタスクについて、このプロセス内で
+   * `cron_create` が `gate` を確認済みであることを記録する。これにより、そのタスクに対するこのスケジューラーの
+   * ジョブは、自分で作成したジョブと同様にゲートを無人で実行できる。ジョブが読み込み済みなら即座に、
+   * そうでなければそれを登録するリロード時に適用され、タスクのゲートがそのコマンドである間だけ有効。
    */
   approveGate(
     id: string,
@@ -1808,6 +2118,11 @@ export class CronScheduler {
    * minute slot. Returns true if the job existed and was fired, false
    * otherwise. Primarily a test seam (see QWEN_CODE_TEST_CRON_FAST in
    * create()); also useful for manual debug triggers.
+   *
+   * 日本語
+   * cron のスケジュール判定を飛ばして、ID 指定のジョブを即座に発火させる。lastFiredAt を設定し、通常の tick が
+   * 同じ分のスロットで再発火しないようにする。ジョブが存在して発火させたら true、そうでなければ false を返す。
+   * 主にテスト用の差し込み口（create() の QWEN_CODE_TEST_CRON_FAST 参照）で、手動のデバッグ起動にも使える。
    */
   forceFireJob(
     id: string,
@@ -1825,6 +2140,15 @@ export class CronScheduler {
    * Delivers a fire: straight to the consumer, or through the job's gate
    * first. Every fire kind except the missed-task carrier (whose prompt is a
    * notice, not the task's command) comes through here.
+   *
+   * 日本語
+   * 発火を配信する: 利用側へ直接、またはまずジョブのゲートを通して。missed タスクの運び役（その prompt は通知で
+   * あってタスクの命令ではない）以外のすべての種類の発火がここを通る。
+   * 【補足】ゲート付きの場合の流れ:
+   *   1. AbortController を作って gatesInFlight に登録し、runGate() を非同期に開始（await しない）
+   *   2. 結果確定時、自分がまだ最新の実行で中断もされていなければ settleGate() で記録・配信
+   *   3. 配信されなかった場合は gateSkippedListener に通知
+   * runGate が無い（シェルを実行できないセッション）なら常に blocked 扱い。
    */
   private fire(
     job: CronJob,
@@ -1840,11 +2164,15 @@ export class CronScheduler {
     }
     // The slot the fire belongs to (minute-aligned like `lastFiredAt`), not
     // the wall clock: the run record and the status share one timestamp.
+    // 壁時計ではなく、発火が属するスロット（`lastFiredAt` と同様に分単位に揃えたもの）を使う:
+    // 実行記録とステータスが同じタイムスタンプを共有する。
     const firedAt = new Date(job.lastFiredAt ?? Date.now());
     // One-shots and final fires were removed from the map before this call;
     // they deliver even though the job is gone. A recurring job that is gone
     // when the gate settles was deleted or disabled meanwhile and delivers
     // nothing.
+    // ワンショットと final の発火は、この呼び出しの前にマップから削除されている。ジョブが消えていても配信する。
+    // ゲートの結果確定時に消えている繰り返しジョブは、その間に削除か無効化されたのであり、何も配信しない。
     const expectLive = this.jobs.get(runtimeJobKey(job)) === job;
     const ac = new AbortController();
     this.gatesInFlight.set(runtimeJobKey(job), { controller: ac, job });
@@ -1871,6 +2199,9 @@ export class CronScheduler {
         // deliver nothing. A delete or reload may have cancelled the last
         // running gate while nothing else is due, so the settlement is still
         // reported; stop() has already dropped the consumer and needs none.
+        // 置き換えられた（delete/stop/reload が中断した、または再実行が置き換えた）: 何も配信しない。
+        // delete やリロードが、他に期限の来ているものが無い状態で最後の実行中ゲートをキャンセルした可能性が
+        // あるので、結果確定はそれでも報告する。stop() は既に利用側を外しているので報告は不要。
         const current =
           this.gatesInFlight.get(runtimeJobKey(job))?.controller === ac;
         if (current) this.gatesInFlight.delete(runtimeJobKey(job));
@@ -1883,6 +2214,9 @@ export class CronScheduler {
         // the timer keeps running, and a gate mid-run must not lose its
         // output to that. Only stop() — which aborts the gate — ends the
         // subscription.
+        // 発火開始時の利用側ではなく、今の利用側を使う: ACP はタイマーが動き続ける間、ターンのたびに start() で
+        // 新しいコールバックを設定するので、実行中のゲートがそのせいで出力を失ってはならない。購読を終わらせるのは
+        // stop()（ゲートを中断する）だけ。
         const consumer = this.onFire;
         const live = this.jobs.get(runtimeJobKey(job));
         let delivered = false;
@@ -1906,7 +2240,11 @@ export class CronScheduler {
   }
 
   /** Records the outcome and delivers the fire when there is one. Returns
-   * whether a fire reached the consumer. */
+   * whether a fire reached the consumer.
+   * （結果を記録し、配信すべき発火があれば配信する。発火が利用側に届いたかどうかを返す）
+   * 【補足】gateStatus を更新（連続失敗数・quiet 回数・最終配信時刻・最終エラー）し、結果の種類に応じて
+   * cron-gate.ts の関数でプロンプト／通知テキストを組み立てる。失敗・ブロックの通知は「報告すべき」
+   * （連続の開始か、種類・理由の変化）ときだけ送る。 */
   private settleGate(
     job: CronJob,
     onFire: (job: CronJob) => void,
@@ -1945,6 +2283,9 @@ export class CronScheduler {
     // failed or back, or to another reason the gate is blocked for. The
     // blocked notice promises silence only until the gate runs, and only a
     // gate blocked as not approved is told the rule to add.
+    // 通知は連続の始まりに出し、さらにそれが変化するたびに出す: blocked から failed へ（またはその逆）、
+    // あるいはゲートがブロックされる別の理由へ。ブロック通知が沈黙を約束するのはゲートが実行されるまでで、
+    // 追加すべきルールを伝えられるのは「承認されていない」としてブロックされたゲートだけ。
     const reportable =
       streak === 1 ||
       previous?.lastOutcome !== outcome ||
@@ -1964,12 +2305,21 @@ export class CronScheduler {
     // quiet fire that ends a failure streak is stored at once too: a restart
     // before the next tick persist would reload the streak and count the
     // next failure into it, unreported.
+    //
+    // 日本語
+    // 実行記録は利用側が発火を見る前に書き込む。これにより、それに注記する ACP の per-run ディスパッチ
+    // （annotateRunSession は pendingPersist を待つ）がエントリを見つけられる。記録するのはセッションに届いた
+    // 発火だけ: 毎スロットの失敗を数えて記録すると 20 件のリングが流れてしまう。連続失敗を終わらせる quiet の
+    // 発火もすぐに保存する: 次の tick の保存前に再起動すると、連続失敗が再読み込みされ、次の失敗がそこに
+    // 数えられて報告されなくなってしまう。
     if (
       job.durable &&
       (outcome !== 'quiet' || (previous?.consecutiveFailures ?? 0) > 0)
     ) {
       // The fire's own slot, not the live job's: a later slot, or a manual
       // run stamped while the gate ran, has moved `lastFiredAt` on since.
+      // 生きているジョブのではなく、その発火自身のスロットを使う: 後のスロットや、ゲート実行中に記録された
+      // 手動実行によって、`lastFiredAt` はその後進んでいる可能性がある。
       this.persistGateOutcome(
         job,
         text !== null ? (outcome as CronGateRunOutcome) : undefined,
@@ -1979,13 +2329,16 @@ export class CronScheduler {
     }
     if (text === null) return false;
     // The consumer annotates the run by this stamp (a per-run session).
+    // 利用側はこの時刻で実行に注記する（per-run セッション）。
     onFire({ ...job, lastFiredAt: at, prompt: text, taskPrompt: job.prompt });
     return true;
   }
 
   /** Stores the gate status summary and, for a fire that reached a session,
    * books it in the task's run ring. Other quiet fires come through neither
-   * path; their summary rides along with the next tick persist. */
+   * path; their summary rides along with the next tick persist.
+   * （ゲートのステータスサマリーを保存し、セッションに届いた発火であればタスクの実行リングに記録する。
+   * それ以外の quiet の発火はどちらの経路も通らず、そのサマリーは次の tick の保存に便乗する） */
   private persistGateOutcome(
     job: CronJob,
     run: CronGateRunOutcome | undefined,
@@ -2007,6 +2360,9 @@ export class CronScheduler {
                 // replaced the gate (and dropped its status) before this
                 // session reloaded the task must not inherit the old
                 // command's streak. The run itself still happened.
+                // それを生み出したコマンドにだけ反映する: このセッションがタスクを再読み込みする前に PATCH が
+                // ゲートを置き換えた（そしてステータスを捨てた）場合、古いコマンドの連続失敗を引き継いでは
+                // ならない。実行自体は起きたので実行記録は残す。
                 ...(status && t.gate === job.gate
                   ? { gateStatus: status }
                   : {}),
@@ -2029,6 +2385,7 @@ export class CronScheduler {
     );
   }
 
+  // 【補足】実行中のゲートがあれば管理表から外して中断（abort）する。中断されたゲートの結果は捨てられる。
   private abortGate(id: string): void {
     const inFlight = this.gatesInFlight.get(id);
     if (!inFlight) return;
@@ -2037,7 +2394,10 @@ export class CronScheduler {
   }
 
   /** Attributes an already-persisted per-run fire to the session it ran in,
-   * and/or marks its fresh-session creation as failed. */
+   * and/or marks its fresh-session creation as failed.
+   * （既に保存された per-run 発火を、それが実行されたセッションに紐付ける。かつ／または、新規セッションの
+   * 作成が失敗したことを記録する）
+   * 【補足】セッションが決まった（ディスパッチ成功）消費済みワンショットは、もう復元不要なので保持情報を捨てる。 */
   async annotateRunSession(
     taskId: string,
     firedAt: number,
@@ -2059,6 +2419,8 @@ export class CronScheduler {
     if (!this.projectRoot) return;
     // The onFire callback runs before tick() queues its run-history write.
     // Yield once, then wait for that write so the entry exists before editing it.
+    // onFire コールバックは、tick() が実行履歴の書き込みをキューに入れる前に実行される。
+    // 一度制御を譲り（マイクロタスク 1 回分）、その書き込みを待って、編集前にエントリが存在するようにする。
     await Promise.resolve();
     await this.pendingPersist;
     await updateCronTasks(this.projectRoot, (tasks) =>
@@ -2070,7 +2432,11 @@ export class CronScheduler {
     );
   }
 
-  /** Pauses and records a durable per-run one-shot that never dispatched. */
+  /** Pauses and records a durable per-run one-shot that never dispatched. （一度もディスパッチされなかった永続の per-run ワンショットを、一時停止状態で記録する） */
+  // 【補足】tick は発火時にワンショットをディスクから削除するが、新規セッションの作成に失敗すると実行されないまま
+  // 消えてしまう。そこで保持しておいたスナップショットを、enabled: false・sessionDispatchFailed 付きの実行記録で
+  // ディスクに戻す。ただし削除後に別の経路（ユーザーの削除操作など）で削除されていたら復活させない
+  // （isCronTaskDeletionObservationIntact で削除世代を比較）。戻したら true。
   async restoreConsumedOneShot(
     taskId: string,
     expectedTaskSessionId: string | null,
@@ -2092,6 +2458,8 @@ export class CronScheduler {
     // onFire runs before tick() queues the removal write. Let tick finish, then
     // wait for that write so the restore cannot be deleted immediately after
     // it lands.
+    // onFire は、tick() が削除の書き込みをキューに入れる前に実行される。tick を終わらせてから、その書き込みを
+    // 待つ。こうすれば、復元が反映された直後にその削除で消されることがない。
     await Promise.resolve();
     await this.pendingPersist;
     const removalGeneration = this.consumedPerRunRemovalGenerations.get(key);
@@ -2103,6 +2471,7 @@ export class CronScheduler {
       this.consumedPerRunOneShots.delete(key);
       this.consumedPerRunRemovalGenerations.delete(key);
       // This consumed snapshot cannot be restored once its removal guard is lost.
+      // 削除ガードが失われたら、この消費済みスナップショットは復元できない。
       return false;
     }
     this.armedDurableOneShots.delete(key);
@@ -2159,6 +2528,8 @@ export class CronScheduler {
       // Symmetric with the !restored exit: release the consumed snapshot so
       // the retained state can't pin the reload GC for the rest of this
       // process's life. The re-fire guard (pendingRemoval) stays.
+      // !restored での終了と対称: 消費済みスナップショットを解放し、保持した状態がこのプロセスの残りの寿命の間
+      // リロード時の掃除（GC）を妨げないようにする。再発火ガード（pendingRemoval）は残す。
       this.restorablePerRunOneShots.delete(key);
       this.consumedPerRunOneShots.delete(key);
       this.consumedPerRunRemovalGenerations.delete(key);
@@ -2186,19 +2557,31 @@ export class CronScheduler {
   /**
    * Starts the scheduler tick. Calls `onFire` when a job is due.
    * Only fires when called — does not auto-fire missed intervals.
+   *
+   * 日本語
+   * スケジューラーの tick を開始する。ジョブの期限が来たら `onFire` を呼ぶ。
+   * 呼ばれたときにしか発火しない ―― 逃した間隔を自動で発火させることはない。
+   * 【補足】バッファされていた補填作業（pendingFires）をまず配信してから、1 秒間隔の setInterval を開始する。
+   * 既に動いている場合はコールバックの差し替えだけ行う（ACP はターンごとに呼び直す）。
+   * 【注意: 実装との差異】「逃した間隔を自動で発火させない」とあるが、永続タスクについては
+   * loadFileTasks() が検出した missed / catch-up / final の補填発火をここで配信する。
    */
   start(onFire: (job: CronJob) => void): void {
     this.onFire = onFire;
     for (const pending of this.pendingFires.splice(0)) {
       this.deliverPending(pending, onFire);
     }
-    if (this.timer) return; // already running
+    if (this.timer) return; // already running （既に動いている）
 
     // Deliberately not unref()'d, unlike lockProbeTimer/debounceTimer: in
     // headless mode this interval is the only live handle holding the
     // process open between fires (the cron hold-open in nonInteractiveCli
     // awaits a promise, which pins nothing by itself). Every exit path
     // goes through stop(), which clears it.
+    // lockProbeTimer/debounceTimer と違い、あえて unref() しない: ヘッドレスモードでは、発火と発火の間
+    // プロセスを開いたままにしている生きたハンドルはこのインターバルだけ（nonInteractiveCli の cron 待機は
+    // Promise を await しているが、それ自体は何もプロセスを引き止めない）。すべての終了経路は stop() を通り、
+    // そこでクリアされる。
     this.timer = setInterval(() => {
       this.tick();
     }, 1000);
@@ -2211,6 +2594,14 @@ export class CronScheduler {
    * sessionId must not be blocked by this session's own old lock).
    * Does not clear cron jobs — they remain queryable. Pending wakeups are
    * cleared because they are session-scoped and meaningless without a timer.
+   *
+   * 日本語
+   * スケジューラーを停止し、永続処理への参加をやめる: 別のセッションが引き継げるようロックを解放し、後の
+   * `enableDurable()` は一から取得し直す（新しい sessionId での再有効化が、このセッション自身の古いロックに
+   * 妨げられてはならない）。cron ジョブはクリアしない ―― 引き続き問い合わせ可能。保留中の起床はクリアする。
+   * セッション単位のものであり、タイマー無しでは意味がないため。
+   * 【補足】ロック解放は pendingPersist（進行中の書き込み）の完了後に行い、その Promise を pendingRelease に
+   * 保持する。次の enableDurable() はそれを待ってから取得する。
    */
   stop(): void {
     if (this.timer) {
@@ -2231,6 +2622,8 @@ export class CronScheduler {
     }
     // Clear any pending test-seam auto-fire timers so a torn-down
     // scheduler never leaks a late forceFireJob call.
+    // テスト用差し込み口の保留中の自動発火タイマーをクリアし、破棄されたスケジューラーが遅れて
+    // forceFireJob を呼んでしまうことがないようにする。
     for (const timer of this.testFireTimers.values()) clearTimeout(timer);
     this.testFireTimers.clear();
     if (this.wakeups.size > 0) {
@@ -2247,14 +2640,20 @@ export class CronScheduler {
     // Pending confirmations survive: a turn cancelled between cron_create
     // and the reload that installs its task stops and re-enables the
     // scheduler, and the user's confirmation must still reach that task.
+    // 保留中の確認（pendingGateApprovals）は残す: cron_create と、そのタスクを登録するリロードの間で
+    // キャンセルされたターンはスケジューラーを停止・再有効化するが、ユーザーの確認はそのタスクに
+    // 引き続き届かなければならない。
 
     if (this.durableEnabled) {
       // Invalidate in-flight durable continuations (see durableGeneration).
+      // 進行中の永続処理の継続を無効化する（durableGeneration 参照）。
       this.durableGeneration++;
       if (this.isOwner && this.projectRoot && this.sessionId) {
         // Release only after in-flight fire persists land (see
         // pendingPersist); sessionId may be reassigned by a re-enable
         // before the chain runs, so capture it now.
+        // 進行中の発火の保存が反映された後でだけ解放する（pendingPersist 参照）。連結処理が実行される前に
+        // 再有効化によって sessionId が再割り当てされうるので、今の値を控えておく。
         const projectRoot = this.projectRoot;
         const sessionId = this.sessionId;
         this.pendingRelease = this.pendingPersist.then(() =>
@@ -2267,6 +2666,9 @@ export class CronScheduler {
       // tasks are still on disk — un-guard their ids so a later load
       // sees them again. Dropped catch-up stamps are memory-only; a
       // later enable re-detects the catch-up from disk.
+      // 捨てられたバッファ済みの発火は配信されなかった: missed と final のタスクはまだディスク上にある ――
+      // 後の読み込みで再び見えるよう、それらの ID のガードを外す。捨てられた補填の記録はメモリ上だけなので、
+      // 後の enable がディスクから補填を再検出する。
       for (const pending of this.pendingFires) {
         if (pending.kind === 'missed') {
           for (const task of pending.tasks) {
@@ -2285,6 +2687,10 @@ export class CronScheduler {
   /**
    * True while durable (file-backed) support is active — this session is
    * either firing durable tasks (owner) or probing to take over.
+   *
+   * 日本語
+   * 永続（ファイル保存）対応が有効な間は true ―― このセッションは永続タスクを発火させている（所有者）か、
+   * 引き継ぎのためにプローブしているかのどちらか。
    */
   get durableActive(): boolean {
     return this.durableEnabled;
@@ -2294,6 +2700,11 @@ export class CronScheduler {
    * True when the tick loop has — or may acquire — work: any in-memory
    * job, or durable mode active (the file watcher and lock takeover can
    * install fireable tasks at any time, even while the map is empty).
+   *
+   * 日本語
+   * tick ループに仕事がある（または得る可能性がある）とき true: メモリ上に何らかのジョブがあるか、
+   * 永続モードが有効（マップが空でも、ファイル監視やロックの引き継ぎによって、発火可能なタスクがいつでも
+   * 登録されうる）。
    */
   get hasPendingWork(): boolean {
     return this.jobs.size > 0 || this.wakeups.size > 0 || this.durableEnabled;
@@ -2301,6 +2712,9 @@ export class CronScheduler {
 
   /**
    * Returns true if the scheduler is running.
+   *
+   * 日本語
+   * スケジューラーが動いている（tick のタイマーが設定されている）なら true を返す。
    */
   get running(): boolean {
     return this.timer !== null;
@@ -2311,6 +2725,11 @@ export class CronScheduler {
    * is stopped but not disabled, and starts on first pending work. Used by
    * LoopWakeup to reject wakeups that would never fire (vs. ones that will
    * fire once the post-prompt hook starts the tick).
+   *
+   * 日本語
+   * disable() が実行されたら true。`!running` とは別物: 新しいスケジューラーは停止しているが無効化されては
+   * おらず、最初の保留中の仕事で開始する。LoopWakeup が、決して発火しない起床を拒否するのに使う
+   * （プロンプト後のフックが tick を開始すれば発火する起床とは区別する）。
    */
   get disabled(): boolean {
     return this._disabled;
@@ -2320,6 +2739,11 @@ export class CronScheduler {
    * Permanently disables the scheduler for this session: stops the tick and
    * marks it disabled so LoopWakeup rejects new wakeups. Only the token-limit
    * breaker calls this; cleared only by a new session (a fresh instance).
+   *
+   * 日本語
+   * このセッションでスケジューラーを恒久的に無効化する: tick を止め、無効化済みとして印を付けるので、
+   * LoopWakeup は新しい起床を拒否する。これを呼ぶのはトークン上限ブレーカーだけ。解除されるのは新しい
+   * セッション（新しいインスタンス）によってのみ。
    */
   disable(): void {
     this._disabled = true;
@@ -2333,6 +2757,14 @@ export class CronScheduler {
    *    land in its dedicated transcript and no two sessions race it.
    *  - An unbound task fires only in the lock owner (the legacy shared model).
    * A task bound to a *different* session is never fired here.
+   *
+   * 日本語
+   * このセッションが、与えられた永続ジョブを発火させるべきかどうか:
+   *  - セッションに束縛されたタスク（`boundSessionId` が設定済み）は、プロジェクト単位のロックとは無関係に、
+   *    自分のセッションでのみ発火する ―― 各タスクの発火は専用のトランスクリプトに入り、2 つのセッションが
+   *    それを奪い合うことはない。
+   *  - 未束縛のタスクはロック所有者でのみ発火する（従来の共有モデル）。
+   * *別の*セッションに束縛されたタスクは、ここで発火することはない。
    */
   #shouldFireDurable(job: CronJob): boolean {
     if (job.boundSessionId !== undefined) {
@@ -2344,20 +2776,33 @@ export class CronScheduler {
   /**
    * Manual tick — checks all jobs against the current time and fires those
    * that are due. Exported for testing.
+   *
+   * 日本語
+   * 手動の tick ―― すべてのジョブを現在時刻と照らし合わせ、期限の来たものを発火させる。テストのために公開している。
+   * 【補足】処理の流れ:
+   *   1. 各ジョブについて、発火担当か・スキップ対象かを確認し、processJob() で発火判定
+   *   2. 発火した永続ジョブを集計: ワンショットと期限切れは removedIds（削除対象）、繰り返しは firedAt（記録対象）
+   *   3. 永続の変更を 1 回の updateCronTasks で書き込む（削除と lastFiredAt 更新・実行履歴の追記）。
+   *      per-run ワンショットの削除時は、後で復元判定に使う削除世代も観測して記録する
+   *   4. 期限の来た起床（wakeup）を発火させて削除
+   * 通常は start() の setInterval から 1 秒ごとに呼ばれる。
    */
   tick(now?: Date): void {
     // Wakeups live in a separate map; check both or self-paced loops stop firing.
+    // 起床は別のマップにある。両方を確認しないと自己ペースのループが発火しなくなる。
     if (this.jobs.size === 0 && this.wakeups.size === 0) return;
     const currentDate = now ?? new Date();
     const currentMs = currentDate.getTime();
 
-    const firedAt = new Map<string, number>(); // durable recurring fires
+    const firedAt = new Map<string, number>(); // durable recurring fires （永続の繰り返しジョブの発火）
     const firedRunIds = new Map<string, string>();
-    const removedIds: string[] = []; // durable one-shot fires / expiries
+    const removedIds: string[] = []; // durable one-shot fires / expiries （永続ワンショットの発火／期限切れ）
     const removedOneShotSessionIds = new Map<string, string | null>();
     // Gated recurring fires book their run when the gate settles, not here;
     // the tick persist only moves their stamp and the status summary, kept
     // with the command it describes.
+    // ゲート付きの繰り返し発火は、ここではなくゲートの結果確定時に実行を記録する。tick の保存が動かすのは
+    // その記録時刻とステータスサマリーだけで、サマリーはそれが説明するコマンドと一緒に保持する。
     const gated = new Map<
       string,
       { gate: string; status: CronGateStatus | undefined }
@@ -2368,11 +2813,17 @@ export class CronScheduler {
       // a session-bound task fires only in its own session; an unbound task
       // fires only in the per-project lock owner. Anything else is skipped so
       // a persisted job never fires uncoordinated in the wrong session.
+      // 永続ジョブは 2 つのモデルのどちらかで発火する（#shouldFireDurable 参照）: セッションに束縛された
+      // タスクは自分のセッションでのみ、未束縛のタスクはプロジェクト単位のロック所有者でのみ発火する。
+      // それ以外はスキップし、保存されたジョブが調整なしに間違ったセッションで発火することがないようにする。
       if (job.durable && !this.#shouldFireDurable(job)) continue;
       // A durable job this consumer can't run (e.g. a loop.md sentinel in a
       // headless run) is skipped BEFORE processJob stamps lastFiredAt — firing
       // it here would persist the stamp while the work is skipped downstream,
       // silently consuming the tick. Leave it for the owning session.
+      // この利用側が実行できない永続ジョブ（例えばヘッドレス実行での loop.md センチネル）は、processJob が
+      // lastFiredAt を記録する前にスキップする ―― ここで発火させると、下流で作業がスキップされるのに記録だけが
+      // 保存され、tick を黙って消費してしまう。所有セッションに任せる。
       if (job.durable && this.skipDurableFire?.(job)) {
         debugLogger.debug(
           `Skipping durable job ${job.id} (tick): consumer cannot run it`,
@@ -2400,6 +2851,8 @@ export class CronScheduler {
 
     // Persist durable changes in one write so the lastFiredAt update and
     // the removals can't clobber each other's read-modify-write cycle.
+    // 永続の変更を 1 回の書き込みで保存し、lastFiredAt の更新と削除が互いの read-modify-write を
+    // 上書きし合わないようにする。
     if (this.projectRoot && (firedAt.size > 0 || removedIds.length > 0)) {
       for (const id of removedIds) {
         this.pendingRemoval.add(id);
@@ -2413,8 +2866,14 @@ export class CronScheduler {
       // races this async write (removed one-shots are already covered by
       // pendingRemoval). Cleared when the write lands. Symmetric to the
       // catch-up persist — see firePersistPending.
+      // 発火したばかりの繰り返しジョブの ID を、この非同期書き込みと競合するリロードによる再検出から守る
+      // （削除されたワンショットは pendingRemoval で既にカバーされている）。書き込みが反映されたら解除する。
+      // 補填の保存と対称 ―― firePersistPending を参照。
       const guarded = [...firedAt.keys()];
       this.markFirePersistPending(guarded);
+      // 【補足】書き込みの際に観測した削除世代を、消費済みの per-run ワンショットごとに控えておく
+      // （タスク単位キー・旧 ID キー・セッション単位キーの世代番号）。restoreConsumedOneShot() で、
+      // 復元前に別経路で削除されていないかを判定するのに使う。
       const recordRemovalGenerations = () => {
         if (!removalHistory) return;
         for (const key of removedByFire) {
@@ -2463,6 +2922,8 @@ export class CronScheduler {
               // A recurring fire also appends a bounded run record. One-shots
               // were routed to removedIds above and filtered out here, so they
               // never accrue history — they're deleted the moment they fire.
+              // 繰り返しの発火は上限付きの実行記録も追加する。ワンショットは上で removedIds に回され、ここで
+              // 除外されているので、履歴は溜まらない ―― 発火した瞬間に削除される。
               .map((t) => {
                 const key = durableTaskKey(t.id, t.sessionId);
                 const stamp = firedAt.get(key);
@@ -2471,6 +2932,9 @@ export class CronScheduler {
                 // between this tick's read and write; overwriting it with the older
                 // tick slot could re-open an already-covered slot. Mirrors the
                 // catch-up persist's equality guard.
+                // lastFiredAt を決して巻き戻さない: 並行する書き手（手動の POST /run や補填の保存）が、この tick の
+                // 読み込みと書き込みの間に、より新しい値を記録したかもしれない。それを古い tick のスロットで
+                // 上書きすると、既に済んだスロットを再び開いてしまう可能性がある。補填の保存の比較ガードと同じ。
                 if (stamp === undefined) return t;
                 const gate = gated.get(key);
                 if (gate) {
@@ -2478,6 +2942,8 @@ export class CronScheduler {
                   // A PATCH may have replaced the command (and dropped its
                   // status) since this session loaded the job: the old
                   // command's summary must not come back onto the new one.
+                  // このセッションがジョブを読み込んだ後に、PATCH がコマンドを置き換えた（そしてステータスを
+                  // 捨てた）かもしれない: 古いコマンドのサマリーを新しいコマンドに戻してはならない。
                   return {
                     ...t,
                     lastFiredAt: stamp,
@@ -2501,6 +2967,8 @@ export class CronScheduler {
                   ...t,
                   // A newer manual stamp must not suppress this natural fire's
                   // history, and the history write must not regress that stamp.
+                  // より新しい手動の記録が、この自然発火の履歴を抑え込んではならず、履歴の書き込みが
+                  // その記録を巻き戻してもならない。
                   lastFiredAt: Math.max(stamp, t.lastFiredAt ?? 0),
                   runs: appendCronRun(t.runs, {
                     at: stamp,
@@ -2508,6 +2976,8 @@ export class CronScheduler {
                     runId,
                     // The owner session that ran this fire — links the run back
                     // to its transcript. Set whenever a durable fire persists.
+                    // この発火を実行した所有セッション ―― 実行をそのトランスクリプトへ紐付ける。
+                    // 永続の発火が保存されるときは常に設定される。
                     ...(t.sessionMode !== 'per_run' && this.sessionId
                       ? { sessionId: this.sessionId }
                       : {}),
@@ -2550,6 +3020,8 @@ export class CronScheduler {
     // Fire due wakeups (second-resolution, one-shot). Delivered through the
     // same onFire channel as cron jobs so interactive, headless, and ACP
     // consumers handle them identically, then removed immediately.
+    // 期限の来た起床（秒単位のワンショット）を発火させる。cron ジョブと同じ onFire の経路で配信するので、
+    // 対話・ヘッドレス・ACP の利用側は同じように扱える。その後すぐに削除する。
     for (const wakeup of this.wakeups.values()) {
       if (wakeup.fireAtMs > currentMs) continue;
       this.wakeups.delete(wakeup.id);
@@ -2562,6 +3034,13 @@ export class CronScheduler {
    * Processes a single job. Returns 'fired' if the job fired,
    * 'fired-final' if it fired one last time and was removed (aged out),
    * and 'none' otherwise.
+   *
+   * 日本語
+   * 1 つのジョブを処理する。ジョブが発火したら 'fired'、最後に一度発火して削除された（期限切れ）なら
+   * 'fired-final'、それ以外は 'none' を返す。
+   * 【補足】発火判定: 現在の分の前後 ±ジッター幅（分）の範囲で cron 式に一致する分を探し、
+   * 「その分 + jitterMs」を現在時刻が過ぎている最も新しいものを採用する。それが lastFiredAt 以下なら発火済み。
+   * 戻り値型 `'fired' | 'fired-final' | 'none'` は文字列リテラルのユニオン。
    */
   private processJob(
     job: CronJob,
@@ -2594,6 +3073,8 @@ export class CronScheduler {
     // >= rather than ===: a catch-up fire stamps the current minute,
     // which can sit after an already-matched older slot — slots at or
     // before the stamp must never (re-)fire.
+    // === ではなく >=: 補填の発火は現在の分を記録するので、既に一致した古いスロットより後になることがある ――
+    // 記録時刻以前のスロットは決して（再）発火させてはならない。
     if (job.lastFiredAt !== undefined && job.lastFiredAt >= matchedMinuteMs) {
       return 'none';
     }
@@ -2603,6 +3084,8 @@ export class CronScheduler {
     // The previous gate run has not settled: it covers this slot. Consuming
     // the slot (stamped above) rather than deferring it keeps a slow probe
     // from firing twice in a row the moment it returns.
+    // 前回のゲート実行がまだ確定していない: それがこのスロットもカバーする。スロットを後回しにせず
+    // （上で記録して）消費することで、遅いプローブが戻ってきた瞬間に 2 回続けて発火するのを防ぐ。
     if (job.gate && this.gatesInFlight.has(runtimeJobKey(job))) {
       debugLogger.debug(`gate for ${job.id} still running; slot consumed`);
       return 'none';
@@ -2613,12 +3096,17 @@ export class CronScheduler {
     // at expiresAt would silently swallow the job's pending window —
     // and contradict the cron_create description, which promises the
     // final fire.
+    // 期限切れは発火時に評価する（claw-code と同等）: 期限を過ぎた繰り返しジョブは最後に一度発火し、その後削除される。
+    // expiresAt で急に打ち切ると、ジョブの保留中の時間枠を黙って飲み込んでしまう ―― そして最後の発火を
+    // 約束している cron_create の説明とも矛盾する。
     const expired = job.recurring && currentMs >= job.expiresAt;
 
     if (!job.recurring || expired) {
       this.jobs.delete(runtimeJobKey(job));
     }
 
+    // 【補足】per-run の永続ワンショットは、ディスパッチ失敗時に復元できるよう「消費済み」として記録し、
+    // スナップショットの lastFiredAt をこの発火のスロットに更新しておく。
     if (!job.recurring && job.durable && job.sessionMode === 'per_run') {
       const key = runtimeJobKey(job);
       this.consumedPerRunOneShots.add(key);
@@ -2639,6 +3127,10 @@ export class CronScheduler {
    * Returns a human-readable summary of active session-only jobs for
    * display on session exit. Durable jobs are not included since they
    * persist. Returns null if there are no session-only jobs.
+   *
+   * 日本語
+   * セッション終了時に表示するための、有効なセッション限定ジョブの人間向けサマリーを返す。永続ジョブは
+   * 保存されているので含めない。セッション限定ジョブ（と起床）が無ければ null を返す。
    */
   getExitSummary(): string | null {
     const sessionJobs = [...this.jobs.values()].filter((job) => !job.durable);
@@ -2665,6 +3157,9 @@ export class CronScheduler {
 
   /**
    * Clears all jobs and stops the scheduler.
+   *
+   * 日本語
+   * すべてのジョブをクリアし、スケジューラーを停止する。
    */
   destroy(): void {
     this.stop();
@@ -2682,6 +3177,12 @@ export class CronScheduler {
  * batching). The task file is project-controlled, so a prompt read from
  * it must not execute without the user confirming — delivering it raw
  * would bypass the approval gate cron_create runs at scheduling time.
+ *
+ * 日本語
+ * missed となったワンショットのプロンプトを、モデル向けの 1 つの確認通知に包む（claw-code の
+ * buildMissedTaskNotification に合わせており、まとめ方も同じ）。タスクファイルはプロジェクトが制御しうる
+ * ものなので、そこから読んだプロンプトをユーザーの確認なしに実行してはならない ―― そのまま配信すると、
+ * cron_create がスケジュール時に行う承認ゲートを迂回してしまう。
  */
 export function buildMissedCronNotification(missed: DurableCronTask[]): string {
   const plural = missed.length > 1;
@@ -2698,6 +3199,8 @@ export function buildMissedCronNotification(missed: DurableCronTask[]): string {
     // Use a fence one longer than any backtick run in the prompt so a
     // prompt containing ``` cannot close the fence early and un-wrap the
     // trailing text (CommonMark fence-matching rule).
+    // プロンプト内のバッククォートの最長連続よりも 1 つ長いフェンスを使い、``` を含むプロンプトがフェンスを
+    // 早く閉じて後続のテキストを包みから出してしまわないようにする（CommonMark のフェンス対応規則）。
     const longestRun = (task.prompt.match(/`+/g) ?? []).reduce(
       (max, run) => Math.max(max, run.length),
       0,
@@ -2709,6 +3212,7 @@ export function buildMissedCronNotification(missed: DurableCronTask[]): string {
   return `${header}\n\n${blocks.join('\n\n')}`;
 }
 
+// 【補足】タスクの cron 式が解析できるかどうか（例外を投げなければ true）。
 function hasParseableCron(task: DurableCronTask): boolean {
   try {
     parseCron(task.cron);
@@ -2718,6 +3222,10 @@ function hasParseableCron(task: DurableCronTask): boolean {
   }
 }
 
+// 【補足】ディスク上のタスク（DurableCronTask）をメモリ上のジョブ（CronJob）に変換する。existing があれば
+// （リロード時の既存ジョブ）、ジッター・ゲートの状態・ゲート承認を引き継ぐ。省略可能なフィールドは
+// `...(cond ? { key: value } : {})` の形で「値があるときだけプロパティを足す」書き方をしている。
+// delivery は束縛セッションがあるタスクにだけ引き継ぐ。
 function durableTaskToJob(
   task: DurableCronTask,
   recurringMaxAgeMs: number,
@@ -2725,6 +3233,8 @@ function durableTaskToJob(
 ): CronJob {
   // Jitter is deterministic per (id, cron, recurring) but costly to
   // compute for sparse crons — carry it forward across reloads.
+  // ジッターは (id, cron, recurring) ごとに決定的だが、まばらな cron では計算コストが高い ――
+  // リロードをまたいで引き継ぐ。
   const jitterMs =
     existing &&
     existing.cronExpr === task.cron &&
@@ -2752,6 +3262,8 @@ function durableTaskToJob(
     // The in-memory summary may be newer than the file's: a quiet settle
     // (other than one ending a failure streak) is persisted only with the
     // next tick, and a reload can land in between.
+    // メモリ上のサマリーはファイルのものより新しいことがある: quiet の結果確定（連続失敗を終わらせるもの以外）は
+    // 次の tick でしか保存されず、その間にリロードが入りうる。
     ...(gateStatus ? { gateStatus } : {}),
     ...(existing?.gateApproved && existing.gate === task.gate
       ? { gateApproved: true }
@@ -2759,6 +3271,8 @@ function durableTaskToJob(
   };
 }
 
+// 【補足】リロード時のゲート状態を決める。同じゲートコマンドのメモリ上の状態とファイルの状態のうち、
+// lastAt が新しい方を採用する。ゲートが変わっていればファイル側（新しいコマンドの状態）を使う。
 function gateStatusAfterReload(
   task: DurableCronTask,
   existing?: CronJob,
@@ -2766,6 +3280,8 @@ function gateStatusAfterReload(
   const fromFile = task.gateStatus;
   // A summary of another command says nothing about this one: a replaced
   // gate starts its own failure streak, so its first failure is reported.
+  // 別のコマンドのサマリーはこのコマンドについて何も語らない: 置き換えられたゲートは自分の連続失敗を
+  // 一から始めるので、最初の失敗が報告される。
   const inMemory =
     existing && existing.gate === task.gate ? existing.gateStatus : undefined;
   if (!inMemory) return fromFile;
@@ -2773,6 +3289,8 @@ function gateStatusAfterReload(
   return fromFile;
 }
 
+// 【補足】メモリ上のジョブを保存用のタスクに変換する（durableTaskToJob の逆方向）。ゲートは
+// withTaskGate() を通して condition（ダウングレード用ヒューズ）と一緒に設定する。createDurable() から使う。
 function jobToDurableTask(job: CronJob): DurableCronTask {
   return withTaskGate(
     {
@@ -2795,6 +3313,10 @@ function jobToDurableTask(job: CronJob): DurableCronTask {
 /**
  * Computes the next fire time for a cron expression after `afterMs`,
  * accounting for jitter. Returns null if no match in the next year.
+ *
+ * 日本語
+ * ジッターを考慮して、`afterMs` より後の cron 式の次の発火時刻を計算する。向こう 1 年以内に一致が
+ * 無ければ null を返す。
  */
 function computeNextFireMs(
   cronExpr: string,
@@ -2820,6 +3342,16 @@ function computeNextFireMs(
  * (recurring) / creation (one-shot), not on `now`, so a slot pending only its
  * jitter isn't skipped to the following period. Returns null when the cron
  * can't be projected. Callers should treat a disabled task as "no next fire".
+ *
+ * 日本語
+ * 永続タスクについて tick が実際に生み出す、実効的な次の発火時刻（エポックミリ秒）―― スケジューラーの補填検出が
+ * 使うのと同じ基準 ―― なので、UI のカウントダウンは cron の素の境界ではなく、実際の発火に一致する。tick は
+ * 境界のスロットを `slot + jitterMs` で発火させる（{@link processJob} 参照）。素の `nextFireTime` はその
+ * ジッターを含まないので、ジッター幅（繰り返しでは最大 15 分）だけ早く読めてしまう。`now` ではなく、
+ * 最後の発火（繰り返し）／作成時刻（ワンショット）を基準にするので、ジッター待ちだけが残っているスロットが
+ * 次の周期まで飛ばされることはない。cron を予測できない場合は null を返す。呼び出し側は、無効化された
+ * タスクを「次の発火なし」として扱うこと。
+ * 【補足】呼び出し元: packages/cli/src/serve/routes/scheduled-tasks.ts（REST の応答に次回発火時刻を載せる）。
  */
 // Memoize the (expensive, up to three minute-stepping cron scans) computation:
 // deterministic per (id, cron, recurring, anchor), and the route recomputes it
@@ -2827,6 +3359,14 @@ function computeNextFireMs(
 // costs hundreds of ms per scan, so an un-memoized 50-task list could stall the
 // event loop for seconds. A task re-keys only when its anchor advances (a fire)
 // or its schedule is edited, so steady-state GETs are all cache hits.
+//
+// 日本語
+// （高コストな、最大 3 回の分単位で進む cron 走査を伴う）計算をメモ化する: (id, cron, recurring, anchor) ごとに
+// 決定的であり、ルートは GET/POST/PATCH/run の応答のたびにタスクごとに再計算する。まばらな cron（年 1 回、
+// うるう日）は 1 回の走査に数百 ms かかるので、メモ化しないと 50 タスクの一覧でイベントループが数秒止まりうる。
+// タスクのキーが変わるのは基準時刻が進んだとき（発火）かスケジュールが編集されたときだけなので、
+// 定常状態の GET はすべてキャッシュヒットになる。
+// 【補足】キャッシュキーの `\x00`（NUL 文字）は、各要素の区切りとして値の中に現れない文字を使うため。
 const nextDurableFireCache = new Map<string, number | null>();
 const NEXT_DURABLE_FIRE_CACHE_MAX = 512;
 
@@ -2846,6 +3386,8 @@ export function nextDurableFireMs(
   const result = computeNextFireMs(task.cron, anchor, jitter);
   // Clear wholesale on overflow (re-warms on the next request) rather than track
   // LRU — the working set is the current task list, well under the cap.
+  // あふれたら LRU を管理するのではなく丸ごとクリアする（次のリクエストで再び温まる）―― 作業集合は現在の
+  // タスク一覧であり、上限を大きく下回る。
   if (nextDurableFireCache.size >= NEXT_DURABLE_FIRE_CACHE_MAX) {
     nextDurableFireCache.clear();
   }
@@ -2856,6 +3398,11 @@ export function nextDurableFireMs(
 /**
  * Next effective fire time (epoch ms) for an in-memory {@link CronJob}
  * (including `@wakeup` one-shots, which carry an exact `fireAtMs`).
+ *
+ * 日本語
+ * メモリ上の {@link CronJob} の実効的な次の発火時刻（エポックミリ秒）（正確な `fireAtMs` を持つ
+ * `@wakeup` のワンショットも含む）。
+ * 【補足】nextDurableFireMs と同じキャッシュを共有するが、キーに jitterMs も含めて区別している。
  */
 export function nextCronJobFireMs(
   job: Pick<

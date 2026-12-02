@@ -20,6 +20,13 @@ import {
 } from '../workspace-route-runtime.js';
 import { applyReadHeaders } from './workspace-file-read.js';
 
+// 【補足】このファイルの役割: `qwen serve` デーモンの Git 差分（diff）取得ルートを登録する。
+// - 変更ファイル一覧: `GET /workspace/git/diff`（プライマリ用）と `GET /workspaces/:workspace/git/diff`
+// - 単一ファイルのハンク（hunk、差分の塊）: `GET .../git/diff/file?path=...&oldPath=...`
+// 差分計算本体は packages/core/src/utils/gitDiff.ts の fetchGitDiff / fetchGitDiffHunksForFile。
+// このファイルはそれを HTTP レスポンス用の JSON（バージョン `v: 1` 付き）に整形するだけの薄い層。
+// 呼び出し元: packages/cli/src/serve/server.ts の register* 呼び出し。
+
 // NOTE: unlike the file-read routes, the single-file diff route does NOT resolve
 // the `?path` through the workspace filesystem factory. A diff path can name a
 // file that was deleted in the working tree (still present in HEAD, so it must
@@ -32,7 +39,23 @@ import { applyReadHeaders } from './workspace-file-read.js';
 // untracked (`ls-files --others` never lists files reached through a symlinked
 // directory). The route is read-only, so this is adequate without realpath
 // resolution.
+//
+// 日本語
+// 注意: ファイル読み取り系ルートと違い、単一ファイル diff ルートは `?path` をワークスペースの
+// ファイルシステムファクトリ経由で解決しない。diff 対象のパスは作業ツリーで削除済みのファイル
+// （HEAD には存在するので diff は出せる必要がある）を指すことがあり、ファクトリの `'read'` 用途では
+// ENOENT として拒否されてしまうためである。代わりにパスは 3 層で封じ込める:
+// (1) ワークスペース指定版のルートは信頼済みワークスペースを要求する。
+// (2) `fetchGitDiffHunksForFile` がパスを Git ルート相対の形に正規化し、絶対パス・ドライブレター・
+//     `..` によるトラバーサルを拒否する。
+// (3) git 自体はリポジトリ内でしか diff を取らず、未追跡ファイルの差分合成は `O_NOFOLLOW`
+//     （シンボリックリンクを辿らない）で読み、しかも git が未追跡と確認したパスに対してのみ実行する
+//     （`ls-files --others` はシンボリックリンクされたディレクトリ経由のファイルを列挙しない）。
+// ルートは読み取り専用なので、realpath による解決なしでもこれで十分である。
 
+// 【補足】fetchGitDiff の結果を一覧レスポンスに変換する。result が null（Git リポジトリでない等）なら
+// available: false の空レスポンスを返す。perFileStats は Map なので、`[...map.entries()]` で配列化してから
+// map で変換している。hiddenCount は件数上限により一覧から省かれたファイル数（総数 − 詳細を持つ数）。
 function buildDiffList(
   workspaceCwd: string,
   result: GitDiffResult | null,
@@ -74,6 +97,8 @@ function buildDiffList(
   };
 }
 
+// 【補足】単一ファイルのハンク一覧レスポンスを作る。ハンクが 0 件なら available: false。
+// oldStart/oldLines/newStart/newLines は unified diff の `@@ -a,b +c,d @@` ヘッダーの数値に対応する。
 function buildFileHunks(
   workspaceCwd: string,
   queryPath: string,
@@ -93,10 +118,14 @@ function buildFileHunks(
     })),
     // Only present when the per-file caps actually cut content, so the client
     // can label the diff incomplete; absent otherwise (additive to v=1).
+    // ファイルごとの上限で実際に内容が切り詰められたときだけ付与し、クライアントが diff を
+    // 「不完全」と表示できるようにする。それ以外では省略する（v=1 への後方互換な追加）。
     ...(result?.truncated ? { truncated: true } : {}),
   };
 }
 
+// 【補足】一覧ルートの共通処理（プライマリ版・ワークスペース指定版の両方から使う）。
+// assertGenerationOpen は await の前後で呼び、処理中にランタイムの世代が閉じたら例外 → エラー応答にする。
 async function handleDiffList(
   res: Response,
   workspaceCwd: string,
@@ -115,6 +144,7 @@ async function handleDiffList(
   }
 }
 
+// 【補足】単一ファイル diff ルートの共通処理。`?path` は必須（無ければ 400）、`?oldPath` は任意。
 async function handleDiffFile(
   req: Request,
   res: Response,
@@ -135,6 +165,8 @@ async function handleDiffFile(
   }
   // Optional pre-rename path: when present the diff is computed old→new with
   // rename detection so a renamed file shows its actual edit, not all-added.
+  // 任意のリネーム前パス: 指定されると、リネーム検出付きで旧→新の diff を計算する。
+  // これによりリネームされたファイルが「全行追加」ではなく実際の編集内容として表示される。
   const queryOldPath = req.query['oldPath'];
   const oldPath =
     typeof queryOldPath === 'string' && queryOldPath.length > 0
@@ -145,6 +177,8 @@ async function handleDiffFile(
     // Apply the read headers before the await (as handleDiffList does) so the
     // no-store/nosniff headers are also present on the error response if the
     // fetch throws.
+    // （handleDiffList と同様に）await より前に読み取り用ヘッダーを付けておく。
+    // こうすると取得処理が例外を投げた場合のエラーレスポンスにも no-store/nosniff ヘッダーが付く。
     applyReadHeaders(res);
     const result = await fetchGitDiffHunksForFile(
       workspaceCwd,
@@ -158,6 +192,10 @@ async function handleDiffFile(
   }
 }
 
+// 【補足】プライマリワークスペース用（legacy-primary）の diff ルートを登録する。
+// ハンドラは同期関数で、`void handleDiffList(...)` により Promise を待たずに投げっぱなしにしている。
+// `void` は「戻り値の Promise を意図的に無視する」ことを lint（no-floating-promises）に示す書き方。
+// エラーは handle* 内部の try/catch で処理されるので未処理拒否にはならない。
 export function registerWorkspaceGitDiffRoutes(
   app: Application,
   deps: {
@@ -196,6 +234,9 @@ export function registerWorkspaceGitDiffRoutes(
   });
 }
 
+// 【補足】`/workspaces/:workspace/...` 版（selected-runtime スコープ）。信頼済みランタイムを解決し、
+// `?cwd=` があればセッション管理下の worktree かを検証してから diff を取る。
+// 世代チェックは runtime.generationGuard をクロージャで包んで渡している。
 export function registerWorkspaceQualifiedGitDiffRoutes(
   app: Application,
   deps: {

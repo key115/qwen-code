@@ -86,6 +86,73 @@
  * later can still land. The sender is told once per burst rather than
  * once per message — see `peer-drop-reports.ts` for why a report about a
  * flood must not scale with it.
+ *
+ * 日本語
+ * 受信したピアメッセージを、このセッションのモデルが目にする前にどう扱うかを決める。
+ *
+ * 結果は 4 通り: **accept**（キューに入れる）、**hold**（ユーザーの確認用に保留し、モデルには見せない）、
+ * **refuse**（ポリシーに従って拒否し、送信者に伝える）、**dropped**（そもそも受け入れ計量を通らなかった —
+ * 下の受け入れ（admission）に関する注記参照）。
+ *
+ * 明示的な `crossSessionInbound` 設定があればそれが優先される。未設定のときは **承認モードの同等性
+ * （approval-mode parity）** からポリシーを導く。これは 1 つの考え方を表している: メッセージを自動配送するのは
+ * 同じレビュー分類（review class）のセッション同士の間だけ。どの承認モードも 2 つの分類のどちらかに属する —
+ * `prompting`（人が今も各操作を確認する）と `bypass`（誰も見ていないまま適用され得る操作がある）— そして
+ * 送信者はフレーム上で自分の分類を主張する。
+ *
+ *   このセッションの処理より速く届く             → dropped（ポリシー判定前）
+ *   送信者がこのセッション自身が起動したプロセス   → accept
+ *   送信者がコントローラー権限を提示した          → accept
+ *   受信側のモードが不明・未知                    → hold（fail closed: 安全側に倒す）
+ *   送信者が分類を主張していない                  → hold
+ *   送信者の分類が受信側と同じ                    → accept
+ *   送信者の分類が受信側と異なる                  → hold
+ *   ポリシー設定が読めない                        → hold（fail closed）
+ *
+ * 先頭 2 行（dropped の次の 2 行）は、トランスポートが送信者について何かを知っているケースだ。子プロセス用
+ * トークンで認証した接続は、このセッション自身が実行したスクリプトやフックが開いたものであり、それが何を
+ * 求めようと、求めている当の物を実行すると決めたのはセッション自身である。コントローラー権限を提示した接続は、
+ * ユーザーが手作業でトークンを発行して渡した、ユーザー自身の指示を中継するためのプログラムに属する。parity は
+ * 2 つのセッションのレビュー分類を比べるものであり、それはセッションではない。どちらの場合も parity には
+ * 比べるものが無い。明示的な設定はそれでも両方に優先する — `hold` と指定したユーザーは、自分のプロセスや
+ * コントローラーも含めてすべてを確認する。
+ *
+ * このルールは意図的に双方向に適用される。bypass の受信側は prompting の送信者に注意しなければならない。
+ * ピアは、人間も分類器（classifier）も見ないファイル変更を依頼できるからだ: auto-edit は編集系のツール呼び出しを
+ * すべて無条件に承認し、AUTO のワークスペース内編集の高速経路は分類器より先に実行される。prompting の受信側には
+ * 操作ごとの歯止めがあるが、それが守るのは個々の操作であって、セッションの目的（agenda）ではない: 誰も見て
+ * いないセッションからのメッセージはモデルが書いた入力であり、すべてを確認すると選んだユーザーは、無害に見える
+ * 一歩ずつで自分のモデルが誘導されることまで選んだわけではない。操作ごとのプロンプトは、疲労によってまさに
+ * 盲目的な承認に変わってしまう部分でもある。だから prompting の受信側も保留し、ユーザーが望めば `/peers` から
+ * 解放する。
+ *
+ * 分類を主張しないフレームは、スクリプト、古いビルド、または外部プロセスから来る。受信側には照合する相手が
+ * 無いので、どの受信側でも保留される。ユーザーが自分のセッションを操作させたい外部プロセスは、受信側の推測ではなく
+ * コントローラー権限 — ユーザーが発行した明示的な信頼 — によって配送を得る。
+ *
+ * 保留は無期限ではない。送信者は人にしか下せない判断を待って止まっているので、保留メッセージは
+ * `agents.crossSessionHeldExpiry`（既定 5 分）後に期限切れとなり、送信者に通知される。「まだ待機中」と
+ * 「決して来ない」を区別できないまま放置されないようにするためだ。同じ理由で 2 種類の否定的な受領通知は
+ * 区別されている: `refused` はこのセッションのポリシーがピアメッセージを拒否し誰も見ていないこと、
+ * `denied` は誰かが見て拒否したことを意味する。
+ *
+ * parity の送信者側は自己申告で検証できない — `fromMode` を認証するものは何も無く、このユーザーとして動く
+ * どのプロセスも何でも主張できる。これは誠実なセッション同士が互いを驚かせないための協調シグナルであって、
+ * アクセス制御ではない。敵対的なピアに立ち向かうのは、エンベロープの権限説明（authority notice）と分類器である。
+ *
+ * そのすべての前に、メッセージは受け入れ計量（`peer-admission.ts`）を通過しなければならない。`rate-limited`
+ * や `duplicate` による破棄はそこ、つまりポリシーより上で起こるので、ポリシー判定を伴わず、誰もそれについて
+ * 何も決めていない。`queue-full` による破棄は同じ結果のもう半分で、より下層にある: ポリシーはすでに accept と
+ * 言ったが、受け入れ先のバッファ — セッションの入力キュー、または保留バッファ — に空きが無かった。いずれの場合も
+ * メッセージはモデルにもユーザーにも見られず、墓標（tombstone: 決着済み ID の記録）も残さないので、後の誠実な
+ * 再試行は届き得る。送信者にはメッセージごとではなくバーストごとに 1 回通知される — 洪水についての報告が
+ * 洪水に比例して増えてはならない理由は `peer-drop-reports.ts` を参照。
+ *
+ * 【補足】このファイルの役割: ピア間メッセージの受信ゲート InboundGate と、その判定に使う型・定数・関数群。
+ * InboundGate は packages/cli/src/peerMessaging/peer-messaging.ts で生成され、UDS 受信箱（ipc/uds-inbox.ts）が
+ * 受け取ったユーザーメッセージフレームを admit() に渡す【推測: 結線は peer-messaging.ts 側】。
+ * 保留メッセージは /peers コマンド（packages/cli/src/ui/commands/peers-command.ts）から承認・拒否される。
+ * parseHeldExpiry は packages/cli/src/ui/AppContainer.tsx や startInteractiveUI.tsx からも使われる。
  */
 
 import { createDebugLogger } from '../utils/debugLogger.js';
@@ -96,12 +163,20 @@ import { canonicalizeMsgId, type PeerUserFrame } from './peer-frames.js';
 
 const debugLogger = createDebugLogger('PEER_INBOUND');
 
+// 【補足】InboundPolicy は設定値（crossSessionInbound）で指定できるポリシー、
+// GateDecision は handle() が返す最終結果（dropped は受け入れ計量で落とされた場合）。
 export type InboundPolicy = 'accept' | 'hold' | 'refuse';
 export type GateDecision = 'accept' | 'held' | 'refused' | 'dropped';
 
 /**
  * Why a message ended up where it did. Surfaced to the user so a held
  * message explains itself instead of just appearing.
+ *
+ * 日本語
+ * メッセージがその結果になった理由。ユーザーに表示され、保留メッセージがただ現れるのではなく
+ * 理由を説明できるようにする。
+ * 【補足】explicit-setting=明示設定が hold、mode-mismatch=分類が異なる、no-mode-asserted=分類の主張なし、
+ * mode-unknown=受信側モード不明、policy-unreadable=設定が読めない。
  */
 export type HoldCause =
   | 'explicit-setting'
@@ -122,6 +197,16 @@ export type HoldCause =
  * Counted per session so a process hosting several cannot have one
  * session's backlog turn away every message for the others. Such a host
  * holds at most this many times its session count.
+ *
+ * 日本語
+ * 保留メッセージの上限（宛先セッションごと）。
+ *
+ * 保留バッファはソケットに書き込めるものなら何からでも到達できるので、上限が無ければ、おしゃべりなピアが
+ * ユーザー不在のセッションでメモリリークになる。満杯になったら空きを作らずに新着を拒否する: すでに保留されて
+ * いるものの判断はユーザーに委ねられており、新着がそれを破壊できてはならない。
+ *
+ * セッションごとに数えるので、複数セッションをホストするプロセスでも、あるセッションの滞留が他のセッション宛ての
+ * メッセージをすべて拒否させることはない。そうしたホストが保持するのは最大で「この値 × セッション数」。
  */
 export const MAX_HELD_MESSAGES = 50;
 
@@ -132,6 +217,13 @@ export const MAX_HELD_MESSAGES = 50;
  * grew with every id the session ever saw would be the same leak the
  * hold buffer's ceiling exists to prevent. Oldest is pruned first,
  * mirroring the hold buffer.
+ *
+ * 日本語
+ * 決着済み ID の記憶の上限。
+ *
+ * 墓標（tombstone）は送信者の再試行期間より長く生きれば十分で、セッションが見たすべての ID とともに
+ * 大きくなる Map は、保留バッファの上限が防ごうとしているのと同じリークになる。保留バッファと同じく
+ * 古いものから削除する。
  */
 export const MAX_SETTLED_IDS = 512;
 
@@ -143,6 +235,14 @@ export const MAX_SETTLED_IDS = 512;
  * before the classifier runs. A peer asking either mode for a file change
  * can therefore have it applied with no prompt, classifier, or user in the
  * loop — the one thing auto-delivery is supposed to rule out.
+ *
+ * 日本語
+ * このセッションが行う各操作を、今も人間へのプロンプトが確認しているなら true。
+ *
+ * YOLO は何も確認しない。AUTO_EDIT は編集系の確認を無条件に承認する。AUTO の accept-edits 高速経路も、
+ * 分類器が動く前にワークスペース内の編集を適用する。したがって、これらのモードにファイル変更を依頼する
+ * ピアは、プロンプトも分類器もユーザーも介さずに変更を適用させられる — それこそが自動配送で排除すべき唯一のことだ。
+ * 【補足】ApprovalMode の定義は packages/core/src/config/approval-mode.ts。
  */
 export function receiverReviewsActions(mode: ApprovalMode): boolean {
   return (
@@ -157,9 +257,14 @@ export function receiverReviewsActions(mode: ApprovalMode): boolean {
  * of `fromMode` on the wire, and the one predicate above decides both
  * sides of the comparison, so two sessions in the same mode always land
  * in the same class.
+ *
+ * 日本語
+ * parity ルールが比較する 2 つのレビュー分類。これはワイヤー上（送信フレーム）の `fromMode` の語彙であり、
+ * 上の 1 つの述語が比較の両側を決めるので、同じモードの 2 セッションは常に同じ分類になる。
  */
 export type ModeClass = 'prompting' | 'bypass';
 
+// 【補足】承認モードをレビュー分類に変換する（送信側は peer-send.ts などで fromMode に設定する【推測】）。
 export function modeClass(mode: ApprovalMode): ModeClass {
   return receiverReviewsActions(mode) ? 'prompting' : 'bypass';
 }
@@ -169,10 +274,14 @@ export function modeClass(mode: ApprovalMode): ModeClass {
  * hold cause: "your setting" is wrong when the repository or the machine
  * set it, and a user who never touched the key should be told where to
  * look.
+ *
+ * 日本語
+ * 明示的なポリシーをどの設定スコープが与えたか。保留理由の文言にだけ使う: リポジトリやマシンが設定した場合に
+ * 「あなたの設定」と言うのは誤りであり、そのキーに触れたことのないユーザーにはどこを見ればよいかを伝えるべきだ。
  */
 export type PolicyScope = 'user' | 'workspace' | 'system';
 
-/** Narrow an untyped setting value; anything else is unreadable. */
+/** Narrow an untyped setting value; anything else is unreadable. （型の無い設定値を絞り込む型ガード。それ以外の値は「読めない」扱い） */
 function isInboundPolicy(value: unknown): value is InboundPolicy {
   return value === 'accept' || value === 'hold' || value === 'refuse';
 }
@@ -184,6 +293,14 @@ function isInboundPolicy(value: unknown): value is InboundPolicy {
  * shape let every branch carry `cause: 'explicit-setting'`, which the UI
  * rendered as "your crossSessionInbound setting is 'hold'" even for
  * messages that sailed straight through on mode parity.
+ *
+ * 日本語
+ * hold には必ず理由があり、accept や refuse には示すべき理由が無い。
+ *
+ * 省略可能フィールドではなくユニオン型で表現しているのは、以前の形だとすべての分岐が
+ * `cause: 'explicit-setting'` を持ててしまい、UI がモード parity で素通りしたメッセージに対してまで
+ * 「あなたの crossSessionInbound 設定は 'hold' です」と表示していたからだ。
+ * 【補足】判別共用体にすることで「hold のときだけ cause が必須」をコンパイル時に保証できる。
  */
 export type PolicyDecision =
   | { policy: 'hold'; cause: HoldCause; scope?: PolicyScope }
@@ -193,11 +310,18 @@ export type PolicyDecision =
  * What the transport could establish about a frame's sender. Kept apart
  * from the frame because it is not on the wire: a peer writes the frame,
  * the inbox determines this.
+ *
+ * 日本語
+ * フレームの送信者についてトランスポートが確定できた事実。ワイヤー上に無いのでフレームとは分けて持つ:
+ * フレームはピアが書き、これは受信箱が決める。
  */
 export interface PeerOrigin {
   /**
    * The connection authenticated with the child token, so the frame came
    * from a process this session started.
+   *
+   * 日本語
+   * 接続が子プロセス用トークンで認証された。つまりフレームはこのセッションが起動したプロセスから来た。
    */
   selfSent: boolean;
   /**
@@ -208,6 +332,13 @@ export interface PeerOrigin {
    * presents one token — but not modelled as a union, because every
    * existing caller constructs a `PeerOrigin` from `selfSent` alone and a
    * union would churn all of them to say the same thing.
+   *
+   * 日本語
+   * 接続がユーザーの発行したコントローラー権限を提示した。これはその権限を示す。
+   *
+   * 実際には `selfSent` と排他的（1 接続は 1 トークンを提示する）だが、ユニオン型にはしていない。
+   * 既存の呼び出し側はすべて `selfSent` だけから `PeerOrigin` を作っており、ユニオン型にすると
+   * 同じことを言うためだけに全員を書き換えることになるからだ。
    */
   controller?: PeerControllerIdentity;
 }
@@ -222,6 +353,15 @@ export interface PeerOrigin {
  * Windows named pipe is shorter still. So the cap costs nothing a real
  * sender could use, and bounds what an unreal one can make this session
  * hold.
+ *
+ * 日本語
+ * 計量用キーに残す、自己申告アドレスの最大長。
+ *
+ * `from` はピアが選ぶ値で、到着時には型しかチェックされず、最大 1 MB のフレームの中にある。一方それから
+ * 作られるキーは送信者ごとに 3 つのテーブルに同時に保持される。実際に接続できるアドレスはこの長さに遠く
+ * 及ばない: `sun_path`（UNIX ドメインソケットのパス）は Linux で 108 バイト、macOS で 104 バイト、Windows の
+ * 名前付きパイプはさらに短い。したがってこの上限は本物の送信者が使えるものを何も奪わず、偽物の送信者が
+ * このセッションに保持させられる量を制限する。
  */
 export const MAX_SENDER_KEY_CHARS = 256;
 
@@ -241,6 +381,20 @@ export const MAX_SENDER_KEY_CHARS = 256;
  * bucket with every stranger. Two anonymous strangers do share `unknown`,
  * which is the one collision nothing here can separate — the transport
  * established nothing about either of them.
+ *
+ * 日本語
+ * レート制限と破棄報告が送信者を計量する際の識別子。
+ *
+ * どの分岐になるかは、フレームの主張ではなく *トランスポート* が確定したことで決まり、自己申告のアドレスは
+ * その名前空間の内側に入れられる。そうしなければ、ピアは `from: "own-process"` と書くだけで、このセッション自身が
+ * 起動したスクリプトとバケット（と破棄通知の行）を共有できてしまう: その割り当てを消費し、その洪水が
+ * ユーザーには自分のプロセスからのものとして告知され、受領通知は存在しないソケットパス宛てになる。
+ *
+ * アドレスの無い送信者もトランスポートが知っていることで区別されるので、スクリプトやコントローラーが
+ * 見知らぬ者全員と 1 つの匿名バケットに入ることはない。匿名の見知らぬ者 2 人は `unknown` を共有するが、
+ * これはここでは分離できない唯一の衝突だ — トランスポートはどちらについても何も確定していない。
+ * 【補足】キーの形: `controller:<id>` / `own:<from>` / `peer:<from>` / `unknown`。
+ * peer-drop-reports.ts と InboundGate（PeerAdmission の senderKey）で使われる。
  */
 export function peerSenderKey(
   frame: Pick<PeerUserFrame, 'from'>,
@@ -255,13 +409,18 @@ export function peerSenderKey(
 /**
  * setTimeout's 32-bit ceiling. Above it Node clamps the delay to 1 ms and
  * warns, so an unclamped re-arm becomes a busy loop.
+ *
+ * 日本語
+ * setTimeout の 32 ビット上限（約 24.8 日）。これを超えると Node は遅延を 1 ms に切り詰めて警告するので、
+ * 上限で丸めずに再設定するとビジーループになる。
  */
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 
+// 【補足】保留中のメッセージ 1 件分。/peers の UI（onHeldChange 経由）にも渡される。
 export interface HeldMessage {
   frame: PeerUserFrame;
   cause: HoldCause;
-  /** For the setting-driven causes: which scope set the policy, if known. */
+  /** For the setting-driven causes: which scope set the policy, if known. （設定が原因の場合: 分かればポリシーを設定したスコープ） */
   policyScope?: PolicyScope;
   heldAt: number;
   /**
@@ -276,9 +435,19 @@ export interface HeldMessage {
    *
    * Optional so entries built by hand (tests, older callers) still work;
    * those fall back to the wall clock.
+   *
+   * 日本語
+   * `heldAt` の単調時計版。`performance.now()` から取る。
+   *
+   * `heldAt` は UI がカウントダウンを表示するため壁時計だが、期限切れはシステム時計が飛んでも動いては
+   * ならない。そうしないと、NTP による時刻の巻き戻しで 5 分の保留が受領通知なしに 1 時間以上に延び、
+   * 約 24.8 日を超える飛びは遅延を setTimeout の 32 ビット範囲外に押しやり、Node がそれを 1 ms に切り詰めて
+   * 再設定が約 1 kHz で空回りする。
+   *
+   * 手で作ったエントリ（テストや古い呼び出し側）でも動くよう省略可能にしてあり、その場合は壁時計に戻る。
    */
   monotonicAt?: number;
-  /** Set when the message came from one of this session's own processes. */
+  /** Set when the message came from one of this session's own processes. （このセッション自身のプロセスから来たメッセージのとき設定される。型が `true` リテラルなので値は true か未設定のみ） */
   selfSent?: true;
   /**
    * The controller grant that admitted the message, when one did.
@@ -287,6 +456,13 @@ export interface HeldMessage {
    * an explicit `hold`, and releasing it has to rebuild the same envelope
    * it would have had on arrival. The in-session revoke path removes this
    * identity before the message can be released or re-evaluated.
+   *
+   * 日本語
+   * メッセージの受け入れを許可したコントローラー権限（あれば）。
+   *
+   * エントリ上に保持するのは、コントローラーのメッセージでも明示的な `hold` 設定では保留され、解放時には
+   * 到着時に持つはずだったのと同じエンベロープを再構築する必要があるからだ。セッション内の失効処理は、
+   * メッセージが解放・再評価される前にこの識別情報を取り除く。
    */
   controller?: PeerControllerIdentity;
 }
@@ -305,48 +481,77 @@ export interface HeldMessage {
  * gate. A host that answers to more than one spelling of one session
  * sees each spelling as its own session; resolving them to one name is
  * the host's, and is added with the host that needs it.
+ *
+ * 日本語
+ * ゲートがホスト（ゲートを使う側）に問い合わせる内容。
+ *
+ * 設定を読む関数はすべて、手元のフレームの宛先セッション — その `toSessionId`、宛先を指定しないフレームなら
+ * undefined — を引数に取る。1 セッションだけを持つホストは設定が 1 組しかないので引数を無視する。複数を持つ
+ * ホスト（`ownsSessionId` 参照）は、異なるワークスペースのセッションを、それぞれ独自のレビューポリシー・保留期間・
+ * 承認モードとともに保持し得るので、メッセージはその宛先セッションのルールで判定される。そうしたホストがここで
+ * 目にするのは宛先指定（pin）済みのフレームだけだ: 宛先なしのフレームはゲートに届く前に misaddressed として
+ * 応答される。1 つのセッションの複数の綴りに応答するホストは、綴りごとに別セッションとして扱う。それらを 1 つの
+ * 名前に解決するのはホストの責任であり、それが必要なホストと一緒に追加される。
+ * 【補足】依存性注入（DI）のための関数群。Java でいえばコールバック用インターフェースを渡すのに近い。
+ * 実際の値は packages/cli/src/peerMessaging/peer-messaging.ts で組み立てられる。
  */
 export interface InboundGateOptions {
   /**
    * Current approval mode, or null when it cannot be determined — which
    * is treated as unknown, not as permissive.
+   *
+   * 日本語
+   * 現在の承認モード。判定できなければ null — それは「寛容」ではなく「不明」として扱われる。
    */
   getApprovalMode: (sessionId?: string) => ApprovalMode | null;
-  /** Explicit user setting, if any. */
+  /** Explicit user setting, if any. （明示的なユーザー設定〔crossSessionInbound〕。あれば） */
   getPolicySetting: (sessionId?: string) => InboundPolicy | undefined;
   /**
    * Which scope the explicit setting came from, when the host can tell.
    * Read only to word a hold cause; absent or throwing means the cause is
    * worded without a scope.
+   *
+   * 日本語
+   * 明示設定がどのスコープから来たか（ホストが分かる場合）。保留理由の文言にだけ使い、
+   * 未指定や例外のときはスコープ抜きの文言になる。
    */
   getPolicyScope?: (sessionId?: string) => PolicyScope | undefined;
-  /** Whether a controller grant still exists. Absent means valid. */
+  /** Whether a controller grant still exists. Absent means valid. （コントローラー権限がまだ存在するか。未指定なら有効とみなす） */
   isControllerValid?: (id: string) => boolean;
   /**
    * Rate and duplicate control, applied before policy. A gate without one
    * meters with the default limits; sharing one across gates would make
    * two sessions in one process compete for the same allowance.
+   *
+   * 日本語
+   * ポリシー判定前に適用するレート制御と重複制御。未指定のゲートは既定の上限で計量する。複数のゲートで
+   * 共有すると、1 プロセス内の 2 セッションが同じ割り当てを奪い合うことになる。
    */
   admission?: PeerAdmission;
   /**
    * Tell the sender its message was dropped. Best-effort, like
    * `reportStatus`, and expected to fold a burst into few receipts rather
    * than answering each drop.
+   *
+   * 日本語
+   * メッセージが破棄されたことを送信者に伝える。`reportStatus` と同じくベストエフォートで、
+   * 破棄ごとに答えるのではなくバーストを少数の受領通知にまとめることが期待される
+   * （実装は peer-drop-reports.ts の DropReceiptCoalescer）。
    */
   reportDropped?: (
     frame: PeerUserFrame,
     reason: PeerDropReason,
     origin?: PeerOrigin,
   ) => void;
-  /** Tell this session's user. Absent means nobody is told. */
+  /** Tell this session's user. Absent means nobody is told. （このセッションのユーザーに伝える。未指定なら誰にも伝えない） */
   onDropped?: (
     frame: PeerUserFrame,
     origin: PeerOrigin,
     reason: PeerDropReason,
   ) => void;
-  /** Deliver an accepted message into the session's input queue. */
+  /** Deliver an accepted message into the session's input queue. （受け入れたメッセージをセッションの入力キューへ配送する） */
   deliver: (frame: PeerUserFrame, origin: PeerOrigin) => void;
-  /** Report a terminal outcome back to the sender. Best-effort. */
+  /** Report a terminal outcome back to the sender. Best-effort. （最終結果を送信者に報告する。ベストエフォート） */
   reportStatus?: (
     frame: PeerUserFrame,
     status:
@@ -363,6 +568,11 @@ export interface InboundGateOptions {
    * socket before an in-process session swap (/clear, /resume), and a
    * release path must drop it as misaddressed rather than deliver it
    * into the session that replaced its addressee.
+   *
+   * 日本語
+   * 宛先指定（pinning）が結線されている場合に、このプロセスが現在保持しているセッション ID。別の ID に
+   * pin された保留フレームは、プロセス内でのセッション切り替え（/clear、/resume）の前にソケットを持っていた
+   * 相手宛てのものであり、解放処理はそれを宛先を置き換えたセッションに配送せず、misaddressed として破棄しなければならない。
    */
   getSessionId?: () => string | undefined;
   /**
@@ -373,6 +583,13 @@ export interface InboundGateOptions {
    * that names no session at all is not for any of them: with one session
    * an unpinned frame can only have meant that one, and with several
    * there is nothing to guess from.
+   *
+   * 日本語
+   * 複数セッションをホストするプロセス用: `id` がそのいずれかであるか。
+   *
+   * `getSessionId` の代わりに結線する。`getSessionId` は「ここにある唯一のセッションは何か」を問うが、
+   * そうしたプロセスにはその問いへの単一の答えが無い。どのセッションも指定しないフレームは、どのセッション
+   * 宛てでもない: 1 セッションなら宛先なしのフレームはそれを意味するしかないが、複数あれば推測の手がかりが無い。
    */
   ownsSessionId?: (id: string) => boolean;
   /**
@@ -381,6 +598,11 @@ export interface InboundGateOptions {
    * every reschedule rather than captured once, so changing the setting
    * takes effect on messages already waiting — and read per message, for
    * the session each is addressed to.
+   *
+   * 日本語
+   * メッセージが期限切れになるまで保留できる時間（ミリ秒）。null ならセッション終了まで保持する。一度だけ
+   * 取得するのではなく再スケジュールのたびに読むので、設定変更はすでに待機中のメッセージにも反映される —
+   * しかもメッセージごとに、それぞれの宛先セッションについて読む。
    */
   getHeldExpiryMs?: (sessionId?: string) => number | null;
   /**
@@ -388,9 +610,14 @@ export interface InboundGateOptions {
    * `qwen --acp` process. A message it would hold is refused instead:
    * a `held` receipt promises a review nobody can give. Only hold
    * decisions are converted. Defaults to true.
+   *
+   * 日本語
+   * `qwen --acp` プロセスのように保留メッセージを表示する場所が無いホストでは false。保留されるはずの
+   * メッセージは代わりに拒否（refuse）される: `held` の受領通知は誰も行えない確認を約束してしまうからだ。
+   * 変換されるのは hold 判定だけ。既定値は true。
    */
   presentsHolds?: boolean;
-  /** Called whenever the held set changes, for UI. */
+  /** Called whenever the held set changes, for UI. （保留メッセージの集合が変わるたびに呼ばれる。UI 用） */
   onHeldChange?: (held: readonly HeldMessage[]) => void;
 }
 
@@ -402,10 +629,17 @@ export interface InboundGateOptions {
  * for someone who is there to notice `/peers` and short enough that a
  * sender is not left indefinitely unable to tell "still waiting" from
  * "never coming".
+ *
+ * 日本語
+ * 保留メッセージが判断を待つ既定の時間。
+ *
+ * 保留はキーボードの前にいないかもしれない人への問いであり、送信者はその答えを待って止まっている。
+ * 5 分は、その場にいる人が `/peers` に気づくのに十分長く、送信者が「まだ待機中」と「決して来ない」を
+ * 区別できないまま無期限に放置されない程度に短い。
  */
 export const DEFAULT_HELD_EXPIRY_MS = 5 * 60 * 1000;
 
-/** The hold lifetimes `agents.crossSessionHeldExpiry` accepts. */
+/** The hold lifetimes `agents.crossSessionHeldExpiry` accepts. （`agents.crossSessionHeldExpiry` が受け付ける保留期間。null は無期限） */
 const HELD_EXPIRY_VALUES: Record<string, number | null> = {
   '1m': 60 * 1000,
   '5m': DEFAULT_HELD_EXPIRY_MS,
@@ -422,6 +656,14 @@ const HELD_EXPIRY_VALUES: Record<string, number | null> = {
  * its unrecognized branch, logs at debug level, and silently returns the
  * five-minute default -- so a user who asked for thirty minutes gets a
  * review window six times shorter, with no error and a green suite.
+ *
+ * 日本語
+ * 受け付ける `crossSessionHeldExpiry` の値（スキーマの順）。
+ *
+ * 設定スキーマの選択肢一覧を、手作業で同期させるのではなくこの表に対してテストで検証できるよう export している。
+ * スキーマ側に追加した選択肢がここに無くても、どこも失敗しない: `parseHeldExpiry` は未知の値の分岐に入り、
+ * デバッグレベルでログを出して黙って 5 分の既定値を返す — 30 分を求めたユーザーは、エラーもテストの失敗も無いまま
+ * 6 倍短い確認時間を得ることになる。
  */
 export const HELD_EXPIRY_OPTIONS: readonly string[] =
   Object.keys(HELD_EXPIRY_VALUES);
@@ -434,6 +676,14 @@ export const HELD_EXPIRY_OPTIONS: readonly string[] =
  * this setting decides how long a *sender* waits without an answer, and
  * failing closed here means bounding that wait, not extending it
  * indefinitely on a typo.
+ *
+ * 日本語
+ * 設定された保留期間をミリ秒に変換する。「never」なら null。
+ *
+ * 未設定や未知の値は「never」ではなく既定値になる: この設定は *送信者* が答えなしにどれだけ待つかを決める
+ * ものであり、ここで安全側に倒すとは、タイプミスで待ち時間を無期限に延ばすことではなく、待ち時間に上限を
+ * 設けることを意味する。
+ * 【補足】`Object.hasOwn` で自身のキーかを確認し、`toString` などプロトタイプ由来のキーを弾いている。
  */
 export function parseHeldExpiry(value: unknown): number | null {
   if (value === undefined) return DEFAULT_HELD_EXPIRY_MS;
@@ -451,6 +701,14 @@ export function parseHeldExpiry(value: unknown): number | null {
 /**
  * Per-session gate. Holds parked messages in memory only: a message the
  * user never reviewed should not outlive the session that received it.
+ *
+ * 日本語
+ * セッション単位のゲート。保留メッセージはメモリ上にのみ保持する: ユーザーが確認しなかったメッセージが、
+ * それを受け取ったセッションより長生きすべきではない。
+ * 【補足】主な公開メソッド: admit()（受信時の判定）、decide()（/peers からの承認・拒否）、
+ * reevaluate()（設定・モード変更時の保留の再評価）、forgetController()（権限失効時）、shutdown()（終了時）。
+ * 状態は held（保留中）・settled（決着済み ID の墓標）・expiryTimer（期限切れ用の単一タイマー）・
+ * admission（受け入れ計量）。
  */
 export class InboundGate {
   private readonly held: HeldMessage[] = [];
@@ -460,6 +718,11 @@ export class InboundGate {
    * the duplicate guard over `held` alone would let a peer slip a
    * different body behind an id the user already decided — or saw
    * evicted — and have it decided again.
+   *
+   * 日本語
+   * このゲートが既に決着させた、正規化済みの ID とその判定。再送された ID はゲートに再投入されず、同じ判定を
+   * 繰り返す: `held` に対する重複ガードだけだと、ユーザーが既に判断した（あるいは追い出されたのを見た）ID の
+   * 裏にピアが別の本文を滑り込ませ、もう一度判断させることができてしまう。
    */
   private readonly settled = new Map<
     string,
@@ -470,10 +733,15 @@ export class InboundGate {
    * One timer for the whole buffer, armed for the message that expires
    * first. A timer per message would be up to `MAX_HELD_MESSAGES` of
    * them, all firing to do the same sweep.
+   *
+   * 日本語
+   * バッファ全体で 1 つのタイマーを持ち、最初に期限切れになるメッセージに合わせて設定する。メッセージごとの
+   * タイマーだと最大 `MAX_HELD_MESSAGES` 個になり、全部が同じ掃除をするために発火してしまう。
    */
   private expiryTimer: NodeJS.Timeout | null = null;
-  /** How fast senders may arrive. See `peer-admission.ts`. */
+  /** How fast senders may arrive. See `peer-admission.ts`. （送信者がどれだけ速く到着してよいか。`peer-admission.ts` 参照） */
   private readonly admission: PeerAdmission;
+  // 【補足】直前の admit() で観測したセッション ID。変わったら（/clear や resume）受け入れ計量をリセットする。
   private admissionSessionObserved = false;
   private admissionSessionId: string | undefined;
 
@@ -483,6 +751,11 @@ export class InboundGate {
    * decides what a message is judged by, which hold allowance it counts
    * against, and whether a re-judge settles messages for sessions that
    * have left.
+   *
+   * 日本語
+   * このゲートが複数のセッションを担当するか — 唯一のセッションを名指すのではなく、ID を集合に対して
+   * 検査するホスト。メッセージを何で判定するか、どの保留枠に数えるか、再判定時に去ったセッション宛ての
+   * メッセージを決着させるかを左右する。
    */
   private readonly answersForSeveralSessions: boolean;
 
@@ -491,13 +764,16 @@ export class InboundGate {
     this.answersForSeveralSessions = options.ownsSessionId !== undefined;
   }
 
-  /** Messages currently parked, oldest first. */
+  /** Messages currently parked, oldest first. （現在保留中のメッセージ。古い順） */
+  // 【補足】返す前に、失効したコントローラー権限を保留エントリから取り除く（失効が即座に反映されるように）。
   getHeld(): readonly HeldMessage[] {
     this.forgetInvalidControllers();
     return this.held;
   }
 
-  /** Remove a revoked grant's authority from messages already waiting. */
+  /** Remove a revoked grant's authority from messages already waiting. （失効した権限の効力を、すでに待機中のメッセージから取り除く） */
+  // 【補足】戻り値は権限を外したエントリ数。外したエントリはポリシーを再計算して cause を更新する
+  // （まだ保留のまま。配送・拒否はしない）。
   forgetController(id: string): number {
     const isControllerValid = this.options.isControllerValid;
     return this.forgetControllersWhere(
@@ -539,6 +815,10 @@ export class InboundGate {
    * The current hold lifetime in milliseconds, or null when holds do not
    * expire. Exposed so `/peers` can tell the user how long a message has
    * left rather than making them guess.
+   *
+   * 日本語
+   * 現在の保留期間（ミリ秒）。保留が期限切れにならない設定なら null。`/peers` がユーザーに推測させずに
+   * メッセージの残り時間を伝えられるよう公開している。getter が例外を投げたら既定値に戻す。
    */
   getHeldExpiryMs(sessionId?: string): number | null {
     if (this.options.getHeldExpiryMs === undefined) {
@@ -561,6 +841,13 @@ export class InboundGate {
    *
    * Exposed for tests and for the UI, which shows the cause next to a
    * held message.
+   *
+   * 日本語
+   * フレームに対するポリシーを決定し、その理由も示す。
+   *
+   * テストと UI（保留メッセージの横に理由を表示する）のために公開している。
+   * 【補足】判定順はファイル冒頭の表のとおり: 明示設定 → selfSent → controller → 受信側モード不明 →
+   * 送信者の分類なし → 分類の一致／不一致。
    */
   resolvePolicy(
     frame?: Pick<PeerUserFrame, 'fromMode' | 'toSessionId'>,
@@ -569,6 +856,10 @@ export class InboundGate {
     // The setting is read from user configuration, so it can be missing,
     // misspelled, or backed by a getter that throws mid-teardown. None of
     // those are "the user asked for accept".
+    //
+    // 日本語
+    // 設定はユーザー設定から読むので、欠けていたり、綴りが誤っていたり、終了処理中に例外を投げる getter に
+    // 支えられていたりし得る。そのどれも「ユーザーが accept を求めた」ことにはならない。
     let explicit: InboundPolicy | undefined;
     try {
       const configured = this.options.getPolicySetting(frame?.toSessionId);
@@ -604,6 +895,10 @@ export class InboundGate {
 
     // Known sender: parity compares what two sessions may do, and a
     // process this session ran is not another session.
+    //
+    // 日本語
+    // 素性の分かる送信者: parity は 2 つのセッションに何が許されるかを比べるものであり、
+    // このセッションが実行したプロセスは別のセッションではない。
     if (origin?.selfSent) {
       return { policy: 'accept' };
     }
@@ -612,6 +907,11 @@ export class InboundGate {
     // review class to compare and needs none: the user granted it the
     // right to speak into their sessions, out of band, by hand. Below the
     // explicit setting above, for the same reason self-sent is.
+    //
+    // 日本語
+    // ユーザーがコントローラー権限を発行したプログラムも同様に別セッションではない。比べるレビュー分類を
+    // 持たず、その必要もない: ユーザーが帯域外（out of band）で手作業により、自分のセッションに話しかける
+    // 権利を与えたのだから。self-sent と同じ理由で、上の明示設定より後で判定する。
     if (origin?.controller) {
       return { policy: 'accept' };
     }
@@ -630,6 +930,10 @@ export class InboundGate {
     // A mode this build does not know about is unknown, not permissive:
     // the parity rule can say nothing about a mode whose gating behaviour
     // it has never seen.
+    //
+    // 日本語
+    // このビルドが知らないモードは「寛容」ではなく「不明」: parity ルールは、確認の挙動を見たことのない
+    // モードについて何も言えない。
     if (mode === null || !APPROVAL_MODES.includes(mode)) {
       return { policy: 'hold', cause: 'mode-unknown' };
     }
@@ -637,6 +941,10 @@ export class InboundGate {
     // Same class, either class, auto-delivers; anything else waits for
     // the user. A sender that says nothing gives the receiver nothing to
     // compare, so it waits too.
+    //
+    // 日本語
+    // 同じ分類なら（どちらの分類でも）自動配送し、それ以外はユーザーを待つ。何も言わない送信者は
+    // 受信側に比べる材料を与えないので、それも待つ。
     const sender = frame?.fromMode;
     if (sender === undefined) {
       return { policy: 'hold', cause: 'no-mode-asserted' };
@@ -646,6 +954,7 @@ export class InboundGate {
       : { policy: 'hold', cause: 'mode-mismatch' };
   }
 
+  // 【補足】hold 判定を作る。scope が分からないときは scope キー自体を含めない。
   private hold(
     cause: HoldCause,
     scope: PolicyScope | undefined,
@@ -655,7 +964,7 @@ export class InboundGate {
       : { policy: 'hold', cause, scope };
   }
 
-  /** The scope is decoration on a cause; a broken getter must not change the verdict. */
+  /** The scope is decoration on a cause; a broken getter must not change the verdict. （スコープは理由の飾りにすぎず、壊れた getter が判定を変えてはならない） */
   private policyScope(sessionId?: string): PolicyScope | undefined {
     try {
       return this.options.getPolicyScope?.(sessionId);

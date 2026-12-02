@@ -71,6 +71,74 @@
 // capture writes no manifest at all — the bottom rung (`none`) is reported by
 // the refusal JSON on stdout instead, so a missing manifest reads as a
 // refusal, not corruption.
+//
+// 日本語
+// `qwen review capture-tui`: 使い捨ての端末でコマンドを実行し、実際に描画されたものを返す —
+// 「描画に関する主張」の証拠を作るツール。
+//
+// このコマンド無しで「パネルが 80 桁で切れる」について判定する検証者は、レイアウトのコードを読んで
+// 端末を想像するしかない。このリポジトリで計測したところ、描画の判定が誤るのはまさにその「想像」の
+// 部分だった。このコマンドは端末を本物にし、証拠をファイルにする:
+//
+//   tmux（専用サーバー、-L）→ .ans（エスケープ付きのペインテキスト。常に出力）
+//                         → .png（freeze で描画。利用可能な場合）
+//
+// 安全性の要は「隔離（isolation）」であり、それは構造的に保証される: すべての tmux 呼び出しは
+// 実行ごとの専用サーバーソケットにスコープされるので、取得処理はユーザー自身の tmux セッションを
+// 見ることすらできない — ましてリサイズや kill はできない。デスクトップ自動操作による検証で計測された
+// 失敗モードはまさに「ユーザー自身のウィンドウを操作してしまう」ことだった。専用サーバーは、それを
+// 「推奨しない」のではなく「不可能」にする。最後の `kill-server` はサーバー、セッション、ホルダー
+// （holder）、そしてまだペインに接続しているものすべてを回収する — 通常のコマンドが残すものは
+// それで全部である。ただしプロセスツリーの回収器ではない: デーモン化する（setsid、
+// `spawn(..., {detached: true}).unref()`、ブラウザやアップデーター補助プロセスを fork する TUI）
+// コマンドは子孫を新しいセッションに置き、移植性のある kill はそこに届かない — 対照群付きで計測済み:
+// 切り離された孫プロセスは回収後も生き残り、接続されたままの方は生き残らなかった。その後そのプロセスを
+// 取得処理に結び付けるものも何も無い（親はすでに init）ので、推測で kill すると別の pid を殺してしまう。
+// そうしたコマンドは、自分でデーモンを回収する用意があるときだけ取得すること。
+//
+// このコマンドがファイルについて保証すること、保証しないこと。
+//
+// 通常の状況 — 再利用された --out、以前の実行の古い成果物、たまたま同じ名前を持つ無関係なファイル、
+// 別の --out での並行取得、実行途中でファイルディスクリプタやディスクが尽きるホスト — に対しては
+// 次を保証する:
+//
+//   · 「このコマンドの以前の実行が書いた」と示せないファイルは、決して上書きも削除もしない
+//     （マニフェストの署名: 証拠の段（rung）、記録された絶対パスの ansPath、閉じた集合に属する settledBy）;
+//   · 自分が生成していないバイト列を、今回の実行の証拠として扱わない;
+//   · ハング・クラッシュ・書きかけにせず「拒否」する — 拒否は必ず終了コード 3、標準エラーに理由、
+//     標準出力に機械可読な JSON;
+//   · 取得自身のセッションに留まるものについては、tmux サーバー・セッション・ホルダーを何も残さない
+//     （唯一の文書化された例外は回収コメントを参照: 子孫をデーモン化するコマンド）。
+//
+// 同じ uid を共有する「能動的な攻撃者」— 検査とその直後のシステムコールの間でファイル・シンボリック
+// リンク・ディレクトリを差し替えようと意図的に競合するプロセス — に対しては、上記のどれも保証しない。
+// Node は *at() 系のシステムコール（ディレクトリディスクリプタに対する openat/unlinkat）を公開して
+// いないので、ここのパスはすべて「名前で」解決され、その間隔でのリダイレクトはユーザー空間のどんな
+// 検査でも塞げない。そのモデルへの堅牢化は、独自の保証とテストを伴う本格的な作業であり、意図的に
+// このファイルの主張には含めていない。その形の指摘は、この契約に対する欠陥ではなく、明示した
+// 非目標（non-goal）に対する機能要望である。
+//
+// 実際上の境界: それらの競合に勝てる主体はすでに uid を共有しており、.ans を読むことも、レビュー対象の
+// ソースツリーを編集することも、レビューしているバイナリそのものを置き換えることもできる。
+// そのシナリオでこのコマンドは弱点ではなく、そうでないふりをすれば偽りの保証を買うことになる。
+//
+// 品質の低下は黙ってではなく明示的に伝える: マニフェストは、どの証拠の段に到達したか（`png` か
+// `ans-only`）とその理由を記す。検証者は自分の判定がどの段に立っているかを言わなければならないからだ —
+// PNG は公開可能な描画の証拠、.ans はバイト列は証明するがピクセルは証明しない、文章はどちらでもない。
+// 「拒否された」取得はマニフェストを一切書かない — 最下段（`none`）は代わりに標準出力の拒否 JSON で
+// 報告されるので、マニフェストが無いことは破損ではなく拒否と読める。
+//
+// 【補足】このファイルの役割:
+// - `qwen review capture-tui --command <cmd> --out <path.ans> ...` サブコマンドの実装
+//   （packages/cli/src/commands/review.ts で登録）。レビューエージェント（検証者）が TUI の描画に
+//   関する指摘を検証するときに呼ぶ。
+// - 処理の流れ: (1) tmux / freeze の可用性プローブ → (2) 専用ソケット（-L）で tmux サーバーと
+//   「ホルダー」ペインを起動 → (3) 対象コマンドを実行し、--ready / --keys / --until / settle 時間で
+//   描画が落ち着くのを待つ → (4) capture-pane で .ans を取得 → (5) freeze があれば .png に描画 →
+//   (6) マニフェスト JSON を書き、tmux サーバーを kill して回収。
+// - 純粋なロジック（tmux 引数組み立て、ソケット名、ジオメトリ検証など）は ./lib/tui-capture.ts にある。
+// - 多くのコメントは「ハングしない（belt = タイムアウトの安全帯）」「ユーザーの tmux に触れない」
+//   「他人のファイルを上書き・削除しない」「拒否は必ず exit 3 + JSON」という契約を守るための理由説明。
 
 import type { CommandModule } from 'yargs';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -120,6 +188,9 @@ import {
   type CaptureManifest,
 } from './lib/tui-capture.js';
 
+// 【補足】yargs がパースした CLI 引数。`string | undefined` はオプション未指定を表す。
+// settleMs = 出力が落ち着いたとみなす待ち時間、until = この文字列が出たら取得、ready = キー送信前に
+// 待つ文字列、keys = 送信するキー列、timeoutMs = 全体の待ち上限。
 interface CaptureTuiArgs {
   command: string;
   cwd: string | undefined;
@@ -136,14 +207,30 @@ interface CaptureTuiArgs {
 /** The availability-probe deadline, a seam like its two belt siblings: a
  * hanging `tmux -V`/`freeze --help` would otherwise block runCaptureTui
  * before the refusal contract or any signal handler exists — and without
- * the seam the belt itself is untestable. */
+ * the seam the belt itself is untestable.
+ *
+ * 日本語
+ * 可用性プローブの期限。2 つの兄弟の「安全帯（belt、タイムアウト）」と同じくテスト用の継ぎ目（seam）
+ * として公開する: ハングした `tmux -V`/`freeze --help` は、拒否の契約やシグナルハンドラが存在する前に
+ * runCaptureTui をブロックしてしまう — そして継ぎ目が無いと安全帯そのものをテストできない。
+ * 【補足】`10_000` の `_` は数値リテラルの桁区切り（Java の `10_000` と同じ）。
+ * テストはこのオブジェクトのプロパティを書き換えて短いタイムアウトにする。
+ */
 export const probeBudget = { timeoutMs: 10_000 };
 
 /** The holder-init sentinel deadline, a seam like the other belts — a pane
  * that dies at startup must refuse within it, and without the seam neither
- * the floor nor the ceiling is provable. */
+ * the floor nor the ceiling is provable.
+ *
+ * 日本語
+ * ホルダー初期化の番兵（sentinel）を待つ期限。他の安全帯と同じく継ぎ目として公開 — 起動時に死ぬ
+ * ペインはこの時間内に拒否しなければならず、継ぎ目が無いと下限も上限も証明できない。
+ */
 export const holderInit = { timeoutMs: 10_000 };
 
+// 【補足】プローブ結果の判別共用体（discriminated union）。`status` の値で型が絞り込まれる
+// （Java の sealed interface + record に近い）。ok = 応答あり、absent = 未インストール、
+// hung = 存在するが正常に応答しない（タイムアウト、起動失敗、異常終了、シグナル死）。
 type ProbeResult =
   | { status: 'ok'; out: string }
   | { status: 'absent' }
@@ -157,6 +244,16 @@ type ProbeResult =
   // perfectly installed and this host could not start it), true when the
   // binary RAN and failed (a non-zero exit, a signal). The messages say
   // which, because "could not spawn it" is a false claim about the second.
+  //
+  // 日本語
+  // 安全帯で kill された: 存在するが応答しない。区別して報告する — 固まったバイナリについて
+  // 「インストールされていない」と伝えられたオペレーターは、存在するインストールを直しに行ってしまう
+  // （freeze の描画経路が安全帯による kill を名指しするのも同じ理由）。
+  // `code` は、プローブが正常応答でも不在でもなかった場合に設定される。`spawned` はその 2 通りを
+  // 区別する: 起動自体が失敗した（EMFILE/ENFILE/EACCES — バイナリは正しくインストールされているかも
+  // しれないが、このホストが起動できなかった）なら false、バイナリが「実行されて」失敗した（非ゼロ
+  // 終了、シグナル）なら true。「起動できなかった」は後者については誤った主張になるので、メッセージは
+  // どちらかを明示する。
   | { status: 'hung'; code?: string; spawned?: boolean };
 
 /** Whether a hung-probe code is "the child died by signal" — spawnSync
@@ -168,7 +265,19 @@ type ProbeResult =
  * reaches the probe while this process's own handler stays queued until
  * the drain. Asserting "ran and failed" there persisted "installed but
  * not usable here" into the manifest for a host that never answered,
- * and refusing the whole run sent the operator to fix a healthy binary. */
+ * and refusing the whole run sent the operator to fix a healthy binary.
+ *
+ * 日本語
+ * hung プローブのコードが「子プロセスがシグナルで死んだ」を表すかどうか — spawnSync はシグナルによる
+ * kill を errno 無しの `{status: null, signal}` として報告し、probeOutput はそれを `signal <SIG>` に
+ * 変換する。シグナル死は子が「どう」死んだかを示すだけで、使えるかどうかについては「何も」示さない:
+ * spawnSync の子はこのプロセス自身のプロセスグループにいる（`detached` 無し）ので、グループ宛ての
+ * シグナル — coreutils の `timeout`、端末の Ctrl-C、ハーネスによる kill — はプローブに届く一方で、
+ * このプロセス自身のハンドラは同期処理が終わるまでキューに積まれたままになる。そこで「実行されて
+ * 失敗した」と断定すると、一度も応答しなかったホストについて「インストール済みだがここでは使えない」と
+ * マニフェストに残り、実行全体を拒否してオペレーターに健全なバイナリを直しに行かせていた。
+ * 【補足】`code?.startsWith(...) ?? false` — code が undefined なら `?.` で undefined になり、`??` で false。
+ */
 function isSignalDeathCode(code: string | undefined): boolean {
   return code?.startsWith('signal ') ?? false;
 }
@@ -178,7 +287,15 @@ function isSignalDeathCode(code: string | undefined): boolean {
  * missing, and the binary answering is the only fact that matters. Answers
  * with a ProbeResult — `ok` carries the trimmed stdout, and a belt-killed
  * binary is `hung`, NEVER `absent`: an operator told "not installed" for a
- * wedged binary goes to fix an installation that exists. */
+ * wedged binary goes to fix an installation that exists.
+ *
+ * 日本語
+ * `which` ではなくバイナリ自体（`tmux -V` / `freeze --help`）をプローブする: `which` の無いホストでは
+ * インストール済みのバイナリを不在と誤診してしまうし、重要な事実は「バイナリが応答するか」だけだからだ。
+ * ProbeResult で答える — `ok` はトリムした標準出力を持ち、安全帯で kill されたバイナリは `hung` であって
+ * 決して `absent` ではない: 固まったバイナリについて「未インストール」と伝えられたオペレーターは、
+ * 存在するインストールを直しに行ってしまう。
+ */
 function probeOutput(bin: string, flag: string): ProbeResult {
   // Resolved, never bare: execvp honours the empty-PATH-element → cwd rule
   // that `resolveOnPath` refuses, and the cwd here is the reviewed worktree.
@@ -188,6 +305,15 @@ function probeOutput(bin: string, flag: string): ProbeResult {
   // Unresolvable reads as absent, which is the same answer execve's ENOENT
   // produces below and the same refusal wording: the binary is not reachable
   // at an absolute PATH element, which is the only place this command looks.
+  //
+  // 日本語
+  // 素の名前ではなく、必ず解決済みのパスで起動する: execvp は「PATH の空要素 → カレントディレクトリ」
+  // の規則に従うが `resolveOnPath` はそれを拒否する。そしてここのカレントディレクトリはレビュー対象の
+  // ワークツリーである。そこに仕込まれた `tmux` は、このプローブにも、その後のすべての制御呼び出しにも
+  // 応答してしまう — 攻撃者が tmux そのものになり、このファイルの `-L` によるスコープ防御はすべて、
+  // もはや自分で選んでいないバイナリの下流に置かれることになる。解決できない場合は「不在」と読む。
+  // それは下の execve の ENOENT と同じ答えで、拒否の文言も同じ: バイナリは絶対パスの PATH 要素から
+  // 到達できない。このコマンドが探すのはそこだけである。
   const resolved = resolveOnPath(bin);
   if (resolved === undefined) return { status: 'absent' };
   const r = spawnSync(resolved, [flag], {
@@ -196,15 +322,20 @@ function probeOutput(bin: string, flag: string): ProbeResult {
     // SIGKILL, not the default SIGTERM: a TERM-immune child (trap '' TERM)
     // blocks the sync spawn past any belt — measured unkillable except by
     // external SIGKILL.
+    // 日本語: 既定の SIGTERM ではなく SIGKILL: TERM を無視する子（trap '' TERM）は、どんな安全帯を
+    // 過ぎても同期 spawn をブロックする — 外部からの SIGKILL 以外では殺せないことを計測済み。
     killSignal: 'SIGKILL',
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   if (r.status === 0) return { status: 'ok', out: (r.stdout ?? '').trim() };
+  // 【補足】`r.error && ...code` — エラーがあればその errno コード（'ETIMEDOUT' 等）、無ければ undefined。
   const code = r.error && (r.error as NodeJS.ErrnoException).code;
   if (code === 'ETIMEDOUT') return { status: 'hung' };
   // ENOBUFS is spawnSync's maxBuffer overrun — the binary RAN and spewed
   // past the capture limit, so it answers like a non-zero exit, not like a
   // spawn failure; the render degradation branch already discriminates it.
+  // 日本語: ENOBUFS は spawnSync の maxBuffer 超過 — バイナリは「実行されて」取得上限を超えて出力した
+  // ので、起動失敗ではなく非ゼロ終了と同じ扱いにする。描画の品質低下分岐はすでにこれを区別している。
   if (code === 'ENOBUFS') return { status: 'hung', code, spawned: true };
   // A spawn that could not even be attempted is NOT an absent binary: under
   // fd exhaustion (the transient condition this file names three times)
@@ -217,12 +348,25 @@ function probeOutput(bin: string, flag: string): ProbeResult {
   // `#!/nonexistent/interp` is indistinguishable here from no tmux at all).
   // Nothing in the spawn result separates them, so the refusal says both
   // rather than asserting the one it cannot know.
+  //
+  // 日本語
+  // 起動を試みることすらできなかった spawn は、バイナリ不在ではない: ファイルディスクリプタ枯渇
+  // （このファイルが 3 回言及している一時的な状況）の下では、両方のプローブが「未インストール」と報告し、
+  // その誤った環境の主張がマニフェストの degradedBecause に残っていた。不在を「意味しうる」のは
+  // ENOENT だけ — ただし拒否の文言が伝えるべき但し書き付きで: execve は、ファイルが存在し実行可能でも
+  // そのインタプリタが存在しない場合（壊れた shebang、ぶら下がった `#!/usr/bin/env` の連鎖 — 計測済み:
+  // `#!/nonexistent/interp` を持つモード 0755 の tmux は、ここでは tmux がまったく無い場合と区別
+  // できない）にも ENOENT を返す。spawn の結果にはそれらを分けるものが何も無いので、拒否の文言は、
+  // 分からない方を断定せず両方を述べる。
   if (code && code !== 'ENOENT') {
     return { status: 'hung', code, spawned: false };
   }
   // Nor is a binary that RAN and failed: an installed freeze whose --help
   // exits non-zero, or dies on a signal, spawned fine — reporting it as not
   // installed sends an operator to install something already present.
+  // 日本語: 「実行されて」失敗したバイナリも不在ではない: --help が非ゼロで終了する、またはシグナルで
+  // 死ぬインストール済みの freeze は、正常に起動している — 未インストールと報告すると、オペレーターに
+  // すでにあるものをインストールさせに行かせてしまう。
   if (r.status !== null && r.status !== 0) {
     return { status: 'hung', code: `exit ${String(r.status)}`, spawned: true };
   }
@@ -235,7 +379,13 @@ function probeOutput(bin: string, flag: string): ProbeResult {
 /** How much stdout+stderr the freeze render spawn will hold. Explicit, not
  * Node's silent 1 MiB default: an overrun does not truncate, it KILLS the
  * child (SIGKILL + ENOBUFS), so the value is part of the render contract
- * and the degradation wording names it. */
+ * and the degradation wording names it.
+ *
+ * 日本語
+ * freeze 描画の spawn が保持する標準出力＋標準エラーの量。Node の暗黙の既定値 1 MiB に頼らず明示する:
+ * 超過は切り詰めではなく子プロセスの「kill」（SIGKILL + ENOBUFS）になるので、この値は描画の契約の
+ * 一部であり、品質低下の文言にも名前が出る。
+ */
 const FREEZE_MAX_BUFFER = 8 * 1024 * 1024;
 
 /** The freeze render invocation, exported as a seam: the 30s belt against a
@@ -243,25 +393,48 @@ const FREEZE_MAX_BUFFER = 8 * 1024 * 1024;
  * untestable — a test cannot wait out the real value to prove the belt
  * exists — and `bin` lets a test point the render at a fake binary by
  * absolute path (a PATH shim is skipped by execvp when non-executable).
- * Tests override and restore; production never does. */
+ * Tests override and restore; production never does.
+ *
+ * 日本語
+ * freeze 描画の呼び出し設定。継ぎ目として公開する: 固まった freeze（このリポジトリ自身のワークフローで
+ * ハングを計測済み）に対する 30 秒の安全帯は、これが無いとテストできない — テストが本物の値を待ち切って
+ * 安全帯の存在を証明することはできない — し、`bin` によってテストは絶対パスで偽のバイナリを指せる
+ * （実行不可の PATH シムは execvp に飛ばされる）。テストは上書きして元に戻す。本番では決して変えない。
+ * 【補足】freeze は charmbracelet 製の、ANSI テキストを画像（PNG）に描画する CLI ツール。
+ */
 export const freezeRender = { bin: 'freeze', timeoutMs: 30_000 };
 
 /** The availability probes, exported as a seam: the no-tmux refusal fires
  * exactly where `describe.skipIf(!hasTmux)` skips the real-tmux tests, so
  * without this seam that path is untestable in the one environment where it
- * matters. Tests override a probe and restore it; production never does. */
+ * matters. Tests override a probe and restore it; production never does.
+ *
+ * 日本語
+ * 可用性プローブ。継ぎ目として公開する: tmux 無しの拒否は、まさに `describe.skipIf(!hasTmux)` が
+ * 本物の tmux を使うテストを飛ばす環境で発火するので、この継ぎ目が無いと、その経路は重要になる唯一の
+ * 環境でテストできない。テストはプローブを上書きして元に戻す。本番では決して変えない。
+ */
 export const probes = {
   // The VERSION LINE, not a boolean: capture-pane -N needs tmux 3.1, and a
   // host with an older tmux must be told so up front — the real cause named,
   // no server started — instead of dying mid-capture on the unknown flag.
+  // 日本語: 真偽値ではなく「バージョン行」を返す: capture-pane -N には tmux 3.1 が必要で、古い tmux の
+  // ホストには最初にそう伝えなければならない — 本当の原因を名指しし、サーバーは起動しない — 取得の途中で
+  // 未知のフラグにより死ぬのではなく。
   tmux: (): ProbeResult => probeOutput('tmux', '-V'),
   // `--help`, not `--version`: freeze ≤0.1.6 (the whole 2024 release line)
   // has no --version flag and would be misdiagnosed as absent; --help exits
   // 0 on both release lines (measured on v0.1.6 and v0.2.2).
+  // 日本語: `--version` ではなく `--help`: freeze ≤0.1.6（2024 年のリリース系列すべて）には
+  // --version フラグが無く、不在と誤診される。--help はどちらの系列でも 0 で終了する（v0.1.6 と
+  // v0.2.2 で計測済み）。
   freeze: (): ProbeResult => probeOutput('freeze', '--help'),
   // The holder's own `sleep`. A probe like the two above so a test can
   // answer "PATH has no sleep" without editing the process's PATH, which is
   // how the degraded-PATH refusal below gets covered at all.
+  // 日本語: ホルダー自身が使う `sleep`。上の 2 つと同じくプローブにしておくことで、テストはプロセスの
+  // PATH を編集せずに「PATH に sleep が無い」と答えられる。下の「劣化した PATH」の拒否はそれによって
+  // 初めてカバーされる。
   sleepBin: (): string | undefined => resolveOnPath('sleep'),
 };
 
@@ -274,11 +447,22 @@ export const probes = {
  * wording. The success path needs the same question asked a different way —
  * an exit-0 kill proves something died where the client LOOKED, not where it
  * was aimed.
+ *
+ * 日本語
+ * tmux がこのソケットのベースディレクトリを実際に「使う」かどうか。
+ *
+ * 起動ゲートが適用する 2 つの検査で、回収処理がそれとずれないよう共有している。`-L` はクライアントの
+ * 環境でベースを「固定」するが、tmux をそこに縛り付けはしない: 使えないベースだとクライアントは /tmp に
+ * 行く。だからこそ回収の失敗経路は、文言を信じる前に `verdictExaminedBase` を確認する。成功経路にも
+ * 別の形で同じ問いが必要だ — 終了コード 0 の kill が証明するのは、クライアントが「見た」場所で何かが
+ * 死んだことであって、狙った場所ではない。
  */
 function baseIsUsable(base: string): boolean {
   try {
     // Directoryness FIRST, like the --cwd gate: a regular file (or a symlink
     // to one) passes W_OK|X_OK on some hosts.
+    // 日本語: --cwd ゲートと同様、ディレクトリかどうかを「先に」確認する: 通常ファイル（またはそれへの
+    // シンボリックリンク）は一部のホストで W_OK|X_OK を通ってしまう。
     if (!statSync(base).isDirectory()) return false;
     accessSync(base, fsConstants.W_OK | fsConstants.X_OK);
     return true;
@@ -287,7 +471,7 @@ function baseIsUsable(base: string): boolean {
   }
 }
 
-/** What a capture's own socket looked like at start, by identity. */
+/** What a capture's own socket looked like at start, by identity. （取得自身のソケットが開始時にどうだったかを、識別情報で記録したもの） */
 export interface SocketStamp {
   ino: number;
   mode: number;
@@ -306,6 +490,17 @@ export interface SocketStamp {
  * the same two the rest of this PR already compares: the sweep's post-kill
  * re-check takes mode, `changed()` takes size and mtime, and this was the
  * narrowest of the three.
+ *
+ * 日本語
+ * lstat の読み取り結果が、まだスタンプが指した「その」ファイルかどうか。
+ *
+ * 比較を直接固定（テスト）できるよう export している: 作成ごとに新しい inode を払い出すファイル
+ * システム — テストが頼れるのはそういうファイルシステムだけ — では、振る舞いからはここに到達できない。
+ * inode はファイルの永続的な名前ではない — ext 系のアロケータは同じディレクトリで直後に再作成すると
+ * 解放された番号を返す（レビューホストで 5/5 回計測） — ので、inode だけの比較では、ソケットパスでの
+ * `rm` + 再作成を「まだ自分のもの」と読み、置き換え後のものについての判定を自分の手柄にしていた。
+ * モードと mtime は、この PR の他の箇所がすでに比較しているのと同じ 2 つである: スイープの kill 後の
+ * 再確認はモードを、`changed()` はサイズと mtime を使い、これが 3 つの中で最も狭かった。
  */
 export function isSameSocket(stamp: SocketStamp, st: SocketStamp): boolean {
   return (

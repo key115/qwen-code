@@ -178,7 +178,7 @@ function line<State extends string>(
  * そして結果の配信は別々の事実であり、どれかが他のどれかの代わりになることはない。
  *
  * 【補足】空配列 `[]` の状態は終端（それ以上遷移できない）。例えば execution の outcome_unknown は
- * 後から running_attached（再接続）や settled 等に解決され得るが、settled / corrupt は終端。
+ * 後から running_attached（再接続）や settled 等に解決され得るが、settled / not_started_proven / corrupt は終端。
  */
 export const MANAGED_EXTENSION_STATE_LINES = Object.freeze({
   run: line(RUN_STATES, {
@@ -330,7 +330,7 @@ export interface ExtensionRun {
 // - startReceiptRef: 監視が実際に開始したことの受領証（開始前は null）
 // - observationSequence / lastObservationRef: 観測の通し番号と最後の観測への参照
 // - notifiedThrough: どの観測番号までモデルに通知済みか（通知の水位線 watermark）
-// - stopReason / outputRef: 終了理由と最終出力マニフェスト
+// - stopReason / outputRef: 終了理由（終端状態のときだけ設定）と出力マニフェストへの参照
 export interface MonitorRun {
   readonly monitorId: string;
   readonly ownerScopeId: string;
@@ -1225,8 +1225,8 @@ export function isMonitorRunStart(value: unknown): boolean {
  * 新しいランタイム世代は新しい開始受領証をもたらし、それ以外では受領証は変わらない。そして終了後は
  * 通知の水位線だけがまだ進み得る。
  *
- * 【補足】最後の rebuilt 判定: ランタイム束縛が変わった（再構築された）場合は開始受領証が新しく
- * なっている必要があり、変わっていない場合は受領証は「一度設定したら不変」。
+ * 【補足】最後の rebuilt 判定: 既存のランタイム束縛が変わった（再構築された）場合、以前に開始受領証が
+ * あったなら新しい受領証に変わっている必要がある。束縛が変わっていない場合は受領証は「一度設定したら不変」。
  */
 export function isMonitorRunSuccessor(
   previous: unknown,

@@ -127,7 +127,8 @@ export function parseManagedConfigInstallRecord(
 // 1. キー集合が完全一致、kind/formatVersion/mode/phase が既知の値、configRevision = previous + 1
 // 2. phaseOperationId が mode に応じた ID（補償時は managedExtensionCompensationOperationId）
 // 3. previousConfigRevision がコマンドの期待改訂（補償時は +1）と一致
-// 4. フェーズに応じた ACK 数（prepared 以降はステージ ACK 2 以上、active は有効化 ACK 2 以上）
+// 4. フェーズに応じた ACK 数（prepared/committed/active はステージ ACK 2 以上、active は有効化 ACK 2 以上、
+//    preparing/prepared/failed は有効化 ACK 0 件）
 // 5. error はちょうど failed / recovery_required のときだけ存在
 // 6. restoresBundleRef は補償時のみ、bundleRef は preparing/failed 以外で必須
 // 7. エンベロープの revision 1 は前参照なし、それ以外は前参照ありで種別も正しいこと

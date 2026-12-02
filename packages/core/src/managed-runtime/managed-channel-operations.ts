@@ -811,7 +811,8 @@ export function channelRouteRolloverBody(
 }
 
 // 【補足】配信用の実行状態を作る。state は run 全体の状態、line は配信ラインの状態
-// （planned/sending/partial/delivered/unknown/rejected/cancelled）。
+// （チャネル配信では planned/sending/partial/delivered/unknown/rejected/cancelled を使う。
+// 型としては managed-extension-record.ts の DELIVERY_STATES 全体）。
 // NonNullable<T> は T から null/undefined を除く型。
 function deliveryRun(
   deliveryId: string,

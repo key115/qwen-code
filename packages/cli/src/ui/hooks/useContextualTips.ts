@@ -7,7 +7,17 @@
 /**
  * Hook that evaluates contextual tips after each model response
  * and injects them as INFO messages into the conversation history.
+ *
+ * 日本語
+ * モデルの応答が終わるたびに状況に応じたヒント（tips）を評価し、
+ * INFO メッセージとして会話履歴に差し込むフック。
  */
+
+// 【補足】このファイルの役割: 応答完了（ストリーミング状態が Idle に戻った時点）をトリガーに、
+// services/tips/ のヒント登録簿（tipRegistry）から selectTip() で 1 件選び、"★ ..." 形式で履歴に追加する。
+// ヒント選択にはトークン使用量・コンテキストウィンドウサイズ・自動圧縮しきい値などを渡すので、
+// 「コンテキストが埋まってきたら /compress を勧める」といった状況依存のヒントが出せる。
+// 主な呼び出し元: ui/AppContainer.tsx。
 
 import { useEffect, useRef } from 'react';
 import type { Config } from '@qwen-code/qwen-code-core/config/config.js';
@@ -48,6 +58,10 @@ export function useContextualTips({
   const prevStreamingState = useRef<StreamingState>(StreamingState.Idle);
   // Track whether the model was responding at any point before going idle,
   // so we catch Responding → WaitingForConfirmation → Idle transitions too.
+  //
+  // 日本語
+  // Idle に戻る前のどこかでモデルが応答中だったかを記録する。
+  // これにより Responding → WaitingForConfirmation（ツール実行の承認待ち）→ Idle という遷移も拾える。
   const hadResponsePhase = useRef(false);
 
   useEffect(() => {
@@ -63,10 +77,12 @@ export function useContextualTips({
     prevStreamingState.current = streamingState;
 
     // Only evaluate tips when transitioning to Idle after a response phase
+    // 応答フェーズを経て Idle に遷移したときだけヒントを評価する。
     if (!hadResponsePhase.current || !isNowIdle) {
       return;
     }
     // Reset regardless of hideTips to prevent stale state accumulation
+    // 古い状態が残り続けないよう、hideTips の値にかかわらずリセットする。
     hadResponsePhase.current = false;
 
     if (hideTips || !tipHistory) {
@@ -89,6 +105,8 @@ export function useContextualTips({
       ),
     };
 
+    // 【補足】'post-response' は「応答後に表示するヒント」のトリガー種別。表示したヒントは
+    // tipHistory.recordShown() で記録し、同じヒントが短期間に繰り返し出ないようにする（【推測】selectTip 側で参照）。
     const tip = selectTip('post-response', tipContext, tipRegistry, tipHistory);
     if (tip) {
       tipHistory.recordShown(tip.id, sessionPromptCount);

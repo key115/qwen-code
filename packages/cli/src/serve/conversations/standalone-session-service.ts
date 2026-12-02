@@ -687,6 +687,22 @@ function isSameDirectoryIdentity(
   );
 }
 
+// 【補足】standalone セッション操作の中心クラス。公開メソッドはほぼ共通して次の形をとる:
+//   1. parseRequiredSessionId() で ID を検証・正規化
+//   2. ensureRuntime() で Conversations runtime を取得し、runRuntimeActivity() 内で実行
+//   3. assertExactRoot() で Conversations ルートディレクトリが差し替えられていないか確認
+//   4. lifecycle（SessionArchiveCoordinator）でセッション ID 単位のロックを取る
+//      - runSharedMany: 読み取り・プロンプト送信など（共有ロック。排他ロック保持中なら SessionArchivingError）
+//      - runExclusiveAfterShared: 作成・復元・改名・アーカイブ・削除など（既存の共有ロックが抜けるのを待って排他実行）
+//   5. ディスク上の状態とブリッジ上のライブ状態を照合し、矛盾すれば conflict などのエラー
+// フィールド:
+// - responseCreateRuntimes / responseRestoreRuntimes: 応答オブジェクト→runtime の対応。HTTP クライアントが
+//   応答受信前に切断したとき cleanupDisconnected*() でクライアントを切り離すのに使う。WeakMap（キーが GC されると
+//   自動的に消える Map）なので、応答オブジェクトが不要になればリークしない。
+// - pendingLifecycleLeaseReleases: 解放に失敗した書き込みリース（次回取得前に再解放を試みる）。
+// - creating: 作成中セッション。directoryStates: セッションごとの作業ディレクトリ記録。
+// - reconciliations: runtime ごとの「削除ジャーナル回復」処理の Promise（同時実行を 1 本にまとめる）。
+// - terminal: 終端隔離が始まったら true。以後の作成はすべて拒否される。
 export class StandaloneSessionService {
   private readonly responseCreateRuntimes = new WeakMap<
     CreatedStandaloneSession,
@@ -710,6 +726,9 @@ export class StandaloneSessionService {
 
   constructor(private readonly options: StandaloneSessionServiceOptions) {}
 
+  // 【補足】GET /standalone/session-options: 新規 standalone セッションで選べるモデルプロバイダー・
+  // 現在の既定値・承認モードを返す。runtime が返した workspaceCwd が自分の runtime と違えば、
+  // runtime の所有権が乗っ取られた可能性があるので ConversationRuntimeOwnershipError で拒否する。
   async getOptions(): Promise<StandaloneSessionOptions> {
     const runtime = await this.options.ensureRuntime();
     return this.options.runRuntimeActivity(runtime, async () => {
@@ -742,6 +761,9 @@ export class StandaloneSessionService {
     });
   }
 
+  // 【補足】終端隔離の開始時に呼ばれ、以後の作成を拒否（terminal=true）し、その runtime 上で作成中の
+  // エントリを 'quarantine-frozen' にする（凍結エントリは createInternal() の finally でも削除されず、
+  // 同じ ID の再作成を防ぎ続ける）。public なのは外部（runtime 管理側）からも呼べるようにするため【推測】。
   freezeForTerminalQuarantine(runtime: WorkspaceRuntime): void {
     this.terminal = true;
     for (const entry of this.creating.values()) {
@@ -749,6 +771,8 @@ export class StandaloneSessionService {
     }
   }
 
+  // 【補足】GET /standalone/sessions/:id。トップレベル（親を持たない）セッションのみ対象。
+  // getForInternalTask() は live-task-service.ts 等の内部処理用で、子セッションも対象に含める。
   get(rawSessionId: string): Promise<StandaloneSessionLookup> {
     return this.getWithRequiredScope(rawSessionId, 'top-level');
   }
@@ -761,6 +785,12 @@ export class StandaloneSessionService {
     rawSessionId: string,
     requiredScope: 'top-level' | 'any',
   ): Promise<StandaloneSessionLookup> {
+    // 【補足】処理の流れ:
+    //   1. 作成中なら { state: 'creating' } を即返す（スコープ不一致の子セッションなら not_found 扱い）。
+    //   2. 共有ロック下でディスクからサマリーを読み、削除ジャーナルが残っていれば（削除途中）conflict（retryable）。
+    //   3. アーカイブ済みならディスクの情報のみ返す。ブリッジにライブセッションが無ければ同様。
+    //   4. ライブセッションがあれば、standalone の性質（sourceType・親 ID・worktree なし等）が
+    //      ディスクと一致するか確認してからライブ情報をマージして返す。
     const { sessionId } = parseRequiredSessionId(rawSessionId);
     const creating = this.creating.get(sessionId);
     if (
@@ -819,6 +849,12 @@ export class StandaloneSessionService {
     }
   }
 
+  // 【補足】GET /standalone/sessions: トップレベル standalone セッションの一覧（ページング対応）。
+  // 1. listWorkspaceSessionsForResponse()（server/session-list.ts）で 'standalone-top-level' の一覧を得る。
+  // 2. 不正 ID・sourceId/親/worktree/branch 付きの項目を除外し、正規化 ID が重複（大文字小文字違い）したものは両方除外する。
+  // 3. 各項目について共有ロック下で「削除途中でない」「ディスク上も standalone・トップレベル」
+  //    「アーカイブ状態が一覧と一致」を再確認し、安定している項目だけを返す（並行操作中の項目は黙って省く）。
+  // signal（AbortSignal）はクライアント切断時に throwIfAborted() で処理を打ち切るためのもの。
   async list(
     options: ListStandaloneSessionsOptions = {},
   ): Promise<ListStandaloneSessionsResult> {
@@ -908,6 +944,7 @@ export class StandaloneSessionService {
             },
           );
         } catch (error) {
+          // 【補足】排他ロック中（アーカイブ/削除などの最中）の項目は一覧から外すだけでエラーにしない。
           if (!(error instanceof SessionArchivingError)) throw error;
         }
         options.signal?.throwIfAborted();
@@ -924,6 +961,10 @@ export class StandaloneSessionService {
     });
   }
 
+  // 【補足】POST /standalone/sessions/:id/repair-directory: 作業ディレクトリが消えていた場合に作り直す。
+  // 実装は「一時的なクライアント ID で resume して（restore 内でディレクトリが再作成・再束縛される）、
+  // すぐにそのクライアントを切り離す」というもの。切り離しは 1 回だけ再試行し、それでも失敗すれば
+  // working_directory_recovery_failed（retryable）。
   async repairDirectory(
     rawSessionId: string,
   ): Promise<StandaloneSessionDirectoryResult> {
@@ -949,6 +990,13 @@ export class StandaloneSessionService {
     };
   }
 
+  // 【補足】PATCH /standalone/sessions/:id/metadata: 表示名の変更。
+  // - ライブセッションがあればブリッジ経由で更新（ACP 子プロセスがトランスクリプトに書き込む）。
+  // - 無ければデーモン側が書き込みリース（session writer lease: 同じトランスクリプトへの同時書き込みを防ぐ
+  //   ファイルベースの排他権）を取得し、直接ディスク上のタイトルを書き換える。
+  //   assertStorageUnchanged / assertCanMutate はコールバックとして渡され、書き込み直前に
+  //   「リースをまだ保持しているか」「runtime が現役か」を検査させる（チェックと書き込みの間の競合を狭める）。
+  // 排他ロック内で、先に未完了の削除ジャーナルを回復（reconcile）してから処理する。
   async rename(
     rawSessionId: string,
     displayName: string,
@@ -1030,6 +1078,8 @@ export class StandaloneSessionService {
     });
   }
 
+  // 【補足】GET /standalone/sessions/:id/export: トランスクリプトを指定形式で書き出す。
+  // 共有ロック下で実行し、削除途中（ジャーナルあり）なら conflict。実処理は server/session-export.ts。
   async export(
     rawSessionId: string,
     format: SessionExportFormat,
@@ -1059,6 +1109,8 @@ export class StandaloneSessionService {
     });
   }
 
+  // 【補足】一括操作の入口（routes/standalone-sessions.ts から呼ばれる）。ID 配列を検証・重複除去してから
+  // 各 *Many() 実装へ委譲する。
   archive(rawSessionIds: string[]): Promise<ArchiveStandaloneSessionsResult> {
     const sessionIds = this.parseSessionIds(rawSessionIds);
     return this.archiveMany(sessionIds);
@@ -1076,6 +1128,9 @@ export class StandaloneSessionService {
     return this.deleteMany(sessionIds);
   }
 
+  // 【補足】作成/復元の応答を返す前に HTTP クライアントが切断した場合の後始末。
+  // routes/standalone-sessions.ts が切断を検知して呼ぶ。応答オブジェクトから runtime を引き、
+  // ブリッジ上のクライアント接続を外す（セッション自体は残す）。対応する runtime が無ければ操作失敗。
   async cleanupDisconnectedCreate(
     created: CreatedStandaloneSession,
   ): Promise<void> {
@@ -1107,6 +1162,11 @@ export class StandaloneSessionService {
     this.responseRestoreRuntimes.delete(restored);
   }
 
+  // 【補足】セッション復元の入口群。すべて private restore() に委譲する。
+  // - load: 履歴の再生（history replay）付きで開く。resume: 履歴再生なしで続きから再開する。
+  // - resumeForInternalTask: 内部タスク用。子セッションも対象（requiredScope='any'）。
+  // - restoreLegacyForCompatibility: 旧形式（legacy）で永続化された standalone セッションを
+  //   旧ルート（routes/session.ts、acp-http/dispatch.ts）から開くための互換経路。
   load(
     rawSessionId: string,
     options: RestoreStandaloneSessionOptions = {},
@@ -1136,6 +1196,11 @@ export class StandaloneSessionService {
     return this.restore(action, rawSessionId, options, 'legacy', 'any');
   }
 
+  // 【補足】共有ロック保持中に呼ぶ前提で、セッションがプロンプトを受け付けられる状態かを検証する。
+  // 確認内容: (1) ディスク上でアクティブな standalone セッションである (2) 記録済み作業ディレクトリが
+  // 存在し同一性が一致 (3) ライブセッションの性質がディスクと一致 (4) エージェントの現在 cwd が記録ディレクトリと同じ
+  // (5) ディレクトリ束縛が現在のイベントエポックで確定・解放済み。戻り値はディスク上の保存 ID。
+  // 呼び出し元: dispatchPrompt() / continueSession() / createInternal()（子作成時の親検証）。
   async assertCwdReadyUnderShared(
     expectedRuntime: WorkspaceRuntime,
     rawSessionId: string,
@@ -1181,6 +1246,13 @@ export class StandaloneSessionService {
     return durable.storageSessionId;
   }
 
+  // 【補足】プロンプト送信を、セッションの共有ロック内で安全に開始するためのラッパー。
+  // dispatch コールバック（呼び出し元: routes/session.ts、live/live-task-service.ts）が実際の送信を行う。
+  // ポイント: 共有ロックは「プロンプトがブリッジに受理（admitted）されるまで」だけ保持し、
+  // プロンプト完了（数分かかり得る）までは保持しない。そのため:
+  //   - admission という Promise を作り、onPromptAdmitted() か dispatch 結果の確定（成功/失敗どちらでも）で解決する。
+  //   - `let resolveAdmission!` の `!` は「必ず代入される」と型チェッカーに伝える確定代入アサーション。
+  //   - ロック区間を抜けたあと、result（プロンプト全体の Promise）をそのまま返す。
   async dispatchPrompt<T>(
     rawSessionId: string,
     dispatch: (
@@ -1214,6 +1286,8 @@ export class StandaloneSessionService {
     return result;
   }
 
+  // 【補足】dispatchPrompt() と似ているが、dispatch の完了まで共有ロックを保持し続ける版。
+  // 【推測】短時間で終わるセッション操作（続行指示など）を、アーカイブ/削除と競合させずに行うためのもの。
   async continueSession<T>(
     rawSessionId: string,
     dispatch: (
@@ -1235,6 +1309,10 @@ export class StandaloneSessionService {
     });
   }
 
+  // 【補足】削除ジャーナルに残っている（＝前回の削除が途中で中断した）セッションを最大 32 件、
+  // 排他ロック下で回復（ロールバック or 削除の完遂）する。作成・復元・改名・一括操作の前に呼ばれる。
+  // 同じ runtime に対して実行中の回復があればその Promise を共有し、二重実行しない（single-flight パターン）。
+  // 完了（成功/失敗問わず）したら reconciliations から自分を取り除く。
   private reconcilePendingDeletions(runtime: WorkspaceRuntime): Promise<void> {
     const existing = this.reconciliations.get(runtime);
     if (existing) return existing;
@@ -1252,6 +1330,10 @@ export class StandaloneSessionService {
           // A compromised or temporarily unavailable record is isolated to
           // its UUID. The exact operation for that UUID will surface the
           // structured failure while other sessions remain usable.
+          //
+          // 日本語
+          // 改ざんされた、または一時的に利用できないレコードの影響はその UUID だけに閉じ込める。
+          // その UUID に対する個別の操作が構造化された失敗を表面化させ、他のセッションは使い続けられる。
         }
       }
     })();
@@ -1270,6 +1352,19 @@ export class StandaloneSessionService {
     sessionId: string,
     allowCommittedCleanupPending = false,
   ): Promise<'none' | 'rolled-back' | 'committed' | 'cleanup-pending'> {
+    // 【補足】1 セッション分の削除ジャーナル回復（排他ロック保持中に呼ぶこと）。戻り値:
+    //   'none'           = ジャーナルなし（削除途中ではない）
+    //   'rolled-back'    = トランスクリプトがまだ残っていたので削除を取り消し、ディレクトリを元に戻した
+    //   'committed'      = トランスクリプトは消えていたので削除を完遂した
+    //   'cleanup-pending'= 完遂したが付随ファイルの後片付けが残った（allowCommittedCleanupPending=true のときのみ返す）
+    // 判断の要点（「トランスクリプトが消えたか」が削除のコミットポイント）:
+    //   1. ジャーナルを読み、他 runtime の所有やライブセッションが無いことを確認（あれば回復は危険なので compromised）。
+    //   2. ジャーナルに記録した作業ディレクトリ（通常名 / ".deleting" 付きの退避名）の現状を検査する。
+    //   3. v1 ジャーナルかつトランスクリプトが残っている、または standalone として健在 → ロールバック
+    //      （退避名のディレクトリを通常名に戻し、ジャーナルを消す）。
+    //   4. v2 ジャーナルでトランスクリプトが残っていれば削除をやり直し、消えていれば削除の永続化を確認 → 完遂
+    //      （退避ディレクトリ削除、付随状態・添付の削除、ジャーナル消去）。
+    // 書き込みリースは各分岐で必ず解放する（解放失敗は cleanupPending として扱う）。
     this.options.assertRuntimeCurrent(runtime);
     const root = await this.options.workspace.assertExactRoot(
       runtime.workspaceCwd,
@@ -1344,6 +1439,8 @@ export class StandaloneSessionService {
         if (durable.kind === 'conflict' || durable.kind === 'foreign') {
           throw serviceError('deletion_recovery_compromised', sessionId);
         }
+        // 【補足】旧形式（v1）ジャーナルは削除を完遂する情報を持たないため、ロールバック専用。
+        // トランスクリプトが既に消えていれば結果不明（outcome_unknown）、場所がずれていれば改ざん扱い。
         if (record.version === 1 && durable.kind !== 'standalone') {
           const physical =
             await service.getSessionTranscriptLocationForLifecycle(
@@ -1388,6 +1485,8 @@ export class StandaloneSessionService {
           }
           return 'rolled-back';
         }
+        // 【補足】standalone として健在 = トランスクリプト削除前に中断した → ディレクトリを戻してロールバック。
+        // それ以外（missing）= トランスクリプトは削除済みまたは削除途中 → v2 ジャーナルの情報で削除を完遂する。
         if (durable.kind === 'standalone') {
           if (
             durable.storageSessionId !== record.storageSessionId ||
@@ -1472,6 +1571,9 @@ export class StandaloneSessionService {
         return 'rolled-back';
       }
 
+      // 【補足】ここから先は「削除コミット済み」の後片付け。失敗しても削除自体は取り消さず、
+      // cleanupPending として記録する（ジャーナルを残して次回の回復で再試行させる）。
+      // ただしディレクトリ同一性の違反（ConversationDirectoryIdentityError）は改ざんの疑いなので即エラー。
       let cleanupPending = false;
       if (record.directory.kind === 'absent') {
         if (paths.status !== 'absent') {
@@ -1566,6 +1668,9 @@ export class StandaloneSessionService {
     });
   }
 
+  // 【補足】ディスク上のセッション状態を StoredStandaloneState に分類して返す（例外ではなく値で返す）。
+  // runWithWorkspaceRuntimeStorage() は、この runtime のセッション保存先を前提に処理を走らせるためのラッパー
+  // （workspace-runtime-storage.ts）。大文字小文字だけ違う ID が複数あれば SessionIdCaseConflictError → conflict。
   private async inspectStoredStandalone(
     runtime: WorkspaceRuntime,
     sessionId: string,
@@ -1605,6 +1710,10 @@ export class StandaloneSessionService {
     service: SessionService,
     storageSessionId: string,
   ): Promise<SessionWriterLease> {
+    // 【補足】ライフサイクル操作（改名・アーカイブ・削除など）用に、トランスクリプトの書き込みリースを取得する。
+    // 1. 以前の解放に失敗したリースが残っていれば、先に再解放を試みる（解放できなければ取得不可エラー）。
+    // 2. 通常の書き込みリースを取得。既に他の書き手がいる等で取れなければ、メンテナンス用リースで代替する
+    //    （【推測】メンテナンスリースは書き手が生きていても後片付け系の操作を許すための弱いリース）。
     const pendingKey = normalizeSessionIdForLookup(storageSessionId);
     const pending = this.pendingLifecycleLeaseReleases.get(pendingKey);
     if (
@@ -1619,6 +1728,12 @@ export class StandaloneSessionService {
     // Parent-side lifecycle and maintenance acquisitions on the
     // Conversations runtime share the ACP writer's hardened local policy so a
     // provably dead same-domain writer does not fence recovery forever.
+    //
+    // 日本語
+    // Conversations runtime 上で親（デーモン）側が行うライフサイクル用・メンテナンス用のリース取得は、
+    // ACP の書き手と同じ強化されたローカルポリシーを共有する。これにより、同じドメインの書き手が
+    // 確実に死んでいる場合に、そのリースが回復処理を永遠に締め出すことがない。
+    // 【補足】`as const` はリテラル型（'daemon' など）を string に広げずに保持させる指定。
     const leaseOptions = {
       processKind: 'daemon' as const,
       reclaimPolicy: 'local' as const,
@@ -1647,6 +1762,9 @@ export class StandaloneSessionService {
     lease: SessionWriterLease,
     storageSessionId: string,
   ): Promise<boolean> {
+    // 【補足】リースを解放する（最大 2 回試行）。戻り値 true=解放成功、false=失敗または既に失われていた。
+    // 失敗して未解放（または解放の永続化が未確認）のまま残ったリースは pendingLifecycleLeaseReleases に登録し、
+    // 次の acquireLifecycleLease() で再解放させる。SessionWriterLostError（リースが既に奪われた）は再試行しない。
     const pendingKey = normalizeSessionIdForLookup(storageSessionId);
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
@@ -1663,6 +1781,7 @@ export class StandaloneSessionService {
           return false;
         }
         // The lease clears retryable terminal failures itself.
+        // （訳）再試行可能な終端的失敗はリース自身が後始末する。
       }
     }
     if (!lease.isReleased || lease.isReleaseDurabilityPending) {
@@ -1673,6 +1792,7 @@ export class StandaloneSessionService {
     return false;
   }
 
+  // 【補足】一括操作用: 1〜100 件の ID を検証し、正規化後の重複を除いて元の順序で返す。
   private parseSessionIds(rawSessionIds: string[]): string[] {
     if (rawSessionIds.length === 0 || rawSessionIds.length > 100) {
       throw invalidRequest();
@@ -1689,6 +1809,8 @@ export class StandaloneSessionService {
     return sessionIds;
   }
 
+  // 【補足】表示名の検証: 空白のみ不可・256 文字以内・制御文字（\p{Cc}: Unicode の Control カテゴリ）を含まない。
+  // 型注釈は string だが、HTTP 由来の値は実行時に別の型かもしれないので typeof も確認している。
   private assertDisplayName(displayName: string): void {
     if (
       typeof displayName !== 'string' ||
@@ -1704,6 +1826,8 @@ export class StandaloneSessionService {
     }
   }
 
+  // 【補足】ディスク上にトップレベル standalone セッションとして存在することを要求する。
+  // 存在しなければ not_found、standalone でない・保存 ID の綴りが正規化 ID と違う・親がある場合は conflict。
   private async requireTopLevelStoredStandalone(
     runtime: WorkspaceRuntime,
     sessionId: string,
@@ -1722,6 +1846,8 @@ export class StandaloneSessionService {
     return durable;
   }
 
+  // 【補足】ライブ（ブリッジ上）のセッションが、トップレベル standalone の性質を持つか確認する
+  // （sourceType='standalone'、sourceId/親/worktree/branch なし）。違えば同じ ID の別物とみなし conflict。
   private assertMatchingLiveStandalone(
     live: BridgeSessionSummary,
     durable: Extract<StoredStandaloneState, { kind: 'standalone' }>,
@@ -1739,6 +1865,10 @@ export class StandaloneSessionService {
     }
   }
 
+  // 【補足】アーカイブ/削除の前に、ライブセッションがあれば閉じる。
+  // プロンプト実行中や接続中クライアントがいれば session_busy（retryable）。killSession は
+  // requireZeroAttaches=true で「誰も接続していない場合のみ」終了させる。閉じたあとも残っていれば busy。
+  // 閉じたら directoryStates の束縛情報（agentBound）を捨て、ディレクトリ記録（pinned）だけ残す。
   private async closeLiveStandaloneIfPresent(
     runtime: WorkspaceRuntime,
     durable: Extract<StoredStandaloneState, { kind: 'standalone' }>,
@@ -1776,12 +1906,16 @@ export class StandaloneSessionService {
     }
   }
 
+  // 【補足】一括操作で 1 件失敗したときのエラーを、応答用の { sessionId, code, message } に変換する。
+  // 想定外のエラーは内部情報を漏らさないよう汎用の operation_failed メッセージに置き換える。
   private batchError(sessionId: string, error: unknown): StandaloneBatchError {
     if (error instanceof StandaloneSessionServiceError) {
       return { sessionId, code: error.code, message: error.message };
     }
     // Preserve the session-writer protocol kind so a batch caller can
     // distinguish a fenced same-session conflict from a storage failure.
+    // （訳）セッション書き手プロトコルのエラー種別をそのまま残し、一括操作の呼び出し側が
+    // 「同一セッションの書き込み権争いで締め出された」のか「ストレージ障害」なのかを区別できるようにする。
     if (error instanceof SessionWriterError) {
       return { sessionId, code: error.errorKind, message: error.message };
     }
@@ -1792,6 +1926,8 @@ export class StandaloneSessionService {
     return { sessionId, code: mapped.code, message: mapped.message };
   }
 
+  // 【補足】アーカイブ/アンアーカイブが例外で終わっても、実際にはディスク上の移動が完了している場合がある。
+  // 期待した場所（expectedLocation）に移っていればカタログ変更通知と一覧キャッシュ無効化だけ行う（ベストエフォート）。
   private async reconcileCatalogAfterLifecycleError(
     runtime: WorkspaceRuntime,
     sessionId: string,
@@ -1812,6 +1948,14 @@ export class StandaloneSessionService {
     }
   }
 
+  // 【補足】一括アーカイブ。ID ごとに排他ロックを取り、次の順で処理する:
+  //   1. 削除ジャーナルの回復 → トップレベル standalone の存在確認（既にアーカイブ済みなら alreadyArchived）
+  //   2. ライブセッションを閉じる（busy ならエラー）
+  //   3. 書き込みリースを取得し、リース保持下で状態を再確認してから archiveSessions() でトランスクリプトを移動
+  //      （ロック取得前後で状態が変わっている可能性を潰す「ダブルチェック」）
+  //   4. リースを解放（失敗すれば SessionWriterUnavailableError）
+  // 成功時はカタログ変更を通知し、一覧キャッシュを無効化する。unarchiveMany() も同じ構造で方向が逆。
+  // `result[outcome].push(...)` は outcome の文字列をキーとして結果オブジェクトの配列を選ぶ書き方。
   private async archiveMany(
     sessionIds: string[],
   ): Promise<ArchiveStandaloneSessionsResult> {
@@ -1944,6 +2088,7 @@ export class StandaloneSessionService {
                 sessionId,
               );
               if (durable.location === 'active') return 'alreadyActive';
+              // 【補足】アーカイブ済みなのにライブセッションが存在するのは矛盾なので conflict。
               try {
                 runtime.bridge.getSessionSummary(sessionId);
                 throw serviceError('standalone_session_conflict', sessionId);
@@ -2029,6 +2174,8 @@ export class StandaloneSessionService {
     return result;
   }
 
+  // 【補足】一括削除。ID ごとに排他ロック下で deleteUnderExclusive() を実行し、結果を
+  // removed / notFound / errors / fileCleanupPending に振り分ける。
   private async deleteMany(
     sessionIds: string[],
   ): Promise<DeleteStandaloneSessionsResult> {
@@ -2075,6 +2222,17 @@ export class StandaloneSessionService {
     runtime: WorkspaceRuntime,
     sessionId: string,
   ): Promise<'removed' | 'cleanupPending' | 'notFound'> {
+    // 【補足】1 セッションの削除本体（クラッシュしても回復できるジャーナル方式）。手順:
+    //   0. 前回の中断した削除があれば回復（完遂済みならそのまま removed / cleanupPending を返す）。
+    //   1. 存在確認、他 runtime の所有がないこと、ライブセッションを閉じる。
+    //   2. 書き込みリースを取得し、状態を再確認。作業ディレクトリの同一性を新たに取り直す。
+    //   3. ジャーナルに 'prepared' を書く → ディレクトリを "<name>.deleting" に改名（退避）→ 'staged' を書く。
+    //   4. トランスクリプトを削除（＝コミットポイント）。失敗時はトランスクリプトの実在を確認し、
+    //      残っていればロールバック（transcript_deletion_failed, retryable）、消えていれば削除の永続化を確認して続行、
+    //      判定不能なら transcript_deletion_outcome_unknown（ジャーナルを残し、次回回復に委ねる）。
+    //   5. 付随状態・添付ファイル・退避ディレクトリを削除。失敗は cleanupPending。
+    //   6. リース解放、ジャーナル消去、メモリ上の記録削除、カタログ変更通知。
+    // finally でリース未解放なら必ず解放する（Java の try-finally と同じ）。
     const recovered = await this.reconcileDeletionUnderExclusive(
       runtime,
       sessionId,
@@ -2131,6 +2289,11 @@ export class StandaloneSessionService {
         // The local session was closed above and the lifecycle lease is now
         // held, so capture the directory identity fresh rather than trusting
         // a pin that may predate another participant's legitimate recreation.
+        //
+        // 日本語
+        // ローカルのセッションは上で閉じられ、ライフサイクル用リースも保持しているので、
+        // 他の参加者が正当に再作成した可能性のある以前の記録（pin）を信用せず、
+        // ディレクトリの同一性をあらためて取得する。
         const pinned = this.effectiveDirectoryPin(runtime, sessionId);
         const paths =
           await this.options.workspace.inspectStandaloneDeletionPaths(
@@ -2140,6 +2303,9 @@ export class StandaloneSessionService {
         if (paths.status === 'compromised' || paths.status === 'staged') {
           throw serviceError('working_directory_compromised', sessionId);
         }
+        // 【補足】削除ジャーナル（v2）に書く内容を組み立てる。ディレクトリの通常名・退避名・device/inode、
+        // トランスクリプトの場所と親ディレクトリの同一性、Conversations ルートの同一性を記録し、
+        // 回復時にこれらが一致することを確認できるようにする（inode=0 の FS では inode 検証不可として記録）。
         const directory: StandaloneDeletionRecordV2['directory'] =
           paths.status === 'normal'
             ? {
@@ -2348,6 +2514,8 @@ export class StandaloneSessionService {
     });
   }
 
+  // 【補足】トランスクリプト削除前の段階で削除を取り消す: 退避中ディレクトリを通常名に戻し、
+  // ルートの永続化（fsync 相当）を確認してからジャーナルを消す。失敗は working_directory_recovery_failed。
   private async rollbackPreparedDeletion(
     sessionId: string,
     root: ConversationDirectoryIdentity['root'],
@@ -2384,6 +2552,17 @@ export class StandaloneSessionService {
     requiredPersistence: 'any' | 'legacy' = 'any',
     requiredScope: 'top-level' | 'any' = 'top-level',
   ): Promise<RestoredStandaloneSession> {
+    // 【補足】セッション復元（load/resume）の本体。主な流れ:
+    //   1. 削除ジャーナル回復 → ID の復元予約（同じ ID の同時作成と競合させない）→ 排他ロック取得。
+    //   2. ディスク上でアクティブな standalone であることを確認（requiredPersistence/requiredScope で絞り込む）。
+    //   3. 既にブリッジ上にライブセッションがあれば、その要約・イベントエポック・現在 cwd を控える。
+    //      legacy 互換経路で旧形式のライブセッションが残っていれば、一旦閉じてから standalone として開き直す。
+    //   4. prepareRestoreDirectory() で作業ディレクトリを確認（消えていれば、ライブセッションを閉じてから再作成）。
+    //   5. ブリッジの restoreStandaloneSession() で ACP 側にセッションを復元/接続し、応答の性質を厳しく検証。
+    //      期待と違えば結果を破棄して runtime を終端隔離する（信用できない状態を使い続けないため）。
+    //   6. 既存の束縛がそのまま再利用できればディレクトリ再確認のみ、できなければ bindAndRelease() で束縛し直す。
+    //   7. 応答を組み立て、切断時の後始末用に runtime を記録して返す。
+    // 例外処理: TerminalQuarantineSignal は隔離完了を待って conflict に変換。finally で ID 予約を必ず解放。
     const { sessionId } = parseRequiredSessionId(rawSessionId);
     const runtime = await this.options.ensureRuntime();
     let reservation: { release(): void } | undefined;
@@ -2427,6 +2606,7 @@ export class StandaloneSessionService {
               this.options.assertRuntimeCurrent(runtime);
             } catch (error) {
               if (!(error instanceof SessionNotFoundError)) throw error;
+              // 【補足】要約は取れたのにエポック/cwd 取得時に消えた = 途中で状態が変わった不整合なので隔離する。
               if (existing) this.beginTerminalQuarantine(runtime);
             }
             const existingIsLegacyStandalone =
@@ -2502,6 +2682,8 @@ export class StandaloneSessionService {
               },
             );
             this.options.assertRuntimeCurrent(runtime);
+            // 【補足】既存ライブセッションの束縛が、このデーモンが確定させたもの（同じディレクトリ・同じエポック・
+            // cwd 一致）なら再利用可能。再利用できないのにプロンプト実行中なら、cwd を変えられないので busy。
             const reusableBeforeAttach =
               existingEpoch !== undefined &&
               this.isReusableBinding(
@@ -2519,6 +2701,8 @@ export class StandaloneSessionService {
             }
 
             this.options.assertRuntimeCurrent(runtime);
+            // 【補足】ブリッジへの復元要求。履歴関連（historyPageSize/リプレイモード）は load のときだけ渡し、
+            // load では historyReplay: 'response'（履歴を HTTP 応答に含める）を指定する。
             const request: BridgeStandaloneRestoreSessionRequest = {
               sessionId,
               workspaceCwd: runtime.workspaceCwd,
@@ -2554,6 +2738,9 @@ export class StandaloneSessionService {
               request,
             );
             this.assertRuntimeCurrentOrQuarantine(runtime);
+            // 【補足】復元結果の検証。既存セッションがあったなら「接続（attached）」、無かったなら「新規起動」で
+            // あるはずで、食い違えば別の誰かが割り込んだ可能性がある。beginTerminalQuarantine() は戻り値型 never
+            // （必ず例外を投げる）なので、以降のコードでは restoredSummary などが確定代入済みと型推論される。
             if (
               restored.sessionId !== sessionId ||
               restored.sourceType !== STANDALONE_SESSION_SOURCE_TYPE ||
@@ -2593,6 +2780,9 @@ export class StandaloneSessionService {
               this.beginTerminalQuarantine(runtime);
             }
 
+            // 【補足】再利用できる場合はディレクトリの存在と同一性だけ再確認。できない場合は
+            // bindAndRelease() でエージェントの cwd を作業ディレクトリへ移して束縛し直す
+            // （プロンプト実行中なら cwd を変えられないので busy）。
             const canReuse =
               restored.attached &&
               this.isReusableBinding(
@@ -2677,6 +2867,11 @@ export class StandaloneSessionService {
     }
   }
 
+  // 【補足】作成の入口群。すべて private createInternal() に委譲する。
+  // - createWithInitialPrompt: 作成直後に最初のプロンプトを受理させる（live-task-service.ts のスケジュールタスク実行用）。
+  // - create: POST /standalone/sessions。プロンプトなしで作成のみ。
+  // - createChildWithInitialPrompt: 親セッション配下の子セッションを作り、初期プロンプトを受理させる
+  //   （create-sub-session.ts 用）。初期プロンプト情報が無い結果は想定外なので outcome_unknown。
   async createWithInitialPrompt(
     request: CreateStandaloneSessionRequest,
     prompt: string,
@@ -2723,6 +2918,17 @@ export class StandaloneSessionService {
     >,
     promptId: string = randomUUID(),
   ): Promise<CreatedStandaloneSessionInternal> {
+    // 【補足】作成処理の外枠。主な流れ:
+    //   1. startupConfig を検証・正規化し、ID を検証。子の場合は親 ID を検証（自分自身を親にはできない）。
+    //   2. runtime 取得 → ルート確認 → 削除ジャーナル回復 → creating マップに登録（同 ID の同時作成は conflict）
+    //      → ID の作成予約（reserveCreate: 他経路での同 ID 作成を防ぐ）。
+    //   3. 子の場合は親の共有ロックを取り、親が利用可能な standalone トップレベルであることを確認してから、
+    //      自分の排他ロック下で createUnderExclusive() を実行する（ロック順: 親の共有 → 子の排他）。
+    // 例外処理:
+    //   - TerminalQuarantineSignal → 隔離完了を待ち、standalone_creation_outcome_unknown として診断を記録。
+    //   - SystemOverloadedError（負荷による受付拒否）→ 診断を記録せずそのまま再送出（503 として返す）。
+    //   - その他 → 診断を記録して再送出。
+    // finally: 凍結されていない自分のエントリなら creating から外し、ID 予約を解放する。
     const startupConfig = parseSessionStartupConfig(
       request.startupConfig,
       request,
@@ -2845,6 +3051,9 @@ export class StandaloneSessionService {
       if (loadRefusal) {
         // Expected backpressure, not a creation defect: answer the retryable
         // 503 without creation-failure diagnostics operators alert on.
+        // （訳）想定内のバックプレッシャー（過負荷時の受付拒否）であり作成の欠陥ではない。運用者がアラートを
+        // 出す作成失敗診断を記録せずに、再試行可能な 503 を返す。
+        // 【補足】`??=` は「左辺が null/undefined のときだけ代入」する Null 合体代入演算子。
         attempt.cause ??= loadRefusal;
         throw loadRefusal;
       }
@@ -2864,6 +3073,10 @@ export class StandaloneSessionService {
     }
   }
 
+  // 【補足】作成失敗の診断を記録する。原因エラーの型から reason を補完し（タイムアウト / 通信路切断 /
+  // runtime 入れ替わり）、StandaloneSessionServiceError なら診断を添付（server/error-response.ts が
+  // 500 応答時のエラー記録で creationDiagnostic を参照する）、
+  // デーモンのテレメトリ（recordDaemonError / emitDaemonLog）とログに出力する。記録自体の失敗は無視する。
   private recordCreationFailure(
     attempt: CreationAttempt,
     error: unknown,
@@ -2903,14 +3116,17 @@ export class StandaloneSessionService {
       emitDaemonLog(message, attributes);
     } catch {
       /* Diagnostics must not affect creation. */
+      // （訳）診断の記録失敗が作成処理に影響してはならない。
     }
     try {
       this.options.daemonLog?.warn(message, { ...diagnostic });
     } catch {
       /* Best effort. */
+      // （訳）ベストエフォート（失敗しても無視する）。
     }
   }
 
+  // 【補足】作成中エントリを登録する。終端隔離後（terminal）は作成不可。同じ ID が作成中なら conflict（retryable）。
   private insertCreating(
     canonicalSessionId: string,
     runtime: WorkspaceRuntime,
@@ -2952,6 +3168,16 @@ export class StandaloneSessionService {
     attempt: CreationAttempt,
     parentSessionId?: string,
   ): Promise<CreatedStandaloneSessionInternal> {
+    // 【補足】排他ロック下での作成本体。各段階で attempt.diagnostic.phase を更新しながら進む:
+    //   durable_validation : 削除ジャーナル回復、同 ID のトランスクリプトがディスクに無いことを確認
+    //   directory_prepare  : 作業ディレクトリ（conversation-<hash>）を作成し同一性を記録
+    //   spawn_*            : ブリッジ経由で ACP 子プロセスにセッションを起動（spawnStandaloneSession）
+    //   source_persistence : 「standalone である」というメタデータがディスクに書かれたか確認
+    //   model_selection    : スケジュールタスクで指定モデルが適用できなかった場合はロールバック
+    //   binding            : エージェントの cwd を作業ディレクトリに束縛（＋startupConfig の適用）
+    //   initial_prompt     : 初期プロンプトの受理を待つ
+    // 失敗時の後始末は段階により異なる: ディスク永続化前ならロールバック（rolled_back）、
+    // 束縛以降の失敗はセッションを閉じる（closed）、状態が信用できなければ終端隔離（quarantined）。
     attempt.diagnostic.phase = 'durable_validation';
     this.options.assertRuntimeCurrent(runtime);
     await this.reconcileDeletionUnderExclusive(runtime, sessionId);
@@ -2980,6 +3206,9 @@ export class StandaloneSessionService {
           : {}),
       });
     } catch (error) {
+      // 【補足】起動失敗。StandaloneSessionSpawnError.dispatched で「子プロセスに要求が届いたか」が分かる。
+      // 届いていない（not_dispatched）なら相手側に残骸は無いので通常エラーとして返せる。
+      // 届いた/不明なら相手側の状態が分からないため、最後の beginTerminalQuarantine() で runtime を隔離する。
       attempt.cause = error;
       attempt.diagnostic.dispatchState =
         error instanceof StandaloneSessionSpawnError
@@ -2993,6 +3222,12 @@ export class StandaloneSessionService {
         // A paired Bridge refuses an ID a direct creator registered after
         // shared admission. Nothing was dispatched, so nothing is rolled back,
         // and the live owner's transcript on disk is expected.
+        //
+        // 日本語
+        // 共有の受付（admission）の後に、別の直接作成者が登録した ID を、対になるブリッジが拒否したケース。
+        // 何もディスパッチされていないのでロールバックするものは無く、ディスク上にある
+        // ライブ所有者のトランスクリプトは想定どおりのものである。
+        // 【補足】conflict でない場合は、本当に何もディスクに書かれていないか確認し、書かれていれば隔離する。
         const conflict =
           error.cause instanceof RequestedSessionIdRejectedError &&
           error.cause.errorKind === 'session_id_conflict';
@@ -3006,6 +3241,8 @@ export class StandaloneSessionService {
         if (error.cause instanceof SystemOverloadedError) {
           // Load backpressure is a retryable refusal, not a creation defect:
           // keep the 503 system_overloaded contract instead of a 500 rollback.
+          // （訳）負荷によるバックプレッシャーは再試行可能な拒否であって作成の欠陥ではない。
+          // 500 のロールバックエラーではなく、503 system_overloaded という API 契約を守る。
           throw error.cause;
         }
         const outcome = conflict
@@ -3038,6 +3275,8 @@ export class StandaloneSessionService {
     attempt.diagnostic.dispatchState = 'dispatched';
     attempt.diagnostic.phase = 'spawn_dispatched';
     this.assertRuntimeCurrentOrQuarantine(runtime);
+    // 【補足】起動結果の検証。新規作成なのに既存へ接続（attached）した、ID が違う、standalone 以外の属性が付いた、
+    // 親の永続化状態が期待と違う、のいずれかなら結果を破棄して隔離する。
     if (
       session.attached ||
       session.sessionId !== sessionId ||
@@ -3092,6 +3331,9 @@ export class StandaloneSessionService {
       attempt.diagnostic.cleanupOutcome = 'rolled_back';
       throw serviceError('model_selection_failed', sessionId, true);
     }
+    // 【補足】束縛段階。startupConfig があれば bindAndRelease() の beforeRelease コールバック内（束縛確定後・
+    // 解放前）で適用する。適用失敗（SessionStartupConfigError）ならセッションを完全にロールバックし、
+    // それ以外の失敗はセッションを閉じて outcome_unknown / managed_engine_quarantined を返す。
     let initialPrompt:
       | CreatedStandaloneChildSession['initialPrompt']
       | undefined;
@@ -3147,6 +3389,10 @@ export class StandaloneSessionService {
       // bindAndRelease already translates its quarantine refusals at the
       // throw site: let the classification through rather than rewrapping
       // it as a creation-outcome failure.
+      //
+      // 日本語
+      // bindAndRelease は隔離による拒否を送出箇所で既に変換している。作成結果不明の失敗として
+      // 包み直さず、その分類をそのまま通す。
       if (
         error instanceof StandaloneSessionServiceError &&
         error.code === 'managed_engine_quarantined'
@@ -3174,6 +3420,7 @@ export class StandaloneSessionService {
       this.options.invalidateSessionListCache(runtime);
     } catch {
       // The durable session and admitted prompt are already committed.
+      // （訳）永続化済みのセッションと受理済みのプロンプトは既に確定しているので、通知の失敗は無視する。
     }
     return {
       session: {
@@ -3192,6 +3439,15 @@ export class StandaloneSessionService {
     pinned: ConversationDirectoryIdentity,
     beforeRelease?: () => Promise<void>,
   ): Promise<void> {
+    // 【補足】エージェント（ACP 子プロセス）の作業ディレクトリを、記録済みディレクトリに束縛する 3 段階の手続き:
+    //   1. changeSessionCwd: cwd を移す（managedRelocation='live-conversation'、同一性の期待値付き）。
+    //      移動後の cwd と実ディレクトリの同一性を確認し、イベントエポックを控える。
+    //   2. commitManagedConversationBinding: 子プロセス側で束縛を確定（成果物ストアの切り替え等）。
+    //      失敗時は 1 回だけ再試行。解除可能な Managed エンジン隔離なら retryable エラー、それ以外は終端隔離。
+    //   3. beforeRelease（任意、startupConfig 適用など）→ releaseManagedConversationBinding で束縛の保持を解放
+    //      （【推測】これでプロンプト受付が可能になる）。同様に 1 回再試行。
+    // 各段階の後でエポックが変わっていれば（子プロセスが再生成された）隔離する。
+    // directoryStates の agentBound を released:false → true と更新し、isReusableBinding() の判定材料にする。
     const expectation = toBridgeExpectation(sessionId, pinned);
     const changed = await runtime.bridge.changeSessionCwd(sessionId, {
       path: pinned.canonicalPath,
@@ -3228,6 +3484,11 @@ export class StandaloneSessionService {
         // the activation retryable, not freezing the runtime that might
         // lift seconds later. Translate at the throw site, once, so every
         // caller — create and restore alike — sees one classification.
+        //
+        // 日本語
+        // 隔離中エンジンによる拒否は、その停止が証明されれば解除される。数秒後に解除されるかもしれない
+        // runtime を凍結せず、有効化（activation）を再試行可能なままにしておく。送出箇所で一度だけ変換し、
+        // 作成・復元どちらの呼び出し元からも同じ分類に見えるようにする。
         if (isManagedEngineQuarantineRefusal(retryError)) {
           throw serviceError(
             'managed_engine_quarantined',
@@ -3273,6 +3534,7 @@ export class StandaloneSessionService {
         }
         // Same one-shot translation as the commit arm above: the release
         // path's callers classify a liftable quarantine once.
+        // （訳）上の commit 側と同じ一度きりの変換。release 経路の呼び出し元も、解除可能な隔離を一度だけ分類する。
         if (isManagedEngineQuarantineRefusal(retryError)) {
           throw serviceError(
             'managed_engine_quarantined',
@@ -3296,6 +3558,8 @@ export class StandaloneSessionService {
     });
   }
 
+  // 【補足】記録済みの作業ディレクトリが実在し、同一性（device/inode 等）が一致するかを検査する。
+  // 無ければ working_directory_missing（retryable: repair-directory で回復可能）、不一致なら compromised。
   private async assertPinnedDirectory(
     sessionId: string,
     pinned: ConversationDirectoryIdentity,
@@ -3312,6 +3576,7 @@ export class StandaloneSessionService {
     }
   }
 
+  // 【補足】同じ ID（大文字小文字を無視）のトランスクリプトがディスクに無いことを確認する。あれば conflict。
   private async assertPersistedSessionAbsent(
     runtime: WorkspaceRuntime,
     sessionId: string,
@@ -3326,6 +3591,10 @@ export class StandaloneSessionService {
     }
   }
 
+  // 【補足】ディスク上でアクティブ（非アーカイブ）な standalone セッションであることを要求し、保存 ID と
+  // メタデータを返す。requiredPersistence='legacy' なら旧形式で保存されたもののみ、requiredScope='top-level'
+  // なら親なしのみを対象とし、条件外は not_found 扱い。アーカイブ済みは session_archived。
+  // `as const` を付けたオブジェクトは kind がリテラル型になり、result.kind での型の絞り込みが効く。
   private async assertActiveStandaloneSession(
     runtime: WorkspaceRuntime,
     sessionId: string,
@@ -3379,6 +3648,16 @@ export class StandaloneSessionService {
    * daemon-local history: discard it rather than condemning a directory
    * another participant may have legitimately recreated. An indeterminate
    * bridge probe fails closed by propagating.
+   *
+   * 日本語
+   * ディレクトリの記録（pin）が信頼できるのは、それに対応するローカルのブリッジセッションの世代が
+   * まだ常駐している間だけである。終端的なクローズで残された束縛なしの pin、アイドル回収（idle reap）で
+   * セッションが破棄されたエントリ、あるいはイベントエポックが入れ替わったものは、デーモンローカルの
+   * 過去の記録にすぎない。他の参加者が正当に再作成した可能性のあるディレクトリを不正とみなすのではなく、
+   * その pin を破棄する。ブリッジへの問い合わせ結果が確定しない場合は、例外を伝播させて安全側（fail closed）に倒す。
+   *
+   * 【補足】戻り値 undefined は「期待する同一性なし（現在の実物をそのまま受け入れる）」を意味し、
+   * prepareRestoreDirectory() や deleteUnderExclusive() で検査の基準として使われる。
    */
   private effectiveDirectoryPin(
     runtime: WorkspaceRuntime,
@@ -3408,6 +3687,9 @@ export class StandaloneSessionService {
     return state.pinned;
   }
 
+  // 【補足】復元前に作業ディレクトリを用意する。有効な pin があればそれと照合し、
+  // 存在して一致すれば 'ready'、無ければ beforeRecreate（既存ライブセッションを閉じる処理）を実行してから
+  // 空のディレクトリを作り直して 'recreated'（中のファイルは復元できない旨の警告が応答に付く）。
   private async prepareRestoreDirectory(
     runtime: WorkspaceRuntime,
     sessionId: string,
@@ -3440,6 +3722,8 @@ export class StandaloneSessionService {
     return { identity: ensured.identity, state: 'recreated' };
   }
 
+  // 【補足】このデーモンが以前に確定・解放した束縛が、同じディレクトリかつ同じイベントエポックのまま
+  // 残っているか（＝ cwd の再束縛を省略してよいか）を判定する。
   private isReusableBinding(
     sessionId: string,
     pinned: ConversationDirectoryIdentity,
@@ -3454,6 +3738,8 @@ export class StandaloneSessionService {
     );
   }
 
+  // 【補足】信用できない/失敗した復元結果を取り消す。束縛情報を捨て、既存セッションへの接続なら
+  // クライアントを切り離し、新規起動ならセッションを終了する。どちらもできなければ終端隔離（never を返す）。
   private async discardRestoreResult(
     runtime: WorkspaceRuntime,
     sessionId: string,
@@ -3477,6 +3763,8 @@ export class StandaloneSessionService {
     this.beginTerminalQuarantine(runtime);
   }
 
+  // 【補足】ディスクから standalone セッションのサマリー（一覧項目＋関連 PR 一覧）を読む。get() 用。
+  // PR 情報の読み込み失敗は無視（null）する。保存 ID の綴りが正規化 ID と違えば conflict。
   private async readStandaloneSummary(
     runtime: WorkspaceRuntime,
     sessionId: string,
@@ -3538,6 +3826,8 @@ export class StandaloneSessionService {
       : summary;
   }
 
+  // 【補足】起動直後に、子プロセスがディスクへ書いた作成メタデータが期待どおり（standalone・sourceId なし・
+  // 親 ID 一致・アクティブ）かを確認する。違えば既に永続化された不正な状態なので終端隔離する。
   private async assertDurableStandaloneSession(
     runtime: WorkspaceRuntime,
     sessionId: string,
@@ -3566,6 +3856,9 @@ export class StandaloneSessionService {
     }
   }
 
+  // 【補足】作成のロールバック: セッションを閉じ、ディスク上のトランスクリプトを削除し、
+  // 確かに消えたことを確認する。どこかで失敗すれば（状態が不明なので）終端隔離する。
+  // rollbackSessionAndDiscardDirectory() はこれに加えて空の作業ディレクトリも削除する（削除失敗はログのみ）。
   private async cleanRollbackBeforePersistence(
     runtime: WorkspaceRuntime,
     sessionId: string,
@@ -3614,6 +3907,7 @@ export class StandaloneSessionService {
       if (closed) return;
     } catch {
       // Unknown close outcome requires terminal containment.
+      // （訳）クローズの結果が不明な場合は、終端的な封じ込め（隔離）が必要になる。
     }
     this.beginTerminalQuarantine(runtime);
   }
@@ -3632,9 +3926,13 @@ export class StandaloneSessionService {
       }
     } catch {
       // Terminal quarantine below owns the unknown cleanup outcome.
+      // （訳）後始末の結果が不明な場合は、この後に呼び出し側が行う終端隔離が責任を持つ。
     }
   }
 
+  // 【補足】初期プロンプトを送信し、「受理（admitted）」されるまで待つ（完了までは待たない）。
+  // 送信前の lastEventId を控えて返すので、クライアントはそこから SSE を再生できる。
+  // 受理前に turn が終わった（失敗含む）場合は admitted=false のまま進むので、原因を cause に付けて例外にする。
   private async admitInitialPrompt(
     bridge: AcpSessionBridge,
     sessionId: string,
@@ -3674,6 +3972,11 @@ export class StandaloneSessionService {
     return { promptId, lastEventId, turn };
   }
 
+  // 【補足】runtime の終端隔離を開始し、必ず TerminalQuarantineSignal を投げる（戻り値型 never =
+  // 正常に戻ることがない関数。Java には直接の対応がない）。
+  // runtime が既に現役でなければ隔離せず凍結のみ。現役なら quarantineRuntime()（server.ts で
+  // conversationRuntimeManager.quarantine() に接続）を開始し、その完了 Promise をシグナルに載せる。
+  // 「安全に完了もロールバックもできない」状態でのみ呼ばれ、以後このサービスでの作成は全面停止する。
   private beginTerminalQuarantine(
     runtime: WorkspaceRuntime,
     cause?: unknown,
@@ -3695,6 +3998,8 @@ export class StandaloneSessionService {
     throw new TerminalQuarantineSignal(completion, cause);
   }
 
+  // 【補足】runtime が現役でなければ凍結して TerminalQuarantineSignal を投げる版の assertRuntimeCurrent。
+  // ACP 子プロセスへ副作用のある操作を送った後（取り消し不能な段階）で使い分けられている。
   private assertRuntimeCurrentOrQuarantine(runtime: WorkspaceRuntime): void {
     try {
       this.options.assertRuntimeCurrent(runtime);

@@ -12,8 +12,9 @@
 // 共通の実行状態（ExtensionRun: run.state / execution / runtime / delivery）は
 // managed-extension-record.ts で定義され、ここでは kind ごとの追加制約（停止理由・終了コード・
 // 子セッション ID・結果参照の整合性）を検査する。
-// 主な利用箇所: managed-child-operations.ts（レコード本体の構築）、managed-child-run-supervisor.ts、
-// managed-session-authority.ts（書き込み時の検証）。
+// 主な利用箇所: managed-child-operations.ts（レコード本体の構築）、
+// managed-session-authority.ts（書き込み時の検証）、packages/cli/src/serve/hosted-child-run-session.ts /
+// hosted-child-agent-session.ts（シェル・子エージェントの実行管理）。
 import {
   isExtensionRunStart,
   isExtensionRunSuccessor,

@@ -1914,6 +1914,10 @@ export class ChatCompressionService {
           };
         }
       }
+      // 【補足】要約が得られるまでのループ。1 回目がコンテキスト超過で失敗したら shrinkAfterOverflow で縮小して
+      // 1 回だけリトライ。2 回目以降の超過は too-large、その他のエラーは API エラーとして失敗を返す。
+      // 成功しても出力予算を使い切っていた（途中切れの疑い）場合は、入力を縮小して 1 回だけやり直す
+      // （summaryResult を undefined に戻してループを継続）。
       for (let attempt = 0; summaryResult === undefined; attempt++) {
         try {
           summaryResult = await runColdCompression(coldHistory, coldSizing);
@@ -1970,6 +1974,12 @@ export class ChatCompressionService {
         // when this fires, so it runs at most once; the budget-growth guard
         // below also blocks it after a same-input overflow retry, whose
         // smaller window leaves no extra room to free.
+        // 頭打ちにした出力予算を使い切った場合、下の切り詰めガードは要約の見た目に関係なくそれを破棄する
+        // （同じ「報告された消費量 >= 予算」で判定するため）。縮小した入力で 1 回だけリトライすれば、出力予約の上限まで
+        // 余地を空けられ、/compress を試みるたびに同じ頭打ちの上限で行き詰まることがない — 切れた場所が thinking 内でも、
+        // 閉じていない <analysis> 内でも、書き始めた <state_snapshot> 内でも、普通の文章でも同様。これが発動すると
+        // `coldTextReduced` が立つので、実行は最大 1 回。下の予算増加ガードも、同じ入力での超過リトライの後には
+        // （ウィンドウが小さくなって空けられる余地が無いため）これを阻止する。
         if (
           !coldTextReduced &&
           coldOutputBudget < compactionOutputReserve(coldWindow)
@@ -2010,6 +2020,11 @@ export class ChatCompressionService {
     // would resume with `[Summary unavailable]` as its only context — total
     // amnesia with green metrics. Treat strip-to-empty as an empty summary
     // so it takes the COMPRESSION_FAILED_EMPTY_SUMMARY path (NOOP) instead.
+    // *処理後の*要約を確認する: postProcessSummary は <analysis> ブロックを取り除くので、<analysis>...</analysis> だけ
+    // （<state_snapshot> 無し）の応答は、生の本文は空でなくても除去後は何も残らない。生の本文で判定すると圧縮は
+    // 「成功」し、エージェントは `[Summary unavailable]` だけを文脈として再開することになる — 指標は正常なのに
+    // 完全な記憶喪失である。除去後に空になるものは空の要約として扱い、代わりに COMPRESSION_FAILED_EMPTY_SUMMARY
+    // （NOOP）の経路に進ませる。
     const isSummaryEmpty =
       !summary || stripAnalysisBlock(summary).trim().length === 0;
     const compressionUsageMetadata = summaryResult.usage;
@@ -2020,6 +2035,8 @@ export class ChatCompressionService {
     // Local fallback estimates are NOT bounded by the requested budget (only
     // provider-reported counts are), so the guard below keys its threshold
     // to the count's provenance.
+    // ローカルでの代替見積もりは、要求した予算で上限が保証されない（保証されるのはプロバイダー報告の数だけ）ので、
+    // 下のガードは数の出所に応じてしきい値を変える。
     let outputCountIsEstimated = false;
     if (
       compressionOutputTokenCount === undefined &&
@@ -2085,6 +2102,32 @@ export class ChatCompressionService {
     // once: where the output count already holds it, it is not added again.
     // This check and the room check below read the same count (#15936 R8-2,
     // R11-2).
+    //
+    // 日本語
+    // 防御的なガード: 専用のサイドクエリが自ら要求した出力予算に達した場合、要約は内容の途中で切れている可能性が高く、
+    // 保存するのは危険である。それを捨てて失敗として表面化させ、連続失敗ブレーカーに数えさせる — モデルが常に
+    // 最大長の要約を出すなら、送信のたびに API 呼び出しを浪費するのではなく、MAX_CONSECUTIVE_FAILURES 回で
+    // 試行をやめたい。破滅的なケースは引き続き反応的な超過処理が捕捉する。
+    // docs/design/auto-compaction-threshold-redesign.md のリスク #2 参照。
+    //
+    // プロバイダー報告の数は固定の上限ではなく coldOutputBudget と比較する: issue #7960 の頭打ち導入以降、要求した予算は
+    // COMPACT_MAX_OUTPUT_TOKENS を下回り得て、出力が要求量を超えることは決してない — 固定の上限と比較すると、
+    // 頭打ちにしたすべてのリクエストでこのガードが到達不能になってしまう。
+    //
+    // 一方ローカルの見積もりは、頭打ち導入前の固定上限のしきい値を維持する: プロバイダーの数と違い、見積もり誤差
+    // （マージンの説明にある ±30% のばらつき）だけで予算を超え得るので、頭打ちにした予算と比較すると、その誤差が
+    // 完全な要約に対する誤った「途中切れ」判定に変わってしまう。固定の上限は、使用量が欠けた経路について
+    // #7960 以前の意味を保つ。縮小した入力がそれだけの余地しか残さない場合、minCompactionOutputTokens 未満の予算で
+    // リクエストを送ることがある（#15936 R3-7）。それで短く切れた要約も捨てられる: プロバイダーの数ならここで
+    // 頭打ちの予算に達し、ローカルの見積もりならスナップショットが閉じていないか欠けているので、下の整形チェックが捨てる。
+    //
+    // TODO(finish_reason): 現在の `>= budget` のチェックは経験則であり、たまたまちょうど予算に達した正当な要約を
+    // 誤検知する。本来の判定材料は `finish_reason === 'length'`（OpenAI）／`MAX_TOKENS`（Gemini）だが、
+    // `runSideQuery` は現状それを表に出さない。それが利用可能になったら引き回して、このガードを厳密にすること。
+    //
+    // 推論（reasoning）も同じ出力予算から消費される。出力数とは別に報告するプロバイダー（Gemini）だと、thinking に
+    // 使い切った後でも予算に余地があるように見えてしまうので、推論分も数える — ただし 1 回だけ: 出力数にすでに
+    // 含まれている場合は再度足さない。このチェックと下の余地チェックは同じ数を読む（#15936 R8-2, R11-2）。
     const reportedOutputSpent = computeReportedOutputSpent(
       compressionUsageMetadata,
     );
@@ -2125,6 +2168,9 @@ export class ChatCompressionService {
           // apart from a capacity failure (output cap hit → raise cap or
           // shrink splitter input). isCompressionFailureStatus() treats both
           // as failures so the persistence behaviour is unchanged. (R5.2)
+          // EMPTY_SUMMARY とは区別し、テレメトリ／ログでプロンプト品質の失敗（空の要約 → プロンプトや分割処理を調整）と
+          // 容量の失敗（出力上限に到達 → 上限を上げるか分割処理の入力を減らす）を見分けられるようにする。
+          // isCompressionFailureStatus() は両方を失敗として扱うので、永続化の挙動は変わらない（R5.2）。
           compressionStatus:
             CompressionStatus.COMPRESSION_FAILED_OUTPUT_TRUNCATED,
         },
@@ -2153,6 +2199,22 @@ export class ChatCompressionService {
     //   The room check reads the output count the threshold above read,
     //   reasoning included (#15936 R8-2).
     // - A summary that ends inside a tag was cut, whatever the usage says.
+    //
+    // 日本語
+    // 上のしきい値比較ではすべての上限到達を検出できないので、スナップショットの整形状態でも判定する: 完全な要約は、
+    // 指示文が求める <state_snapshot> を閉じている（キャッシュ共有経路も同じチェックで判定する）。
+    // - <state_snapshot> を開いたまま閉じていない要約は、サーバー自身のプロンプト数と出力数がウィンドウに余地が
+    //   残っていたことを示す場合にだけ残す: その場合は何も切っておらず、モデルはタグを閉じずに終わることもあり、
+    //   捨てても失敗ブレーカーを作動させるだけだからである。それ以外は捨てる。サーバーは `prompt + max_tokens > window`
+    //   を拒否する代わりに、ウィンドウの終わりで出力を止めることがある（llama.cpp のサーバーがそうする）。その場合
+    //   報告される数は要求した予算を下回ったままで、しきい値では捉えられない。数が欠けている場合（報告された
+    //   プロンプト数しかなく、出力はローカルの見積もり）は、ウィンドウが埋まらなかったことを示すものが何も無い（#15936 R4-8）。
+    //   タグの無い要約はここでは何もしない。
+    // - 予算が頭打ちにされ、数がローカルの見積もりである場合、出力は要求した予算を決して超えず、見積もりは実際の
+    //   トークン数の最大約 1.5 倍なので、上限の約 2/3 未満では見積もりが固定のしきい値に届くことはない。その経路でも、
+    //   閉じたスナップショットの無い要約は捨てる。
+    //   余地チェックは、上のしきい値が読んだのと同じ（推論込みの）出力数を読む（#15936 R8-2）。
+    // - タグの途中で終わっている要約は、使用量が何と言おうと途中で切られている。
     const usageShowsRoom =
       !outputCountIsEstimated &&
       typeof compressionInputTokenCount === 'number' &&
@@ -2197,6 +2259,8 @@ export class ChatCompressionService {
       };
     }
 
+    // 【補足】ここから圧縮後の履歴（extraHistory）の組み立てと、圧縮後トークン数（newTokenCount）の計算。
+    // extraHistory の形: [user: 要約(+ヒント+トレーラー+リマインダー), model: 'Got it...', (復元ブロック...), (保持した末尾...)]
     let newTokenCount = originalHistoryTokenCount;
     let extraHistory: Content[] = [];
     let canCalculateNewTokenCount = false;
@@ -2214,6 +2278,10 @@ export class ChatCompressionService {
       // must be followed by its functionResponse). Strip it for manual;
       // auto-compaction keeps it because the pending functionResponse pairs
       // with it (trailingFunctionCallContent).
+      // 手動の /compress には保留中の functionResponse が無いので、末尾の model+functionCall は*孤立*している
+      // （中断／キャンセルされたツール呼び出しなど）。それを残すと model[functionCall] の直後に次のユーザーの
+      // テキストターンが続き、API に拒否される（functionCall の後にはその functionResponse が続かなければならない）。
+      // 手動の場合は取り除く。自動圧縮では保留中の functionResponse と対になるので残す（trailingFunctionCallContent）。
       const lastCurated = curatedHistory[curatedHistory.length - 1];
       const historyForCompose =
         retainedTail.length > 0
@@ -2225,6 +2293,9 @@ export class ChatCompressionService {
             : curatedHistory;
 
       // Restore older context; the retained operation is appended below.
+      // 古いコンテキストを復元する。保持した操作（末尾）は下で付け足す。
+      // 【補足】composePostCompactHistory（postCompactAttachments.ts）は要約メッセージ・最近読んだファイル・画像・
+      // プランモードのリマインダー・実行中サブエージェントの一覧などを組み合わせて圧縮後の履歴を作る。
       try {
         extraHistory = await composePostCompactHistory(
           historyForCompose,
@@ -2241,6 +2312,11 @@ export class ChatCompressionService {
             // retry request straight back over the same limit and defeating
             // the recovery. Suppress restoration attachments on this path;
             // the summary that just fit dominates the retried request.
+            // ペイロード超過による圧縮（#10380）は、シリアライズしたリクエストがトークンしきい値未満のまま
+            // ゲートウェイの*バイト*上限を超えたために起きている。復元処理は、軽量化したサイドクエリが一度も
+            // 運ばなかったフルサイズの画像ペイロードや約 20KB のファイルブロックを埋め込み直すので、作り直した
+            // リトライリクエストがそのまま同じ上限を超えて膨らみ、回復を台無しにしてしまう。この経路では復元用の添付を
+            // 抑止する。リトライされるリクエストでは、収まったばかりの要約が中心となる。
             maxFiles:
               opts.requestPayloadTooLarge || opts.restoreRecentFiles === false
                 ? 0
@@ -2256,6 +2332,8 @@ export class ChatCompressionService {
             // post-compact agent does not lose either piece of mid-session
             // state. Both reduce to no-ops when the corresponding source is
             // empty.
+            // プランモードのリマインダーと実行中サブエージェントのスナップショットを復元し、圧縮後のエージェントが
+            // セッション途中のこれらの状態を失わないようにする。対応する情報源が空なら、どちらも何もしない。
             planModeActive: config.getApprovalMode?.() === ApprovalMode.PLAN,
             runningSubagents: collectActiveSubagents(config),
           },
@@ -2268,6 +2346,10 @@ export class ChatCompressionService {
         // turn AND bypasses the COMPRESSION_FAILED breaker. The summary
         // still reduces context, so this is a degraded success, not a
         // compression failure.
+        // 要約のサイドクエリ自体はすでに成功しており、失敗したのは復元の組み立て（ディスク I/O、履歴の走査）だけである。
+        // 例外を sendMessageStream まで漏らすのではなく、要約＋応答確認（ack）だけの形に格下げする — そこで捕捉されない
+        // エラーはアクティブなターンをクラッシュさせ、*しかも* COMPRESSION_FAILED のブレーカーを迂回してしまう。
+        // 要約によってコンテキストは減っているので、これは圧縮の失敗ではなく、格下げされた成功である。
         config
           .getDebugLogger()
           .warn(`[chat-compression] composePostCompactHistory failed: ${err}`);
@@ -2276,6 +2358,10 @@ export class ChatCompressionService {
         // call — otherwise the next request has an orphaned functionResponse
         // → 400. (Manual orphans were already stripped above.) Folding into
         // the ack avoids a model→model adjacency.
+        // 末尾の model+functionCall を応答確認（ack）の中に畳み込み、保留中の functionResponse（ツールループ途中の
+        // 自動圧縮）が対応する呼び出しを保てるようにする — さもないと次のリクエストに孤立した functionResponse が
+        // 含まれ 400 になる（手動時の孤立した呼び出しは上ですでに除去済み）。ack に畳み込むことで model→model の
+        // 隣接も避けられる。
         const trailingFc = historyForCompose[historyForCompose.length - 1];
         const fcParts =
           trailingFc?.role === 'model'
@@ -2286,6 +2372,9 @@ export class ChatCompressionService {
         // so the failure that took out composePostCompactHistory can't take
         // them out too — and dropping them here would silently lose plan-mode
         // enforcement and the subagent roster on the degraded path.
+        // 通常の経路が注入するのと*同じ*プランモード＋サブエージェントのリマインダーを再適用する。これらのビルダーは
+        // 純粋（ディスク I/O も履歴走査も無い）なので、composePostCompactHistory を失敗させた原因でこれらまで
+        // 失敗することはない — ここで省くと、格下げ経路でプランモードの強制とサブエージェントの一覧が黙って失われる。
         const reminderParts = buildStateReminderParts({
           planModeActive: config.getApprovalMode?.() === ApprovalMode.PLAN,
           runningSubagents: collectActiveSubagents(config),
@@ -2324,6 +2413,10 @@ export class ChatCompressionService {
         );
         // Keep the canonical summary/ack prefix for rewind and restoration.
         // A user bridge separates the ack from the original model response.
+        // 巻き戻し（rewind）と復元のために、正規の「要約／ack」の先頭部分は保つ。ack と元の model 応答の間には
+        // user の橋渡しエントリーを挟む（role が model→model と連続しないようにするため）。
+        // 【補足】復元ブロック（index 2 以降の user parts）と時間的リマインダーを 1 つの user エントリーにまとめ、
+        // その後ろに保持した末尾を続ける。markCompressedHistory で先頭 3 件が圧縮由来であることを印付けする。
         extraHistory = [
           extraHistory[0],
           extraHistory[1],
@@ -2365,6 +2458,22 @@ export class ChatCompressionService {
       // real cost in newHistory is slightly lower than this count
       // suggests. We accept that inaccuracy in favor of avoiding local
       // token estimation.
+      //
+      // 日本語
+      // 可能な場合はモデルが報告したトークン数を使った、ベストエフォートのトークン計算。OpenAI 互換のプロバイダーの
+      // 中には圧縮サイドクエリの usage を省略するものがある。その場合は自動圧縮の判定と同じローカルの内容見積もりに
+      // フォールバックし、有効な要約がトークン数エラーで失敗せずに履歴を縮められるようにする。
+      //
+      // キャッシュ共有リクエストはメインのシステムプロンプトとツール定義も含むので、固定値の減算では入力数から
+      // 見えている履歴の分を切り出せない。その経路では下のローカルな「見えている履歴」の差分を使う。cold 経路では、
+      // compressionInputTokenCount は圧縮用システムプロンプト全体（<state_snapshot> の指示、約 900 トークン）*に加えて*
+      // 短い開始用ユーザーターン（"First, reason in your <analysis> block. Then, produce the <state_snapshot> XML."、
+      // 約 20 トークン）を含む — 下で差し引く「約 1000 トークン」はこの合計の固定オーバーヘッドの分であり、
+      // 個々の指示の分ではない。compressionOutputTokenCount はモデルの生の応答（<analysis> + <state_snapshot>）を
+      // 反映しており、<analysis> ブロックは要約が履歴に入る前に postProcessSummary で取り除かれるので、newHistory での
+      // 実際のコストはこの数が示すより少し少ない。ローカルのトークン見積もりを避ける代わりに、この不正確さは受け入れる。
+      // 【補足】計算式: 新トークン数 = 元のトークン数 − (要約対象の履歴分 = 入力数 − 1000 − 保留中ツール結果分)
+      //   + 要約の出力数 + 復元ブロック等の見積もり。
       if (
         !usedCacheSharing &&
         !opts.requestPayloadTooLarge &&
@@ -2390,6 +2499,8 @@ export class ChatCompressionService {
         if (summaryHistoryChanged) {
           // Provider usage excludes the old hint stripped from the side
           // query. It still lived in the original prompt token count.
+          // プロバイダーの使用量には、サイドクエリから取り除いた古いヒントが含まれない。しかしそれは元のプロンプトの
+          // トークン数には含まれていた（その差分を差し引く）。
           newTokenCount = Math.max(
             0,
             newTokenCount -
@@ -2412,6 +2523,11 @@ export class ChatCompressionService {
         // Only the summarized prefix was subtracted above. A prompt-only
         // anchor needs its latest model output added explicitly. Count new
         // restoration/temporal context, not the retained tail, a second time.
+        // 構成処理はファイル復元ブロック（最大 maxRecentFiles × 5K トークン）と画像復元ブロック（最大 maxRecentImages 枚）
+        // を注入するが、これらは compressionOutputTokenCount に*含まれない*。ローカルでそのコストを見積もり、
+        // 添付が圧縮後のサイズの大半を占める場合に下の膨張ガードが発動するようにする。
+        // 上で差し引いたのは要約した先頭部分だけである。プロンプトのみの基準値では、直近のモデル出力を明示的に
+        // 加える必要がある。新たな復元／時間的コンテキストは数えるが、保持した末尾を二重には数えない。
         newTokenCount += restorationTokenCount;
       } else {
         const estimatedOriginalVisibleTokenCount = estimateContentTokens(
@@ -2434,6 +2550,9 @@ export class ChatCompressionService {
           // local estimator is only used for the visible conversation delta, so
           // missing usage metadata cannot replace the authoritative total with
           // a much smaller visible-history-only estimate.
+          // API が報告したシステム／ツール／プロンプトの残り部分はそのまま保つ。ローカルの見積もりは見えている会話の
+          // 差分にだけ使うので、usage メタデータが欠けていても、権威ある合計値がずっと小さい「見えている履歴だけ」の
+          // 見積もりで置き換えられることはない。
           newTokenCount =
             estimatedNonVisibleTokenCount + estimatedNewVisibleTokenCount;
           canCalculateNewTokenCount = true;
@@ -2469,6 +2588,9 @@ export class ChatCompressionService {
       }),
     );
 
+    // 【補足】結果の判定: 要約が空 → EMPTY_SUMMARY、トークン数を計算できない → TOKEN_COUNT_ERROR、
+    // 圧縮後の方が大きい → INFLATED_TOKEN_COUNT（いずれも newHistory: null で履歴は変更されない）。
+    // それ以外が成功（COMPRESSED）。
     if (isSummaryEmpty) {
       return {
         newHistory: null,
@@ -2503,6 +2625,7 @@ export class ChatCompressionService {
         newHistory: extraHistory,
         // Hook consumers see the same summary that lands in history, without
         // the side-query's analysis scratchpad or the resume trailer.
+        // フックの利用者には、履歴に入るのと同じ要約を見せる。サイドクエリの分析用メモ（<analysis>）や再開用トレーラーは含めない。
         summary: stripAnalysisBlock(summary),
         info: {
           originalTokenCount: originalHistoryTokenCount,
@@ -2517,6 +2640,8 @@ export class ChatCompressionService {
       };
       // A hosted caller saves this before any PostCompact side effect, so a
       // takeover resumes that exact summary instead of generating another one.
+      // ホスト型の呼び出し元は、PostCompact の副作用より前にこれを保存する。そうすれば引き継ぎ（takeover）時に
+      // 別の要約を生成し直すのではなく、まさにこの要約で再開できる。
       await opts.onPreparedCompaction?.(candidate);
       await firePostCompact(config, candidate, signal, compactTrigger);
 
@@ -2529,6 +2654,12 @@ export class ChatCompressionService {
       // forked chat shares this Config instance and a subagent's derived
       // Config shares the session id and manager — neither history is the one
       // the parked snapshot was cut from.
+      // #13004: この縮小は、保留中のメモリ抽出頻度スナップショットが持つ位置より下に着地する。また scheduleExtract に
+      // 到達せずに終わるターン（キャンセルなど）では、どの縮小ガードもそれを観測しない — flush すると、古い
+      // スナップショットを、もはやどの生きている履歴とも一致しないカーソルへ再生してしまう。縮小が確定したこの時点で破棄する。
+      // それができるのはセッション自身のチャットだけ: `compress()` はチャットごとに走るが、フォークしたチャットは
+      // この Config インスタンスを共有し、サブエージェントの派生 Config はセッション ID とマネージャーを共有する —
+      // どちらの履歴も、保留中のスナップショットの切り出し元ではない。
       if (!chat.isForkedChat) {
         config
           .getMemoryManager?.()

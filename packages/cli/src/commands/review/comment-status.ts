@@ -27,6 +27,17 @@
 // 本文はこの索引には含めず、信頼できないデータであることを明記した pr-context ファイルに置く。
 // そこで省略した部分には、コメント単位の取得先も載せる。
 
+// 【補足】このファイルの役割: `/review` スキル（packages/core/src/skills/bundled/review/SKILL.md）が
+// 再レビュー時に既存の行内コメントの状態を一括で調べるサブコマンド `qwen review comment-status` の実装。
+// packages/cli/src/commands/review.ts で yargs サブコマンドとして登録される。
+// 全体の流れ: handler → (GitHub なら runCommentStatus / Aone なら runCommentStatusAone)
+//   → プラットフォームからコメント一覧と PR 先端 SHA を取得 → writeCommentStatusReport()
+//   → buildThreadStatuses()（純粋関数）でスレッド単位に分類 → JSON を `--out` に書き出す。
+// 失敗時は writeDegradedCommentStatusReport() で同じ形の空レポートを書き、終了コード 0 で続行する。
+// ブロッカー判定やスレッドのルート探索は pr-context.ts の関数を共用し、両者の判定を一致させている。
+// 設計の背景は packages/core/src/skills/bundled/review/DESIGN.md の
+// 「Why comment-status is a subcommand」節にある。
+
 import type { CommandModule } from 'yargs';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -181,6 +192,14 @@ const TOUCHED_BY_CAP = 10;
 // 純粋な分類処理。
 // 平坦なコメント一覧をスレッドにまとめ、各スレッドの状態を求める。
 // ルートが削除され、その ID が一覧にない返信は、同じデータを描画する pr-context と同じく除外する。
+// 【補足】処理手順:
+//   1) id → コメントの Map を作り、返信（in_reply_to_id を持つもの）を findRootId() でルートごとに束ねる
+//      （返信の返信もルートまで辿る。ルートが削除済みなら一覧にない ID に束ねられ、その ID はステップ 2 で
+//      ルートとして列挙されないので結果から落ちる。`rootId === c.id` は循環参照の防御）。
+//   2) ルートコメント（in_reply_to_id がないもの）ごとに ThreadStatus を組み立てる。
+//      コード変更の有無は注入された probe（本番は makeGitProbe）に問い合わせる。
+//   3) path → 元の行番号 → rootId の順で並べ替え、出力を決定的（毎回同じ順序）にする。
+// 引数 me はレビュー実行アカウント名で、空文字列なら「不明」として扱う（デフォルト引数 `= ''`）。
 export function buildThreadStatuses(
   comments: RawStatusComment[],
   prAuthor: string,
@@ -284,6 +303,8 @@ export function buildThreadStatuses(
   return threads;
 }
 
+// 【補足】レポートの summary 欄。各フィールドは該当するスレッド数（件数のみ）で、
+// 完了時に標準出力へ出す 1 行要約にも使われる。
 export interface ThreadSummary {
   threads: number;
   outdated: number;
@@ -347,6 +368,18 @@ export function makeGitProbe(
   //
   // The existing `!inRepo` degradation carries it: every thread's code facts
   // become `unknown`, which the report already distinguishes from "unchanged".
+  //
+  // 日本語
+  // この調査が経由して読む参照（ワークツリーの `.git` ファイル）は、レビュー用サンドボックスが
+  // レビュー対象コードに読み書き可能として渡すディレクトリの中にある。したがって
+  // `-C <レビューワークツリー>` だけではスコープの保証にならない。`.git` が仕込まれた管理エントリを
+  // 指すよう書き換えられると、以下の答えはすべて仕込まれた側のリポジトリのものになる。
+  // これは仮定上の品質低下ではない。仕込まれたリポジトリから `changedSinceComment: false` が返れば、
+  // ブロッカースレッドの対象コードが動いていないとこのコマンドが保証することになり、それはまさに
+  // レビュアーが判断の根拠にする事実である。そこで 3 つの git 起動すべてを持つこの 1 か所で検査する。
+  //
+  // 既存の `!inRepo` による機能低下でこれを扱う。全スレッドのコード情報は `unknown` になり、
+  // レポートはそれを「変更なし」と区別して扱える。
   const inRepo =
     untrusted === null &&
     gitOpt('-C', worktree, 'rev-parse', '--is-inside-work-tree') === 'true';
@@ -357,6 +390,9 @@ export function makeGitProbe(
   // HEAD は今回の実行中固定なので、祖先関係は SHA だけで決まる。
   // (path, sha) の結果とは別にキャッシュすると、同じ起点のコミットを持つスレッドが多い PR では Git プロセスの起動をおよそ半分にできる。
   const isAncestor = new Map<string, boolean>();
+  // 【補足】ここで返すのはクロージャ（関数オブジェクト）。inRepo・memo・isAncestor を捕捉しており、
+  // Java でいえば状態を持つ匿名クラスのインスタンスに相当する。
+  // 戻り値の型 ReturnType<CodeChangeProbe> は「CodeChangeProbe 型の関数が返す型」を取り出すユーティリティ型。
   return (path, sinceSha) => {
     if (!inRepo || !sinceSha || !path) {
       return { changed: 'unknown', touchedBy: [], touchedByTotal: 0 };
@@ -398,6 +434,10 @@ export function makeGitProbe(
       // GitHub-supplied path is untrusted, and a value like `:(exclude)a.ts`
       // or `:(glob)**` would otherwise be read as pathspec magic and inspect
       // unrelated files.
+      // `:(top,literal)` はパス指定（pathspec）をリポジトリのルート基準に固定し（サブディレクトリの
+      // 作業位置で範囲が黙ってずれないように）、さらに `path` を文字どおりに扱う。GitHub から来るパスは
+      // 信頼できず、`:(exclude)a.ts` や `:(glob)**` のような値が pathspec の特殊構文として解釈されると
+      // 無関係なファイルを調べてしまうため。
       const log = gitOpt(
         '-C',
         worktree,
@@ -500,6 +540,10 @@ export function aoneCommentToStatusComment(c: AoneMrComment): RawStatusComment {
 // 共通のレポート仕上げ処理。
 // ワークツリーと先端のずれ、識別情報の確認、スレッドの分類、書き込みと警告を扱う。
 // 両プラットフォームが同じ形式を渡し、1 つの実装で契約を保つ。
+// 【補足】手順: 1) ワークツリーの信頼性と HEAD SHA を一度だけ取得 2) 先端のずれ（drift）を判定
+// 3) コメントがあれば本人アカウントを解決（重大マーカーがあるのに不明なら例外 → 呼び出し元で縮退レポート）
+// 4) スレッド分類と要約 5) JSON 書き出しと各種警告の標準出力。
+// 標準出力の warning 行は SKILL.md 側でモデルが読む前提の文言なので、文字列は変えてはいけない。
 function writeCommentStatusReport(
   args: { pr_number: string; owner_repo: string; out: string },
   facts: StatusRunFacts,
@@ -944,6 +988,10 @@ export const commentStatusCommand: CommandModule = {
         describe:
           "The host the target lives on. An Aone host (*.alibaba-inc.com) selects the a1 backend; omitted: detected from the clone's origin, else GitHub (GH_HOST, then github.com).",
       }),
+  // 【補足】`--host`（未指定ならクローンの origin）からプラットフォームを判定し、Aone なら a1 経由、
+  // それ以外は gh のホストを設定してから GitHub 経由で実行する。
+  // `argv as unknown as CommentStatusArgs` は TypeScript の二段階キャスト。yargs の argv 型と
+  // 互換性がないため一度 unknown を経由している（実行時の検査は行わない点が Java のキャストと異なる）。
   handler: async (argv) => {
     const host = (argv as { host?: string }).host;
     if (detectPlatformKind({ host }) === 'aone') {

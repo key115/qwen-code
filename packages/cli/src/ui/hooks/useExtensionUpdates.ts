@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 拡張機能（extension）まわりの UI 状態を扱う複数のフックをまとめたファイル。
+//   - useConfirmUpdateRequests: 拡張機能の更新／インストール時の「確認ダイアログ」要求のキュー管理
+//   - useSettingInputRequests: 拡張機能の設定値（API キー等）入力ダイアログ要求のキュー管理
+//   - usePluginChoiceRequests: マーケットプレイスからプラグインを選ぶダイアログ要求のキュー管理
+//   - useExtensionUpdates: 起動時に全拡張機能の更新有無を確認し、自動更新または通知を行う
+// いずれも主な呼び出し元は ui/AppContainer.tsx。更新処理の本体はコアの extension/extensionManager.ts。
+// 要求キューは「元の要求（コア側のコールバック）」を包んだラッパーをリストに積み、
+// ユーザーが応答したら同一性（参照の一致）でリストから取り除いてから元のコールバックを呼ぶ、という共通パターン。
 import type { ExtensionManager } from '@qwen-code/qwen-code-core/extension/extensionManager.js';
 import { getExtensionDisplayName } from '@qwen-code/qwen-code-core/extension/i18n.js';
 import { getCurrentLanguage } from '../../i18n/index.js';
@@ -28,6 +36,9 @@ type ConfirmationRequestWrapper = {
   onConfirm: (confirmed: boolean) => void;
 };
 
+// 【補足】判別可能ユニオン型（discriminated union）。type フィールドの値で分岐でき、
+// switch の default で checkExhaustive(action) を呼ぶことで、ケースの書き漏れをコンパイル時に検出する
+// （Java の sealed interface + switch パターンマッチングに近い）。
 type ConfirmationRequestAction =
   | { type: 'add'; request: ConfirmationRequestWrapper }
   | { type: 'remove'; request: ConfirmationRequestWrapper };
@@ -47,6 +58,16 @@ function confirmationRequestsReducer(
   }
 }
 
+// 【補足】確認要求には AbortSignal（中断シグナル）や isCurrent()（要求がまだ有効か）が付くことがある。
+// このフックはそれらを監視し、要求が中断・失効したら自動的に onConfirm(false) で決着させてキューから外す。
+// 処理の流れ:
+//   1. addConfirmUpdateExtensionRequest() で元の要求を wrappedRequest に包み、キューに 'add' する。
+//   2. settle() は一度だけ実行される決着処理（settled フラグで二重実行を防止）。
+//      abort リスナーの解除、所有集合からの削除、キューからの 'remove'、元の onConfirm 呼び出しを行う。
+//      最終的な confirmed は「ユーザーが承認」かつ「中断されていない」かつ「まだ有効」のときだけ true。
+//   3. signal / isCurrent を持つ要求は ownedRequests に登録し、
+//      毎レンダリング後の effect で isCurrent() === false になっていれば cancel（= settle(false)）する。
+//   4. アンマウント時は dispose（= settle(false, false)。キュー操作はせず元の要求だけ false で決着）する。
 export const useConfirmUpdateRequests = () => {
   const ownedRequests = useRef(
     new Set<{
@@ -55,6 +76,8 @@ export const useConfirmUpdateRequests = () => {
       isCurrent?: () => boolean;
     }>(),
   );
+  // 【補足】依存配列なしの useEffect は毎レンダリング後に実行される。
+  // 集合をスプレッドでコピーしてから回すのは、cancel() の中で集合から delete されるため。
   useEffect(() => {
     for (const owned of [...ownedRequests.current]) {
       if (owned.isCurrent?.() === false) owned.cancel();
@@ -99,6 +122,9 @@ export const useConfirmUpdateRequests = () => {
         prompt: original.prompt,
         onConfirm: (confirmed: boolean) => settle(confirmed),
       };
+      // 【補足】追加する前から既に中断／失効している要求は、キューに積まずに即座に false で決着させる。
+      // なお settle/abort/lifetime/wrappedRequest は相互に参照し合っているが、
+      // const 関数内での参照は呼び出し時に解決されるので、宣言順の問題は起きない。
       if (original.signal?.aborted || original.isCurrent?.() === false) {
         settle(false, false);
         return;
@@ -161,6 +187,7 @@ export const useSettingInputRequests = () => {
         sensitive: original.sensitive,
         onSubmit: (value: string) => {
           // Remove it from the outstanding list of requests by identity.
+          // 未処理の要求リストから、同一性（参照の一致）で取り除く。
           dispatchSettingInputRequests({
             type: 'remove',
             request: wrappedRequest,
@@ -265,6 +292,10 @@ export const useExtensionUpdates = (
   );
   const extensions = extensionManager.getLoadedExtensions();
 
+  // 【補足】更新確認フェーズ: 状態が未設定または UNKNOWN の拡張機能があれば、
+  // checkForAllExtensionUpdates() で全拡張機能の更新有無を確認する。
+  // BATCH_CHECK_START / END で「確認中」のカウンタを増減し、確認中は下の通知 effect を走らせない。
+  // 【補足】useEffect のコールバック自体は async にできないため、即時実行の async 関数（IIFE）で包んでいる。
   useEffect(() => {
     (async () => {
       const extensionsToCheck = extensions.filter((extension) => {
@@ -294,6 +325,10 @@ export const useExtensionUpdates = (
     dispatchExtensionStateUpdate,
   ]);
 
+  // 【補足】更新適用／通知フェーズ: 確認が終わったら、UPDATE_AVAILABLE かつ未処理の拡張機能について
+  //   - installMetadata.autoUpdate が有効なら updateExtension() で自動更新し、結果（成功・警告・失敗）を履歴に表示
+  //   - 無効なら件数を数え、最後に「/extensions list を実行してください」という案内を 1 回だけ表示
+  // を行う。
   useEffect(() => {
     if (extensionsUpdateState.batchChecksInProgress > 0) {
       return;
@@ -313,6 +348,8 @@ export const useExtensionUpdates = (
       }
 
       // Mark as processed immediately to avoid re-triggering.
+      // 再トリガーを避けるため、すぐに処理済みとしてマークする。
+      // 【補足】この dispatch で状態が変わると effect が再実行されるが、processed=true なので continue される。
       dispatchExtensionStateUpdate({
         type: 'SET_PROCESSED',
         payload: { name: extension.name, processed: true },
@@ -375,6 +412,7 @@ export const useExtensionUpdates = (
     }
   }, [extensions, extensionManager, extensionsUpdateState, addItem, cwd]);
 
+  // 【補足】内部状態（名前 → { status, processed }）から、表示用に「名前 → status」だけの Map を作る。
   const extensionsUpdateStateComputed = useMemo(() => {
     const result = new Map<string, ExtensionUpdateState>();
     for (const [

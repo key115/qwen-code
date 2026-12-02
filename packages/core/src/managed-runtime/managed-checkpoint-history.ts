@@ -370,7 +370,8 @@ export async function readHarnessCheckpoint(
 /** One committed basis only; uncertain writes never advance this cache. （確定済みの基準を 1 つだけ保持する。結果が不確かな書き込みではこのキャッシュを進めない） */
 // 【補足】チェックポイントの読み書きを仲介するクラス。直近に確定したチェックポイント（committed）を
 // キャッシュし、同じ参照の再読込を省く。prepare() で次の保存用バイト列を作り、必要なら
-// 履歴ページを publish する。呼び出し元は保存が確定してから remember() でキャッシュを更新する【推測】。
+// 履歴ページを publish する。呼び出し元（managed-session-authority.ts）はチェックポイントの
+// コミットが確定してから remember() でキャッシュを更新する。
 export class ManagedCheckpointHistory {
   private committed?: PreparedHarnessCheckpoint & {
     readonly ref: ManagedSessionDurableRef;

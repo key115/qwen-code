@@ -37,7 +37,7 @@ import type { OperationGrant } from './managed-extension-record.js';
 // - ManagedExtensionApplyCommand: 拡張の選択（ピン）や MCP サーバー変更を適用するコマンド
 // - ManagedExtensionEffectiveBundle: 適用後の実効設定バンドル（パッケージビュー、MCP、Hook カタログ）
 // - ManagedExtensionRuntimeControl: ランタイム（ワーカー）へ送る制御メッセージ（prepare/activate 等）
-// 主な利用箇所: managed-extension-record.ts、managed-config-install.ts、
+// 主な利用箇所: managed-config-install.ts、managed-child-operations.ts、
 // packages/cli/src/serve/hosted-extension-session.ts、packages/cli/src/serve/managed-extension-runtime.ts、
 // packages/cli/src/serve/hosted-workspace-broker.ts。
 export const MAX_MCP_SELECTION_ENTRIES = 96;
@@ -66,8 +66,8 @@ export interface ManagedExtensionPin {
   readonly settingsRevision?: number;
 }
 
-// 【補足】拡張選択の適用コマンド。expectedRevision は楽観的排他制御（optimistic locking）用で、
-// 現在の設定リビジョンと一致しない場合は適用が拒否される。actorKey は操作者を表すハッシュ。
+// 【補足】拡張選択の適用コマンド。expectedRevision は適用前に期待する設定リビジョンで、
+// 楽観的排他制御（optimistic locking）に使われる【推測】。actorKey は操作者を表す 64 桁 hex の値。
 export interface ManagedExtensionApplyCommand {
   readonly operationId: string;
   readonly actorKey: string;
@@ -113,9 +113,9 @@ export interface ManagedExtensionPackageView {
   readonly degradedComponents?: ReadonlyArray<'mcp' | 'hooks'>;
 }
 
-// 【補足】拡張設定を適用した結果の「実効設定バンドル」。base* はユーザー／ワークスペース由来の
-// 元の MCP サーバーと Hook カタログ、mcpServers / hookCatalog は拡張パッケージを合成した後の実効値。
-// executionMode はコマンド実行の隔離方式（Linux の cgroup か、開発用のプロセスグループ）。
+// 【補足】拡張設定を適用した結果の「実効設定バンドル」。base* は拡張パッケージを合成する前の
+// 基本（base）の MCP サーバーと Hook カタログ、mcpServers / hookCatalog は合成後の実効値。
+// executionMode はコマンド実行の隔離方式（Linux の cgroup か、開発用のプロセスグループ）【推測】。
 export interface ManagedExtensionEffectiveBundle {
   readonly kind: 'managed-extension-config-bundle';
   readonly formatVersion: 1;
@@ -131,7 +131,7 @@ export interface ManagedExtensionEffectiveBundle {
   readonly hookCatalog: ManagedHookCatalogPin | null;
 }
 
-// 【補足】ランタイムが prepare（ダウンロード・検証・展開）を終えたパッケージと、その結果全体。
+// 【補足】ランタイムが prepare（準備。【推測】パッケージの取得・検証・展開）を終えたパッケージと、その結果全体。
 // 2 段階適用（prepare → activate）の 1 段目の応答として使われる。
 export interface ManagedExtensionPreparedPackage {
   readonly pin: ManagedExtensionPin;

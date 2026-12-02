@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// 【補足】このファイルの役割: チャネル連携（Slack/DingTalk 等の外部チャットとの接続）の
+// 【補足】このファイルの役割: チャネル連携（DingTalk/Telegram/メール等の外部チャットとの接続。アダプターは packages/channels/*）の
 // 永続レコード 2 種のスキーマ検証と状態遷移ルールを定義する。
 // - ChannelRoute（managed-channel_route）: 外部チャットのスコープ（送信者/チャット/スレッド）と
 //   1 つのセッションの対応付け（ルーティング）

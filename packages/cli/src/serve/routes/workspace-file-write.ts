@@ -50,7 +50,8 @@ import type { WorkspaceRegistry } from '../workspace-registry.js';
 //   - bridge: ACP セッションブリッジ。登録済みクライアント ID の確認に使う（プライマリ用）。
 //   - mutate: 変更系ルート用の認可ゲート（Express ミドルウェア）を作るファクトリ。
 //   - parseClientId: X-Qwen-Client-Id ヘッダーの検証。null なら 400 送信済み。
-//   - safeBody: req.body を安全に Record として取り出すヘルパー（JSON でない場合も空オブジェクト等にする【推測】）。
+//   - safeBody: req.body を安全な Record として取り出すヘルパー（server/request-helpers.ts）。
+//     オブジェクト以外は空オブジェクトにし、`__proto__` 等のプロトタイプ汚染キーを除去する。
 interface RegisterDeps {
   bridge: AcpSessionBridge;
   mutate: (opts?: { strict?: boolean }) => RequestHandler;
@@ -277,6 +278,9 @@ async function handlePostFileWrite(
   });
   try {
     let resolved: ResolvedPath;
+    // 【補足】create の場合はまだ存在しないファイルなので、パス全体ではなく
+    // 親ディレクトリだけを resolve する。その前に、ディレクトリ形のパス（末尾 `/`）、
+    // NUL 文字、`.`/`..` の葉名、および（SSH ワークスペース以外で）怪しいパターンを拒否する。
     if (mode === 'create') {
       const basename = path.basename(queryPath);
       if (
@@ -295,6 +299,7 @@ async function handlePostFileWrite(
         );
       }
       // Resolve only the parent so no-clobber checks see the requested leaf.
+      // 親だけを解決し、上書き禁止（no-clobber）チェックが要求された葉（ファイル名）そのものを見られるようにする。
       const parent = await fs.resolve(path.dirname(queryPath), 'list');
       resolved = path.join(parent, basename) as ResolvedPath;
     } else {
@@ -325,6 +330,10 @@ async function handlePostFileWrite(
   }
 }
 
+// 【補足】POST /file/edit: ファイル内の oldText を newText に 1 か所置換する
+// （レスポンスの replacements は常に 1）。expectedHash 必須で、読み取り後に
+// 他者が変更していれば拒否される。oldText が見つからない/複数ある場合の扱いは
+// fs.editAtomic() 側の FsError に委ねる。
 async function handlePostFileEdit(
   req: Request,
   res: Response,
@@ -390,6 +399,9 @@ async function handlePostFileDelete(
 ): Promise<void> {
   const ROUTE = 'POST /workspaces/:workspace/file/delete';
   // Deletion must use the resolved runtime, never the primary fallback.
+  // 削除は必ず解決済みのランタイムを使い、プライマリへのフォールバックは決してしない。
+  // 【補足】このハンドラーは修飾付きルートからしか登録されないので、ルートコンテキストは
+  // 必ず存在する前提。`!` は非 null アサーション（TypeScript に「null ではない」と伝える）。
   const factory = getWorkspaceRouteContext(req)!.runtime.routeFileSystemFactory;
   const filePath = requireBodyString(deps.safeBody(req), 'path', res, ROUTE);
   if (filePath === null) return;
@@ -418,6 +430,9 @@ async function handlePostFileDelete(
   }
 }
 
+// 【補足】従来の非修飾ルート（write / edit のみ）を登録する。Express では
+// app.post(path, ミドルウェア, ハンドラー) の順に実行され、mutate ゲートで
+// 認可に失敗した場合はハンドラーまで到達しない。
 export function registerWorkspaceFileWriteRoutes(
   app: Application,
   deps: RegisterDeps,
@@ -434,6 +449,10 @@ export function registerWorkspaceQualifiedFileWriteRoutes(
   app: Application,
   deps: RegisterDeps & { workspaceRegistry: WorkspaceRegistry },
 ): void {
+  // 【補足】修飾付きの書き込みルートを登録する。resolve() は読み取り版と違い、
+  // requireTrustedWorkspaceRuntime() で「信頼済みワークスペース」であることも要求し、
+  // 未信頼なら 403 を返す（未信頼フォルダへの書き込み・削除を防ぐセキュリティ境界）。
+  // 削除・ディレクトリ作成はこの修飾付きルートにしか存在しない。
   const resolve = (req: Request, res: Response): boolean => {
     const runtime = resolveWorkspaceRuntimeFromParam(
       deps.workspaceRegistry,
@@ -490,6 +509,9 @@ export function registerWorkspaceQualifiedFileWriteRoutes(
   );
 }
 
+// 【補足】POST /workspaces/:workspace/directory/delete: ディレクトリを削除する。
+// SSH ワークスペースや deleteDirectory を実装しない fs では 422 で「未対応」を返す。
+// `fs?.deleteDirectory` はオプショナルチェーンで、fs が undefined でも例外にならない。
 async function handlePostDirectoryDelete(
   req: Request,
   res: Response,
@@ -539,6 +561,8 @@ async function handlePostDirectoryDelete(
   }
 }
 
+// 【補足】POST /workspaces/:workspace/directory/create: ディレクトリを作成し 201 を返す。
+// SSH ワークスペースや createDirectory 未実装の fs では 422。
 async function handlePostDirectoryCreate(
   req: Request,
   res: Response,
@@ -595,7 +619,25 @@ async function handlePostDirectoryCreate(
 // auto-numbered (`name (1).ext`, `name (2).ext`, ...). The fs layer only
 // exposes a no-clobber byte create; the numbered-candidate policy lives here.
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// ファイルアップロード（`POST /file/upload`）
+//
+// ワークスペースへのバイナリの取り込み口。アップロードは決して上書きしない:
+// 名前が埋まっている場合（ファイル、ディレクトリ、またはワークスペース内を指す
+// 最終要素のシンボリックリンク）は自動採番する（`name (1).ext`、`name (2).ext`、…）。
+// fs 層が提供するのは「上書きしないバイト列の作成」だけで、番号付き候補の方針はここにある。
+//
+// 【補足】1 リクエストは次のミドルウェア連鎖で処理される（register*UploadRoutes 参照）:
+//   1. mutate({ strict: true }) … 認可
+//   2. fileUploadAdmission … ボディを読む前の検証（信頼・Content-Type・パス・サイズ・親ディレクトリ準備）
+//   3. fileUploadConcurrencyGate … 同時アップロード数の制限（最大 4、超過は 429）
+//   4. fileUploadBodyParser … express.raw でボディをバッファリング（上限 MAX_UPLOAD_BYTES）
+//   5. handlePostFileUpload … 番号付き候補名で書き込みを試行
+// ボディのバッファリング（メモリ消費）より前に安価な検証を済ませるのが設計意図。
 
+// 【補足】同時アップロード数の上限 / ファイル名のバイト数上限（一般的なファイルシステムの
+// 255 バイト制限）/ 自動採番を試す最大回数。
 const MAX_CONCURRENT_UPLOADS = 4;
 const MAX_UPLOAD_FILENAME_BYTES = 255;
 const NUMBERED_CANDIDATE_CAP = 1000;
@@ -604,16 +646,31 @@ const NUMBERED_CANDIDATE_CAP = 1000;
  * (the missing parent directory is materialized by `mkdir -p` before the
  * body is buffered, so a single request must not be able to spin up an
  * unbounded directory tree ahead of the concurrency gate).
+ *
+ * 日本語
+ * 1 回のアップロードで再帰的に作成できるパス要素数の上限。
+ * （不足している親ディレクトリはボディをバッファリングする前に `mkdir -p` 相当で
+ * 作られるため、同時実行ゲートより前の段階で 1 リクエストが無制限の
+ * ディレクトリツリーを作り出せてはならない。）
  */
 const MAX_UPLOAD_DIR_DEPTH = 64;
 
+// 【補足】同時実行ゲートの「貸出（lease）」。handlerStarted は最終ハンドラーが
+// 実行を開始したかどうか。開始前にレスポンスが終わった（エラー応答・切断）場合は
+// ゲート側のイベントリスナーが枠を返却し、開始後はハンドラーの finally が返却する。
 interface UploadGateLease {
   handlerStarted: boolean;
   release(): void;
 }
 
+// 【補足】WeakMap<Request, ...> はリクエストオブジェクトをキーにした付帯情報の置き場。
+// キーが GC されると自動的にエントリも消えるのでメモリリークしにくい
+// （Java の WeakHashMap に近い）。ミドルウェア間で状態を受け渡すのに使っている。
 const uploadGateLeases = new WeakMap<Request, UploadGateLease>();
 
+// 【補足】同時アップロード数を数える単純なセマフォ（非ブロッキング）。
+// tryAcquire() は空きがあれば枠を確保して true、なければ即 false を返す（待機しない）。
+// server.ts では 1 つのゲートを従来ルートと修飾付きルートで共有している。
 export interface UploadConcurrencyGate {
   tryAcquire(): boolean;
   release(): void;
@@ -635,6 +692,8 @@ export function createUploadConcurrencyGate(
   };
 }
 
+// 【補足】fileUploadAdmission で検証済みの情報。uploadAdmissions（WeakMap）経由で
+// 最終ハンドラー handlePostFileUpload に引き渡される。
 interface UploadAdmission {
   route: string;
   fs: WorkspaceFileSystem;
@@ -648,6 +707,16 @@ interface UploadAdmission {
    * client never wrote — the workspace root's own path when it trips the
    * pattern check, or a symlinked parent whose TARGET name does
    * (`docs -> aux`) — would otherwise fail every upload into the directory.
+   *
+   * 日本語
+   * 受け入れ判定（admission）で `fs.resolve(dir, 'write')` により検証した、
+   * リクエストに書かれたままのディレクトリ文字列。候補名の再解決は正規化済みの
+   * `resolvedDir` からではなく、必ずこの文字列から行う。解決処理は入力全体に対して
+   * `hasSuspiciousPathPattern` を再実行するため、クライアントが書いていない
+   * 正規化後のセグメント（パターン検査に引っかかるワークスペースルート自身のパスや、
+   * リンク先の名前が引っかかるシンボリックリンクの親（`docs -> aux`）など）が
+   * 含まれると、そのディレクトリへのアップロードがすべて失敗してしまう。
+   * 【補足】`aux` は Windows の予約デバイス名の例。
    */
   queryDir: string;
 }
@@ -656,6 +725,8 @@ const uploadAdmissions = new WeakMap<Request, UploadAdmission>();
 
 function splitStemExtension(basename: string): { stem: string; ext: string } {
   // A leading dot (`.env`) is part of the stem, not an extension separator.
+  // 先頭のドット（`.env`）は拡張子の区切りではなく語幹（stem）の一部として扱う。
+  // 【補足】例: 'report.tar.gz' → { stem: 'report.tar', ext: '.gz' }、'.env' → { stem: '.env', ext: '' }。
   const lastDot = basename.lastIndexOf('.');
   if (lastDot <= 0) return { stem: basename, ext: '' };
   return { stem: basename.slice(0, lastDot), ext: basename.slice(lastDot) };
@@ -665,6 +736,13 @@ function splitStemExtension(basename: string): { stem: string; ext: string } {
  * Trim only the stem — on a Unicode code-point boundary — until
  * `stem + suffix + ext` fits `capBytes`. Never trims the extension and never
  * splits a UTF-8 sequence. Returns null when suffix + ext alone cannot fit.
+ *
+ * 日本語
+ * `stem + suffix + ext` が `capBytes` に収まるまで、語幹（stem）だけを
+ * Unicode コードポイント境界で末尾から削る。拡張子は決して削らず、UTF-8 の
+ * バイト列を途中で分断することもない。suffix + ext だけで収まらない場合は null を返す。
+ * 【補足】Array.from(stem) は文字列をコードポイント単位の配列に分解する
+ * （サロゲートペアの絵文字などを 1 文字として扱える）。例: stem='資料', suffix=' (1)', ext='.pdf'。
  */
 function fitFilenameToByteCap(
   stem: string,
@@ -691,6 +769,11 @@ function sendUploadTooLarge(res: Response): void {
   });
 }
 
+// 【補足】同時実行ゲートのミドルウェア。枠が取れなければ 429 + Retry-After: 1。
+// 枠を取れたら lease を登録し、レスポンスの 'finish'（送信完了）/'close'（切断）
+// イベントで「ハンドラー開始前に終わった場合だけ」枠を返す。ハンドラー開始後は
+// handlePostFileUpload の finally で lease.release() を呼ぶ。release() は released
+// フラグで二重返却を防ぐ（冪等）。
 function fileUploadConcurrencyGate(
   gate: UploadConcurrencyGate,
 ): RequestHandler {
@@ -730,12 +813,23 @@ function fileUploadConcurrencyGate(
 // the upload-specific 413 envelope below. Using MAX (not MAX+1) keeps both the
 // parser and `writeBytesAtomic` on the same cap, so no body can slip past the
 // parser and then surface a generic, `maxBytes`-less 413 from the fs layer.
+//
+// 日本語
+// `express.raw` はバッファしたボディが `limit` を「超えた」ときだけ拒否するので、
+// ちょうど MAX_UPLOAD_BYTES のボディは通り、MAX_UPLOAD_BYTES+1 は下のアップロード専用の
+// 413 封筒で拒否される。（MAX+1 ではなく）MAX を使うことで、パーサーと `writeBytesAtomic`
+// の上限が一致し、パーサーを通過したボディが fs 層から `maxBytes` 無しの汎用 413 として
+// 表面化することがなくなる。
+// 【補足】express.raw のエラーを捕まえて、413（大きすぎ）/415（エンコード付きボディ）を
+// 独自の封筒に変換するラッパー。
 export function fileUploadBodyParser(): RequestHandler {
   const raw = express.raw({
     type: 'application/octet-stream',
     limit: MAX_UPLOAD_BYTES,
     // The endpoint contract is raw octets: decoding a Content-Encoding would
     // publish bytes the client never sent (and hash/size of the decoded form).
+    // エンドポイントの契約は「生のオクテット列」。Content-Encoding（gzip 等）を
+    // 復号すると、クライアントが送っていないバイト列（と復号後のハッシュ・サイズ）を公開してしまう。
     inflate: false,
   });
   return (req, res, next) => {
@@ -758,6 +852,9 @@ export function fileUploadBodyParser(): RequestHandler {
         // A client aborting mid-body is routine for large uploads; the gate
         // slot is already released by the pre-handler response-close
         // listener, so the abort must not surface as an unhandled error.
+        // 大きなアップロードではクライアントがボディ送信中に中断するのはよくあること。
+        // ゲートの枠はハンドラー開始前の response 'close' リスナーで既に返却済みなので、
+        // 中断を未処理エラーとして表に出してはならない。
         if ((err as { code?: string }).code === 'ECONNABORTED' || req.aborted) {
           return;
         }
@@ -769,6 +866,19 @@ export function fileUploadBodyParser(): RequestHandler {
   };
 }
 
+// 【補足】アップロードの受け入れ判定ミドルウェア（ボディを読む前に実行）。
+// 手順:
+//   1. 修飾付きならワークスペースのランタイム解決＋信頼チェック、従来ルートなら
+//      isWorkspaceTrusted() が false のとき 403。
+//   2. Content-Type が application/octet-stream 以外なら 415。
+//   3. ?path の検証（ディレクトリ形・階層の深さ・NUL・怪しいファイル名・255 バイト超）。
+//   4. Content-Length が上限超過なら（ボディを読まずに）413。
+//   5. クライアント ID の検証、fs 生成、親ディレクトリを resolve（'write'）し、
+//      無ければ再帰的に作成。ディレクトリでなければ 400。
+//   6. 結果を uploadAdmissions に保存して next()。
+// `void (async () => {...})()` は async の即時実行関数で、Promise は `void` で明示的に捨てる。
+// 例外は Express の next(err) 経路に流さず、内側の try-catch で sendFsError により
+// 統一のエラー封筒へ変換している。
 function fileUploadAdmission(
   deps: RegisterDeps & { workspaceRegistry?: WorkspaceRegistry },
   opts: {
@@ -827,6 +937,8 @@ function fileUploadAdmission(
         const basename = path.basename(queryPath);
         // `path.dirname`/`path.basename` silently normalize a trailing slash,
         // so a directory-shaped path must be rejected before they run.
+        // `path.dirname`/`path.basename` は末尾のスラッシュを黙って正規化してしまうので、
+        // ディレクトリ形のパスはそれらの結果を使う前に拒否しなければならない。
         if (
           queryPath.endsWith('/') ||
           basename.length === 0 ||
@@ -839,6 +951,8 @@ function fileUploadAdmission(
         // The missing parent directory is created recursively before the
         // body is buffered; bound how much tree a single request may
         // materialize ahead of the concurrency gate.
+        // 不足している親ディレクトリはボディをバッファする前に再帰的に作成されるので、
+        // 同時実行ゲートより前に 1 リクエストが作れるツリーの量を制限する。
         if (dir.split('/').filter(Boolean).length > MAX_UPLOAD_DIR_DEPTH) {
           sendParseError(
             res,
@@ -849,6 +963,8 @@ function fileUploadAdmission(
         }
         // Reject statically detectable bad names before taking a gate slot
         // and buffering the body; fs.resolve would throw on them anyway.
+        // 静的に検出できる不正な名前は、ゲートの枠を取ってボディをバッファする前に拒否する。
+        // どのみち fs.resolve でも例外になる。
         if (queryPath.includes('\0')) {
           sendParseError(res, ROUTE, 'path must not contain null bytes');
           return;
@@ -900,6 +1016,8 @@ function fileUploadAdmission(
           if (isFsError(err) && err.kind === 'path_not_found') {
             // The target directory may not exist yet (e.g. a configured
             // drop folder); create it, including missing parents.
+            // 対象ディレクトリがまだ存在しないことがある（例: 設定済みの受け取り用フォルダ）。
+            // 不足している親も含めて作成する。
             await fs.mkdir(resolvedDir, { recursive: true });
             dirStat = await fs.stat(resolvedDir);
           } else {
@@ -932,6 +1050,14 @@ function fileUploadAdmission(
   };
 }
 
+// 【補足】アップロードの最終ハンドラー。受け入れ判定の結果を取り出し、
+// n=0（元の名前）, 1, 2, … の候補名で順に書き込みを試す:
+//   - 候補を resolve した結果が単純結合パスと異なる → ワークスペース内シンボリックリンクが
+//     その名前を占有しているので次の番号へ。
+//   - ELOOP（シンボリックリンクの循環）→ 名前が埋まっているだけとみなして次へ。
+//   - writeBytesAtomic が file_already_exists → 次へ（上書きしない）。
+//   - 成功 → 201、上限 NUMBERED_CANDIDATE_CAP 回で空きが無ければ 409。
+// finally で WeakMap のエントリ削除とゲート枠の返却を必ず行う。
 async function handlePostFileUpload(
   req: Request,
   res: Response,
@@ -954,6 +1080,9 @@ async function handlePostFileUpload(
     // A client disconnect during the async admission window lets the body
     // parser continue with `req.body === undefined`; writing anyway would
     // publish a phantom 0-byte file nobody requested.
+    // 非同期の受け入れ判定の間にクライアントが切断すると、ボディパーサーは
+    // `req.body === undefined` のまま処理を続ける。それでも書き込むと、
+    // 誰も要求していない 0 バイトの幽霊ファイルが公開されてしまう。
     if (req.aborted || res.closed) return;
     const body = req.body;
     const data =
@@ -987,6 +1116,9 @@ async function handlePostFileUpload(
         // A symlink CYCLE occupying the candidate (ELOOP) is merely an
         // occupied name — number on like the other occupied cases. Boundary
         // escapes and other resolution failures stop the loop.
+        // 候補名をシンボリックリンクの「循環」（ELOOP）が占有しているのは、単に名前が
+        // 埋まっているだけ — 他の占有ケースと同様に次の番号へ進む。境界外への脱出や
+        // その他の解決失敗ではループを止める。
         if (
           isFsError(err) &&
           err.kind === 'symlink_escape' &&
@@ -999,6 +1131,7 @@ async function handlePostFileUpload(
       }
       if ((resolved as string) !== candidateAbs) {
         // An in-workspace symlink already occupies this name; number on.
+        // ワークスペース内のシンボリックリンクがこの名前を既に占有している。次の番号へ。
         continue;
       }
       try {
@@ -1033,6 +1166,9 @@ async function handlePostFileUpload(
   }
 }
 
+// 【補足】アップロードルート登録用の依存。従来ルートは isWorkspaceTrusted（プライマリの
+// 信頼判定が権威的な場合のみ server.ts が渡す）、修飾付きルートは workspaceRegistry を持つ。
+// どちらも同じ uploadGate インスタンスを共有する。
 export interface FileUploadLegacyDeps extends RegisterDeps {
   uploadGate: UploadConcurrencyGate;
   isWorkspaceTrusted?: () => boolean;

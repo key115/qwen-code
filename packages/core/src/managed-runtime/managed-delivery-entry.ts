@@ -90,8 +90,9 @@ export interface ManagedDeliveryObservationEntry
 export type ManagedMonitorStopReason = 'exited' | 'max_events' | 'idle_timeout';
 
 /** The exit proof and the final manifest revision of a background run. （バックグラウンド実行の終了証明と最終マニフェスト改訂） */
-// 【補足】evidence は終了コード / シグナル（どちらか一方は必ず非 null）。証拠が取れない場合は null。
-// stopRequested は停止要求によって終わったかどうか。manifestRef は出力が無い場合 null。
+// 【補足】evidence はプロセスの終了コード / シグナル（パース時に少なくとも一方が非 null であることを要求）。
+// 終了の証拠が無い場合は evidence 自体が null。stopRequested は停止が要求されていたかどうか。
+// manifestRef は出力キャプチャのマニフェストが無い場合 null。
 export interface ManagedDeliveryTerminalEntry extends ManagedDeliveryEntryBase {
   readonly kind: 'terminal';
   readonly envelope: ToolResultEnvelope;

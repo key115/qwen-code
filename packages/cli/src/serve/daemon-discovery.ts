@@ -519,7 +519,7 @@ export function removeDaemonDiscovery(
 
 // 【補足】pid のプロセスが生きているかを判定する。`process.kill(pid, 0)` はシグナル 0 を送る
 // （実際には何も送らず、存在確認と権限チェックだけを行う Unix の慣用句）。成功すれば生存、
-// ESRCH（存在しない）なら false。PID 名前空間が異なる場合は結果が信用できない点に注意
+// EPERM 以外のエラー（ESRCH: プロセスが存在しない など）なら false。PID 名前空間が異なる場合は結果が信用できない点に注意
 // （DaemonDiscoveryRecord.pidNamespace の説明を参照）。呼び出し元: commands/daemon.ts, commands/attach.ts。
 export function isProcessAlive(pid: number): boolean {
   try {

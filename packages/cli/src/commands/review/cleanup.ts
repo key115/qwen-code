@@ -11,6 +11,27 @@
 //   - Remove any .qwen/tmp/qwen-review-<target>-* side files.
 //
 // The command is idempotent — missing files / branches are silent OK.
+//
+// 日本語
+// /review のステップ 9 で行うレビュー後の後片付け。
+//   - PR が対象なら、`qwen review submit` を経由しない書き込みがなかったか PR を監査する。
+//   - 一時ワークツリー .qwen/tmp/review-pr-<n> を削除する。
+//   - ローカルのブランチ参照 qwen-review/pr-<n> を削除する。
+//   - .qwen/tmp/qwen-review-<target>-* の付随ファイルを削除する。
+//
+// このコマンドは冪等（idempotent）で、ファイルやブランチが既にない場合も黙って成功とする。
+
+// 【補足】このファイルの役割: `qwen review cleanup <target>` サブコマンドの実装。
+// `/review` スキル（packages/core/src/skills/bundled/review/SKILL.md）の最終ステップで呼ばれ、
+// packages/cli/src/commands/review.ts で yargs のサブコマンドとして登録される。
+// runCleanup() が本体で、おおまかな順序は次のとおり:
+//   1) reapOrphanedCaptureServers(): 異常終了した capture-tui の tmux サーバーをホスト全体で回収
+//   2) 対象名・作業ディレクトリ・.qwen/tmp のシンボリックリンクを検査し、危険なら中止
+//   3) PR 対象（pr-<n>）なら、他セッションのリース（lease）確認 → auditPrWrites() による書き込み監査
+//      → ワークツリー群・ベースツリーのロック・ブランチ参照の削除
+//   4) .qwen/tmp/qwen-review-<target>-* の付随ファイルを削除（診断用の証拠は保持）
+//   5) 破棄に失敗がなければワークツリーのリースを解放（services/review-worktree-lease.ts）
+// 書き込み監査は「submit 以外での書き込み」を検出する仕掛け線（tripwire）で、GitHub は gh、Aone は a1 CLI を使う。
 
 import type { CommandModule } from 'yargs';
 import { execFileSync } from 'node:child_process';
@@ -68,7 +89,7 @@ interface CleanupArgs {
   target: string;
 }
 
-/** An issue comment, as listed by `GET /issues/{n}/comments`. */
+/** An issue comment, as listed by `GET /issues/{n}/comments`. （`GET /issues/{n}/comments` が返す Issue コメント。PR の通常の会話コメントもこの API で取得する） */
 export interface RawIssueComment {
   id: number;
   user?: { login: string } | null;
@@ -84,6 +105,12 @@ export interface RawIssueComment {
  * `<!-- qwen-triage:… -->`, …). In CI the review runs under the same bot
  * account those workflows post from, and a push mid-review triggers them —
  * without this filter every such comment would be flagged as a bypass.
+ *
+ * 日本語
+ * このリポジトリ自身の自動化が付けるボットコメントの目印の接頭辞
+ * （`<!-- qwen-review-ack -->`、`<!-- qwen-pr-precheck:… -->`、`<!-- qwen-triage:… -->` など）。
+ * CI ではレビューがそれらのワークフローと同じボットアカウントで動き、レビュー中のプッシュで
+ * それらが起動する。このフィルタがないと、そうしたコメントがすべて迂回（bypass）として報告される。
  */
 const AUTOMATION_MARKER = '<!-- qwen-';
 
@@ -92,6 +119,11 @@ const AUTOMATION_MARKER = '<!-- qwen-';
  * the test there keeps a hand-posted summary that merely QUOTES a marked
  * comment (or deliberately embeds the marker mid-body to hide) visible to
  * the tripwire.
+ *
+ * 日本語
+ * ボットのワークフローは目印を本文の「1 行目」に置く。判定を先頭に固定することで、目印付きコメントを
+ * 引用しただけの手動投稿の要約（あるいは隠れるために目印を本文の途中へ意図的に埋め込んだもの）を、
+ * 仕掛け線（tripwire）から見えるままにしておける。
  */
 function isAutomationComment(body: string | null | undefined): boolean {
   return (body ?? '').trimStart().startsWith(AUTOMATION_MARKER);
@@ -104,11 +136,17 @@ function isAutomationComment(body: string | null | undefined): boolean {
  * hide bypass writes made in the first moments of the review. Two minutes
  * errs toward over-flagging (fail-safe — the warning copy frames a flagged
  * write as most likely an external same-account one, not a bypass).
+ *
+ * 日本語
+ * 記録された監査期間の開始時刻から差し引く時計ずれ（clock skew）の許容幅。`fetchedAt` はローカルの
+ * 時刻で、GitHub サーバー側の時刻と比較される。ローカル時計が進んでいると、レビュー開始直後に行われた
+ * 迂回書き込みが見えなくなってしまう。2 分という値は過剰報告寄り（fail-safe）に倒している
+ * （警告文は、検出した書き込みを迂回というより同一アカウントによる外部の書き込みである可能性が高いと伝える）。
  */
 const CLOCK_SKEW_MS = 2 * 60 * 1000;
 
 export interface WindowWrites<T> {
-  /** Created inside the window by the reviewing account — the incident shape. */
+  /** Created inside the window by the reviewing account — the incident shape. （レビュー実行アカウントが期間内に作成したもの。問題となる典型的な形） */
   posted: T[];
   /** Created before the window but edited inside it. On GitHub, reactions do
    * NOT bump an issue comment's `updated_at` (verified empirically), so an
@@ -116,6 +154,11 @@ export interface WindowWrites<T> {
    * only UNRESOLVED comments — a resolution bumps `updatedAt` exactly like
    * an edit, so a resolved comment's `updatedAt` is not an edit signal (see
    * findUnsanctionedAoneComments); what else bumps it there is unverified. */
+  // 期間より前に作成され、期間内に編集されたもの。GitHub ではリアクションで Issue コメントの
+  // `updated_at` は更新されない（実測済み）ため、ここに入るのは本文の実際の編集である。
+  // Aone の edited 側はさらに「未解決（UNRESOLVED）」のコメントだけを見る。解決操作も編集と同じく
+  // `updatedAt` を更新するため、解決済みコメントの `updatedAt` は編集の印にならない
+  // （findUnsanctionedAoneComments 参照）。Aone で他に何が更新するかは未検証。
   edited: T[];
 }
 
@@ -140,6 +183,23 @@ export interface WindowWrites<T> {
  * its summary with `gh pr comment`, printed no completion line, and nothing
  * anywhere noticed. Prose bans are exactly what compression loses, so the
  * detection has to live in the deterministic layer that always runs.
+ *
+ * 日本語
+ * レビュー期間内にレビュー実行アカウントが行った Issue コメントの書き込みを返す。
+ *
+ * `/review` で認められた書き込みは `qwen review submit` だけで、これは「レビュー」を投稿し、
+ * Issue コメントは決して投稿しない。したがって、期間内にレビュー実行アカウントが作成した
+ * （または編集した。ステップ 7 の禁止は編集も対象で、`?since=` は `updated_at` で絞り込むため
+ * 編集された行も応答に含まれる）Issue コメントは、submit の関門を迂回した書き込み、ユーザーが別の
+ * 端末から手で行ったもの、同じアカウントで動く別のワークフローのいずれかである。下の警告は
+ * この 3 つの解釈を示し、人間に判断を委ねる。認められた出力と重なりがないので、突き合わせの
+ * 記録も不要。このリポジトリ自身の自動化の目印を持つコメントは除外する。CI ではレビュー実行
+ * アカウントが precheck/triage の投稿に使うボットそのものだからである。
+ *
+ * これは壁ではなく仕掛け線（tripwire）である。関門自体は `submit` にある（許可のない投稿を拒否する）が、
+ * モデルが submit を「呼ばなく」なれば回り込める。実際に社内利用（dogfooding）で、コンテキスト圧縮が
+ * 4 回起きた後の実行が `gh pr comment` で要約を手動投稿し、完了行も出さず、どこも気付かなかった。
+ * 文章による禁止は圧縮でまさに失われるものなので、検出は常に実行される決定的な層に置く必要がある。
  */
 export function findUnsanctionedIssueComments(
   comments: RawIssueComment[],
@@ -164,19 +224,21 @@ export function findUnsanctionedIssueComments(
   };
 }
 
-/** An MR comment, as listed by `a1 repo mr comment list --format json`. */
+/** An MR comment, as listed by `a1 repo mr comment list --format json`. （`a1 repo mr comment list --format json` が返す Aone の MR コメント） */
 export interface RawAoneComment {
   id: number;
   note?: string;
   author?: { username?: string } | null;
-  /** ISO-8601 with a NUMERIC utc offset — Aone stamps `+08:00`, not `Z`. */
+  /** ISO-8601 with a NUMERIC utc offset — Aone stamps `+08:00`, not `Z`. （数値の UTC オフセット付き ISO-8601。Aone は `Z` ではなく `+08:00` を付ける） */
   createdAt?: string;
   updatedAt?: string;
   /** 1 when the discussion is resolved. The DEFAULT comment list excludes
    * resolved comments; the `--resolved` query returns (only) the resolved
    * root inline ones (measured). */
+  // 議論（discussion）が解決済みなら 1。既定のコメント一覧は解決済みコメントを含まない。
+  // `--resolved` 指定の問い合わせは、解決済みのルートの行内コメント「だけ」を返す（実測）。
   closed?: number;
-  /** Present on inline comments, absent on global ones. */
+  /** Present on inline comments, absent on global ones. （行内コメントにはあり、MR 全体へのコメントにはない） */
   path?: string;
   line?: number;
 }
@@ -206,6 +268,24 @@ export interface RawAoneComment {
  * union lists it, but the posted arm keys on creation inside the window and
  * the edited arm drops resolved comments, so a resolved comment is judged
  * by creation only (design doc #9617).
+ *
+ * 日本語
+ * 認証済みアカウントが期間内に行った MR コメントの書き込みのうち、submit の受領記録（receipt）が
+ * 保証しないものを返す。{@link findUnsanctionedIssueComments} の Aone 版で、プラットフォームの違う点だけが異なる。
+ * 1 つ目: Aone では認められた submit が「コメント」を投稿する（行内の指摘と要約。Aone にはレビュー
+ * オブジェクトがない）。そのため、認められたものか迂回かは submit が書いた受領記録との ID 照合で決める。
+ * GitHub 版は submit がコメントを投稿しないので、コメントについて受領記録を必要としない。
+ * （保証は投稿時点のみ: 保証済みコメントを期間内に「編集」した場合はこの仕掛け線から見えない。
+ * その `updatedAt` の更新は解決などの状態変化と区別できず、検出すると正常な実行まで報告してしまうため。
+ * そもそも a1 にはコメント編集のサブコマンドがない。設計書 #9617 で明示された残存リスク。）
+ * 2 つ目: Aone の時刻は数値オフセット（`+08:00`）を持つので、期間の比較はエポックミリ秒に変換して行う。
+ * 異なるオフセット同士の文字列比較は時刻そのものではなく現地の壁時計の順になってしまう
+ * （`07:30+08:00` は「前日」の 23:30Z なのに、`…T23:00Z` の境界文字列より後ろに並ぶ）。
+ * 3 つ目: 解決済みコメントの `updatedAt` は解決した時刻で、本文編集と区別できない。そのため edited 側は
+ * 解決済みコメントを完全に除外する。投稿後に解決された迂回は posted 側で検出できる。
+ * この除外により 3 つ目の残存リスクが生じる: 期間前に作られ保証されていないコメントの「編集」は、
+ * その議論が解決されると見えなくなる。`--resolved` との和集合には載るが、posted 側は期間内の作成を、
+ * edited 側は解決済みを除外するので、解決済みコメントは作成時刻だけで判定される（設計書 #9617）。
  */
 export function findUnsanctionedAoneComments(
   comments: RawAoneComment[],
@@ -239,6 +319,11 @@ export function findUnsanctionedAoneComments(
  * Fields the audit needs from the fetch report. The report is the carrier
  * (not the worktree lease) because it is written on every PR run — the lease
  * only exists when the session env vars are set.
+ *
+ * 日本語
+ * 監査が fetch レポート（fetch-pr が書く JSON）から必要とする項目。運び手がワークツリーのリースではなく
+ * このレポートなのは、レポートが PR の実行ごとに必ず書かれるのに対し、リースはセッション用の
+ * 環境変数が設定されたときにしか存在しないため。
  */
 interface AuditWindow {
   prNumber: string;
@@ -247,11 +332,14 @@ interface AuditWindow {
   /** Earliest window opening across drift restarts (fetch-pr preserves it);
    * falls back to fetchedAt for reports written before it existed. A restart
    * must not blind the audit to writes made during the abandoned attempt. */
+  // ドリフト（PR 先端の変化）による再開をまたいだ最も早い期間開始時刻（fetch-pr が保持する）。
+  // この項目がない古いレポートでは fetchedAt で代用する。再開によって、放棄された試行中に行われた
+  // 書き込みが監査から見えなくなってはならない。
   auditSince: string;
   host: string | null;
 }
 
-/** A review, as listed by `GET /pulls/{n}/reviews`. */
+/** A review, as listed by `GET /pulls/{n}/reviews`. （`GET /pulls/{n}/reviews` が返す PR レビュー） */
 export interface RawReview {
   id: number;
   user?: { login: string } | null;
@@ -271,6 +359,16 @@ export interface RawReview {
  * last would flag the earlier legitimate review as a bypass. No receipt
  * vouches for nothing: with zero sanctioned writes recorded, every in-window
  * review by the account is flagged (fail-safe).
+ *
+ * 日本語
+ * レビュー実行アカウントが期間内に提出したレビューのうち、submit の受領記録が保証しないものを返す。
+ * ステップ 7 の禁止はこの経路（`gh pr review` や `pulls/<n>/reviews` への直接 POST）も対象とする。
+ * Issue コメントと違い、ここには正当なレビューも現れうる（認められた submit が 1 件投稿する）ので、
+ * 認められたものか迂回かは submit が書いた受領記録との ID 照合で決める。
+ * 受領記録が保証するのは 1 件ではなく ID の「集合」である。期間はドリフトによる再開をまたぐため、
+ * 認められた submit が 2 回含まれることがあり、最後の 1 件だけを除外すると前の正当なレビューが
+ * 迂回として報告されてしまう。受領記録がなければ何も保証しない。認められた書き込みの記録が
+ * ゼロなら、期間内のそのアカウントのレビューはすべて報告する（fail-safe）。
  */
 export function findUnsanctionedReviews(
   reviews: RawReview[],
@@ -301,6 +399,10 @@ function readAuditWindow(
     // Only ENOENT means "no report"; any other failure (permissions, EISDIR,
     // I/O) is a different problem and pointing the operator at "no fetch
     // report" sends them the wrong way.
+    //
+    // 日本語
+    // 「レポートがない」を意味するのは ENOENT だけ。それ以外の失敗（権限、EISDIR、I/O）は
+    // 別の問題で、操作者を「fetch レポートがない」へ誘導すると見当違いの方向に向かわせてしまう。
     const code = (err as NodeJS.ErrnoException).code;
     return code === 'ENOENT'
       ? { skip: 'no fetch report' }
@@ -325,6 +427,11 @@ function readAuditWindow(
     // hold them to the same standard the rest of this surface applies
     // (HOSTNAME_RE in setGhHost, safeTarget in paths). The cross-check
     // against the cleanup target is strictly stronger than a shape test.
+    //
+    // 日本語
+    // レポートはディスク上のファイルなので、その値を gh api のパスに使う前に、このコマンド群の他の箇所と
+    // 同じ基準（setGhHost の HOSTNAME_RE、paths の safeTarget）で検査する。
+    // cleanup の対象との突き合わせは、形式の検査より厳密に強い。
     if (report.prNumber !== expectedPrNumber) {
       return {
         skip: `fetch report is for PR ${report.prNumber}, not ${expectedPrNumber}`,
@@ -359,6 +466,10 @@ function readAuditWindow(
  * One receipt-read axis: parse the shared receipt file through the given
  * axis parser and collect the ids. Absent or unreadable is an EMPTY set —
  * vouching for nothing (fail-safe), never a throw.
+ *
+ * 日本語
+ * 受領記録の読み取り軸 1 つ分: 共有の受領ファイルを指定された軸のパーサーで解析し、ID を集める。
+ * ファイルがない・読めない場合は空集合で、何も保証しない扱い（fail-safe）。例外は投げない。
  */
 function readReceiptAxis(
   target: string,
@@ -378,6 +489,11 @@ function readReceiptAxis(
  * none did. The shape parse is shared with submit's writer
  * (`lib/receipt.ts`); only the empty-case wrapper (a `Set` here, `[]` there)
  * differs.
+ *
+ * 日本語
+ * このセッションで認められた submit が記録したレビュー ID の集合。記録がなければ空。
+ * 形式の解析は submit 側の書き込み処理（`lib/receipt.ts`）と共有しており、空の場合の
+ * 包み方（ここでは `Set`、あちらでは `[]`）だけが異なる。
  */
 function readSubmitReceipt(target: string): Set<number> {
   return readReceiptAxis(target, parseReceiptIds);
@@ -390,6 +506,13 @@ function readSubmitReceipt(target: string): Set<number> {
  * the audit's sanctioned-vs-bypass ruling keys on comment ids. Empty
  * vouches for nothing: every in-window comment by the account is flagged
  * (fail-safe), exactly as an empty review-id set does on GitHub.
+ *
+ * 日本語
+ * このセッションで Aone の submit が記録したコメント ID の集合。記録がなければ空。
+ * {@link readSubmitReceipt} と同じファイルを、共有パーサーのコメント ID 側で読む。Aone では認められた
+ * 書き込みが「コメント」を投稿するため、監査の判定はコメント ID を基準にする。空なら何も保証せず、
+ * 期間内のそのアカウントのコメントはすべて報告される（fail-safe）。GitHub で空のレビュー ID 集合が
+ * そうなるのと同じ。
  */
 function readAoneSubmitReceipt(target: string): Set<number> {
   return readReceiptAxis(target, parseReceiptCommentIds);
@@ -401,6 +524,11 @@ function readAoneSubmitReceipt(target: string): Set<number> {
  * first non-empty line is the opening brace; the `message` field is the
  * cause there, so it wins when present, and an object carrying no usable
  * one is flattened whole — the line scan would render just the brace. */
+// 意味のある最初の行を返す。gh は HTTP・認証・DNS の原因を stderr に出し、`err.message` は
+// 汎用の「Command failed」の包みであることが多い。a1 の失敗の仕方は違い、stderr に整形済みの
+// JSON エラーオブジェクトを出すので、最初の空でない行は開き波括弧になる。そこでは `message`
+// フィールドが原因なので、あればそれを優先する。使える message がないオブジェクトは全体を
+// 1 行に平坦化する（行単位の走査では波括弧だけが表示されてしまう）。
 function briefErrorLine(err: unknown): string {
   const stderr = (err as { stderr?: unknown }).stderr;
   if (typeof stderr === 'string') {
@@ -412,6 +540,7 @@ function briefErrorLine(err: unknown): string {
       return JSON.stringify(parsed);
     } catch {
       // Not a JSON error object — fall through to the line scan.
+      // JSON のエラーオブジェクトではない。下の行単位の走査に進む。
     }
     const line = stderr.split('\n').find((l) => l.trim().length > 0);
     if (line) return line.trim();
@@ -428,6 +557,12 @@ function briefErrorLine(err: unknown): string {
  * without that, a skipped audit and a clean window produce identical
  * output, and the tripwire's off state is indistinguishable from its
  * all-clear state.
+ *
+ * 日本語
+ * 設計上ベストエフォート: cleanup は冪等でオフラインでも安全である必要があるので、ここでの失敗
+ * （gh がない、認証なし、ネットワークなし、レポートなし）は cleanup を失敗させず監査を省略する。
+ * 省略の理由は必ず STDERR に出す。そうしないと監査の省略と問題のない期間が同じ出力になり、
+ * 仕掛け線が「無効」の状態と「異常なし」の状態を区別できなくなる。
  */
 function auditPrWrites(target: string, prNumber: string): void {
   const skipNote = (reason: string) =>
@@ -447,6 +582,15 @@ function auditPrWrites(target: string, prNumber: string): void {
   // MRs against GitHub: a hostless report hit github.com, a recorded Aone
   // host pointed gh at a host it has no auth on — both skipped the audit,
   // leaving Aone with no tripwire at all (#9617).
+  //
+  // 日本語
+  // 監査の実装先は fetch が動いたプラットフォームで決める。記録されたホストが第一の根拠
+  // （スキルはプラットフォームと通信するすべてのサブコマンドに --host を渡す）。ホストのない
+  // レポートでは、作業ディレクトリのクローンの origin で判定する（レジストリ自身の既定の判定順）。
+  // これにより、--host を省いた番号だけの Aone 実行も、github.com の同名リポジトリを問い合わせる
+  // のではなく a1 経由で監査される。以前の誤った振り分けでは Aone の MR を GitHub に対して監査していた:
+  // ホストのないレポートは github.com に問い合わせ、Aone のホストが記録されていれば認証のない
+  // ホストへ gh を向けた。どちらも監査を省略し、Aone には仕掛け線がまったくない状態だった（#9617）。
   if (detectPlatformKind({ host: window.host ?? undefined }) === 'aone') {
     try {
       auditAoneMrWrites(target, window);
@@ -459,12 +603,21 @@ function auditPrWrites(target: string, prNumber: string): void {
   // of this block — cleanup runs last today, but a future caller after it (or
   // a second auditPrWrites) would otherwise inherit the Enterprise host. Save
   // and restore around the block.
+  //
+  // 日本語
+  // 監査は gh を PR のホストに向けるが、その上書きをこのブロックの外に漏らしてはならない。
+  // 現在 cleanup は最後に実行されるが、将来この後に呼ばれる処理（あるいは 2 回目の auditPrWrites）が
+  // Enterprise のホスト設定を引き継いでしまう。そこでブロックの前後で保存・復元する。
   const prevHost = getGhHost();
   try {
     setGhHost(window.host ?? undefined);
     // The boundary backs off from the recorded opening: fetchedAt is local
     // time compared against GitHub's server timestamps (see CLOCK_SKEW_MS),
     // and auditSince already reaches back across drift restarts.
+    //
+    // 日本語
+    // 境界は記録された開始時刻から少し戻す。fetchedAt はローカル時刻で、GitHub サーバーの時刻と比べるため
+    // （CLOCK_SKEW_MS 参照）。auditSince はドリフトによる再開をまたいで既に遡っている。
     const boundary = new Date(
       Date.parse(window.auditSince) - CLOCK_SKEW_MS,
     ).toISOString();
@@ -480,6 +633,10 @@ function auditPrWrites(target: string, prNumber: string): void {
     );
     // The common case; skipping currentUser() here saves a network round
     // trip on every clean cleanup.
+    //
+    // 日本語
+    // よくあるケース。ここで currentUser() を省くと、問題のない cleanup のたびに
+    // ネットワーク往復を 1 回節約できる。
     if (comments.length === 0 && reviews.length === 0) return;
     const me = currentUser();
     const { posted, edited } = findUnsanctionedIssueComments(
@@ -548,10 +705,30 @@ function auditPrWrites(target: string, prNumber: string): void {
  * the stated non-goal, hardened in #9274, not a defect this sweep can close
  * from here. The type guard below rejects the redirections that arise
  * WITHOUT such a rename; it does not pretend to more.
+ *
+ * 日本語
+ * capture-tui 自身の回収処理が届かなかったキャプチャ用 tmux サーバーを回収する。SIGKILL や OOM で
+ * 落ちたハーネスは finally もシグナルハンドラーも通らず、専用サーバーはペイン保持プロセスの上限付き
+ * 待機ループが切れるまで（最大 3 時間）生き続ける。設定を持たないこのサーバーを破棄するものは他になく、
+ * その間の回収役はこの掃除（または手動の kill-server）だけである。起動プロセスの pid はまさにこのために
+ * ソケット名に含まれており、pid が死んでいるソケットは孤児（orphan）である。
+ * 回収に失敗した場合は stderr に記し、「Nothing to clean」の表示を抑止する。ただし対象単位の
+ * ワークツリーのリースは保持しない。この掃除はホスト全体が対象で、無関係なレビューの孤児が、出力上
+ * 何のつながりもないままこのレビューのリースを詰まらせてしまうため。
+ *
+ * 孤児の判定は「名前」と「起動 pid が死んでいること」で、これが正しいのは capture-tui が述べる
+ * 前提（そのヘッダー参照）の下だけ: 同一 uid の能動的な攻撃者がいなければ、キャプチャ形式の名前で
+ * 起動 pid が死んだソケットを残すのはクラッシュしたキャプチャだけである。同一 uid のプロセスが、生きている
+ * 別のソケットをキャプチャ形式の名前（死んだ pid を選んだもの）に「リネーム」すると、この判定は破られる。
+ * その項目は本物の孤児と、名前で探す掃除が読めるどの信号でも区別できない普通のソケットになり、追加できる
+ * どの信号もその攻撃者の手が届く（ディスク上の pid 記録は同一 uid で書き換え可能、生きたサーバーの形も
+ * 同一 uid で偽装可能）。これは #9274 で強化された明示的な非目標であり、ここから塞げる欠陥ではない。
+ * 下の型ガードは、そうしたリネーム「なし」で生じるリダイレクトを拒否するもので、それ以上を装うものではない。
  */
 function reapOrphanedCaptureServers(): { reaped: boolean; failed: boolean } {
   const uid = process.getuid?.();
   // tmux is POSIX-only, and so is the socket dir layout below.
+  // tmux は POSIX 専用で、下のソケットディレクトリの構成も同様（Windows では getuid がなく何もしない）。
   if (uid === undefined) return { reaped: false, failed: false };
   // BOTH candidate socket dirs, not one: tmux's own resolution takes the
   // first USABLE base (TMUX_TMPDIR, else /tmp) — a stale profile-exported
@@ -561,12 +738,26 @@ function reapOrphanedCaptureServers(): { reaped: boolean; failed: boolean } {
   // UNTRIMMED, matching tmux: a whitespace-padded TMUX_TMPDIR is used
   // verbatim by tmux (measured: socket under '/tmp/x /tmux-<uid>'), so a
   // trimming sweep scanned a directory tmux never used.
+  //
+  // 日本語
+  // 候補のソケットディレクトリは 1 つではなく両方を見る。tmux 自身は最初に「使える」基点
+  // （TMUX_TMPDIR、なければ /tmp）を採る。プロファイルで export された古い TMUX_TMPDIR が使えない
+  // パスを指していると、実際のソケットは /tmp 配下にあるのに、基点 1 つだけの掃除は永遠に
+  // 違うディレクトリを見続ける（端から端まで実測: 孤児が生きているのに「Nothing to clean」）。
+  // 前後の空白は削らない（tmux に合わせる）。空白を含む TMUX_TMPDIR を tmux はそのまま使う
+  // （実測: ソケットは '/tmp/x /tmux-<uid>' 配下）ので、空白を削る掃除は tmux が使わないディレクトリを見ていた。
   const envBase = process.env['TMUX_TMPDIR'];
   // De-duplicated by the directory the scan actually opens, not the raw
   // string: an alias of /tmp (`/tmp/`, `/tmp/.`, `//tmp` — the same
   // profile-exported family this fallback exists for) survived a
   // string-keyed Set, so both entries joined to the same tmux-<uid> dir and
   // every socket in it was listed, killed and reported TWICE.
+  //
+  // 日本語
+  // 重複除去のキーは生の文字列ではなく、実際に開くディレクトリにする。/tmp の別名
+  // （`/tmp/`、`/tmp/.`、`//tmp`。この代替処理が対象とする、プロファイルで export される値の系統）は
+  // 文字列キーの Set では区別されたまま残り、両方が同じ tmux-<uid> ディレクトリに解決されて、
+  // その中のソケットがすべて 2 回ずつ列挙・kill・報告された。
   const bases: string[] = [];
   const seen = new Set<string>();
   for (const base of [envBase || '/tmp', '/tmp']) {
@@ -575,12 +766,21 @@ function reapOrphanedCaptureServers(): { reaped: boolean; failed: boolean } {
     // `/tmp/`, `/tmp/.` and `//tmp`, but a TMUX_TMPDIR that is a symlink to
     // /tmp still named a different string while opening the same directory,
     // so every socket in it was listed, killed and reported twice.
+    //
+    // 日本語
+    // キーは「解決後の」ディレクトリ。文字列の正規化で `/tmp/`、`/tmp/.`、`//tmp` はまとめられるが、
+    // /tmp へのシンボリックリンクである TMUX_TMPDIR は別の文字列のまま同じディレクトリを開くため、
+    // その中のソケットがすべて 2 回ずつ列挙・kill・報告された。
     let key = dir;
     try {
       key = realpathSync(dir);
     } catch {
       // Not there (or unreadable): the raw path is a fine key, and the
       // scan below reports what it cannot read.
+      //
+      // 日本語
+      // 存在しない（または読めない）場合は生のパスをキーにしてよい。
+      // 読めないものは下の走査が報告する。
     }
     if (seen.has(key)) continue;
     seen.add(key);
@@ -599,6 +799,13 @@ function reapOrphanedCaptureServers(): { reaped: boolean; failed: boolean } {
       // directory that could be hiding an orphan, and against both nearby
       // comments. "Not there" and "not allowed to look" are different
       // answers and only one of them is safe to ignore.
+      //
+      // 日本語
+      // existsSync より先に readdirSync を呼び、静かに扱うのは ENOENT だけにする。existsSync は EACCES を
+      // 握りつぶして false を返すため、辿れない「祖先」ディレクトリがあると基点が存在しないように見えて
+      // 黙って飛ばされた。それは孤児を隠しうるディレクトリを大きく報告するために存在する下の catch を
+      // すり抜けることになり、近くの 2 つのコメントにも反する。「存在しない」と「見る権限がない」は
+      // 異なる答えで、無視してよいのは前者だけである。
       entries = entries.concat(readdirSync(dir).map((name) => ({ dir, name })));
     } catch (e) {
       // ENOENT, ENOTDIR and ELOOP are all definite "this base cannot hold a
@@ -607,11 +814,21 @@ function reapOrphanedCaptureServers(): { reaped: boolean; failed: boolean } {
       // permanently and suppressed "Nothing to clean" on a host where there
       // was, in fact, nothing to clean. EACCES stays loud: that one CAN be
       // hiding an orphan.
+      //
+      // 日本語
+      // ENOENT・ENOTDIR・ELOOP はいずれも「この基点にソケットはありえない」という確定した答え。
+      // 通常ファイルやシンボリックリンクのループである TMUX_TMPDIR は走査の失敗ではない。失敗として
+      // 報告すると sweepFailed が常に立ち、本当に掃除するものがないホストで「Nothing to clean」が
+      // 抑止されていた。EACCES は大きく報告したまま: そちらは孤児を隠しうる。
       const code = (e as NodeJS.ErrnoException).code;
       if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'ELOOP') continue;
       // A directory we cannot READ can be hiding an orphan — that is a
       // failure to surface, not a silent nothing (the doc contract above:
       // noted on stderr AND surfaced as failed).
+      //
+      // 日本語
+      // 「読めない」ディレクトリは孤児を隠しうるので、黙って何もなしとせず失敗として表に出す
+      // （上のドキュメントの約束: stderr に記し、かつ failed として返す）。
       failedAny = true;
       writeStderrLine(
         `note: could not scan ${dir} for orphaned capture servers: ${
@@ -623,6 +840,10 @@ function reapOrphanedCaptureServers(): { reaped: boolean; failed: boolean } {
   // The producer's own anchored shape, not a prefix — see its declaration
   // for why the whole name has to be matched and why the nonce is pinned by
   // alphabet rather than length.
+  //
+  // 日本語
+  // 接頭辞ではなく、生成側自身のアンカー付きの形式で照合する。名前全体を照合しなければならない理由と、
+  // ノンス（nonce）を長さではなく文字種で固定している理由は、その宣言を参照。
   const orphanRe = CAPTURE_SERVER_NAME_RE;
   for (const { dir, name } of entries) {
     const m = orphanRe.exec(name);
@@ -656,6 +877,27 @@ function reapOrphanedCaptureServers(): { reaped: boolean; failed: boolean } {
     // connect() after the fork+exec — a rename already in place at scan
     // time changes nothing between the two reads, so that re-check is
     // silent on it by design, not by oversight.
+    //
+    // 日本語
+    // 掃除は「名前」で照合するので、何かが接続する前に項目の「種類」を検査する。キャプチャ形式の名前で
+    // 仕込まれた項目は、固定された kill-server をそれが解決される先のソケット（ユーザー自身の tmux
+    // サーバーを含む）へ向け直し、終了コード 0 の成功分岐は被害者が破壊されたのに「Reaped」と報告する
+    // （端から端までプローブで確認済み。仕込む側はこの PR 自身が文書化したデーモン化された子孫プロセス）。
+    // 入口は 3 つで、すべてここで拒否する: シンボリックリンク（kill-server はリンク先を辿る）、別のソケットへの
+    // ハードリンク（link() はソケットにも成功し、connect(2) は inode 単位で接続するので、kill は競合なしに
+    // 別のサーバーに届く。Linux で実測）、そしてソケット以外の項目。tmux が作ったソケットのリンク数は
+    // ちょうど 1 なので、nlink > 1 は決して孤児ではない。消えた項目は回収するものがない。
+    //
+    // これらの検査が捕まえないもの、そして捕まえられないもの: 走査「前」に、同一 uid のプロセスが生きている
+    // 別のソケットをキャプチャ形式の名前にリネームした場合。結果はリンク数 1 の普通のソケットがその名前に
+    // 安定して存在するだけで、ここで本物の孤児と区別できるものは何もなく、今後も区別できない。あらゆる
+    // 同一性の信号がその攻撃者の手の届く範囲にあるからである（ディスク上のサーバー pid 記録は同一 uid で
+    // 書き換え可能、応答するサーバー自体の形も同一 uid で偽装可能）。これは capture-tui のヘッダーが
+    // 非目標と述べている能動的な同一 uid の境界（#9274）であり、この型検査が漏らす穴ではない: 型検査は
+    // リネームを必要としないリダイレクトを塞ぎ、それが名前で探す掃除に塞げるすべてである。
+    // 下の kill 後の再確認は、より狭い TOCTOU（検査時と使用時の競合）、つまりこの lstat と fork+exec 後の
+    // tmux の connect() の間に差し替えが割り込んだ場合のためのもの。走査時点で既に行われたリネームは
+    // 2 回の読み取りの間で何も変えないので、再確認がそれに反応しないのは設計上の意図で、見落としではない。
     let entryStat: Stats;
     try {
       entryStat = lstatSync(join(dir, name));
@@ -686,6 +928,14 @@ function reapOrphanedCaptureServers(): { reaped: boolean; failed: boolean } {
       // cannot prove is ours. Anything else (an EINVAL, a host that
       // answers oddly) is likewise treated as alive: this sweep only ever
       // acts on a pid it positively knows is dead.
+      //
+      // 日本語
+      // ESRCH = pid が死んでいる（孤児の印）。EPERM は pid が別ユーザーで生きていることを意味する。
+      // どちらも、ここでは「手を出さない」。その名前のソケットはこの uid のモード 0700 の tmux ディレクトリに
+      // あるので、その番号の別ユーザーの pid は起動プロセスではなく pid の再利用であり、その前提で回収すると
+      // この掃除が自分のものと証明できないサーバーを kill してしまう。それ以外（EINVAL や、ホストの
+      // 変わった応答）も同様に生きているとみなす。この掃除は死んでいると確実に分かった pid にしか作用しない。
+      // 【補足】process.kill(pid, 0) はシグナルを送らず、プロセスの存在確認だけを行う Unix の慣用句。
       alive = (e as NodeJS.ErrnoException).code !== 'ESRCH';
     }
     if (alive) continue;
@@ -703,6 +953,19 @@ function reapOrphanedCaptureServers(): { reaped: boolean; failed: boolean } {
     // `tmux` committed to the PR under review is what this kill executes,
     // with the reviewer's environment. Resolved HERE rather than at sweep
     // start so a host with no tmux and no orphans stays silent.
+    //
+    // 日本語
+    // capture-tui 自身の回収と同じ規則: ソケットを unlink するのはサーバーが死んでいると分かっているときだけ
+    // （例外を投げた kill はサーバーを生かしたままにしうるし、unlink されたソケットは生きたサーバーに
+    // 永遠に到達できなくする）。諦める前に 1 回だけ再試行する: 一時的なクライアント起動の失敗
+    // （長いレビューで多数のプロセスを起動した後の EMFILE）が想定される形で、同じ 2 回目の試行で回収
+    // できなければ、保持側の上限 3 時間の期間を生き延びてしまう。
+    // tmux のパスは常に解決済みのものを使い、素の名前は使わない（下のコメントがかつて capture-tui の
+    // 制御呼び出しを根拠に主張しながら実際には持っていなかった半分）。execvp は PATH の空要素を
+    // カレントディレクトリとして扱い、`cleanup` はレビュー対象のワークツリーを作業ディレクトリとして
+    // 動く。PATH に空要素があるホストでは、レビュー中の PR にコミットされた `tmux` が、レビュアーの環境で
+    // この kill として実行されてしまう。掃除の開始時ではなくここで解決するのは、tmux も孤児もない
+    // ホストでは何も出力しないようにするため。
     const tmuxBin = resolveOnPath('tmux');
     if (tmuxBin === undefined) {
       failedAny = true;
@@ -721,12 +984,24 @@ function reapOrphanedCaptureServers(): { reaped: boolean; failed: boolean } {
       // exhaustion in the same microsecond — the condition that makes the
       // CLIENT fail rather than the server — and the retry bought nothing.
       // Synchronous by necessity: this sweep is sync throughout.
+      //
+      // 日本語
+      // capture-tui 自身の回収と同じ待機を同じ理由で入れる（根拠となるプローブはそちらのコメントにある）。
+      // 間を空けずに実行すると、ファイル記述子枯渇の下で 2 回の試行が同じマイクロ秒に両方失敗した。これは
+      // サーバーではなくクライアント側が失敗する条件で、再試行が何の役にも立たなかった。
+      // この掃除は全体が同期処理なので、待機も同期である必要がある。
+      // 【補足】Atomics.wait は SharedArrayBuffer 上で指定ミリ秒（ここでは 100ms）スレッドを同期的に停止させる。
+      // Node.js で async を使わずに sleep する手段として使われている。
       if (attempt > 0) {
         try {
           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
         } catch {
           // Blocking waits are disallowed on some hosts; the retry still
           // happens, just without the pause.
+          //
+          // 日本語
+          // ブロッキング待機が禁止されているホストもある。その場合も
+          // 待機なしで再試行は行う。
         }
       }
       try {
@@ -741,10 +1016,23 @@ function reapOrphanedCaptureServers(): { reaped: boolean; failed: boolean } {
           // (measured on 3.3a, with the same call succeeding under the base
           // it was found in). Kill it where it was FOUND — `dir` is
           // `<base>/tmux-<uid>`, so its parent is the base tmux wants.
+          //
+          // 日本語
+          // 走査は「両方の」基点でソケットを見つけるが、`-L` はソケットディレクトリを「このプロセスの」環境から
+          // 解決し直す。そして tmux は環境の基点が存在すれば代替を使わない（なければ作る）。結果として両者が
+          // 食い違う: プロファイルで export された古い TMUX_TMPDIR が別の場所を指しているときに /tmp で見つけた
+          // 孤児は、`error connecting to <env>/tmux-<uid>/<name>` と応答して生き残った（3.3a で実測。見つけた
+          // 基点で同じ呼び出しをすると成功した）。見つけた「場所」で kill する。`dir` は `<base>/tmux-<uid>`
+          // なので、その親が tmux に必要な基点である。
           env: { ...process.env, TMUX_TMPDIR: dirname(dir) },
           // Same belt as capture-tui's own control calls: a wedged server
           // must not hang the whole cleanup behind one socket — SIGKILL,
           // because a TERM-immune child blocks the sync call past any belt.
+          //
+          // 日本語
+          // capture-tui 自身の制御呼び出しと同じ安全策: 応答しないサーバー 1 つのために cleanup 全体を
+          // 止めてはならない。SIGTERM を無視する子プロセスは同期呼び出しをどんな時間制限より長く
+          // 塞ぐので、SIGKILL を使う。
           timeout: 15_000,
           killSignal: 'SIGKILL',
         });
@@ -756,11 +1044,21 @@ function reapOrphanedCaptureServers(): { reaped: boolean; failed: boolean } {
         // unlink below — a live orphan sits behind that socket, and
         // removing it makes the server unreachable forever while this
         // sweep reports "Reaped".
+        //
+        // 日本語
+        // capture-tui 自身の回収と同じ規則: クライアント側の拒否はサーバーについて何も示さないので、
+        // 下の unlink に進んではならない。そのソケットの背後には生きた孤児がいて、削除すると
+        // この掃除が「Reaped」と報告する一方でサーバーには永遠に到達できなくなる。
         serverDead = isNothingToKill(stderrText);
         // ACCUMULATED, like capture-tui's own reap: the reassignment this
         // replaces let a second attempt that failed for another reason (an
         // EMFILE spawn failure, the 15s belt) reset the flag and drop the
         // note's one actionable parenthetical.
+        //
+        // 日本語
+        // capture-tui 自身の回収と同様に「累積」する。以前の代入方式では、2 回目の試行が別の理由
+        // （EMFILE による起動失敗、15 秒の時間制限）で失敗するとフラグがリセットされ、注記の中の
+        // 唯一の対処可能な括弧書きが失われた。
         if (isSocketDirUnusable(stderrText)) dirUnusable = true;
       }
     }
@@ -781,12 +1079,24 @@ function reapOrphanedCaptureServers(): { reaped: boolean; failed: boolean } {
           // Shell-single-quoted, never JSON.stringify: a base carrying $
           // or a backtick expands at paste time and resolves the wrong
           // base — the same confusion this note exists to prevent.
+          //
+          // 日本語
+          // 基点の上書き「付き」で示す: `-L` は呼び出した環境からソケットディレクトリを解決し直し、代替を
+          // 使わないので、この注記が出るまさにそのホストでは、素のコマンドは別の場所を解決して
+          // 「no server running」と応答する。それは「既に消えた」と読めるが、実際は孤児が期間を生き続ける。
+          // JSON.stringify ではなくシェルの単一引用符でクォートする: $ やバッククォートを含む基点は
+          // 貼り付け時に展開されて誤った基点を解決し、この注記が防ごうとしている混乱そのものを招く。
           `(TMUX_TMPDIR='${dirname(dir).replaceAll("'", "'\\''")}' ` +
           // The name is quoted for the same reason the base above it is, and
           // belt-and-braces on top of the anchored `orphanRe`: this line is
           // built to be PASTED, so anything reaching it that a shell would
           // read runs in the operator's cwd. The regex is the gate; this is
           // the second wall behind it.
+          //
+          // 日本語
+          // 名前も上の基点と同じ理由でクォートする。アンカー付きの `orphanRe` に加えた二重の備え:
+          // この行は「貼り付けて使う」ために作られているので、ここに届いたものでシェルが解釈するものは
+          // 操作者のカレントディレクトリで実行される。正規表現が関門で、これはその後ろの第二の壁である。
           `tmux -L '${name.replaceAll("'", "'\\''")}' kill-server to reap it by hand)`,
       );
       continue;
@@ -796,6 +1106,12 @@ function reapOrphanedCaptureServers(): { reaped: boolean; failed: boolean } {
     // portable close exists on the connect itself. When the entry the
     // kill ran under is not the one the guard inspected, "Reaped" would
     // assert a certainty the sweep does not have; name the swap instead.
+    //
+    // 日本語
+    // tmux は fork+exec の後の connect() で項目を解決し直すので、競合する者がガードの lstat と kill の間で
+    // 項目を差し替えられる。connect そのものを塞ぐ移植性のある方法はない。kill が実行された項目が
+    // ガードが検査したものと違う場合、「Reaped」はこの掃除が持っていない確信を主張することになるので、
+    // 代わりに差し替えがあったことを示す。
     let entryChanged = false;
     try {
       const postKill = lstatSync(join(dir, name));
@@ -815,6 +1131,16 @@ function reapOrphanedCaptureServers(): { reaped: boolean; failed: boolean } {
       // clean (witnessed both directions). Every OTHER lstat failure —
       // EPERM on own-uid dirs is not one we know benign — keeps the
       // doubt.
+      //
+      // 日本語
+      // 既に「消えている」のは目標の状態であって差し替えではない。tmux 自身が kill したサーバーと一緒に
+      // ソケットを unlink する（「常にではない」。バージョンにより異なる）し、ホスト全体を対象とする
+      // 兄弟の掃除の rmSync がこの kill と再確認の間に入ることもある。この関数自身がリースより前に
+      // 移されている設計が招く、無害な削除者である。kill 成功かつパスに何もないのは達成された最終状態。
+      // ENOENT を entryChanged に含めると、何もないパスについて「ソケットを残した」と主張する WARNING を出し、
+      // Reaped 行を出さず、きれいなホストで「Nothing to clean」を抑止していた（両方向で確認済み）。
+      // それ以外の lstat の失敗（自 uid のディレクトリでの EPERM は無害と分かっているものではない）は
+      // 疑いを残す。
       entryChanged =
         (e as NodeJS.ErrnoException).code !== 'ENOENT' &&
         (e as NodeJS.ErrnoException).code !== 'ENOTDIR';
@@ -828,6 +1154,13 @@ function reapOrphanedCaptureServers(): { reaped: boolean; failed: boolean } {
       // ("ONLY when the server is known dead") forbids. Leaving the entry is
       // self-healing — the next sweep re-examines it — so the WARNING stands
       // and the socket is left alone.
+      //
+      // 日本語
+      // ここでは決して unlink しない。項目はもはやガードが検査した普通のソケットではない。connect から
+      // 再確認までの間に競合する者が何かをその名前にリネームしており、それは生きたサーバーかもしれない。
+      // そのソケットを unlink すると永遠に到達できなくなる（attach も `-L` での制御もできない）。これは
+      // この関数自身の unlink の規則（「サーバーが死んでいると分かっているときだけ」）が禁じる害そのもの。
+      // 項目を残せば自己回復する（次の掃除が再検査する）ので、WARNING を出してソケットはそのままにする。
       failedAny = true;
       writeStderrLine(
         `WARNING: ${name} changed between the type guard and the kill — ` +
@@ -839,6 +1172,7 @@ function reapOrphanedCaptureServers(): { reaped: boolean; failed: boolean } {
         rmSync(join(dir, name), { force: true });
       } catch {
         // Litter is cosmetic; the server itself is already gone.
+        // 残骸は見た目の問題にすぎず、サーバー自体は既に消えている。
       }
       writeStdoutLine(`Reaped orphaned capture server: ${name}`);
     }
@@ -851,6 +1185,10 @@ function reapOrphanedCaptureServers(): { reaped: boolean; failed: boolean } {
  * The tripwire's closing guidance, shared by both platform halves — the
  * relay instruction is contract text SKILL.md tells the model to carry
  * verbatim, so it lives in one place (only the target noun differs).
+ *
+ * 日本語
+ * 仕掛け線の締めくくりの案内文で、プラットフォームの両側で共有する。中継の指示は SKILL.md が
+ * モデルにそのまま伝えるよう指示する契約上の文言なので、1 か所に置く（対象を表す名詞だけが異なる）。
  */
 function bypassAuditFooter(me: string, target: 'PR' | 'MR'): string {
   return (
@@ -871,6 +1209,13 @@ function bypassAuditFooter(me: string, target: 'PR' | 'MR'): string {
  * read exactly like a clean window, so it throws instead, surfacing the
  * error object's `message` when it carries one (the difference between
  * "auth outage" and "schema drift" for the paged human).
+ *
+ * 日本語
+ * `a1 repo mr comment list` の問い合わせ 1 回分（形式の検査付き）。a1 はコマンドの失敗を終了コードで
+ * 示す（execFileSync が例外を投げる）が、終了コード 0 のまま整形された `a1.error/v1` のエラー
+ * オブジェクトを返すこともある（バックエンドの認証失敗やクライアントのタイムアウト。実測）。
+ * それを黙って返すと問題のない期間とまったく同じに見えるので、代わりに例外を投げる。エラーオブジェクトに
+ * `message` があればそれを示す（呼び出された人間にとって「認証障害」と「スキーマの変化」の違いになる）。
  */
 function a1CommentList(...flags: string[]): RawAoneComment[] {
   const out = a1Json<unknown>('repo', 'mr', 'comment', 'list', ...flags);
@@ -897,11 +1242,24 @@ function a1CommentList(...flags: string[]): RawAoneComment[] {
  * could query for them (disclosed residual, design doc #9617). Throws on
  * any failure; the caller names the skip, so a skipped audit is never
  * mistaken for a clean one (same contract as the gh half).
+ *
+ * 日本語
+ * 仕掛け線の Aone 側（設計 D8: `cleanup` の迂回監査は、認証済みアカウントと監査期間で絞った
+ * `comment list` に対応する）。a1 で MR のコメントを一覧し、そのアカウントが期間内に作成（または編集）
+ * したもののうち、submit の受領記録が保証しないものをすべて報告する。対象はコメントの経路まで:
+ * `a1 repo mr approve` と `a1 repo mr edit` はステップ 7 の書き込み禁止の対象だが、ここからは見えない。
+ * 記録済みの a1 の機能には、監査が問い合わせられるそれらの一覧がないため（設計書 #9617 で明示された
+ * 残存リスク）。失敗時は必ず例外を投げ、呼び出し元が省略理由を示すので、監査の省略が問題なしと
+ * 取り違えられることはない（gh 側と同じ約束）。
  */
 function auditAoneMrWrites(target: string, window: AuditWindow): void {
   // The same boundary the gh half applies, in epoch milliseconds: Aone
   // timestamps carry a numeric utc offset, so the window comparison is
   // numeric (see findUnsanctionedAoneComments).
+  //
+  // 日本語
+  // gh 側と同じ境界をエポックミリ秒で表したもの。Aone の時刻は数値の UTC オフセットを持つので、
+  // 期間の比較は数値で行う（findUnsanctionedAoneComments 参照）。
   const boundaryMs = Date.parse(window.auditSince) - CLOCK_SKEW_MS;
   // The DEFAULT list excludes RESOLVED comments (measured: the MR's
   // `comments` minus `closedComments` is exactly what it returns), so a
@@ -912,6 +1270,14 @@ function auditAoneMrWrites(target: string, window: AuditWindow): void {
   // Both queries are one UNPAGED `comment list` each: a1 documents no
   // page-size guarantee, so if a cap exists, comments past it stay
   // invisible too (disclosed residual, design doc #9617).
+  //
+  // 日本語
+  // 既定の一覧は「解決済み」コメントを含まない（実測: MR の `comments` から `closedComments` を
+  // 引いたものがちょうど返る）ので、期間内に投稿して解決した迂回はそこに隠れてしまう。`--resolved` の
+  // 問い合わせは解決済みのルートの行内コメントを返すので、両者の和集合を取り ID で重複を除く。解決済みの
+  // 返信は見えないまま: a1 にはそれを含む一覧がない（設計書 #9617 で明示された残存リスク）。
+  // どちらの問い合わせもページ分割なしの `comment list` 1 回。a1 は 1 ページの件数を保証していないので、
+  // 上限があれば、それを超えたコメントも見えない（設計書 #9617 で明示された残存リスク）。
   const listed = a1CommentList(
     '--mr',
     window.prNumber,
@@ -931,6 +1297,10 @@ function auditAoneMrWrites(target: string, window: AuditWindow): void {
   }
   // The common case; skipping whoami here saves an a1 call on every clean
   // cleanup — the same fast path the gh half applies to currentUser().
+  //
+  // 日本語
+  // よくあるケース。ここで whoami を省くと、問題のない cleanup のたびに a1 の呼び出しを 1 回節約できる。
+  // gh 側が currentUser() に適用しているのと同じ高速経路。
   if (byId.size === 0) return;
   const me = aoneWhoamiAccount();
   const { posted, edited } = findUnsanctionedAoneComments(
@@ -949,6 +1319,10 @@ function auditAoneMrWrites(target: string, window: AuditWindow): void {
   // The path is an MR-author-controlled filename reaching a terminal —
   // flatten it the way every other reviewer-facing path rendering does
   // (a legal git filename can carry control sequences).
+  //
+  // 日本語
+  // パスは MR の作成者が制御できるファイル名で、端末に表示される。レビュアー向けに
+  // パスを表示する他のすべての箇所と同じく無害化する（正当な git のファイル名でも制御シーケンスを含みうる）。
   const where = (c: RawAoneComment): string =>
     typeof c.path === 'string' && c.path !== ''
       ? ` on ${inertPath(c.path)}${typeof c.line === 'number' ? `:${c.line}` : ''}`

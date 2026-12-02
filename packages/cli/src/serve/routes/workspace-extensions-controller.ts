@@ -243,8 +243,9 @@ export interface ExtensionOperationContext {
 
 // 【補足】ランタイムへの反映（reconciliation）の実行枠を予約したもの。確定直後に予約し、
 // 反映処理を run() の中で行うか、反映しないなら release() で枠を返す。
-// 【推測】複数の操作の反映が、確定順どおりに各ランタイムへ届くよう順序付けるための仕組み
-// （予約は呼び出し側 ./workspace-extensions.ts が提供する）。
+// 呼び出し側 ./workspace-extensions.ts の reserveRuntimeReconciliation() が、同時実行数 1 の
+// FIFO キューに確定時点で席を取る形で実装している。これにより複数操作の反映が確定順どおりに
+// 直列実行される。
 export interface RuntimeReconciliationReservation {
   run<T>(task: () => Promise<T>): Promise<T>;
   release(): void;
@@ -1351,8 +1352,8 @@ export function createExtensionsController(
           // （キューされたバックグラウンド処理が unhandledRejection として表面化しないようにする。）
         }
       } finally {
-        // 【補足】成功・失敗にかかわらず必ず行う後始末。onSettled は呼び出し側の後処理
-        // （保留中の対話の破棄など【推測】）のためのフック。
+        // 【補足】成功・失敗にかかわらず必ず行う後始末。onSettled は呼び出し側の後処理用フックで、
+        // ./workspace-extensions.ts では保留中の対話（入力待ち）の取り消しなどに使われる。
         if (deadline) clearTimeout(deadline);
         reconciliationReservation?.release();
         options.onSettled?.(operationId);
@@ -1522,6 +1523,7 @@ export function createExtensionsController(
       };
     };
 
+  // 【補足】指定名の拡張の詳細。見つからなければ null（ルート側で 404 にする）。
   const buildLocalExtensionDetails = async (
     name: string,
   ): Promise<ServeExtensionEntry | null> => {
@@ -1540,6 +1542,8 @@ export function createExtensionsController(
     };
   };
 
+  // 【補足】公開メソッドだけを持つオブジェクトを返す。内部状態（キュー・オペレーション表・
+  // キャッシュ）はクロージャーの中に隠れ、外部からは直接触れない。
   return {
     boundWorkspace,
     workspace,

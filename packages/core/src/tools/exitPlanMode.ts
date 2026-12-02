@@ -3,6 +3,13 @@
  * Copyright 2025 Qwen
  * SPDX-License-Identifier: Apache-2.0
  */
+// 【補足】このファイルの役割: exit_plan_mode ツール（計画モードの終了と計画の承認依頼）の定義。
+// 計画モード中のモデルが計画本文を渡してこのツールを呼ぶと、ユーザーに承認ダイアログ（type: 'plan'）を表示し、
+// 承認内容に応じて承認モードを DEFAULT / AUTO_EDIT / 計画前のモード 等に切り替える。
+// 「plan-required teammate」（チーム機能で計画承認が必須のメンバー）の場合は、ユーザーではなく
+// リーダーエージェント（TeamManager.requestPlanApproval）に承認を依頼する。
+// 対になるツール: packages/core/src/tools/enterPlanMode.ts。承認成功時の llmContent 接頭辞は
+// packages/core/src/core/coreToolScheduler.ts と packages/core/src/core/llm-chat.ts が参照する。
 
 import type {
   ToolCallConfirmationDetails,
@@ -34,11 +41,12 @@ import { ToolErrorType } from './tool-error.js';
 
 const debugLogger = createDebugLogger('EXIT_PLAN_MODE');
 
+// 【補足】モデルが渡す引数。plan は必須、originalRequest/researchSummary は plan-required teammate のリーダー向け。
 export interface ExitPlanModeParams {
   plan: string;
   originalRequest?: string;
   researchSummary?: string;
-  /** @deprecated Plan approval no longer uses an LLM review gate. */
+  /** @deprecated Plan approval no longer uses an LLM review gate. （計画承認ではもう LLM によるレビューゲートを使わない） */
   resolutionSummary?: string;
 }
 
@@ -95,18 +103,28 @@ const exitPlanModeToolSchemaData: FunctionDeclaration = {
  * sanitization (#6237) off these, so they must stay in lockstep with the
  * success returns in `ExitPlanModeToolInvocation.execute` /
  * `executePlanRequiredTeammate` below.
+ *
+ * 日本語
+ * 計画モードの終了が成功した（ユーザーまたはリーダーが承認した）ことを示す `llmContent` の接頭辞。
+ * ツールスケジューラは実行後の履歴サニタイズ（#6237）をこれらを手がかりに行うため、
+ * 下の `ExitPlanModeToolInvocation.execute` / `executePlanRequiredTeammate` の成功時の戻り値と
+ * 常に一致させておく必要がある。
+ * 【補足】`as const` は配列を読み取り専用のリテラル型タプル（readonly ['User approved.', 'Leader approved.']）にする。
  */
 export const PLAN_EXIT_APPROVED_LLM_CONTENT_PREFIXES = [
   'User approved.',
   'Leader approved.',
 ] as const;
 
+// 【補足】確認ダイアログ表示時点の状態のスナップショット。approvalModeRevision は承認モードが変更されるたびに
+// 増える版番号で、承認後に実行するまでの間にモードが変わっていないか（古い承認でないか）の検出に使う。
 interface ExitApprovalSnapshot {
   plan: string;
   approvalModeRevision: number;
   prePlanMode: ApprovalMode;
 }
 
+// 【補足】ユーザーの承認結果: どのスナップショットに対して、どの承認モード（targetMode）へ移るか。
 interface ExitApproval {
   snapshot: ExitApprovalSnapshot;
   targetMode: ApprovalMode;
@@ -116,6 +134,8 @@ class ExitPlanModeToolInvocation extends BaseToolInvocation<
   ExitPlanModeParams,
   ToolResult
 > {
+  // 【補足】getConfirmationDetails() の onConfirm で設定され、execute() で消費される承認状態。
+  // 確認フロー（ダイアログ）と実行フローの間で結果を受け渡すためのフィールド。
   private approval?: ExitApproval;
 
   constructor(
@@ -129,9 +149,12 @@ class ExitPlanModeToolInvocation extends BaseToolInvocation<
     return 'Plan:';
   }
 
+  // 【補足】true を返すと権限フロー（permissionFlow）が強制的に 'ask' 扱いになり、承認ダイアログが必ず表示される。
+  // YOLO モードでも計画承認をスキップさせないための仕組み【推測】。
   override requiresUserInteraction(): boolean {
     // Outside plan mode, no user interaction is needed — execute() will
     // return a guidance error directly (#7671).
+    // 計画モード外ではユーザー操作は不要 — execute() が直接案内用のエラーを返す（#7671）。
     if (this.config.getApprovalMode() !== ApprovalMode.PLAN) {
       return false;
     }
@@ -146,9 +169,19 @@ class ExitPlanModeToolInvocation extends BaseToolInvocation<
     // requiresUserInteraction() (forces 'ask' via permissionFlow) and
     // execute() (returns guidance error outside plan mode). A single
     // source of truth avoids duplicated conditionals (#7671).
+    // 権限レイヤーでは常に許可する。計画モードによる制御は requiresUserInteraction()（permissionFlow 経由で
+    // 'ask' を強制）と execute()（計画モード外では案内エラーを返す）にある。判定箇所を 1 つにすることで、
+    // 条件分岐の重複を避ける（#7671）。
     return 'allow';
   }
 
+  // 【補足】承認ダイアログの内容を作る。teammate やサブエージェントの場合は基底クラスの既定（確認なし）に任せる。
+  // 計画モード外ならエラーを投げて呼び出しを拒否する。
+  // onConfirm はユーザーが選んだ選択肢（ToolConfirmationOutcome）を受け取り、移行先のモードを決める:
+  //  - RestorePrevious: 計画前のモード（または設定された計画実行モード）に戻す
+  //  - ProceedAlways: AUTO_EDIT（編集を自動承認）
+  //  - ProceedOnce: DEFAULT（都度確認）
+  //  - Cancel: 承認なし（計画モードに留まる）
   override async getConfirmationDetails(
     abortSignal: AbortSignal,
   ): Promise<ToolCallConfirmationDetails> {
@@ -185,6 +218,7 @@ class ExitPlanModeToolInvocation extends BaseToolInvocation<
         switch (outcome) {
           case ToolConfirmationOutcome.RestorePrevious: {
             this.approval = undefined;
+            // 【補足】UI 表示時と確認時で「計画実行モード」の設定が変わっていたら、意図しない権限で実行しないよう拒否する。
             const executionMode = this.config.getPlanExecutionMode?.();
             if (
               executionMode !== undefined &&
@@ -228,6 +262,13 @@ class ExitPlanModeToolInvocation extends BaseToolInvocation<
     return details;
   }
 
+  // 【補足】実行の流れ:
+  //  1. サブエージェント内（teammate 以外）ならブロック
+  //  2. 計画モード外かつ承認なし → 案内エラー
+  //  3. plan-required teammate ならリーダー承認フローへ
+  //  4. 承認なし/中断/古い承認（モードやリビジョンが変化）なら何もしない
+  //  5. 計画をディスクに保存（ベストエフォート）し、承認モードを targetMode に切り替える
+  //  6. 'User approved.' で始まる結果を返す（この接頭辞はスケジューラが参照する）
   async execute(signal: AbortSignal): Promise<ToolResult> {
     if (isPlanLifecycleToolUnavailableInSubagent(ToolNames.EXIT_PLAN_MODE)) {
       return buildSubagentPlanToolBlockedResult(
@@ -241,6 +282,11 @@ class ExitPlanModeToolInvocation extends BaseToolInvocation<
     // manually switched modes. Return a guidance error instead of a
     // permission deny (#7671). If there IS an approval snapshot, let the
     // stale-revision check below handle it (concurrent exit scenario).
+    //
+    // 日本語
+    // 計画モードでなく承認スナップショットも無い — ユーザーが手動でモードを切り替えた可能性がある。
+    // 権限拒否ではなく案内エラーを返す（#7671）。承認スナップショットがある場合は、下の
+    // 古いリビジョンのチェックに処理を任せる（同時に終了しようとしたケース）。
     if (this.config.getApprovalMode() !== ApprovalMode.PLAN && !this.approval) {
       return this.errorResult(
         this.outsidePlanGuidanceMessage(),
@@ -279,6 +325,7 @@ class ExitPlanModeToolInvocation extends BaseToolInvocation<
       );
     }
 
+    // 【補足】fromApprovedPlanExit: true を渡すことで、承認済みの計画終了によるモード変更であることを Config 側に伝える。
     this.savePlanBestEffort(snapshot.plan);
     try {
       this.config.setApprovalMode(targetMode, {
@@ -305,6 +352,9 @@ class ExitPlanModeToolInvocation extends BaseToolInvocation<
     };
   }
 
+  // 【補足】plan-required teammate 用の承認フロー。ユーザーではなくチームのリーダーに計画を送り、
+  // 承認/却下の決定（TeamPlanApprovalDecision）を await で待つ。却下時はフィードバック付きで再提出を促し、
+  // 承認時はリーダーが選んだ実行モードへ切り替える。待機中のモード変更や中断も検出する。
   private async executePlanRequiredTeammate(
     plan: string,
     originalRequest: string | undefined,
@@ -403,6 +453,7 @@ class ExitPlanModeToolInvocation extends BaseToolInvocation<
     };
   }
 
+  // 【補足】計画モード外で呼ばれたときにモデルへ返す案内文（再度呼ばないよう指示する）。
   private outsidePlanGuidanceMessage(): string {
     const currentMode = this.config.getApprovalMode();
     return (
@@ -412,6 +463,7 @@ class ExitPlanModeToolInvocation extends BaseToolInvocation<
     );
   }
 
+  // 【補足】承認された計画をディスク（既定 ~/.qwen/plans）に保存する。失敗しても計画終了は続行する（ベストエフォート）。
   private savePlanBestEffort(plan: string): void {
     try {
       this.config.savePlan(plan);
@@ -422,6 +474,7 @@ class ExitPlanModeToolInvocation extends BaseToolInvocation<
     }
   }
 
+  // 【補足】error 付きの ToolResult（失敗扱い）と、error なしの ToolResult（何もしなかったことの通知）を作るヘルパー。
   private errorResult(message: string, type?: ToolErrorType): ToolResult {
     return {
       llmContent: message,
@@ -438,6 +491,8 @@ class ExitPlanModeToolInvocation extends BaseToolInvocation<
   }
 }
 
+// 【補足】exit_plan_mode ツールの宣言クラス。コンストラクタ引数の true, false, true, true は順に
+// isOutputMarkdown, canUpdateOutput, shouldDefer, alwaysLoad（packages/core/src/tools/tools.ts の BaseDeclarativeTool 参照）。
 export class ExitPlanModeTool extends BaseDeclarativeTool<
   ExitPlanModeParams,
   ToolResult
@@ -459,10 +514,13 @@ export class ExitPlanModeTool extends BaseDeclarativeTool<
       true,
       // Plan mode tells the model to call exit_plan_mode directly, so its schema
       // must always be declared instead of deferred (issue #5210).
+      // 計画モードではモデルに exit_plan_mode を直接呼ぶよう伝えるので、そのスキーマは遅延させず
+      // 常に宣言しておく必要がある（issue #5210）。
       true,
     );
   }
 
+  // 【補足】plan が空文字や非文字列なら拒否する（空の計画で承認を求めるのを防ぐ）。
   override validateToolParams(params: ExitPlanModeParams): string | null {
     if (
       !params.plan ||

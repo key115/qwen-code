@@ -436,7 +436,7 @@ if (envelopeBodyCollision.length > 0) {
  * 日本語
  * 1 レコードのリビジョン連鎖のキー: セッション ID・ドメイン・レコード自身の識別子を NUL 文字で
  * 連結したものに対する SHA-256。タスク ID は同じキーに `task_` 接頭辞を付けたものなので、
- * TS 側と Java 側の双方が検索なしで導出できる。
+ * 双方（【推測】TS 実装と Java 実装、またはキーとタスク ID を使う両側）が検索なしで導出できる。
  */
 export function managedExtensionRecordKey(
   sessionId: string,
@@ -562,7 +562,7 @@ function runtimeState(
  *
  * 【補足】createdAt / startedAt / settledAt は一度決まったら変わらない（previous の値を `??` で優先）。
  * `a ?? b` は a が null / undefined のときだけ b を使う演算子（`||` と違い 0 や '' は保持される）。
- * 呼び出し元: managed-session-authority.ts、http-managed-session-store.ts。
+ * 呼び出し元: managed-session-authority.ts。
  */
 export function projectManagedTask(
   previous: ManagedTaskProjection | null,

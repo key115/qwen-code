@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// qwen serve デーモンで、settings.json に永続化される MCP サーバー定義（`mcpServers`）と
+// 除外リスト（`mcp.excluded`）を HTTP 経由で参照・追加/更新・削除・有効化/無効化するルートを登録する。
+// - `/workspace/config/mcp/...` → ユーザースコープ（~/.qwen/settings.json）を編集。
+// - `/workspaces/:workspace/config/mcp/...` → 指定ワークスペースのスコープ（<ws>/.qwen/settings.json）を編集。
+// 書き込み後は WorkspaceRuntimeCoordinator（workspace-runtime-coordinator.ts）に MCP 再調整
+// （reconcile）を依頼し、settings_changed イベントをクライアントへ配信する。
+// 呼び出し元: packages/cli/src/serve/server.ts の registerWorkspaceMcpConfigRoutes(app, {...})。
+// 実行中ランタイムだけを操作する（設定ファイルを書かない）ルートは workspace-mcp-control.ts 側。
 import { matchesAnyServerPattern } from '@qwen-code/qwen-code-core';
 import type { Application, Request, RequestHandler, Response } from 'express';
 import { redactMcpServersSetting } from '../../config/mcp-server-secrets.js';
@@ -29,6 +38,11 @@ import {
   withMcpServerMutationLock,
 } from './workspace-settings.js';
 
+// 【補足】server.ts から注入される依存。
+// - persistSetting: 設定値を指定スコープの settings.json に書き込む。assertGenerationOpen を渡すと
+//   書き込み直前にランタイム世代が閉じていないか確認できる。
+// - invalidateServeFeaturesCache: /features 等で返す機能情報キャッシュを無効化する。
+// - broadcastSettingsChanged: 全ワークスペースへ settings_changed イベントを配信する（server.ts 内で定義）。
 interface McpConfigRoutesDeps {
   workspaceRegistry: WorkspaceRegistry;
   mutate: (opts?: { strict?: boolean }) => RequestHandler;
@@ -50,19 +64,29 @@ interface McpConfigRoutesDeps {
   ) => void;
 }
 
+// 【補足】文字列リテラルのユニオン型。Java の enum に近いが、実体は単なる文字列で
+// 'user' か 'workspace' 以外の値はコンパイルエラーになる。
 type McpConfigScope = 'user' | 'workspace';
 
+// 【補足】操作対象。workspaceCwd は設定ファイル読み書きの基準ディレクトリ。
+// runtime は書き込み系ルートで解決されたアクティブなランタイム（ユーザースコープや読み取りでは無い）。
 interface McpConfigTarget {
   workspaceCwd: string;
   runtime?: WorkspaceRuntime;
 }
 
+// 【補足】値がプレーンオブジェクトなら秘密情報（env のトークン、ヘッダーの認証値など）を
+// マスク（redact）したコピーを返し、そうでなければ空オブジェクトを返す。
+// API 応答にシークレットを含めないためのセキュリティ処理。
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (redactMcpServersSetting(value) as Record<string, unknown>)
     : {};
 }
 
+// 【補足】GET .../config/mcp/servers の応答本体を組み立てる。
+// effective=全スコープをマージした実効値、user / workspace=各スコープの生の定義（いずれも redact 済み）。
+// `1 as const` で v の型をリテラル 1 に固定し、応答スキーマのバージョンを表す。
 function buildMcpConfigStatus(workspaceCwd: string) {
   const settings = loadSettings(workspaceCwd, {
     skipLoadEnvironment: true,
@@ -78,6 +102,9 @@ function buildMcpConfigStatus(workspaceCwd: string) {
   };
 }
 
+// 【補足】設定変更の影響を受けるランタイム一覧を返す。
+// ユーザースコープの変更は全ワークスペースに効くため、管理下の信頼済みランタイムすべてが対象。
+// ワークスペーススコープなら対象ランタイム 1 つのみ（未解決なら空）。
 function affectedRuntimes(
   registry: WorkspaceRegistry,
   target: McpConfigTarget,
@@ -90,6 +117,9 @@ function affectedRuntimes(
       : [];
 }
 
+// 【補足】各ランタイムに MCP 設定の再調整（再読み込み・再接続）を非同期で予約する。
+// 1 つでも即時に再調整を開始したら 'reconciling'、すべて後回し（ランタイム停止中など）なら
+// 'deferred' を返す。この値は応答の `activation` としてクライアントに返される。
 function scheduleMcpConfiguration(
   runtimes: readonly WorkspaceRuntime[],
 ): 'deferred' | 'reconciling' {
@@ -104,11 +134,15 @@ function scheduleMcpConfiguration(
       }
     } catch {
       // Durable configuration is already committed.
+      // 永続化された設定はすでに確定（コミット）済みなので、ここでの失敗は無視する。
     }
   }
   return reconciling ? 'reconciling' : 'deferred';
 }
 
+// 【補足】ランタイムがある場合は coordinator.runManagementOperation() 経由で実行し、
+// 「管理操作中」としてカウントさせる（ドレイン中なら受付拒否、終了処理は操作完了を待つ）。
+// ランタイムが無い（ユーザースコープ）場合はそのまま実行する。<T> はジェネリクス（Java と同様）。
 function runManagementOperation<T>(
   target: McpConfigTarget,
   operation: () => Promise<T>,
@@ -120,6 +154,12 @@ function runManagementOperation<T>(
     : operation();
 }
 
+// 【補足】1 つのベースパス（base）とスコープについて、以下 4 種類のルートを登録する共通関数。
+//   GET    {base}/config/mcp/servers           … 定義一覧の取得
+//   PUT    {base}/config/mcp/servers/:name     … 定義の追加/更新（body: { scope, config }）
+//   DELETE {base}/config/mcp/servers/:name     … 定義の削除（query: ?scope=）
+//   POST   {base}/config/mcp/:server/enable|disable … mcp.excluded の編集
+// resolveReadTarget / resolveMutationTarget は対象解決の戦略（読み取りと書き込みで信頼要件が異なる）。
 function registerFor(
   app: Application,
   base: string,
@@ -170,6 +210,12 @@ function registerFor(
         });
         return;
       }
+      // 【補足】書き込みの流れ:
+      // 1. withMcpServerMutationLock で「ワークスペース×スコープ」単位に直列化（同時編集による上書き防止）。
+      // 2. prepareSettingWrite で既存定義に今回の 1 件をマージし、redact された値を元の秘密値に復元した
+      //    persistedValue（保存用）と、再度 redact した publicValue（応答・配信用）を作る。
+      // 3. settings スキーマで検証し、NG なら code 付きエラーを投げて下の catch で 400 にする。
+      // 4. persistSetting で保存し、影響ランタイムに再調整を予約、最後に settings_changed を配信する。
       try {
         const result = await runManagementOperation(target, async () => {
           let publicValue: unknown;
@@ -308,6 +354,10 @@ function registerFor(
     },
   );
 
+  // 【補足】enable/disable は mcpServers 定義を消さず、除外リスト `mcp.excluded` を編集して切り替える。
+  // enable 時、より上位/同位のスコープの除外パターン（ワイルドカード等）にマッチしてしまう場合は、
+  // このスコープのリストから名前を外しても有効にならないため 409 Conflict を返す。
+  // ただし同じスコープに名前そのものが書かれている場合は今回削除するのでブロック要因から除く。
   for (const action of ['enable', 'disable'] as const) {
     app.post(
       `${base}/config/mcp/:server/${action}`,
@@ -371,6 +421,8 @@ function registerFor(
                 }
               },
             );
+            // 【補足】ロック内では return するだけにして、応答送信はロック解放後に行う。
+            // null を返すことで外側の `if (!result) return;` が後続処理を打ち切る。
             if (blocking.length > 0) {
               res.status(409).json({
                 error: `MCP server is excluded by pattern: ${blocking.join(', ')}`,
@@ -416,6 +468,10 @@ function registerFor(
   }
 }
 
+// 【補足】設定変更後の通知処理。機能キャッシュを無効化し、settings_changed イベントを配信する。
+// ユーザースコープ: broadcastSettingsChanged に加え、対象以外の管理下ランタイムにも個別に配信する。
+// ワークスペーススコープ: 対象ランタイムにのみ配信する。
+// 通知の失敗は無視する（設定ファイルへの書き込みは既に完了しているため、応答を失敗にしない）。
 function publishConfiguration(
   target: McpConfigTarget,
   scope: McpConfigScope,
@@ -429,6 +485,7 @@ function publishConfiguration(
       deps.broadcastSettingsChanged(key, value, scope, undefined);
     } catch {
       // Durable configuration is already committed.
+      // 永続化された設定はすでに確定済みなので、配信失敗は無視する。
     }
     for (const candidate of deps.workspaceRegistry.listManaged()) {
       if (candidate.workspaceCwd === target.workspaceCwd) continue;
@@ -439,6 +496,7 @@ function publishConfiguration(
         });
       } catch {
         // Durable configuration is already committed.
+        // 永続化された設定はすでに確定済みなので、配信失敗は無視する。
       }
     }
     return;
@@ -450,9 +508,14 @@ function publishConfiguration(
     });
   } catch {
     // Durable configuration is already committed.
+    // 永続化された設定はすでに確定済みなので、配信失敗は無視する。
   }
 }
 
+// 【補足】公開エントリポイント。2 系統のルートを登録する。
+// - 単数形 '/workspace' → 'user' スコープ。対象はプライマリエントリの cwd（ランタイム無し）。
+// - 複数形 '/workspaces/:workspace' → 'workspace' スコープ。読み取りはエントリが登録済みであれば可
+//   （非アクティブでも可）、書き込みはアクティブかつ信頼済みランタイムが必須。
 export function registerWorkspaceMcpConfigRoutes(
   app: Application,
   deps: McpConfigRoutesDeps,

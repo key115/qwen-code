@@ -7,11 +7,25 @@
 /**
  * Generated / vendored file detection for attribution exclusion.
  * Based on GitHub Linguist vendored patterns and common generated file patterns.
+ *
+ * 日本語
+ * AI 貢献度の集計（attribution）から除外するための、自動生成ファイル / 同梱（vendored）ファイルの判定。
+ * GitHub Linguist の vendored パターンと、一般的な自動生成ファイルのパターンを参考にしている。
  */
+
+// 【補足】このファイルの役割: コミットに含まれるファイルが「人が書いたソース」ではなく
+// ロックファイル・ビルド成果物・minify 済みファイル・コード生成物などかどうかを判定する。
+// 【補足】主な呼び出し元: packages/core/src/services/commitAttribution.ts の
+// ステージ済みファイルを走査するループ（isGeneratedFile(relFile) が true なら AI 比率計算から除外し、
+// 除外件数とサンプルだけを記録する）。
+// 【補足】除外しないと、大量の dist/ やロックファイルの変更が AI/人間の貢献比率を歪めてしまう。
+// 【補足】判定順: 完全一致ファイル名 → 拡張子 → 複合拡張子 → ディレクトリ区間 → 複数区間サフィックス → ファイル名正規表現。
 
 import { basename, extname, posix, sep } from 'node:path';
 
 // Exact file name matches (case-insensitive)
+// ファイル名の完全一致（大文字小文字を区別しない）
+// 【補足】比較側で toLowerCase() してから照合するため、ここには小文字で登録している（例: Gemfile.lock → gemfile.lock）。
 const EXCLUDED_FILENAMES = new Set([
   'package-lock.json',
   'yarn.lock',
@@ -30,6 +44,9 @@ const EXCLUDED_FILENAMES = new Set([
   // would skew per-file AI ratios toward provider noise rather than
   // the human-authored Terraform sources the note is meant to
   // describe.
+  // Terraform: `terraform init` が生成するプロバイダーのロックファイル。Terraform リポジトリでは
+  // このファイルがコミットの変更量の大半を占めることが多く、ノートが本来説明すべき人間が書いた
+  // Terraform ソースではなくプロバイダー由来のノイズにファイル単位の AI 比率が引っ張られてしまう。
   '.terraform.lock.hcl',
 ]);
 
@@ -41,6 +58,15 @@ const EXCLUDED_FILENAMES = new Set([
 // to those files. Auto-generated `.d.ts` (e.g. `tsc --declaration`
 // output) tends to live under `/dist/`, `/build/`, or `/out/`,
 // which are already covered by `EXCLUDED_DIRECTORY_SEGMENTS`.
+//
+// 日本語
+// ファイル拡張子パターン（大文字小文字を区別しない）。注意: `.d.ts` はここに含めない。
+// `.d.ts` は手書きされることが多く（TS ソースの無いプロジェクト向けの宣言ファイル、アンビエント
+// モジュール宣言、`import './x.svg'` 用の `*.d.ts` のようなアセット用シムなど）、すべてを生成物扱いすると
+// それらへの AI の編集が黙って集計から落ちてしまう。自動生成の `.d.ts`（`tsc --declaration` の出力など）は
+// たいてい `/dist/`・`/build/`・`/out/` 配下にあり、それらは `EXCLUDED_DIRECTORY_SEGMENTS` で既にカバーされている。
+// 【補足】extname() は最後のドット以降（例: `.js`）しか返さないため、`.min.js` のような複合拡張子は
+// isGeneratedFile() 内で末尾 2 区間を連結して別途照合している。
 const EXCLUDED_EXTENSIONS = new Set([
   '.min.js',
   '.min.css',
@@ -55,6 +81,9 @@ const EXCLUDED_EXTENSIONS = new Set([
 // against path segments (split on `/`) rather than substrings, so a
 // project dir named `my-dist` or `xbuild` doesn't get caught by a
 // `/dist/` substring match and silently drop AI attribution.
+// 生成物 / 同梱コンテンツを示すディレクトリ名。部分文字列ではなくパス区間（`/` で分割したもの）単位で
+// 比較するので、`my-dist` や `xbuild` という名前のプロジェクトディレクトリが `/dist/` の部分一致で
+// 誤って引っかかり、AI 貢献の集計から黙って落ちることはない。
 const EXCLUDED_DIRECTORY_SEGMENTS = new Set([
   'dist',
   'build',
@@ -79,9 +108,14 @@ const EXCLUDED_DIRECTORY_SEGMENTS = new Set([
 // Multi-segment directory patterns that need contiguous matches
 // (e.g. `target/release` and `target/debug` for Rust — `target` alone
 // is too noisy as it's a common app name too).
+// 連続一致が必要な複数区間のディレクトリパターン（例: Rust の `target/release` と `target/debug`。
+// `target` 単独はアプリ名としてもよく使われるため誤検出が多すぎる）。
 const EXCLUDED_DIRECTORY_PATH_SUFFIXES = ['target/release', 'target/debug'];
 
 // Filename patterns using regex for more complex matching
+// より複雑な照合のためのファイル名の正規表現パターン
+// 【補足】例: `app-min.js`, `foo.gen.ts`, `api_pb2.py`（protobuf 生成物）, `service.grpc.ts`, `petstore.openapi.yaml` 等。
+// 末尾の `i` フラグで大文字小文字を無視する。
 const EXCLUDED_FILENAME_PATTERNS = [
   /^.*\.min\.[a-z]+$/i,
   /^.*-min\.[a-z]+$/i,
@@ -102,10 +136,15 @@ const EXCLUDED_FILENAME_PATTERNS = [
 /**
  * Check if a file should be excluded from attribution based on Linguist-style rules.
  *
- * @param filePath - Relative file path from repository root
- * @returns true if the file should be excluded from attribution
+ * 日本語
+ * Linguist 風のルールに基づき、ファイルを貢献度集計（attribution）から除外すべきか判定する。
+ *
+ * @param filePath - Relative file path from repository root（リポジトリルートからの相対パス）
+ * @returns true if the file should be excluded from attribution（集計から除外すべきなら true）
  */
 export function isGeneratedFile(filePath: string): boolean {
+  // 【補足】OS のパス区切り（Windows なら `\`）を `/` に揃え、先頭のスラッシュを 1 個に正規化する。
+  // 例: `src\dist\a.js` → `/src/dist/a.js`。これにより後続のサフィックス照合 `/${suffix}/` が先頭でも効く。
   const normalizedPath =
     posix.sep + filePath.split(sep).join(posix.sep).replace(/^\/+/, '');
   const fileName = basename(filePath).toLowerCase();
@@ -120,6 +159,8 @@ export function isGeneratedFile(filePath: string): boolean {
   }
 
   // Check for compound extensions like .min.js
+  // `.min.js` のような複合拡張子をチェックする
+  // 【補足】例: `app.min.js` → parts = ['app','min','js'] → `.min.js` を照合。
   const parts = fileName.split('.');
   if (parts.length > 2) {
     const compoundExt = '.' + parts.slice(-2).join('.');
@@ -133,9 +174,13 @@ export function isGeneratedFile(filePath: string): boolean {
   // EXCLUDED_DIRECTORY_SEGMENTS so `/repo/my-dist/file.ts` (a literal
   // dir name) doesn't get caught by the `dist` rule the way a naïve
   // `.includes('/dist/')` substring match could appear to suggest.
+  // 区間境界でのチェック: `/` で分割して各区間を EXCLUDED_DIRECTORY_SEGMENTS と照合する。これにより
+  // `/repo/my-dist/file.ts`（文字どおりのディレクトリ名）が、素朴な `.includes('/dist/')` 部分一致から
+  // 想像されるように `dist` ルールに引っかかることはない。
   const segments = normalizedPathLower.split('/').filter(Boolean);
   // The last segment is the filename — directory rules only apply to
   // intermediate path components.
+  // 最後の区間はファイル名なので、ディレクトリルールは途中のパス要素にだけ適用する。
   for (const seg of segments.slice(0, -1)) {
     if (EXCLUDED_DIRECTORY_SEGMENTS.has(seg)) {
       return true;

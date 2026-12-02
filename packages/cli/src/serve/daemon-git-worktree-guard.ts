@@ -4,6 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen serve`（デーモン）が ACP 子プロセスのツール実行を許可する前に呼ぶ
+// 「組み込みツールガード（built-in tool guard）」の実装。主に run_shell_command / monitor の
+// シェルコマンド文字列を静的に解析し、セッションの作業ディレクトリ（またはそのセッションが所有する
+// git worktree）の外にあるリポジトリを書き換える git コマンド（`git -C <外> reset --hard` など）を
+// 実行前に拒否する。解析できない・動的に決まる・未対応の構文は「安全側に倒して拒否（fail closed）」する。
+// - エントリポイント: ファイル末尾の createDaemonToolGuard()。packages/cli/src/serve/run-qwen-serve.ts で
+//   動的 import され、外部ツールガード（external-tool-guard-provider.ts の RequiredExternalToolGuard）を
+//   後段にチェーンする形でハンドラを作る。
+// - 内部の流れ: evaluateBuiltInGuard() → evaluateCommandWithCwd()（cd/pushd 等で移動する cwd を追跡しつつ
+//   各サブコマンドを評価）→ git 呼び出しごとに移動先（-C / --git-dir / GIT_DIR 等）を解決し、
+//   セッション境界内か判定する。
+// - 関連: packages/acp-bridge/src/externalToolGuard.ts（定数・対象ツール名）、./ssh-workspace-store.js
+//   （SSH ワークスペースの扱い）、テストは daemon-git-worktree-guard*.test.ts。
+
 import { realpath, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { parse } from 'shell-quote';
@@ -38,6 +52,16 @@ import { readSshWorkspace } from './ssh-workspace-store.js';
 // `describe --dirty`/`--broken` rewrite the target index whenever its stat
 // cache is stale (a plain `describe` does not, but the flag is one token
 // away), so none of them is read-only here.
+//
+// 日本語
+// セッションの作業ディレクトリの外へ移動（relocate）して実行されても許可する git サブコマンド。
+// 対象リポジトリ側の設定によるプログラム実行もファイル書き込みも、管理された（非 tty の）出力経路では
+// 起こさないと検証済みのものに限定している。`diff`/`log`/`show`/`blame` は除外: `--output` がファイルを
+// 書き、textconv ドライバーが対象リポジトリの設定からコマンドを実行するため。`grep` も同じ `--textconv`
+// 経路を通る。`status` と `ls-files` はどちらも対象リポジトリの core.fsmonitor を実行する（git 2.47.3 で
+// 計測 — `ls-files` はインデックスを書かないのにフックを実行する）。`describe --dirty`/`--broken` は
+// stat キャッシュが古いと対象インデックスを書き換える（素の `describe` は書き換えないが、フラグ 1 つで
+// 変わってしまう）。したがって、ここではいずれも読み取り専用とはみなさない。
 const RELOCATED_READ_ONLY_GIT_SUBCOMMANDS = new Set(['cat-file', 'rev-parse']);
 
 // Flags that break the invariant above wherever they appear: `--output`
@@ -45,6 +69,12 @@ const RELOCATED_READ_ONLY_GIT_SUBCOMMANDS = new Set(['cat-file', 'rev-parse']);
 // configured drivers (`git -C <outside> cat-file --textconv --path=f HEAD:f`
 // executes its `diff.<driver>.textconv` command). A subcommand from the set
 // above carrying one of these is treated as any other relocated command.
+//
+// 日本語
+// どこに現れても上記の不変条件を壊すフラグ。`--output` はファイルを書き、`--textconv`/`--filters` は
+// *対象* リポジトリに設定されたドライバーを実行する（`git -C <外> cat-file --textconv --path=f HEAD:f` は
+// その `diff.<driver>.textconv` コマンドを実行する）。上の集合のサブコマンドでもこれらを伴う場合は、
+// 他の移動済みコマンドと同じ扱い（読み取り専用とみなさない）になる。
 const RELOCATED_READ_ONLY_DISQUALIFYING_FLAGS = new Set([
   '--filters',
   '--output',
@@ -58,6 +88,13 @@ const RELOCATED_READ_ONLY_DISQUALIFYING_FLAGS = new Set([
 // An unmodelled value-taking option is not merely ignored: its value is read
 // as the subcommand, which ends option parsing and hides every relocation
 // after it (`git --shallow-file <p> -C <outside> reset --hard`).
+//
+// 日本語
+// 次の argv 要素を値として消費する git のグローバルオプション。`--exec-path` と `--list-cmds` は意図的に
+// 含めていない: 本物の git はこれらを `=<値>` 形式でしか受け付けない（素の `--exec-path` は表示して終了する）
+// ので、値を取るものとして扱うと後続のトークンを誤って飲み込んでしまう。値を取るオプションをモデル化し
+// 忘れると単に無視されるだけでは済まない: その値がサブコマンドとして読まれてオプション解析が終わり、
+// それ以降の移動指定がすべて見えなくなる（`git --shallow-file <p> -C <外> reset --hard`）。
 const GIT_GLOBAL_OPTIONS_WITH_VALUES = new Set([
   '--attr-source',
   '--namespace',
@@ -69,6 +106,13 @@ const GIT_GLOBAL_OPTIONS_WITH_VALUES = new Set([
 // relocated mutation can be embedded in such a value with no relocation in
 // the outer argv, so these mark a mutating invocation unresolved. Git config
 // keys are case-insensitive, so these are matched against a lowercased key.
+//
+// 日本語
+// git がシェル経由で値を実行する `-c`/`--config-env` のキー。移動を伴う書き換えをこうした値の中に
+// 埋め込めば外側の argv には移動指定が現れないため、これらがあれば書き換え系の呼び出しを「未解決」扱い
+// にする。git の設定キーは大文字小文字を区別しないので、小文字化したキーと照合する。
+// 【補足】例: `git -c core.pager='git -C /outside reset --hard' log` のように、外側からは無害に見える
+// 呼び出しに危険な処理を仕込めるため、これらのキー指定自体を危険信号として扱う。
 const GIT_COMMAND_CONFIG_KEY_PATTERNS = [
   /^alias\./,
   /^core\.(askpass|editor|fsmonitor|pager|sshcommand)$/,
@@ -100,6 +144,8 @@ const GIT_COMMAND_CONFIG_KEY_PATTERNS = [
   // Pulls in a config file the guard cannot read: it can carry a
   // `core.worktree` redirect or any command-executing key, so it is
   // undecidable and fails closed.
+  // ガードが読めない設定ファイルを取り込む: そこに `core.worktree` の付け替えやコマンド実行系キーが
+  // 入っている可能性があり判定不能なので、安全側（fail closed）に倒す。
   /^include\.path$/,
   /^includeif\..+\.path$/,
   /^imap\.tunnel$/,
@@ -108,6 +154,7 @@ const GIT_COMMAND_CONFIG_KEY_PATTERNS = [
 
 // Environment assignments that redirect git's repository selection (mirrors
 // core shell.ts GIT_ENV_SHIFTS_REPO).
+// git のリポジトリ選択を付け替える環境変数の代入（core の shell.ts にある GIT_ENV_SHIFTS_REPO と対応）。
 const GIT_DIR_ENV_KEYS = new Set(['GIT_COMMON_DIR', 'GIT_DIR']);
 const GIT_WORK_TREE_ENV_KEYS = new Set(['GIT_INDEX_FILE', 'GIT_WORK_TREE']);
 // Keys that redirect where git writes or which config it reads without
@@ -115,6 +162,11 @@ const GIT_WORK_TREE_ENV_KEYS = new Set(['GIT_INDEX_FILE', 'GIT_WORK_TREE']);
 // 2.47.3: `GIT_OBJECT_DIRECTORY=<outside>/.git/objects git add` writes the
 // blob there, and `GIT_CONFIG_GLOBAL=<outside>/cfg` makes git read that
 // file — enough to point `core.hooksPath` outside.
+//
+// 日本語
+// 包含チェックで解決できるリポジトリ名を示さないまま、git の書き込み先や読み込む設定を変えてしまうキー。
+// git 2.47.3 で計測: `GIT_OBJECT_DIRECTORY=<外>/.git/objects git add` は blob をそこへ書き、
+// `GIT_CONFIG_GLOBAL=<外>/cfg` はそのファイルを git に読ませる — `core.hooksPath` を外に向けるには十分。
 const GIT_UNRESOLVABLE_ENV_KEYS = new Set([
   'GIT_ALTERNATE_OBJECT_DIRECTORIES',
   'GIT_ASKPASS',
@@ -135,8 +187,12 @@ const GIT_UNRESOLVABLE_ENV_KEYS = new Set([
 
 // `GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>` are the numbered half of git's
 // environment config channel — equivalent to `-c <key>=<value>`.
+// `GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>` は git の環境変数経由の設定チャネルの番号付き側で、
+// `-c <key>=<value>` と同等。
 const GIT_NUMBERED_CONFIG_ENV_PATTERN = /^GIT_CONFIG_(KEY|VALUE)_\d+$/;
 
+// 【補足】`bash -c '<payload>'` のようにペイロード文字列を再度シェルとして解釈するラッパー。
+// ペイロードは再帰的に評価される（深さ上限は MAX_PAYLOAD_RECURSION_DEPTH）。
 const SHELL_WRAPPER_PROGRAMS = new Set(['bash', 'dash', 'ksh', 'sh', 'zsh']);
 const SHELL_WRAPPER_VALUE_FLAGS = new Set(['-o', '-O']);
 
@@ -150,11 +206,22 @@ const SHELL_WRAPPER_VALUE_FLAGS = new Set(['-o', '-O']);
 // recursion. On POSIX hosts cmd.exe and Windows PowerShell do not exist and
 // `pwsh` is an ordinary interpreter the guard does not model — the same
 // stance as python or node — so the rule stays off there.
+//
+// 日本語
+// 後続部分を独自の文法で解釈する Windows シェル — キャレットや `%…%`/`!…!` の展開（cmd.exe）、
+// バッククォート、here-string、`-EncodedCommand`（PowerShell）— は、このガードの POSIX テキストモデル
+// では実行前に読めない。これらの呼び出しは解析で解決できないペイロードを持つので、すべての Windows
+// レーンで fail closed する。Git Bash セッションも同様（cmd.exe や PowerShell は依然として起動可能な
+// プログラムなので）。入れ子の書き方（`bash -c 'cmd /c …'`）もペイロード再帰で同じ規則に到達する。
+// POSIX ホストでは cmd.exe と Windows PowerShell は存在せず、`pwsh` はガードがモデル化しない普通の
+// インタープリタ（python や node と同じ立場）なので、この規則は無効になる。
 const WINDOWS_SHELL_PROGRAMS = new Set(['cmd', 'powershell', 'pwsh']);
 
 // PowerShell relocates the session through its own cmdlets; `cd`/`chdir`/
 // `pushd`/`popd` are among their aliases and dispatch through the ordinary
 // chdir arm. `-Path`/`-LiteralPath` name the operand explicitly.
+// PowerShell は独自のコマンドレットでセッションの位置を移動する。`cd`/`chdir`/`pushd`/`popd` はそれらの
+// エイリアスでもあり、通常の chdir 処理の分岐で扱われる。`-Path`/`-LiteralPath` はオペランドを明示指定する。
 const POWERSHELL_LOCATION_PROGRAMS = new Set([
   'set-location',
   'sl',
@@ -168,6 +235,12 @@ const POWERSHELL_LOCATION_PROGRAMS = new Set([
 // `[Environment]::SetEnvironmentVariable` API. A later git child inherits
 // the mutation, so the whole command fails closed — but a READ
 // (`echo $env:PATH`) carries no `=` and stays resolvable.
+//
+// 日本語
+// PowerShell は POSIX の代入スキャンでは読めない書き方でプロセス環境を変更する:
+// `$env:NAME = value` / `${env:NAME} = value`（leadingEnvAssignmentKey は素の `NAME=` を要求する）と、
+// 静的 API `[Environment]::SetEnvironmentVariable`。後続の git 子プロセスはその変更を継承するので
+// コマンド全体を fail closed にする。ただし読み取り（`echo $env:PATH`）は `=` を含まないので解決可能なまま。
 const POWERSHELL_ENV_MUTATION_PATTERNS = [
   /^\$\{?env:[A-Za-z_][A-Za-z0-9_]*\}?\s*\+?=(?!=)/i,
   /^\[Environment\]::SetEnvironmentVariable\s*\(/i,
@@ -176,12 +249,16 @@ const POWERSHELL_ENV_MUTATION_PATTERNS = [
 // `-c` bundled inside short flags (`bash -lc 'cmd'`) still consumes the next
 // argv entry as the payload. `-o`/`-O` take values, so either one earlier in
 // the bundle consumes the rest of it and `-c` is not present.
+// 短いフラグにまとめられた `-c`（`bash -lc 'cmd'`）も、次の argv 要素をペイロードとして消費する。
+// `-o`/`-O` は値を取るので、まとめの中でそれより前に現れると残りを値として消費し、`-c` は存在しないことになる。
+// 【補足】この関数は「`-c` を含むか」だけを見る。`-o`/`-O` の影響は下の
+// shellBundleValueFlagsBeforeCommand() と組み合わせて呼び出し側で考慮する。
 function shellBundleRequestsCommand(flag: string): boolean {
   if (!flag.startsWith('-') || flag.startsWith('--')) return false;
   return flag.slice(1).includes('c');
 }
 
-/** How many argv entries the value-taking flags before `c` consume. */
+/** How many argv entries the value-taking flags before `c` consume. （`c` より前にある値付きフラグが消費する argv 要素の数） */
 function shellBundleValueFlagsBeforeCommand(flag: string): number {
   let consumed = 0;
   for (const character of flag.slice(1)) {
@@ -191,6 +268,8 @@ function shellBundleValueFlagsBeforeCommand(flag: string): number {
   return consumed;
 }
 
+// 【補足】以下は `env` コマンドのオプション分類。`env -C <dir> git ...` は作業ディレクトリを変えるので
+// 移動（relocation）として扱い、値付きフラグは値を読み飛ばし、未知のフラグは fail closed にする。
 const ENV_CHDIR_FLAGS = new Set(['-C', '--chdir']);
 const ENV_VALUE_FLAGS = new Set(['-S', '--split-string', '-u', '--unset']);
 const ENV_KNOWN_FLAG_ONLY = new Set([
@@ -206,9 +285,12 @@ const ENV_KNOWN_FLAG_ONLY = new Set([
 // The subset of the flag-only options that start the child from an empty
 // environment. `-` is GNU env's shorthand for `-i`. Bundled forms (`-iv`) are
 // not exact members and already fail closed as unrecognized options.
+// フラグのみのオプションのうち、子プロセスを空の環境から開始させるもの。`-` は GNU env における `-i`
+// の省略形。まとめ書き（`-iv`）は完全一致しないので、未知オプションとしてすでに fail closed になる。
 const ENV_CLEARS_ENVIRONMENT = new Set(['-', '-i', '--ignore-environment']);
 
 // Union of core shell-utils/shell.ts value-taking sudo options.
+// core の shell-utils/shell.ts にある、値を取る sudo オプションの和集合。
 const SUDO_VALUE_FLAGS = new Set([
   '-C',
   '-D',
@@ -232,6 +314,8 @@ const SUDO_VALUE_FLAGS = new Set([
 const SUDO_CHDIR_FLAGS = new Set(['-D', '--chdir']);
 // `sudo -R <rootfs>` runs the command under a different filesystem root, so
 // no path the daemon resolves means what git will see.
+// `sudo -R <rootfs>` は別のファイルシステムルートでコマンドを実行するため、デーモンが解決したパスは
+// git から見たパスと一致しない。
 const SUDO_CHROOT_FLAGS = new Set(['-R', '--chroot']);
 
 const TIMEOUT_VALUE_FLAGS = new Set(['-k', '-s', '--kill-after', '--signal']);
@@ -240,10 +324,15 @@ const TIMEOUT_VALUE_FLAGS = new Set(['-k', '-s', '--kill-after', '--signal']);
 // Running one earlier in the same command invalidates any containment the
 // guard proves afterwards: `ln -s <outside> bait && git -C bait reset --hard`
 // is checked while `bait` is still the original directory.
+// 境界内の既存パスを別の場所へ向け直せるプログラム。同じコマンドの前段でこれらが実行されると、ガードが
+// その後に証明した包含関係は無効になる: `ln -s <外> bait && git -C bait reset --hard` は、`bait` がまだ
+// 元のディレクトリである時点（静的解析時）にチェックされてしまう。
 const PATH_RELINKING_PROGRAMS = new Set(['cp', 'ln', 'mv']);
 
 // The cmd.exe spellings of the same capability (`mklink` also covers
 // junctions/hardlinks, which point a name at another volume entirely).
+// 同じ能力を持つ cmd.exe 側の書き方（`mklink` はジャンクションやハードリンクも作れ、名前を別ボリュームへ
+// 完全に向けることもできる）。
 const WIN32_PATH_RELINKING_PROGRAMS = new Set([
   ...PATH_RELINKING_PROGRAMS,
   'copy',
@@ -256,10 +345,14 @@ const WIN32_PATH_RELINKING_PROGRAMS = new Set([
 // Archive extractors do not name the paths they write: the archive decides.
 // Everything under their extraction directory is therefore suspect, which is
 // the directory itself rather than any operand.
+// アーカイブ展開プログラムは書き込むパスを名指ししない（アーカイブの中身が決める）。そのため展開先
+// ディレクトリ配下はすべて疑わしく、疑わしい対象は個々のオペランドではなくそのディレクトリ自体になる。
 const PATH_EXTRACTING_PROGRAMS = new Set(['cpio', 'rsync', 'tar', 'unzip']);
 
 // Programs whose own `-C` means something else entirely (`grep -C 5`,
 // `tar -C dir`), so it must not read as a git relocation marker.
+// 独自の `-C` がまったく別の意味を持つプログラム（`grep -C 5`、`tar -C dir`）。これを git の移動指定
+// として読んではならない。
 const PROGRAMS_WITH_OWN_C_FLAG = new Set([
   'cmake',
   'curl',
@@ -278,6 +371,11 @@ const PROGRAMS_WITH_OWN_C_FLAG = new Set([
 // @qwen-code/qwen-code-core. The literals keep this module free of a core
 // barrel import for this one set; daemon-git-worktree-guard.test.ts asserts
 // the values match so a rename cannot silently desync this set.
+// @qwen-code/qwen-code-core の ToolNames.AGENT/WORKFLOW/CREATE_SUB_SESSION/SEND_MESSAGE に固定。
+// この 1 つの集合のために core のバレル import（barrel import）を持ち込まないようリテラルで書いており、
+// daemon-git-worktree-guard.test.ts で値の一致を検証して、名前変更で黙ってずれないようにしている。
+// 【補足】これらは入れ子・委譲されたエージェント実行を行うツールで、外部ガード v1 の契約では
+// 観測できないため、外部プロバイダー接続時は createDaemonToolGuard() で一律拒否される。
 const EXTERNAL_GUARD_UNSUPPORTED_TOOLS = new Set([
   'agent',
   'workflow',
@@ -285,6 +383,8 @@ const EXTERNAL_GUARD_UNSUPPORTED_TOOLS = new Set([
   'send_message',
 ]);
 
+// 【補足】以下は拒否時にモデル（とユーザー）へ返す理由文字列。文言は実行時の値なので変更しないこと
+// （テストが一致を検証している）。PREFIX 付きのものは後ろに対象パスが連結される（denyTarget() 参照）。
 const DYNAMIC_RELOCATION_DENIAL =
   'Daemon shell guard denied a mutating Git command with a dynamic repository location.';
 const UNPARSEABLE_COMMAND_DENIAL =
@@ -306,8 +406,12 @@ const SHADOW_REMOVAL_DENIAL =
 const PROMPTLESS_PROVIDER_DENIAL =
   'Managed external tool guard cannot consult an external provider without an active prompt binding.';
 
+// 【補足】`bash -c` / `eval` 等のペイロードを再帰評価する深さの上限。超えたら判定不能として拒否する。
 const MAX_PAYLOAD_RECURSION_DEPTH = 3;
 
+// 【補足】デーモンが信頼できる情報として付与する effectiveCwd（そのツール呼び出しの実効作業ディレクトリ）
+// を加えたリクエスト型。`extends` は Java のインターフェース継承と同様。createDaemonToolGuard() で
+// 型を絞り込み（キャスト）、文字列でなければ例外にする。
 interface TrustedDaemonToolGuardRequest
   extends ExternalToolGuardPrepareRequest {
   readonly effectiveCwd: string;
@@ -319,41 +423,61 @@ const UNVERIFIABLE_SCOPE_DENIAL_PREFIX =
 // or hands the command to a fresh session, only moves the same denial. It
 // speaks about the directory, not the caller: a session whose own effective
 // directory moved outside the tracked one is refused the same way.
+// 拒否理由には適用した境界を明示する: 別の場所で再試行したり、新しいセッションにコマンドを渡したりしても
+// 同じ拒否が移動するだけだからだ。文言は呼び出し元ではなくディレクトリについて述べる: 自身の実効
+// ディレクトリが追跡対象の外に移ったセッションも同じように拒否される。
 const UNVERIFIABLE_SCOPE_DENIAL_HINT =
   ' (a command runs only inside the session working directory or a worktree that session owns)';
 
+// 【補足】シェルコマンドをトークン化した 1 語。text はクォート除去後の文字列、dynamic は
+// 変数展開・コマンド置換など実行時まで値が確定しない要素を含むかどうか（true なら静的に解決不能）。
 interface GuardToken {
   readonly text: string;
   readonly dynamic: boolean;
   // Operand of a redirection (`> out`, `<<< payload`). It is scanned for
   // relocation markers — a here-string carries a whole command — but it is
   // never argv, so payload joins (`eval …`, `env -S …`) must skip it.
+  // リダイレクトのオペランド（`> out`、`<<< payload`）。移動指定の有無はスキャンする（here-string は
+  // コマンド全体を運べるため）が、argv にはならないので、ペイロード結合（`eval …`、`env -S …`）では飛ばす。
   readonly redirect?: boolean;
   // A bare digit before a redirection: a file descriptor or an argv word,
   // indistinguishable here.
+  // リダイレクト直前の裸の数字: ファイルディスクリプタか argv の語か、ここでは区別できない。
   readonly ambiguousFd?: boolean;
 }
 
+// 【補足】環境変数（GIT_DIR / GIT_WORK_TREE 等）や env -C・sudo -D などで指定された git の移動先。
+// kind はユニオン型（列挙値の文字列リテラル型）で、Java の enum に近い役割を持つ。
 interface GitEnvRelocation {
   readonly target: string;
   readonly kind: 'cwd' | 'git-dir' | 'work-tree';
 }
 
+// 【補足】コマンド先頭の前置き部分（`VAR=x`、`env ...`、`sudo ...`、`timeout ...` 等のラッパー）を
+// 読み進めながら蓄積する状態。relocations は見つかった移動先、unresolved は静的に解決できない要素が
+// あったかどうか（true なら書き換え系の git は拒否される）。
 interface PrefixState {
   readonly relocations: GitEnvRelocation[];
   unresolved: boolean;
   // `env -i` / `--ignore-environment` wipe the inherited environment, so a
   // later shell child receives none of the parent's `export -f` functions.
+  // `env -i` / `--ignore-environment` は継承環境を消すので、後続のシェル子プロセスは親の
+  // `export -f` 関数を一切受け取らない。
   clearsEnvironment?: boolean;
   // Environment names removed by `env -u` / `--unset`. A bash `export -f foo`
   // travels as a `BASH_FUNC_foo%%` entry, so unsetting it strips the function
   // from the child even though the environment is otherwise intact.
+  // `env -u` / `--unset` で削除される環境変数名。bash の `export -f foo` は `BASH_FUNC_foo%%` という
+  // エントリで渡るため、それを unset すると環境の他の部分は残っていても子からその関数が消える。
   unsetEnvKeys?: Set<string>;
 }
 
 // Bash exports a function `foo` as a `BASH_FUNC_foo%%` (4.3+) or
 // `BASH_FUNC_foo()` (older) environment entry; an `env -u` of that entry drops
 // the function from the child even though `-u` names an ordinary key.
+// bash は関数 `foo` を `BASH_FUNC_foo%%`（4.3 以降）または `BASH_FUNC_foo()`（旧版）という環境変数
+// エントリとしてエクスポートする。`-u` が普通のキー名を指していても、そのエントリを `env -u` すれば
+// 子プロセスから関数が消える。
 function envUnsetRemovesFunction(name: string, state: PrefixState): boolean {
   const keys = state.unsetEnvKeys;
   return (
@@ -362,8 +486,12 @@ function envUnsetRemovesFunction(name: string, state: PrefixState): boolean {
   );
 }
 
+// 【補足】拒否結果の型。`allowed: false` はリテラル型で、許可結果 `{ allowed: true }` と区別できる
+// 判別可能ユニオン（discriminated union）の一部として使われる。
 type GuardDenial = { allowed: false; reason: string };
 
+// 【補足】拒否理由に埋め込むパスから制御文字を除き、理由全体が
+// EXTERNAL_TOOL_GUARD_MAX_DENIAL_REASON_CHARS（500 文字）に収まるよう末尾を「…」で切り詰める。
 function sanitizeDenialPath(
   value: string,
   prefix: string,
@@ -371,6 +499,8 @@ function sanitizeDenialPath(
 ): string {
   // Mirror containsUnsafeExternalToolGuardControlCharacter: control
   // characters would convert a clean denial into an invalid guard result.
+  // containsUnsafeExternalToolGuardControlCharacter と同じ基準。制御文字が残ると、正常な拒否が
+  // 不正なガード結果になってしまう（ログ偽装や表示崩れ防止のため検証側で弾かれる）。
   const stripped = [...value]
     .filter((character) => {
       const code = character.charCodeAt(0);
@@ -401,8 +531,12 @@ function denyTarget(prefix: string, target: string, suffix = ''): GuardDenial {
 
 // `{a,b}` is expanded by the shell after this parse, so `git {-C,<outside>}
 // reset --hard` reaches git as a relocation the token scan never saw.
+// `{a,b}` はこの解析の後にシェルが展開するので、`git {-C,<外>} reset --hard` はトークン走査では
+// 見えなかった移動指定として git に届く。
 const BRACE_EXPANSION_PATTERN = /\{[^{}]*,[^{}]*\}/;
 
+// 【補足】パスとして使われるトークンが静的に確定しないか判定する。未指定・変数展開・バッククォート・
+// チルダ展開（`~`）・ブレース展開を含む場合は true（=動的で信用できない）。
 function isDynamicPathValue(token: GuardToken | undefined): boolean {
   return (
     token === undefined ||
@@ -416,6 +550,8 @@ function isDynamicPathValue(token: GuardToken | undefined): boolean {
 // `+=` appends to whatever the variable already holds, so the resulting value
 // cannot be resolved from this token alone; it is reported like any other
 // assignment and `recordEnvAssignment` marks it unresolved.
+// `+=` は変数の既存値に追記するので、結果の値はこのトークンだけからは解決できない。他の代入と同様に
+// キーを返し、`recordEnvAssignment` が未解決として扱う。
 function leadingEnvAssignmentKey(token: string): string | null {
   const match = /^([A-Za-z_][A-Za-z0-9_]*)\+?=/.exec(token);
   return match ? match[1]! : null;
@@ -425,6 +561,8 @@ function isAppendAssignment(token: string): boolean {
   return /^[A-Za-z_][A-Za-z0-9_]*\+=/.test(token);
 }
 
+// 【補足】`/usr/bin/git` や `C:\Git\git.EXE` のようなトークンから、比較用の小文字・拡張子なしの
+// プログラム名（`git`）を取り出す。
 function executableBaseName(token: GuardToken): string {
   const base = token.text.split(/[\\/]/).pop() ?? token.text;
   return base.toLowerCase().replace(/\.exe$/i, '');
@@ -433,6 +571,8 @@ function executableBaseName(token: GuardToken): string {
 // `(` opens a subshell; `<(`/`>(` open a process substitution. All three are
 // closed by a `)` that arrives on its own, so all three must raise the depth
 // or that `)` pops a scope that was never opened.
+// `(` はサブシェルを、`<(`/`>(` はプロセス置換を開く。3 つとも単独で現れる `)` で閉じられるので、
+// すべて深さを増やさなければ、その `)` が開かれていないスコープを閉じてしまう。
 const SUBSHELL_OPENING_OPERATORS: ReadonlySet<string> = new Set([
   '(',
   '<(',
@@ -453,16 +593,20 @@ const REDIRECT_OPERATORS = new Set([
   '&>>',
 ]);
 
+// 【補足】パイプやサブシェル境界で区切られた 1 つの単純コマンド（トークン列）と、そのサブシェル深さ。
 interface GuardRun {
   readonly tokens: GuardToken[];
   // `( … )` nesting level. A subshell's `cd` does not outlive its parentheses.
+  // `( … )` の入れ子の深さ。サブシェル内の `cd` は括弧の外まで持続しない。
   readonly depth: number;
 }
 
+// 【補足】splitCommands() で切り出した 1 セグメントをトークン化した結果。
 interface TokenizedSegment {
   readonly runs: GuardRun[];
   // `splitCommands` cuts on `&&`/`;` without regard for parentheses, so the
   // paren nesting has to be carried from one segment to the next.
+  // `splitCommands` は括弧を考慮せず `&&`/`;` で切るので、括弧の深さを次のセグメントへ引き継ぐ必要がある。
   readonly endDepth: number;
 }
 
@@ -489,6 +633,24 @@ interface TokenizedSegment {
 // through bash, whose backslash escapes the POSIX tokeniser already models,
 // so the rewrite stays off there — applying it would split words the
 // executed argv keeps glued.
+//
+// 日本語
+// Windows でセッションが cmd.exe や PowerShell（getShellConfiguration() が環境から選ぶシェル）で
+// 実行される場合、バックスラッシュはシェルのエスケープではなくパス区切りなので、`git -C C:\repo\sub` は
+// 区切りを保ったまま解析に届く必要がある。POSIX のトークン化ではクォートされていない `\x` を `x` の
+// エスケープとして消費し、パスが相対的な語に化けてしまう。そこでバックスラッシュ自体をエスケープし、
+// 後続文字は通常の役割のままにする — 空白は語を区切り、演算子は区切りとして働く（cmd.exe が実行時 argv を
+// 分割するのと同じ）。後続文字までバックスラッシュと一緒にエスケープすると次の語がパスにくっつき
+// （`C:\repo\ status` が 1 トークンになる）、末尾区切りの後に置いた `-C`/`--git-dir`/`-c` が最初の
+// 移動指定の値の中に隠れてしまう。ダブルクォート内では代わりにすべてのバックスラッシュを二重にする:
+// POSIX トークナイザーはそこでのバックスラッシュを、別のバックスラッシュかクォートの前以外ではリテラル
+// として扱う — その 2 文字こそが cmd.exe と PowerShell ではエスケープでない文字であり、またこれらの
+// レーンでは `"` は無条件に領域を閉じる。`\"` を POSIX のエスケープ対として消費すると、分割処理から見て
+// 領域が開いたままになり、それ以降の区切りがすべて隠れる。シングルクォートの中身は POSIX 規則でも
+// バックスラッシュをリテラルに保つのでそのままにする。`$'…'` の中身は `$` で始まるので、いずれにせよ
+// そのトークンは動的扱いになる。Git Bash セッションは bash で実行され、そのバックスラッシュエスケープは
+// POSIX トークナイザーがすでにモデル化しているので、この書き換えは無効にする — 適用すると、実行時 argv
+// ではつながっている語を分割してしまう。
 const WINDOWS_CMD_BOUNDARY_CHARS = new Set([
   ' ',
   '\t',
@@ -501,6 +663,11 @@ const WINDOWS_CMD_BOUNDARY_CHARS = new Set([
   ')',
 ]);
 
+// 【補足】上記の書き換えを行う関数。platform / shell は既定値付き引数で、テスト
+// （daemon-git-worktree-guard.win32-lane.test.ts）から Windows レーンを擬似的に指定するために使われる。
+// 処理: クォート状態を追跡しながら 1 文字ずつ走査し、
+//   1) シングルクォート内はそのまま、2) ダブルクォート内の `\` は `\\` に、
+//   3) クォート外の `\` は、次が区切り文字なら `"\\"`（クォートで閉じて区切りを保つ）、それ以外は `\\` にする。
 export function preserveWindowsPathSeparators(
   segment: string,
   platform: string = process.platform,
@@ -563,6 +730,17 @@ export function preserveWindowsPathSeparators(
 // those stay resolvable. PowerShell keeps carets literal and does not
 // expand `%…%`/`!…!`; bash sessions execute through a shell the POSIX
 // tokeniser already models — both are exempt.
+//
+// 日本語
+// cmd.exe は実行前にコマンドラインを書き換える: ダブルクォートの外ではキャレットが次の文字をエスケープし
+// （`^-C` は `-C` として実行され、`^"` はリテラルのクォートになってクォート追跡をずらす）、`%…%`/`!…!`
+// の組は実行時に変数を展開する — この組はダブルクォートの中でも働く。POSIX トークナイザーは 3 つとも
+// リテラル文字列として読むため、解析で見えなかった移動指定を実行時 argv が持ちうる
+// （`git ^-C <外> reset --hard` は解析上は cwd ローカルだが実行時は移動する）。こうした構文を含む
+// コマンドは推測せずに拒否する。ダブルクォート内のキャレットは cmd.exe でもトークナイザーでもリテラルで、
+// 単独の `%` や `!` は展開を意味しないので、それらは解決可能なまま。PowerShell はキャレットをリテラルの
+// まま扱い `%…%`/`!…!` も展開しない。bash セッションは POSIX トークナイザーがモデル化済みのシェルで
+// 実行される — どちらも対象外。
 export function containsCmdRewriteSyntax(
   segment: string,
   platform: string = process.platform,
@@ -607,6 +785,26 @@ export function containsCmdRewriteSyntax(
 // `&&`, `||`, `|` and paired `%`/`!`/caret forms stay out: the lanes the
 // model reads them on agree with it (the cmd.exe rewrite gate owns the
 // paired forms, and PowerShell pipelines are scoped where segments are).
+//
+// 日本語
+// 実行する Windows シェルでの意味が、全解析段階が読む POSIX テキストモデルと食い違う構文。誤読すると
+// 分かっているモデルで解析するより、コマンドを拒否する。走査はモデルとレーンの両方で意見が一致する
+// クォート状態だけを追跡する。
+//
+// 両レーン共通: 単独の `&`（cmd.exe は次のコマンドを「同じ」シェルで実行するが、モデルはサブシェル扱い
+// する。PowerShell は呼び出し演算子として読み、セグメント分割がずれる）と `( … )`（cmd.exe のグループ化は
+// モデルがスコープ外とみなす `cd` の変更を持続させる。PowerShell の部分式 — `$( … )` や `@( … )` を含む —
+// はモデルのコマンド置換とは別物）。
+//
+// cmd.exe のみ: `#` は普通の argv 文字だがモデルはコメントとして切り捨てる。`;` は引数を区切るだけで
+// コマンドは区切らないが、モデルはそこでコマンドを分割する。シングルクォートはクォートではないので、
+// モデルがそれを除去すると実行時 argv とは別のファイル名を解決してしまう。行頭と行末がともにダブル
+// クォートで、内側にもクォートが残る行は、実行前に `cmd /d /s /c` が再度クォートを剥がす。
+// PowerShell のみ: `--%` は行の残りを `%VAR%` 展開付きでそのままネイティブコマンドへ渡し、シングル
+// クォート内の `''` はリテラルのクォート 1 つを表す（モデルは 2 つの部分を連結してしまう）。
+// `&&`、`||`、`|` と、組になった `%`/`!`/キャレット形式は対象外: それらを読むレーンではモデルと一致する
+// （組形式は cmd.exe 書き換えゲート containsCmdRewriteSyntax() が担当し、PowerShell のパイプラインは
+// セグメントと同じ単位でスコープされる）。
 export function containsUnmodelledWindowsSyntax(
   command: string,
   platform: string = process.platform,
@@ -657,6 +855,9 @@ export function containsUnmodelledWindowsSyntax(
       // is file-descriptor plumbing, not a command separator, with the same
       // meaning in cmd.exe, PowerShell and bash. The same exceptions
       // readTopLevelSeparators and core splitCommands already make.
+      // `2>&1` / `>&2` / `&>file` — リダイレクト演算子に隣接する `&` はファイルディスクリプタの配管であり
+      // コマンド区切りではない（cmd.exe・PowerShell・bash で同じ意味）。readTopLevelSeparators と
+      // core の splitCommands がすでに設けているのと同じ例外。
       if (command[index + 1] === '>') {
         index += command[index + 2] === '>' ? 2 : 1;
         continue;
@@ -683,14 +884,22 @@ export function containsUnmodelledWindowsSyntax(
   return false;
 }
 
+// 【補足】1 セグメント（splitCommands() で `&&`/`;` 等により切り出された部分）を shell-quote の parse()
+// でトークン化し、パイプ・サブシェル・演算子ごとに GuardRun へ分ける。解析不能なら null を返し、
+// 呼び出し側は UNPARSEABLE_COMMAND_DENIAL で拒否する。
+// parse() の第 2 引数は変数展開関数で、`$KEY` をそのまま残す（=実際の値に展開しない）ことで、
+// 後段が「動的な値（$ を含む）」として検出できるようにしている。
 function tokenizeSegment(
   segment: string,
   startDepth: number,
 ): TokenizedSegment | null {
+  // 【補足】`ReturnType<typeof parse>` は parse 関数の戻り値型を取り出す TypeScript の型演算。
   let parsed: ReturnType<typeof parse>;
   try {
     // The caller already normalized the whole command text once; re-running
     // the Windows pre-pass per segment is what let the stages disagree.
+    // 呼び出し側でコマンド全体を一度だけ正規化済み。セグメントごとに Windows 用の前処理を
+    // 再実行していたことが、段階間で解釈が食い違う原因だった。
     parsed = parse(segment, (key) => `$${key}`);
   } catch {
     return null;
@@ -698,6 +907,8 @@ function tokenizeSegment(
   // ANSI-C byte and Unicode escapes can parse to different path bytes than
   // bash executes. The parsed tokens cannot establish the actual target,
   // so these segments fail closed.
+  // ANSI-C のバイト・Unicode エスケープ（`$'\x2d'` 等）は、bash が実行するのとは異なるパスのバイト列に
+  // 解析されうる。解析済みトークンでは実際の対象を確定できないので、こうしたセグメントは fail closed。
   if (hasByteValuedAnsiCEscape(segment)) return null;
   let depth = startDepth;
   const runs: GuardRun[] = [{ tokens: [], depth }];
@@ -711,6 +922,9 @@ function tokenizeSegment(
       // by an `(` operator. Consume the whole body as one opaque dynamic
       // token so the assignment/flag it belongs to keeps its place instead
       // of being severed into a separate run.
+      // `$(...)` のコマンド置換は、`$` で終わる文字列の後に `(` 演算子が続く形で届く。本体全体を
+      // 1 つの不透明な動的トークンとして消費し、それが属する代入やフラグが別の run に切り離されず
+      // 元の位置に残るようにする。
       if (token.endsWith('$')) {
         const next = parsed[index + 1];
         if (
@@ -753,6 +967,7 @@ function tokenizeSegment(
     if (op === 'glob') {
       // Glob expansion is resolved by the shell at runtime; the daemon
       // cannot evaluate it statically.
+      // グロブ展開は実行時にシェルが解決するもので、デーモンは静的に評価できない。
       const pattern =
         'pattern' in token && typeof token.pattern === 'string'
           ? token.pattern
@@ -775,12 +990,17 @@ function tokenizeSegment(
       // --hard'`) carries an executable payload — but it is flagged so no
       // payload join mistakes it for argv. An `N>` file descriptor prefix is
       // part of the redirection too, never a word of the command.
+      // オペランドは run に残す — here-string（`sh <<< 'git -C … reset --hard'`）は実行可能なペイロードを
+      // 運ぶため — が、ペイロード結合で argv と誤認しないよう印を付ける。`N>` のファイルディスクリプタ
+      // 接頭辞もリダイレクトの一部であり、コマンドの語ではない。
       const tokens = runs.at(-1)!.tokens;
       const previous = tokens.at(-1);
       if (previous && !previous.redirect && /^\d+$/.test(previous.text)) {
         // `2>file` makes it a file descriptor, `git -C 2 > file` makes it a
         // real argv word, and the token stream cannot tell them apart — so
         // it is marked ambiguous and the analysis fails closed.
+        // `2>file` ならファイルディスクリプタ、`git -C 2 > file` なら本物の argv の語で、トークン列からは
+        // 区別できない — そこで曖昧（ambiguous）と印を付け、解析は fail closed にする。
         tokens[tokens.length - 1] = { ...previous, ambiguousFd: true };
       }
       redirectOperand = true;
@@ -795,6 +1015,12 @@ function tokenizeSegment(
  * Substitute `$NAME`/`${NAME}` from assignments made earlier in this same
  * command. `X=git; Y='-C <outside> reset --hard'; $X $Y` is a relocation the
  * literal token scan cannot see, but the values are right there.
+ *
+ * 日本語
+ * 同じコマンド内で先に行われた代入から `$NAME`/`${NAME}` を置換する。
+ * `X=git; Y='-C <外> reset --hard'; $X $Y` はリテラルのトークン走査では見えない移動指定だが、
+ * 値はコマンド内にそのまま書かれている。
+ * 【補足】未知の変数や値自体が動的な変数を含む場合は置換しきれないので dynamic: true のまま返す。
  */
 function expandShellLocals(
   token: GuardToken,
@@ -820,6 +1046,8 @@ function expandShellLocals(
 // Rebuilding a payload from tokens loses the quoting that made a value one
 // argv word, so a path with a space would re-parse as several words and the
 // `-C` value would silently shrink. Re-quote anything that would split.
+// トークンからペイロードを組み立て直すと、値を 1 つの argv 語にしていたクォートが失われるため、
+// 空白を含むパスが複数語に再解析され、`-C` の値が黙って短くなってしまう。分割されうるものは再クォートする。
 function quoteForRejoin(text: string): string {
   if (text.length === 0) return "''";
   if (!/[\s"'`$\\|&;<>()*?[\]{}!#~]/.test(text)) return text;
@@ -828,6 +1056,7 @@ function quoteForRejoin(text: string): string {
 
 // `eval` concatenates its arguments and re-parses the result as shell text,
 // so its payload must be joined verbatim.
+// `eval` は引数を連結した結果をシェルテキストとして再解析するので、そのペイロードはそのまま連結する。
 function joinTokenTexts(tokens: GuardToken[]): string {
   return tokens
     .filter((token) => !token.redirect)
@@ -839,6 +1068,8 @@ function joinTokenTexts(tokens: GuardToken[]): string {
 // a value that was one word only because it was quoted has to stay one word,
 // or a path with a space re-parses as several and a `-C` value silently
 // shrinks.
+// 別々の argv 語からコマンドラインを再構築するのは逆のケース: クォートされていたから 1 語だった値は
+// 1 語のままでなければならず、そうしないと空白を含むパスが複数語に再解析され `-C` の値が黙って縮む。
 function joinArgvTexts(tokens: GuardToken[]): string {
   return tokens
     .filter((token) => !token.redirect)
@@ -846,6 +1077,9 @@ function joinArgvTexts(tokens: GuardToken[]): string {
     .join(' ');
 }
 
+// 【補足】トークン列に git の移動指定らしきもの（`-C`、`--git-dir`/`--work-tree`、GIT_DIR 等の代入、
+// git バイナリを選ぶ PATH/GIT_EXEC_PATH）が含まれるかを大まかに判定する。未知のラッパー越しの
+// 実行を拒否するための「最後の砦（backstop）」として使う。
 function hasGitRelocationMarker(tokens: GuardToken[]): boolean {
   return tokens.some((token) => {
     if (token.text === '-C' || token.text.startsWith('-C')) return true;
@@ -857,6 +1091,8 @@ function hasGitRelocationMarker(tokens: GuardToken[]): boolean {
         GIT_WORK_TREE_ENV_KEYS.has(key) ||
         // `PATH=`/`GIT_EXEC_PATH=` choose which git binary runs — a relocation
         // the direct path already denies, so the wrapper backstop must too.
+        // `PATH=`/`GIT_EXEC_PATH=` はどの git バイナリを実行するかを決める — 直接経路ですでに拒否している
+        // 移動なので、ラッパー側の最後の砦でも拒否しなければならない。
         GIT_PROGRAM_ENV_KEYS.has(key))
     );
   });
@@ -868,9 +1104,18 @@ function hasGitRelocationMarker(tokens: GuardToken[]): boolean {
 // closed instead of letting the program word short-circuit the analysis.
 // Case-insensitive because `executableBaseName` lowercases too, so on a
 // case-insensitive filesystem `nice GIT …` runs the same binary.
+//
+// 日本語
+// 静的なトークン走査では、未知のプログラムが何を実行するか証明できない。その run がまだ git に言及し、
+// 移動指定を持つ場合 — `su -c 'git -C ...'` のようにクォートされたペイロード内にある可能性も含め —
+// プログラム名で解析を打ち切らずに fail closed にする。`executableBaseName` も小文字化するので
+// 大文字小文字を区別しない（大文字小文字を区別しないファイルシステムでは `nice GIT …` も同じバイナリを実行する）。
 const GIT_WORD_PATTERN = /\bgit\b/i;
 // A `cd`/`pushd` inside such a payload relocates the git that follows it just
 // as effectively as a `-C` flag (`su -c 'cd <outside> && git reset --hard'`).
+// そうしたペイロード内の `cd`/`pushd` は、`-C` フラグと同じくらい確実に後続の git を移動させる
+// （`su -c 'cd <外> && git reset --hard'`）。
+// 【補足】`_WITHOUT_C` 版は `-C` を独自の意味で使うプログラム（PROGRAMS_WITH_OWN_C_FLAG）用。
 const TEXT_RELOCATION_MARKER_WITHOUT_C_PATTERN =
   /(^|\s)(--git-dir=?|--work-tree=?|-execdir)|(^|[\s;&|(){}])(cd|chdir|pushd)([\s;&|]|$)|(^|[\s;&|(){}])(GIT_DIR|GIT_WORK_TREE|GIT_COMMON_DIR|GIT_INDEX_FILE|GIT_EXEC_PATH|PATH)\+?=/;
 const TEXT_RELOCATION_MARKER_PATTERN =
@@ -879,8 +1124,16 @@ const TEXT_RELOCATION_MARKER_PATTERN =
 // Assignments that decide WHICH git binary the run executes. The guard
 // classifies the program word `git` and then reasons about paths; if the
 // binary itself is chosen by the command, that reasoning proves nothing.
+// その run がどの git バイナリを実行するかを決める代入。ガードはプログラム名 `git` を分類してから
+// パスについて推論するが、バイナリ自体がコマンドで選ばれるなら、その推論は何も証明しない。
+// 【補足】GIT_PROGRAM_ENV_KEYS は上の hasGitRelocationMarker() より後で宣言されているが、関数本体は
+// 呼び出し時に評価されるので問題ない（const の TDZ は関数実行時点で解消済み）。
 const GIT_PROGRAM_ENV_KEYS = new Set(['GIT_EXEC_PATH', 'PATH']);
 
+// 【補足】`NAME=value` 形式のトークン 1 つを PrefixState に反映する。
+// - git バイナリ選択系・解決不能系・番号付き設定系のキー → unresolved に
+// - GIT_DIR/GIT_WORK_TREE 系で値が静的なら relocations に移動先として追加、動的なら unresolved に
+// - それ以外のキーは無関係として無視
 function recordEnvAssignment(token: GuardToken, state: PrefixState): void {
   const rawKey = leadingEnvAssignmentKey(token.text);
   if (rawKey === null) return;
@@ -888,6 +1141,9 @@ function recordEnvAssignment(token: GuardToken, state: PrefixState): void {
   // PowerShell — `git_dir` and `GIT_DIR` are one variable, and git reads
   // the uppercase spelling — so fold before matching. POSIX lanes keep
   // case: there `git_dir` names no variable git reads.
+  // cmd.exe と PowerShell では環境変数名は大文字小文字を区別しない — `git_dir` と `GIT_DIR` は同じ変数で、
+  // git は大文字表記を読む — ので照合前に大文字へ揃える。POSIX レーンでは区別を保つ: そこでの `git_dir`
+  // は git が読む変数ではない。
   const key =
     process.platform === 'win32' && getShellConfiguration().shell !== 'bash'
       ? rawKey.toUpperCase()
@@ -915,10 +1171,14 @@ function recordEnvAssignment(token: GuardToken, state: PrefixState): void {
     // GIT_COMMON_DIR and GIT_INDEX_FILE cannot be mapped onto a repository
     // root the way `--git-dir` targets are; checking the concrete path they
     // name is the conservative approximation.
+    // GIT_COMMON_DIR と GIT_INDEX_FILE は `--git-dir` の対象のようにリポジトリのルートへ対応付けられない。
+    // それらが指す具体的なパスを検査するのが保守的な近似となる。
     kind: GIT_WORK_TREE_ENV_KEYS.has(key) ? 'work-tree' : 'git-dir',
   });
 }
 
+// 【補足】`--chdir=dir` や `-Cdir` のようにフラグに値がくっついた形式から値部分を取り出す。
+// くっついていなければ undefined（値は次の argv 要素にある）。
 function attachedChdirValue(
   flag: string,
   set: ReadonlySet<string>,
@@ -949,12 +1209,17 @@ function recordChdirValue(
   state.relocations.push({ target: value!.text, kind: 'cwd' });
 }
 
+// 【補足】ラッパープログラム（env / sudo / timeout 等）の読み取り結果。next は次に評価する
+// トークン位置（=ラップされたコマンドの開始位置）、payload は `env -S '...'` のように文字列として
+// 渡されたコマンド（再帰評価の対象）、undecidable は判定不能だったことを示す。
 interface WrapperScan {
   next: number;
   payload?: string;
   undecidable?: boolean;
 }
 
+// 【補足】`env [オプション] [NAME=VALUE...] コマンド...` を読み進める。-C/--chdir は移動先として、
+// -u は unsetEnvKeys として、-i 系は clearsEnvironment として記録し、-S はペイロードとして返す。
 function consumeEnvWrapper(
   run: GuardToken[],
   start: number,
@@ -995,6 +1260,7 @@ function consumeEnvWrapper(
       if (payloadToken === undefined) return { next: run.length };
       // Mirrors the `-c` payload rule: a payload the daemon cannot read is
       // undecidable, not absent.
+      // `-c` ペイロードの規則と同じ: デーモンが読めないペイロードは「無い」のではなく「判定不能」。
       if (payloadToken.dynamic) return { next: run.length, undecidable: true };
       const rest = joinArgvTexts(run.slice(index + 2));
       return {
@@ -1004,6 +1270,8 @@ function consumeEnvWrapper(
     }
     // `env -S'cmd'` / `env -iS'cmd'`: the payload is fused into the flag
     // token after the `S`, exactly as `sh -c'cmd'` fuses its own.
+    // `env -S'cmd'` / `env -iS'cmd'`: `sh -c'cmd'` と同様に、ペイロードが `S` の後ろでフラグトークンに
+    // くっついている。
     if (/^-[A-Za-z]*S/.test(token.text) && !token.text.startsWith('--')) {
       const fused = token.text.slice(token.text.indexOf('S') + 1);
       if (fused.length > 0) {
@@ -1015,6 +1283,7 @@ function consumeEnvWrapper(
       }
       // `env -iS 'cmd'`: the bundle ends at `S`, so the payload is the next
       // argv entry — the same rule `sh -lc 'cmd'` follows.
+      // `env -iS 'cmd'`: まとめ書きが `S` で終わるので、ペイロードは次の argv 要素 — `sh -lc 'cmd'` と同じ規則。
       const payloadToken = run[index + 1];
       if (payloadToken === undefined) return { next: run.length };
       if (payloadToken.dynamic) return { next: run.length, undecidable: true };
@@ -1027,6 +1296,9 @@ function consumeEnvWrapper(
     if (ENV_VALUE_FLAGS.has(token.text)) {
       // Only `-u`/`--unset` reach here (`-S`/`--split-string` returned above);
       // remember the removed key so a stripped `BASH_FUNC_*` is honoured.
+      // ここに来るのは `-u`/`--unset` だけ（`-S`/`--split-string` は上で return 済み）。削除されたキーを
+      // 覚えておき、`BASH_FUNC_*` が取り除かれた場合を正しく扱えるようにする。
+      // 【補足】`??=` は「左辺が null/undefined のときだけ代入」する Null 合体代入演算子。
       const removed = run[index + 1];
       if (removed !== undefined && !removed.dynamic) {
         (state.unsetEnvKeys ??= new Set()).add(removed.text);
@@ -1036,6 +1308,8 @@ function consumeEnvWrapper(
     }
     // `env -uNAME` / `--unset=NAME` carry their value in the same token, so
     // they consume nothing further and must not look unrecognized.
+    // `env -uNAME` / `--unset=NAME` は同じトークン内に値を持つので、それ以上は消費せず、未知オプション
+    // と見なしてもいけない。
     if (
       /^-u./.test(token.text) ||
       token.text.startsWith('--unset=') ||
@@ -1061,6 +1335,7 @@ function consumeEnvWrapper(
     if (token.text.startsWith('-')) {
       // Unrecognized env option before the program: fail closed rather than
       // guess whether it consumes the next token.
+      // プログラムより前にある未知の env オプション: 次のトークンを消費するかどうか推測せず fail closed にする。
       state.unresolved = true;
       index++;
       continue;
@@ -1070,6 +1345,8 @@ function consumeEnvWrapper(
   return { next: index };
 }
 
+// 【補足】`sudo [オプション] [NAME=VALUE...] コマンド...` を読み進める。-D/--chdir は移動先、
+// -R/--chroot はルート変更なので unresolved、値付きフラグは値ごと読み飛ばす。
 function consumeSudoWrapper(
   run: GuardToken[],
   start: number,
@@ -1118,6 +1395,8 @@ function consumeSudoWrapper(
   return { next: index };
 }
 
+// 【補足】`timeout [オプション] DURATION コマンド...` のオプションと時間指定を読み飛ばし、
+// ラップされたコマンドの開始位置を返す。
 function consumeTimeoutWrapper(run: GuardToken[], start: number): number {
   let index = start + 1;
   while (index < run.length) {
@@ -1130,10 +1409,14 @@ function consumeTimeoutWrapper(run: GuardToken[], start: number): number {
     index++;
   }
   // The duration operand.
+  // 時間指定のオペランド。
   if (index < run.length) index++;
   return index;
 }
 
+// 【補足】`sh -c` 系ラッパーの解析結果。kind で分岐する判別可能ユニオン:
+// none=ペイロード無し（スクリプトファイル実行や対話シェル）、static=静的に読めるペイロード、
+// dynamic=ペイロードが実行時まで確定しない（判定不能）。
 type ShellWrapperScan =
   | { kind: 'none' }
   | { kind: 'static'; payload: string }
@@ -1141,6 +1424,8 @@ type ShellWrapperScan =
 
 // The next real argv entry: a redirection between the flag and its payload
 // (`sh -c > /dev/null 'cmd'`) is not the payload.
+// 次の本物の argv 要素。フラグとペイロードの間にあるリダイレクト（`sh -c > /dev/null 'cmd'`）は
+// ペイロードではない。
 function nextArgvIndex(run: GuardToken[], from: number): number {
   let index = from;
   while (
@@ -1152,6 +1437,8 @@ function nextArgvIndex(run: GuardToken[], from: number): number {
   return index;
 }
 
+// 【補足】`bash`/`sh` 等の argv を読み、`-c` で渡されたペイロード文字列を取り出す。
+// 取り出したペイロードは呼び出し側で再帰的に evaluateCommandWithCwd() に渡される。
 function consumeShellWrapper(
   run: GuardToken[],
   start: number,
@@ -1163,6 +1450,7 @@ function consumeShellWrapper(
       const payloadToken = run[nextArgvIndex(run, index + 1)];
       if (payloadToken === undefined) {
         // `sh -c` with no payload executes nothing.
+        // ペイロードの無い `sh -c` は何も実行しない。
         return { kind: 'static', payload: '' };
       }
       if (payloadToken.dynamic) return { kind: 'dynamic' };
@@ -1172,6 +1460,8 @@ function consumeShellWrapper(
       // `bash -c$CMD`, `bash $A "$P"`: any unreadable word in a shell's argv
       // can be the `-c` that carries the command, so the wrapper as a whole
       // is undecidable rather than absent.
+      // `bash -c$CMD`、`bash $A "$P"`: シェルの argv 中の読めない語はどれもコマンドを運ぶ `-c` で
+      // ありうるので、ラッパー全体を「無い」ではなく「判定不能」とする。
       return { kind: 'dynamic' };
     }
     if (shellBundleRequestsCommand(token.text)) {
@@ -1181,12 +1471,17 @@ function consumeShellWrapper(
       // from a later argv entry — `-o`/`-O` among them consumes one first.
       // Anything else is a payload fused into the token (`bash -c'cmd'`); a
       // pure-letter remainder cannot hide a relocation either way.
+      // 残りが英字だけなら、それはさらに短いオプション（`-cx`、`-co`）で、POSIX シェルはそれをフラグとして
+      // 解析し、ペイロードは後の argv 要素から取る — その中に `-o`/`-O` があれば先に 1 つ消費する。
+      // それ以外は、トークンにくっついたペイロード（`bash -c'cmd'`）。英字だけの残りは、どちらの解釈でも
+      // 移動指定を隠せない。
       if (remainder.length > 0 && !/^[A-Za-z]+$/.test(remainder)) {
         return { kind: 'static', payload: remainder };
       }
       let payloadIndex = nextArgvIndex(run, index + 1);
       // `-o`/`-O` on either side of the `c` each consume one argv entry
       // before the command string.
+      // `c` の前後どちらにある `-o`/`-O` も、それぞれコマンド文字列の前に argv 要素を 1 つ消費する。
       let toSkip =
         shellBundleValueFlagsBeforeCommand(token.text) +
         (remainder.match(/[oO]/g)?.length ?? 0);
@@ -1211,6 +1506,15 @@ function consumeShellWrapper(
   return { kind: 'none' };
 }
 
+// 【補足】1 つの run（単純コマンド）を分類した結果。analyzeRun() が返し、
+// evaluateCommandWithCwd() が kind ごとに処理を分ける（Java なら sealed interface + record 群に相当）。
+// - git: git の呼び出し（tokens は git 以降の引数、state は前置き部分で集めた移動先等）
+// - payload: `bash -c` / `eval` / `env -S` 等で再帰評価すべき文字列を持つ
+// - cd: cd/pushd/popd による作業ディレクトリ移動
+// - dynamic-program: プログラム名が動的（`$X ...`）
+// - export / all-export / all-export-off: export や `set -a` / `set +a` による環境変数の持続
+// - undecidable: 判定不能（拒否）
+// - other: 上記以外のプログラム（assignmentsOnly は `X=1` のみの代入文かどうか）
 type RunAnalysis =
   | { kind: 'git'; tokens: GuardToken[]; state: PrefixState }
   | {
@@ -1220,6 +1524,7 @@ type RunAnalysis =
       propagatesCwd: boolean;
       // Only bash imports functions marked with `export -f`; dash/sh/zsh/ksh
       // resolve the external program instead.
+      // `export -f` で印を付けた関数を取り込むのは bash だけ。dash/sh/zsh/ksh は代わりに外部プログラムを解決する。
       importsExportedFunctions?: boolean;
     }
   | {
@@ -1240,6 +1545,9 @@ type RunAnalysis =
 // because the split happens on `;`/`&&`. Skipping them keeps the real
 // program under analysis; bare terminators (`fi`, `done`, ...) leave an
 // empty run that classifies as safe.
+// 実行内容を変えずに分割セグメントの先頭に来うるシェルのキーワード。分割が `;`/`&&` で行われるため、
+// `if true; then git ...` は `then git ...` というセグメントとして届く。これらを読み飛ばすことで本当の
+// プログラムが解析対象に残る。単独の終端語（`fi`、`done` など）は空の run となり、安全と分類される。
 const LEADING_SHELL_KEYWORDS = new Set([
   '{',
   '}',
@@ -1266,6 +1574,10 @@ const LEADING_SHELL_KEYWORDS = new Set([
 // GIT_* relocation declared here outlives its own run. `readonly`/`local` are
 // treated the same way: over-approximating an assignment as exported can only
 // deny, never allow.
+// 変数を宣言する組み込みコマンド。`export`/`declare -x`/`typeset -x` は代入をこのシェルで後続する
+// すべてのコマンドの環境に入れるので、ここで宣言された GIT_* の移動指定は自身の run より長く生き残る。
+// `readonly`/`local` も同じ扱い: 代入をエクスポート済みと過大評価しても拒否側に倒れるだけで、
+// 誤って許可することはない。
 const EXPORT_BUILTINS = new Set([
   'declare',
   'export',
@@ -1277,6 +1589,8 @@ const EXPORT_BUILTINS = new Set([
 // `cd`/`pushd` options that precede the directory operand. Consuming one as
 // the target would resolve containment against `<cwd>/-P` instead of the
 // directory the shell actually enters.
+// ディレクトリのオペランドより前に置かれる `cd`/`pushd` のオプション。これを移動先として消費すると、
+// シェルが実際に入るディレクトリではなく `<cwd>/-P` に対して包含判定してしまう。
 const CHDIR_OPTION_PATTERN = /^-[LPe@qs]+$/;
 
 // cmd.exe accepts CD/CHDIR/PUSHD with no delimiter before the operand —
@@ -1286,8 +1600,15 @@ const CHDIR_OPTION_PATTERN = /^-[LPe@qs]+$/;
 // reports the operand as the program word (`cd\dir` → `dir`), so the move
 // the shell really makes is never tracked. Split the operand back off at
 // the program-word position before the dispatch looks at it.
+// cmd.exe は CD/CHDIR/PUSHD をオペランドとの区切り無しでも受け付け — `cd..`、`cd\dir`、`cd/d X` —
+// PowerShell も区切り無しの `cd..`/`cd\` を同様に解決する。POSIX の語分割はこれらを 1 つの未知の
+// プログラム名（`cd..`）として読むか、バックスラッシュで分割してオペランドをプログラム名として報告する
+// （`cd\dir` → `dir`）ため、シェルが実際に行う移動が追跡されない。分岐処理が見る前に、プログラム名の
+// 位置でオペランドを切り離しておく。
 const FUSED_CHDIR_PATTERN = /^(cd|chdir|pushd|popd)([./\\].*)$/i;
 
+// 【補足】プログラム名の位置にある `cd..` などを `cd` と `..` の 2 トークンに分ける。配列は破壊せず
+// コピー（slice）してから splice で置き換える。該当しなければ元の run をそのまま返す。
 function splitFusedWindowsChdirs(run: GuardToken[]): GuardToken[] {
   for (let index = 0; index < run.length; index++) {
     const token = run[index]!;
@@ -1308,6 +1629,8 @@ function splitFusedWindowsChdirs(run: GuardToken[]): GuardToken[] {
   return run;
 }
 
+// 【補足】cd/pushd/popd の引数列から移動先ディレクトリのトークンを探す。オプションは読み飛ばし、
+// 移動先を静的に決められない形（`cd -` 等）なら undefined を返す。
 function findChdirTarget(
   run: GuardToken[],
   start: number,
@@ -1320,6 +1643,7 @@ function findChdirTarget(
     if (token.text === '--') return run[index + 1];
     // cmd.exe `cd /D <dir>` also switches the drive; `/D` is an option, not
     // the directory.
+    // cmd.exe の `cd /D <dir>` はドライブも切り替える。`/D` はオプションでありディレクトリではない。
     if (windows && /^\/[dD]$/.test(token.text)) {
       index++;
       continue;
@@ -1331,6 +1655,8 @@ function findChdirTarget(
     // `cd -` (previous directory), `pushd +N`/`-N` (stack rotation) and any
     // unrecognized option land somewhere unresolvable: report no target so
     // the caller drops the tracked cwd.
+    // `cd -`（直前のディレクトリ）、`pushd +N`/`-N`（スタック回転）や未知のオプションは解決不能な場所に
+    // 着地する: 対象無しを返し、呼び出し側が追跡中の cwd を破棄するようにする。
     if (/^[-+]/.test(token.text)) return undefined;
     return token;
   }
@@ -1339,11 +1665,14 @@ function findChdirTarget(
 
 // `set -a` / `set -o allexport` puts every later assignment in the
 // environment, so plain `GIT_DIR=…` runs stop being shell-local.
+// `set -a` / `set -o allexport` は以降のすべての代入を環境変数にするので、素の `GIT_DIR=…` もシェル
+// ローカルでなくなる（後続の git 子プロセスに継承される）。
 function requestsAllExport(run: GuardToken[], start: number): boolean {
   for (let index = start; index < run.length; index++) {
     const token = run[index]!;
     const text = token.text;
     // `set -o $OPT` can request allexport without naming it.
+    // `set -o $OPT` は名前を出さずに allexport を要求できる。
     if (token.dynamic) return true;
     if (text === '-o' || text === '--') {
       if (run[index + 1]?.text === 'allexport') return true;
@@ -1356,6 +1685,7 @@ function requestsAllExport(run: GuardToken[], start: number): boolean {
 }
 
 // `set +a` / `set +o allexport` turn it back off.
+// `set +a` / `set +o allexport` はそれを再び無効にする。
 function disablesAllExport(run: GuardToken[], start: number): boolean {
   for (let index = start; index < run.length; index++) {
     const text = run[index]!.text;
@@ -1368,10 +1698,20 @@ function disablesAllExport(run: GuardToken[], start: number): boolean {
 /**
  * `alias name='body'` and `name() { body; }` both defer a command: the body
  * runs where the *later* bare word appears, not where it was written.
+ *
+ * 日本語
+ * `alias name='body'` と `name() { body; }` はどちらもコマンドを遅延させる: 本体は書かれた場所ではなく、
+ * *後で* その裸の語が現れた場所で実行される。
+ * 【補足】このコメントは直下の readProgramWord() ではなく、エイリアス・関数定義の追跡
+ * （readAliasDefinitions() / readDefinition() と evaluateCommandWithCwd() 内の定義表）全般の説明として
+ * 置かれているように見える【推測】。
  */
 /**
  * The word that actually names the program, i.e. the first token that is not
  * a leading assignment or a shell keyword. `X=1 g` runs `g`.
+ *
+ * 日本語
+ * 実際にプログラムを指す語。すなわち先頭の代入やシェルキーワードではない最初のトークン。`X=1 g` は `g` を実行する。
  */
 function readProgramWord(run: GuardToken[]): string | undefined {
   for (const token of run) {
@@ -1386,6 +1726,8 @@ function readProgramWord(run: GuardToken[]): string | undefined {
 // The tokens from the program word onward — past leading keywords,
 // assignments and redirect/fd operands — so a definition or a call is
 // recognised even behind `if …; then`, `X=1`, or `2>/dev/null`.
+// プログラム名以降のトークン — 先頭のキーワード、代入、リダイレクト/fd オペランドを越えた位置から —
+// を返す。これにより `if …; then`、`X=1`、`2>/dev/null` の後ろにある定義や呼び出しも認識できる。
 function runFromProgramWord(run: GuardToken[]): GuardToken[] {
   let index = 0;
   while (index < run.length) {
@@ -1404,7 +1746,7 @@ function runFromProgramWord(run: GuardToken[]): GuardToken[] {
   return run.slice(index);
 }
 
-/** `f()` / `f ()` — the header of a function definition, if this is one. */
+/** `f()` / `f ()` — the header of a function definition, if this is one. （関数定義の見出し部分ならその関数名を返す） */
 function readFunctionName(run: GuardToken[]): string | undefined {
   const body = runFromProgramWord(run);
   if (body.length === 0) return undefined;
@@ -1416,6 +1758,8 @@ function readFunctionName(run: GuardToken[]): string | undefined {
 
 // R6-5: a single `alias a=1 b=2` statement defines every pair, not just the
 // first. Returns all of them.
+// R6-5: 1 つの `alias a=1 b=2` 文は最初の組だけでなくすべての組を定義する。それらをすべて返す。
+// 【補足】「R6-5」はレビュー指摘番号と思われる【推測】。
 function readAliasDefinitions(
   run: GuardToken[],
 ): Array<{ name: string; body: string }> {
@@ -1433,12 +1777,15 @@ function readAliasDefinitions(
   return definitions;
 }
 
+// 【補足】関数定義 `f() { body; }` から関数名と本体文字列を取り出す。本体は後で関数名が呼ばれた
+// 位置で再帰評価するために保持される。
 function readDefinition(
   run: GuardToken[],
 ): { name: string; body: string } | undefined {
   const body = runFromProgramWord(run);
   if (body.length === 0) return undefined;
   // shell-quote yields `f()` (or `f` `()`), then the braced body tokens.
+  // shell-quote は `f()`（または `f` と `()`）を返し、続いて波括弧で囲まれた本体のトークンを返す。
   const first = body[0]!.text;
   const name = first.endsWith('()')
     ? first.slice(0, -2)
@@ -1453,6 +1800,13 @@ function readDefinition(
   return { name, body: joinArgvTexts(bodyTokens) };
 }
 
+// 【補足】1 つの run を先頭から読み、何を実行するコマンドかを RunAnalysis に分類する中核関数。
+// 処理の流れ:
+//   1. 先頭のシェルキーワード（if/then 等）を読み飛ばす
+//   2. `NAME=value` の代入を PrefixState に記録しながら進む
+//   3. プログラム名を判定し、ラッパー（env/sudo/timeout/nohup/exec/command/builtin）なら中身へ進む
+//   4. eval / sh -c / env -S ならペイロード、git なら git、cd 系なら cd として返す
+// evaluateCommandWithCwd() から run ごとに呼ばれる。
 function analyzeRun(
   run: GuardToken[],
   platform: string = process.platform,
@@ -1480,6 +1834,8 @@ function analyzeRun(
     const program = executableBaseName(token);
     // `command git …` and `builtin cd …` run the following word with the
     // function/alias lookup suppressed; neither changes what executes.
+    // `command git …` や `builtin cd …` は、関数・エイリアスの検索を抑止して後続の語を実行するだけで、
+    // 何が実行されるかは変わらない。
     if (program === 'command' || program === 'builtin') {
       index++;
       while (index < run.length && run[index]!.text.startsWith('-')) index++;
@@ -1498,6 +1854,8 @@ function analyzeRun(
       // cmd.exe builtins that change how every later chained command
       // resolves: `path` rewrites the executable search path (so which
       // `git` runs is no longer provable) and `doskey` installs macros.
+      // 後続の連結コマンドすべての解決方法を変える cmd.exe の組み込みコマンド: `path` は実行ファイルの
+      // 検索パスを書き換え（どの `git` が実行されるか証明できなくなる）、`doskey` はマクロを登録する。
       state.unresolved = true;
       return { kind: 'export', state, operands: [] };
     }
@@ -1518,6 +1876,10 @@ function analyzeRun(
         // never sees — and a phantom git-dir relocation switches off the
         // repository-discovery check real git falls back to — so these can
         // only ever add denials.
+        // setx は「将来の」セッション用にレジストリへ書き込み、PowerShell の `set` は Set-Variable の
+        // エイリアス: どちらも後続の `&&` 連結の子プロセスが実行される環境には触れない。移動先を記録すると
+        // 実行される連鎖からは見えない状態をでっち上げることになり — しかも架空の git-dir 移動は、本物の
+        // git が頼るリポジトリ探索チェックを無効にしてしまう — ので、ここでは拒否を増やす方向にしか働かせない。
         state.unresolved = true;
         return { kind: 'export', state, operands: [] };
       }
@@ -1527,6 +1889,9 @@ function analyzeRun(
       // through that machinery. Anything that is not a plain assignment
       // (bare `set`, `/p`/`/a`, dynamic operands) is undecidable and fails
       // closed.
+      // cmd.exe の `set VAR=value` は後続の `&&` 連結コマンドすべての実行環境を変更するので、POSIX の
+      // `export VAR=value` と同じ意味を持つ。その仕組みに代入を流す。素の代入でないもの（引数無しの
+      // `set`、`/p`/`/a`、動的なオペランド）は判定不能として fail closed にする。
       for (const operand of operands) {
         if (operand.dynamic || leadingEnvAssignmentKey(operand.text) === null) {
           state.unresolved = true;
@@ -1581,12 +1946,14 @@ function analyzeRun(
         state,
         // `eval` runs in the current shell, so a `cd` inside the payload
         // relocates subsequent commands in this run's scope.
+        // `eval` は現在のシェルで実行されるので、ペイロード内の `cd` はこの run のスコープで後続コマンドを移動させる。
         propagatesCwd: true,
       };
     }
     if (platform === 'win32' && WINDOWS_SHELL_PROGRAMS.has(program)) {
       // The payload belongs to a grammar this analysis does not model; the
       // undecidable arm fails closed on the documented reason.
+      // ペイロードはこの解析がモデル化していない文法に属する。undecidable の分岐が、文書化された理由で fail closed にする。
       return { kind: 'undecidable' };
     }
     if (SHELL_WRAPPER_PROGRAMS.has(program)) {
@@ -1602,6 +1969,8 @@ function analyzeRun(
         propagatesCwd: false,
         // Only bash imports `export -f` functions, and only when it inherits
         // the environment carrying them — `env -i bash -c` wipes them first.
+        // `export -f` 関数を取り込むのは bash だけで、それもそれらを運ぶ環境を継承した場合に限る —
+        // `env -i bash -c` は先にそれらを消してしまう。
         importsExportedFunctions:
           program === 'bash' && !state.clearsEnvironment,
       };
@@ -1633,6 +2002,7 @@ function analyzeRun(
       const rest = run.slice(index + 1);
       // `Set-Location -Path X` names the directory through a flag; take the
       // flag's value instead of failing the run on the flag itself.
+      // `Set-Location -Path X` はフラグでディレクトリを指定する。フラグ自体で run を失敗させず、その値を使う。
       const namedIndex = rest.findIndex(
         (token) => token.text === '-Path' || token.text === '-LiteralPath',
       );
@@ -1645,6 +2015,8 @@ function analyzeRun(
             : findChdirTarget(rest, 0, variant, platform === 'win32'),
         // `cd -P` resolves each component through its symlinks before
         // applying `..`, which a lexical resolve cannot reproduce.
+        // `cd -P` は `..` を適用する前に各要素をシンボリックリンク越しに解決するため、字句的な
+        // path.resolve では再現できない。
         physical: rest.some((token) => /^-[A-Za-z]*P/.test(token.text)),
       };
     }
@@ -1653,6 +2025,10 @@ function analyzeRun(
   return { kind: 'other', state, assignmentsOnly: assignments > 0 };
 }
 
+// 【補足】git コマンドラインの解析結果。cwdTargets は `-C` の値、gitDirTargets は `--git-dir` の値、
+// workTreeTargets は `--work-tree` の値、subcommand は最初の非オプション語（reset 等）。
+// unresolved は値が動的で解決不能、dangerousConfig はコマンド実行系の `-c` 設定キーを含む、
+// hasDisqualifyingFlag は `--output` 等の読み取り専用を崩すフラグを含むことを表す。
 interface GitInvocation {
   readonly cwdTargets: GuardToken[];
   readonly gitDirTargets: GuardToken[];
@@ -1663,6 +2039,10 @@ interface GitInvocation {
   readonly hasDisqualifyingFlag: boolean;
 }
 
+// 【補足】`git ...` のトークン列（tokens[0] は git 自身）からグローバルオプションを解析し、
+// サブコマンドに到達した時点で止める。サブコマンド以降の引数は移動指定として扱わない
+// （git 自身もグローバルオプションはサブコマンドより前でしか解釈しないため）。
+// 内部のアロー関数 recordConfigAssignment / pushRelocation はクロージャとして外側の let 変数を更新する。
 function readGitInvocation(tokens: GuardToken[]): GitInvocation {
   const cwdTargets: GuardToken[] = [];
   const gitDirTargets: GuardToken[] = [];
@@ -1684,6 +2064,8 @@ function readGitInvocation(tokens: GuardToken[]): GitInvocation {
       dangerousConfig = true;
     }
   };
+  // 【補足】移動先を記録する。戻り値 false はオプション解析を打ち切る合図（値が欠けている等）。
+  // `!` で始まる設定値（上の recordConfigAssignment）は git のエイリアスでシェルコマンドを意味する。
   const pushRelocation = (
     kind: 'cwd' | 'git-dir' | 'work-tree',
     value: GuardToken | undefined,
@@ -1714,6 +2096,8 @@ function readGitInvocation(tokens: GuardToken[]): GitInvocation {
     if (token.redirect || token.ambiguousFd) {
       // A redirection operand among the args (`git 2>/dev/null -C <p> …`) is
       // not part of argv and must not terminate option parsing.
+      // 引数の間にあるリダイレクトのオペランド（`git 2>/dev/null -C <p> …`）は argv の一部ではなく、
+      // オプション解析を終わらせてはならない。
       index++;
       continue;
     }
@@ -1724,6 +2108,7 @@ function readGitInvocation(tokens: GuardToken[]): GitInvocation {
     }
     if (token.text === '-C') {
       // Git treats an empty `-C` value as a no-op chdir.
+      // git は空の `-C` 値を何もしない chdir として扱う。
       if (!pushRelocation('cwd', tokens[index + 1], true)) break;
       index += 2;
       continue;
@@ -1796,6 +2181,8 @@ function readGitInvocation(tokens: GuardToken[]): GitInvocation {
     break;
   }
 
+  // 【補足】こちらはサブコマンド以降も含む全トークンを見る（`cat-file --textconv` のように
+  // サブコマンドのオプションとして現れるため）。
   const hasDisqualifyingFlag = tokens.some((token) => {
     const separator = token.text.indexOf('=');
     const flag = separator >= 0 ? token.text.slice(0, separator) : token.text;
@@ -1819,6 +2206,14 @@ function readGitInvocation(tokens: GuardToken[]): GitInvocation {
  * points at the linked worktree checkout). Canonicalization happens BEFORE
  * any basename handling so a symlink named `.git` resolves to its real
  * target. Throws when an indirection cannot be resolved.
+ *
+ * 日本語
+ * `--git-dir`/`GIT_DIR` の対象を、git が実際に操作するリポジトリへ解決する。git 自身の間接参照を辿る:
+ * `.git` gitfile のリダイレクト（`gitdir:` 行）と、ワークツリーごとの管理ディレクトリ（その `gitdir`
+ * ファイルはリンクされたワークツリーのチェックアウトを指す）。正規化（canonicalization）は basename の
+ * 処理より「前」に行うので、`.git` という名前のシンボリックリンクも実体に解決される。間接参照を解決
+ * できない場合は例外を投げる。
+ * 【補足】戻り値はリポジトリの作業ツリーのルート（`.git` の親ディレクトリ）。間接参照は最大 3 段まで辿る。
  */
 async function resolveGitDirRepository(
   canonicalGitDir: string,
@@ -1854,6 +2249,12 @@ async function resolveGitDirRepository(
  * it, so `-C <symlink>/..` lands in the parent of the symlink's real target,
  * while a lexical `path.resolve` would collapse it back to the starting
  * directory. Bash's default `cd` is logical and keeps the lexical behavior.
+ *
+ * 日本語
+ * `chdir(2)` と同じ方法でディレクトリ移動を解決する — 次の要素を適用する前に各要素のシンボリック
+ * リンクを辿る。`git -C` と `cd -P` はこの方式なので、`-C <symlink>/..` はシンボリックリンクの実体の
+ * 親に着地するが、字句的な `path.resolve` では出発ディレクトリへ畳み込まれてしまう。bash の既定の
+ * `cd` は論理的（logical）で、字句的な挙動のまま。
  */
 async function resolvePhysicalPath(
   base: string,
@@ -1862,6 +2263,8 @@ async function resolvePhysicalPath(
   // Splitting an absolute Windows path includes the drive as a segment
   // (`C:`), which `path.join` would glue back onto the root as `C:\C:`;
   // walk only the part past the root instead.
+  // Windows の絶対パスを分割するとドライブ（`C:`）が 1 要素として含まれ、`path.join` がそれをルートに
+  // 再結合して `C:\C:` にしてしまう。代わりにルート以降の部分だけを辿る。
   const parsed = path.parse(target);
   const absolute = path.isAbsolute(target);
   let current = absolute ? parsed.root : base;
@@ -1887,6 +2290,14 @@ async function resolvePhysicalPath(
  * own gitfile resolves back to that worktree's checkout. Returns undefined
  * when nothing is discovered inside the boundary; throws when an indirection
  * cannot be read.
+ *
+ * 日本語
+ * git は作業ディレクトリから上へ辿ってリポジトリを探すので、境界内にあるディレクトリでも `.git`
+ * gitfile（`gitdir: <外>/.git`）を通じて外部のリポジトリを git に渡せてしまう。対象と境界の間で最初に
+ * 見つかる `.git` を、`--git-dir` の対象と同じ方法で解決する — これによりリンクされたワークツリーは
+ * 引き続き動作する（その gitfile はそのワークツリー自身のチェックアウトに解決されるため）。境界内で
+ * 何も見つからなければ undefined、間接参照を読めなければ例外を投げる。
+ * 【補足】createDaemonToolGuard() 経由の evaluateBuiltInGuard() でも、サブエージェントの worktree 判定に使われる。
  */
 async function resolveDiscoveredRepository(
   startDirectory: string,
@@ -1914,12 +2325,20 @@ async function resolveDiscoveredRepository(
   return undefined;
 }
 
+// 【補足】評価全体で共有される文脈。canonicalEffectiveCwd は包含判定の境界（実パス化済み）。
+// ambientRelocations / ambientUnresolved は外側のラッパー（`GIT_DIR=… sh -c '…'` 等）や export で
+// 持ち越された移動指定・未解決状態で、ペイロードの再帰評価に引き継がれる。
 interface GuardEvaluationContext {
   readonly canonicalEffectiveCwd: string;
   readonly ambientRelocations: readonly GitEnvRelocation[];
   readonly ambientUnresolved: boolean;
 }
 
+// 【補足】1 つの git 呼び出しを評価し、拒否なら GuardDenial、許可なら undefined を返す。
+// - basisCwd: この時点で追跡している作業ディレクトリ（cd 等で不明になったら undefined）
+// - entryCwd: コマンド評価開始時の作業ディレクトリ（basisCwd と異なれば「移動済み」とみなす）
+// 手順: (1) 未解決・危険な設定なら即拒否 → (2) 読み取り専用サブコマンドなら許可 →
+// (3) 移動先を集めて実パスに解決し、境界外なら拒否 → (4) リポジトリ探索（.git の上方探索）も検査。
 async function evaluateGitInvocation(
   invocation: GitInvocation,
   state: PrefixState,
@@ -1931,6 +2350,9 @@ async function evaluateGitInvocation(
   // BEFORE the read-only allowance: `git status` still runs the target
   // repository's core.fsmonitor, so a read-only subcommand does not make an
   // undecidable invocation safe.
+  // コマンド実行系の `-c` 設定と解決不能な移動指定は、読み取り専用の許可より「前」に検査する:
+  // `git status` も対象リポジトリの core.fsmonitor を実行するので、読み取り専用サブコマンドだからといって
+  // 判定不能な呼び出しが安全になるわけではない。
   if (
     invocation.unresolved ||
     invocation.dangerousConfig ||
@@ -1968,6 +2390,8 @@ async function evaluateGitInvocation(
   // Ambient relocations recorded here are git-level relocations from an
   // enclosing wrapper (e.g. `GIT_DIR=… sh -c '…'`); they make the payload
   // invocation relocated even when the payload itself carries no flags.
+  // ここで記録される周囲（ambient）の移動指定は、外側のラッパー（例: `GIT_DIR=… sh -c '…'`）由来の
+  // git レベルの移動であり、ペイロード自体にフラグが無くても、その呼び出しを移動済みにする。
   const relocated =
     basisCwd === undefined ||
     basisCwd !== entryCwd ||
@@ -1978,6 +2402,9 @@ async function evaluateGitInvocation(
     // up from here, and a planted `.git` gitfile can point that walk outside.
     // A session bound to a subdirectory of a repository is unaffected: its
     // `.git` lives above the boundary and the walk stops at the boundary.
+    // 移動が無くても git はここから上へ辿ってリポジトリを探し、仕込まれた `.git` gitfile がその探索を
+    // 外へ向けうる。リポジトリのサブディレクトリに束縛されたセッションは影響を受けない: その `.git` は
+    // 境界より上にあり、探索は境界で止まるため。
     return basisCwd === undefined
       ? undefined
       : denyOutsideDiscoveredRepository(basisCwd, context);
@@ -1985,6 +2412,8 @@ async function evaluateGitInvocation(
 
   // `-C`, `env -C` and `sudo -D` all reach the kernel as a chdir, so each
   // component resolves through its symlinks before the next one applies.
+  // `-C`、`env -C`、`sudo -D` はいずれもカーネルには chdir として届くので、各要素は次が適用される前に
+  // シンボリックリンク越しに解決される。
   let gitCwd = basisCwd;
   for (const relocation of cwdRelocations) {
     if (gitCwd === undefined && !path.isAbsolute(relocation.target)) break;
@@ -1997,6 +2426,8 @@ async function evaluateGitInvocation(
   // Git applies `-C` during option parsing and resolves relative
   // `--git-dir`/`--work-tree` against the post-`-C` cwd, so every relative
   // target resolves against the final cwd regardless of argv order.
+  // git はオプション解析中に `-C` を適用し、相対の `--git-dir`/`--work-tree` を `-C` 適用後の cwd 基準で
+  // 解決する。したがって argv の順序に関係なく、相対の対象はすべて最終的な cwd 基準で解決する。
   const checkedTargets: Array<{
     target: string;
     kind: 'cwd' | 'git-dir' | 'work-tree';
@@ -2026,12 +2457,15 @@ async function evaluateGitInvocation(
       } catch {
         // Missing or unreadable indirection: containment cannot be proven
         // before execution.
+        // 間接参照が存在しない・読めない: 実行前に包含関係を証明できない。
         return denyTarget(UNRESOLVED_TARGET_DENIAL_PREFIX, canonicalTarget);
       }
     } else {
       try {
         // A target that does not fully exist at decision time may still be
         // created as an outward symlink before git runs.
+        // 判定時点で完全には存在しない対象は、git 実行前に外向きのシンボリックリンクとして作られうる。
+        // 【補足】そのため realpath（存在しないと例外）で実在を確認し、無ければ拒否する。
         await realpath(canonicalTarget);
         repositoryTarget = canonicalTarget;
       } catch {
@@ -2046,6 +2480,8 @@ async function evaluateGitInvocation(
   // Unless a `--git-dir`/`GIT_DIR` names the repository outright, git finds it
   // by walking up from its working directory — which can hand it a repository
   // outside the boundary even when the directory itself is inside.
+  // `--git-dir`/`GIT_DIR` がリポジトリを直接指定しない限り、git は作業ディレクトリから上へ辿って
+  // リポジトリを見つける — ディレクトリ自体が境界内でも、境界外のリポジトリを渡されうる。
   if (
     repositoryRelocations.every((relocation) => relocation.kind !== 'git-dir')
   ) {
@@ -2055,6 +2491,8 @@ async function evaluateGitInvocation(
   return undefined;
 }
 
+// 【補足】startDirectory から上方探索で見つかるリポジトリが境界外なら拒否を返す。探索結果が
+// 無い（境界内に .git が無い）場合は許可（undefined）。
 async function denyOutsideDiscoveredRepository(
   startDirectory: string,
   context: GuardEvaluationContext,
@@ -2083,11 +2521,20 @@ async function denyOutsideDiscoveredRepository(
  * relocated mutation hidden inside one (`echo $(git -C <outside> reset
  * --hard)`) has to be analysed rather than folded into an opaque token.
  * Returns null when a substitution is left unterminated.
+ *
+ * 日本語
+ * 1 セグメントから `$(…)` とバッククォートのコマンド置換の本体を取り出す。置換は埋め込まれた
+ * コマンドより先に実行されるので、その中に隠れた移動付きの書き換え（`echo $(git -C <外> reset --hard)`）
+ * は不透明なトークンに畳み込まず、解析しなければならない。置換が閉じていなければ null を返す。
+ * 【補足】この JSDoc は直下の skipAnsiCQuote() ではなく、その次の extractCommandSubstitutions() の説明。
  */
 // `$'…'` is ANSI-C quoting: unlike a plain single-quoted string, a backslash
 // escapes inside it, so `$'a\'b'` does not end at the middle quote. Treating
 // it as a plain quote leaves the scanner one quote out of phase and a later
 // `$(…)` invisible. Returns the index just past the closing quote.
+// `$'…'` は ANSI-C クォート: 普通のシングルクォート文字列と違い内部でバックスラッシュがエスケープとして
+// 働くので、`$'a\'b'` は中央のクォートでは終わらない。普通のクォートとして扱うと走査がクォート 1 つ分
+// ずれ、後続の `$(…)` が見えなくなる。閉じクォートの直後のインデックスを返す。
 function skipAnsiCQuote(segment: string, start: number): number {
   let index = start + 2;
   while (index < segment.length && segment[index] !== "'") {
@@ -2115,6 +2562,8 @@ function extractCommandSubstitutions(segment: string): string[] | null {
     if (!single && character === '$' && segment[index + 1] === '(') {
       // `$((…))` is arithmetic, not a command. Stepping over the opening
       // punctuation keeps any real substitution nested inside it visible.
+      // `$((…))` は算術式でありコマンドではない。開き記号だけを読み飛ばすことで、その内側に入れ子に
+      // なった本物の置換は見えるままにする。
       if (segment[index + 2] === '(') {
         index += 3;
         continue;
@@ -2143,7 +2592,7 @@ function extractCommandSubstitutions(segment: string): string[] | null {
   return bodies;
 }
 
-/** Index of the `)` closing a `$(` body opened at `start`, or -1. */
+/** Index of the `)` closing a `$(` body opened at `start`, or -1. （`start` で開いた `$(` 本体を閉じる `)` の位置。無ければ -1） */
 function findSubstitutionEnd(segment: string, start: number): number {
   let single = false;
   let double = false;

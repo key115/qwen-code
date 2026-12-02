@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen serve` デーモンの稼働メトリクスを一定間隔ごとの「バケット」に
+// まとめ、固定長のリングバッファ（古いものから捨てる循環バッファ）に保持するデータ構造。
+// - 生成・駆動: packages/cli/src/serve/run-qwen-serve.ts が `new DaemonMetricsRing(...)` を作り、
+//   テレメトリのミドルウェア／ブリッジのフック／パイプ記録から record*() を呼び、
+//   一定周期のタイマーで sample() を呼んでウィンドウを確定（seal）する。
+// - 参照: daemon-status.ts の getMetricsSeries（snapshot() の結果）経由で
+//   routes/daemon-status.ts のステータス API に時系列として返され、Web UI のグラフに描画される。
+// タイマーや Node API に依存しない純粋なデータ構造なので、単体テストしやすい設計になっている。
+
 /**
  * One time-bucketed sample of daemon activity, sized for bottleneck analysis:
  * load, throughput, latency, resource pressure, and token burn are all stamped
@@ -22,6 +31,22 @@
  *    `*Connections`): the instantaneous reading at seal time `t`.
  * Windowing server-side means the client never diffs cumulative counters — it
  * plots the series verbatim.
+ *
+ * 日本語
+ * デーモンの活動を時間で区切った 1 つのサンプル（バケット）。ボトルネック分析向けの粒度で、
+ * 負荷・スループット・レイテンシ・リソース逼迫・トークン消費をすべて *同じ* タイムライン上に
+ * 刻むため、運用者は「10 個のタスクが同時実行中」という状況をイベントループ遅延・キュー待ち・
+ * メモリ・API レイテンシと突き合わせて、デーモンが実際に *どこで* 時間を使い／詰まっているかを
+ * 確認できる。
+ *
+ * 各バケットはウィンドウ `(t - intervalMs, t]` をカバーする。フィールドは 2 種類に分かれる:
+ *  - **ウィンドウ集計値**（`requests`、`tokensIn`、`*P95Ms`/`*P50Ms` のパーセンタイル、
+ *    `promptsCompleted`、`pipe*Bytes`、`rateLimitRejected`、`llmApiErrors`、`llmApiRetries`）:
+ *    ウィンドウ *期間中* に起きたことすべての要約。
+ *  - **ゲージ**（`activeSessions`、`activePrompts`、`queuedPrompts`、`cpuPercent`、`rssBytes`、
+ *    `heapUsedBytes`、`eventLoopLagP99Ms`、`*Connections`）: 確定時刻 `t` における瞬間値。
+ * ウィンドウ化をサーバー側で行うため、クライアントは累積カウンタの差分を取る必要がなく、
+ * 系列をそのままプロットできる。
  */
 export interface DaemonMetricsBucket {
   /** Epoch ms at which this bucket was sealed (window end). */

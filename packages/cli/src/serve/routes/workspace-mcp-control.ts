@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// qwen serve デーモン（HTTP サーバー）のうち、MCP（Model Context Protocol）サーバーの
+// 「操作系」ルート（初期化・再読み込み・再起動・承認/有効化/無効化/認証・ランタイム追加/削除）を
+// Express アプリに登録する。
+// - registerWorkspaceMcpControlRoutes(): 単数形 `/workspace/mcp/...`。起動時の「プライマリ
+//   ワークスペース」1 つ（boundWorkspace / primaryBridge）に対して操作する（legacy-primary スコープ）。
+// - registerWorkspaceQualifiedMcpControlRoutes(): 複数形 `/workspaces/:workspace/mcp/...`。
+//   URL の :workspace で WorkspaceRegistry から対象ランタイムを解決して操作する（selected-runtime スコープ）。
+// 呼び出し元: packages/cli/src/serve/server.ts（registerWorkspaceMcpControlRoutes(app, {...}) 等）。
+// 設定ファイル上の MCP 定義の編集は workspace-mcp-config.ts、実処理は AcpSessionBridge
+// （acp-session-bridge.ts）と DaemonWorkspaceService（workspace-service/）に委譲する。
 import type { Application, Request, RequestHandler, Response } from 'express';
 import type { AcpSessionBridge } from '../acp-session-bridge.js';
 import type { SendBridgeError } from '../server/error-response.js';
@@ -23,6 +34,13 @@ import type {
   WorkspaceRuntime,
 } from '../workspace-registry.js';
 
+// 【補足】ルート登録に必要な依存（DI 用の引数オブジェクト）。server.ts が組み立てて渡す。
+// - mutate: 書き込み系ルート用の認可ミドルウェアを作るファクトリ（auth.ts の createMutationGate）。
+//   `{ strict: true }` は「検証済み資格情報（トークン等）を必須にする」厳格モード。
+// - parseAndValidateClientId: `X-Qwen-Client-Id` ヘッダーを検証する。戻り値は
+//   string=有効 / undefined=ヘッダー無し / null=既に 400 を返したので処理を打ち切る、の 3 状態。
+// - isWorkspaceTrusted / captureGenerationAssertion: 省略可能（`?:`）。未指定なら
+//   「信頼済み扱い」「世代チェック無し」になる。
 interface RegisterWorkspaceMcpControlRoutesDeps {
   boundWorkspace: string;
   bridge: AcpSessionBridge;
@@ -38,11 +56,16 @@ interface RegisterWorkspaceMcpControlRoutesDeps {
   captureGenerationAssertion?: () => (() => void) | undefined;
 }
 
+// 【補足】MCP 再読み込み時のオプション。forceReconnectAll=全サーバー強制再接続、
+// forceReconnectWhich=指定名のサーバーのみ強制再接続（両者は排他）。
 interface McpReloadOptions {
   forceReconnectAll?: boolean;
   forceReconnectWhich?: string[];
 }
 
+// 【補足】リクエストボディから McpReloadOptions を取り出して型検証する。
+// 不正なら 400 を送信して null を返す（呼び出し側は null なら即 return する）。
+// 単数形・複数形の両方の reload ルートで共有される。
 function parseMcpReloadOptions(
   body: Record<string, unknown>,
   res: Response,
@@ -101,6 +124,9 @@ export function registerWorkspaceMcpControlRoutes(
     parseAndValidateClientId,
   } = deps;
   const buildWorkspaceCtx = createBuildWorkspaceCtx(boundWorkspace);
+  // 【補足】ワークスペースが「信頼されていない（untrusted）」場合は 403 を返す。
+  // `?.()` はオプショナル呼び出しで、関数が未指定なら undefined となり `!== false` で信頼扱いになる。
+  // MCP サーバーは任意コマンドを起動し得るため、未信頼フォルダでは操作を拒否する（セキュリティ上の理由）。
   const requireTrusted = (res: Response): boolean => {
     if (deps.isWorkspaceTrusted?.() !== false) return true;
     res.status(403).json({
@@ -109,6 +135,11 @@ export function registerWorkspaceMcpControlRoutes(
     });
     return false;
   };
+  // 【補足】リクエスト受付時点のランタイム「世代（generation）」を捕捉し、その世代がまだ
+  // 開いているかを検査する関数（assertGenerationOpen）を返す。
+  // ワークスペースのランタイムは信頼状態の変更や再起動で作り直されることがあり、await の前後で
+  // assertGenerationOpen() を呼ぶことで「古い世代のランタイムに対して処理・応答してしまう」ことを防ぐ。
+  // 世代が閉じていれば 503 + Retry-After、未信頼なら 403 を返して null を返す。
   const captureTrustedGeneration = (res: Response): (() => void) | null => {
     const assertGenerationOpen =
       deps.captureGenerationAssertion?.() ?? (() => {});
@@ -126,6 +157,8 @@ export function registerWorkspaceMcpControlRoutes(
     return assertGenerationOpen;
   };
 
+  // 【補足】POST /workspace/mcp/initialize: プライマリワークスペースの MCP サーバー群の初期化を開始する。
+  // 非同期で進むため 202 Accepted を返す。
   app.post(
     '/workspace/mcp/initialize',
     mutate({ strict: true }),
@@ -143,6 +176,7 @@ export function registerWorkspaceMcpControlRoutes(
     },
   );
 
+  // 【補足】POST /workspace/mcp/reload: MCP 設定を再読み込みし、必要に応じて強制再接続する（202）。
   app.post(
     '/workspace/mcp/reload',
     mutate({ strict: true }),
@@ -162,6 +196,9 @@ export function registerWorkspaceMcpControlRoutes(
     },
   );
 
+  // 【補足】POST /workspace/mcp/:server/restart: 指定 MCP サーバーを再起動する。
+  // クエリ `?entryIndex=N` で同名サーバーの複数エントリのうち特定の 1 つだけを対象にでき、
+  // 省略または "*" なら全エントリが対象。
   app.post(
     '/workspace/mcp/:server/restart',
     mutate({ strict: true }),
@@ -186,6 +223,8 @@ export function registerWorkspaceMcpControlRoutes(
       const clientId = parseAndValidateClientId(req, res);
       if (clientId === null) return;
 
+      // 【補足】entryIndex の厳密な検証。parseInt は "1abc" を 1 と解釈してしまうため、
+      // String(parsed) !== candidate で「数値表記がそのまま一致する」ことまで確認している。
       let entryIndex: number | undefined;
       const rawEntryIndex = req.query['entryIndex'];
       if (rawEntryIndex !== undefined && rawEntryIndex !== '*') {
@@ -228,6 +267,9 @@ export function registerWorkspaceMcpControlRoutes(
     },
   );
 
+  // 【補足】approve/enable/disable/authenticate/clear-auth の 5 アクションを同じ処理でまとめて登録する。
+  // `as const` によりタプルの要素がリテラル型として推論され、bridge.manageMcpServer() の
+  // アクション引数の型（文字列リテラルのユニオン型）に一致する（Java の enum に近い役割）。
   for (const [routeAction, bridgeAction] of [
     ['approve', 'approve'],
     ['enable', 'enable'],
@@ -276,6 +318,8 @@ export function registerWorkspaceMcpControlRoutes(
     );
   }
 
+  // 【補足】POST /workspace/mcp/servers: 設定ファイルに書かず、実行中ランタイムにだけ MCP サーバーを
+  // 追加する（ランタイム MCP）。誰が追加したかを記録・通知するため X-Qwen-Client-Id が必須。
   app.post(
     '/workspace/mcp/servers',
     mutate({ strict: true }),
@@ -325,6 +369,7 @@ export function registerWorkspaceMcpControlRoutes(
     },
   );
 
+  // 【補足】DELETE /workspace/mcp/servers/:name: ランタイム追加した MCP サーバーを削除する。
   app.delete(
     '/workspace/mcp/servers/:name',
     mutate({ strict: true }),
@@ -357,6 +402,9 @@ export function registerWorkspaceMcpControlRoutes(
   );
 }
 
+// 【補足】URL の :workspace（ワークスペース ID または絶対パス）からアクティブなランタイムを解決し、
+// さらに信頼済みであることを確認する。失敗時は既に 400/403/503 を送信済みで null を返す。
+// プライマリランタイムへのフォールバックはしない（別ワークスペースを誤操作しないため）。
 function resolveTrustedMcpRuntime(
   registry: WorkspaceRegistry,
   req: Request,
@@ -367,6 +415,10 @@ function resolveTrustedMcpRuntime(
   return requireTrustedWorkspaceRuntime(runtime, res) ? runtime : null;
 }
 
+// 【補足】複数形 `/workspaces/:workspace/mcp/...` 版の登録関数。処理内容は単数形と同じだが、
+// 対象ランタイム・bridge・workspaceService を registry から解決したものに差し替えている。
+// 世代チェックは captureTrustedGeneration の代わりに runtime.generationGuard?.assertOpen() を使う。
+// deps の型は `Pick<...> & {...}`（既存インターフェースから一部プロパティだけ取り出し、追加プロパティと交差）。
 export function registerWorkspaceQualifiedMcpControlRoutes(
   app: Application,
   deps: Pick<

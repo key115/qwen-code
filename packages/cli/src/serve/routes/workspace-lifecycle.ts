@@ -18,6 +18,22 @@ import {
 } from '../workspace-route-runtime.js';
 import type { WorkspaceRegistry } from '../workspace-registry.js';
 
+// 【補足】このファイルの役割: ワークスペースの「ライフサイクル」系ルート（初期化・設定再読み込み）を登録する。
+// - `POST /workspace/init` / `POST /workspaces/:workspace/init`
+//     ワークスペースに QWEN.md（コンテキストファイル）を雛形生成する。force=true なら既存を上書き。
+// - `POST /workspace/reload` / `POST /workspaces/:workspace/reload`
+//     設定全体（環境変数・モデル・権限・ツール・メモリ）を再読み込みする。
+// - `POST /workspaces/:workspace/models/reload`
+//     モデルプロバイダーの登録情報と起動環境だけを再読み込みする。
+// 実処理は ../workspace-service/index.ts の DaemonWorkspaceService（initWorkspace / reload /
+// reloadModelProviders）。呼び出し元: packages/cli/src/serve/server.ts。
+// すべて状態を変更するので mutate({ strict: true })（厳格な認可ゲート）を通す。
+
+// 【補足】プライマリ用ルート登録の依存一覧。
+// - workspace: プライマリワークスペースのサービス
+// - invalidateServeFeaturesCache: reload 後に「サーバー機能一覧」のキャッシュを破棄する（server.ts 側）
+// - parseAndValidateClientId: リクエストのクライアント ID を検証。null なら応答済み（400 等）、
+//   undefined なら未指定。どのクライアントが操作したかをイベントの発信元として記録するのに使う【推測】
 interface RegisterWorkspaceLifecycleRoutesDeps {
   boundWorkspace: string;
   workspace: DaemonWorkspaceService;
@@ -46,6 +62,8 @@ export function registerWorkspaceLifecycleRoutes(
     invalidateServeFeaturesCache,
     parseAndValidateClientId,
   } = deps;
+  // 【補足】ルート名とクライアント ID から WorkspaceRequestContext（操作元・ルート・cwd）を作る関数。
+  // サービス層はこのコンテキストを使ってイベント通知の発信元などを判断する。
   const buildWorkspaceCtx = createBuildWorkspaceCtx(boundWorkspace);
 
   app.post('/workspace/init', mutate({ strict: true }), async (req, res) => {
@@ -83,11 +101,16 @@ export function registerWorkspaceLifecycleRoutes(
     }
   });
 
+  // 【補足】reload では、まずフォルダ信頼（trust）状態の再照合を非同期で依頼する（待たない）。
+  // requestTrustReconcile は run-qwen-serve.ts が app.locals に設定する関数で、存在しない構成もあるので
+  // `?.()` で呼ぶ。失敗は信頼ポリシー監視側が別途報告するので、ここでは握りつぶす。
+  // 再読み込み後は serve features キャッシュを無効化し、次回の機能一覧取得で新しい設定が反映されるようにする。
   app.post('/workspace/reload', mutate({ strict: true }), async (req, res) => {
     void (req.app.locals as { requestTrustReconcile?: () => Promise<void> })
       .requestTrustReconcile?.()
       .catch(() => {
         // The policy monitor reports reconciliation failures separately.
+        // 再照合の失敗はポリシー監視（policy monitor）が別途報告する。
       });
     const clientId = parseAndValidateClientId(req, res);
     if (clientId === null) return;
@@ -102,6 +125,11 @@ export function registerWorkspaceLifecycleRoutes(
   });
 }
 
+// 【補足】`/workspaces/:workspace/...` 版の登録。deps の型は `Pick<型, キー...>` で既存インターフェースから
+// 必要なプロパティだけを抜き出し、`&`（交差型）で workspaceRegistry を追加している。
+// Java でいえば、既存インターフェースの一部メソッドだけを持つ新しい型をその場で合成するイメージ。
+// 各ルートは URL の :workspace からランタイムを解決し、信頼済みかを確認してから、そのランタイムの
+// workspaceService に処理を委譲する。
 export function registerWorkspaceQualifiedLifecycleRoutes(
   app: Application,
   deps: Pick<
@@ -192,6 +220,7 @@ export function registerWorkspaceQualifiedLifecycleRoutes(
         .requestTrustReconcile?.()
         .catch(() => {
           // The policy monitor reports reconciliation failures separately.
+          // 再照合の失敗はポリシー監視（policy monitor）が別途報告する。
         });
       const runtime = resolveWorkspaceRuntimeFromParam(
         deps.workspaceRegistry,

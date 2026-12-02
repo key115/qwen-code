@@ -21,6 +21,14 @@
 // GitHub のレビュー本文は PR ごとに指定するので、`--kind review` には `--pr` も必要。
 // 本文はそのまま標準出力に書き、一度のシェル表示に収まらない場合は `--out` でファイルに保存し、JSON の結果にその旨を示す。
 
+// 【補足】このファイルの役割: `/review` スキルが使うサブコマンド `qwen review comment-body <id>` の実装。
+// pr-context.ts が長いコメント本文を省略したときの案内文（`review comment-body <id> ...` の形）に従い、
+// モデルがこのコマンドで全文を取り直す。
+// packages/cli/src/commands/review.ts で yargs のサブコマンドとして登録される。
+// 実際の API 呼び出しは lib/platform/registry.ts の getPlatformReader() が返す
+// プラットフォーム実装（GitHub なら gh、Aone なら a1 CLI）の getCommentBody() に任せる。
+// 終了コードの約束: 2 = 引数の誤り（TypeError）、1 = 実行時エラー（認証・ネットワーク等）。
+
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import type { CommandModule } from 'yargs';
@@ -33,8 +41,12 @@ import {
   writeStderrLineSafe,
 } from '../../utils/stdioHelpers.js';
 
+// 【補足】COMMENT_KINDS は `as const` の読み取り専用タプル（lib/platform/types.ts）。
+// yargs の choices は可変の string[] を要求するため、スプレッド構文でコピーして型を合わせている。
 const COMMENT_KIND_CHOICES: string[] = [...COMMENT_KINDS];
 
+// 【補足】handler が argv から組み立てて runCommentBody() に渡す引数。
+// `prNumber?: number` の `?` は省略可能プロパティで、Java の nullable フィールドに近い（値は undefined）。
 interface CommentBodyArgs {
   id: number;
   kind: CommentKind;
@@ -47,6 +59,10 @@ interface CommentBodyArgs {
   host?: string;
 }
 
+// 【補足】コマンド本体（テストから直接呼べるよう handler から分離している）。
+// 処理順: 1) 引数検証（TypeError を投げる） 2) プラットフォーム選択 3) 認証確認
+// 4) 本文取得 5) `--out` 指定時はファイルに書いて outPath を返す。
+// 戻り値の body は常に返し、出力方法（stdout か JSON 要約か）は handler が決める。
 export function runCommentBody(args: CommentBodyArgs): {
   body: string;
   outPath?: string;
@@ -145,6 +161,9 @@ export const commentBodyCommand: CommandModule = {
         describe:
           'Write the body to this file instead of stdout (for tails too long for one shell preview)',
       }),
+  // 【補足】handler は yargs が解析した argv を受け取る。ここでは例外を外に投げず、
+  // process.exitCode に終了コードを設定して返す（process.exit() を呼ばないので出力が切れない）。
+  // catch 節では TypeError を「引数の誤り」として 2、それ以外を 1 に振り分ける。
   handler: (argv) => {
     const id = argv['id'] as number | undefined;
     const pr = argv['pr'] === undefined ? undefined : Number(argv['pr']);
@@ -183,6 +202,8 @@ export const commentBodyCommand: CommandModule = {
       process.exitCode = 2;
       return;
     }
+    // 【補足】setGhHost() は lib/gh.ts のモジュール内状態に GitHub Enterprise のホストを保存し、
+    // 以降の gh 呼び出しすべてに反映する（未指定なら既定ホスト）。
     try {
       setGhHost(host);
       const result = runCommentBody({

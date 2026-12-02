@@ -6427,14 +6427,22 @@ class AgentToolInvocation extends BaseToolInvocation<AgentParams, ToolResult> {
         // rebuild created to land `mcpServers` discovery. The parent
         // `getToolRegistry().stop()` above only reaches the parent's
         // registry — the per-agent one is distinct.
+        // `SubagentManager.createAgentHeadless` が返す起動ごとの後片付け: この呼び出しのために登録したエージェント単位の
+        // フックエントリを解放し、`mcpServers` の発見のために強制再構築したエージェントごとの ToolRegistry を停止する。
+        // 上の `getToolRegistry().stop()` は親側のレジストリにしか届かない — エージェントごとのものは別物。
         void subagentDispose?.().catch(() => {});
         // Restore parent PermissionManager's dangerous allow rules if
         // this AUTO override stripped them on creation. No-op for non-
         // AUTO overrides and for AUTO overrides when parent was already
         // AUTO. See createApprovalModeOverride strip-lifecycle comment.
+        // この AUTO 用の上書きが作成時に親 PermissionManager の危険な許可ルールを取り除いていたら元に戻す。AUTO 以外の
+        // 上書きや、親がすでに AUTO だった場合の AUTO 上書きでは何もしない。createApprovalModeOverride の
+        // 除去ライフサイクルに関するコメントを参照。
         restoreParentPM();
       }
     } catch (error) {
+      // 【補足】最外の catch: 実行前の準備段階（承認モード上書き・worktree 用意・エージェント構築など）で投げられた例外の
+      // 最後の受け皿。枠予約の返却、worktree の回収、親の権限状態の復元を行い、失敗の ToolResult を返す。
       releaseBackgroundSlotReservation();
       const errorMessage =
         error instanceof Error ? error.message : String(error);
@@ -6447,6 +6455,10 @@ class AgentToolInvocation extends BaseToolInvocation<AgentParams, ToolResult> {
       // that own cleanup), the worktree is still on disk. Reap or
       // preserve it here, and surface the preserved path/branch in the
       // failure message so the user can recover it.
+      // 隔離 worktree の最後のフォールバック: 失敗が用意から内側の try の間（例: `createApprovalModeOverride`、エージェントの
+      // コンストラクタ、あるいは後片付けを担うフォアグラウンド/バックグラウンドの try ブロックより上流のどこか）で起きた場合、
+      // worktree はまだディスク上にある。ここで回収するか残し、残したパス/ブランチを失敗メッセージに出してユーザーが復旧できる
+      // ようにする。
       let wtSuffix = '';
       if (error instanceof ExecutionCleanupError && !executionEnvironment) {
         wtSuffix = formatExecutionCleanupFailure(error);
@@ -6465,6 +6477,9 @@ class AgentToolInvocation extends BaseToolInvocation<AgentParams, ToolResult> {
       // createApprovalModeOverride and the inner fg/bg/fork finallys.
       // No-op when restoreParentPM is still the hoisted default (e.g.
       // when createApprovalModeOverride itself threw).
+      // createApprovalModeOverride と内側のフォアグラウンド/バックグラウンド/フォークの finally の間で例外が起きた場合に、
+      // 親の PermissionManager を復元する。restoreParentPM がまだ引き上げ時の既定値（例: createApprovalModeOverride 自体が
+      // 例外を投げた場合）なら何もしない。
       try {
         restoreParentPM();
       } catch (restoreError) {
@@ -6499,6 +6514,15 @@ class AgentToolInvocation extends BaseToolInvocation<AgentParams, ToolResult> {
    * before the teammate is registered. `updateOutput` lets the
    * UI render a brief "spawning…" / "spawned" status while the
    * teammate's runtime config is loaded.
+   *
+   * 日本語
+   * TeamManager 経由で名前付きチームメイトを起動する。
+   * すぐに戻る — チームメイトは並行して動く。チームメイトからのメッセージは、TeamManager の受信箱ポーリングの仕組みで
+   * リーダーに届けられる。
+   *
+   * `signal` は、チームメイトが登録される前にリーダーが取り消した場合に起動自体を中断する。`updateOutput` により、
+   * チームメイトの実行時設定を読み込む間、UI が短い「起動中…」/「起動済み」の状態を描画できる。
+   * 【補足】呼び出し元はこのクラスの execute() のチーム振り分け分岐。実際の起動は agents/team 配下の TeamManager.spawnTeammate()。
    */
   private async executeTeammate(
     name: string,
@@ -6509,6 +6533,8 @@ class AgentToolInvocation extends BaseToolInvocation<AgentParams, ToolResult> {
     // recursive-spawn check is upstream. Re-check `getTeamManager`
     // only — it can race with team_delete between the routing
     // decision and this point.
+    // 呼び出し元（`execute`）が `!isTeammate()` で振り分けを制御しているので、再帰的な起動のチェックは上流にある。
+    // ここでは `getTeamManager` だけを再確認する — 振り分けの判定からここまでの間に team_delete と競合しうるため。
     const teamManager = this.config.getTeamManager();
     if (!teamManager) {
       return {
@@ -6538,6 +6564,8 @@ class AgentToolInvocation extends BaseToolInvocation<AgentParams, ToolResult> {
       let cwd = this.config.getCwd();
       // In the session's own directory, after a `/cd` into the worktree of a
       // background fix: beside it, or beside a dropped one's stopped agent.
+      // セッション自身のディレクトリで、`/cd` でバックグラウンド修正の worktree に入った後なら: その修正エージェントの隣、
+      // または打ち切られた修正の停止中エージェントの隣になってしまう（なので待つ/拒否する）。
       if (!this.params.working_dir) await settleBackgroundFix({ within: cwd });
       if (
         !this.params.working_dir &&
@@ -6561,8 +6589,10 @@ class AgentToolInvocation extends BaseToolInvocation<AgentParams, ToolResult> {
         }
         // Not beside a background fix agent of /autofix-pr, nor before its
         // round went on.
+        // /autofix-pr のバックグラウンド修正エージェントの隣でも、その修正ラウンドが続く前でもないこと。
         await settleBackgroundFix({ worktree: resolved.path });
         // (Only the top-level session spawns a teammate.)
+        // （チームメイトを起動するのはトップレベルのセッションだけ。）
         if (backgroundFixAt(resolved.path)) {
           return this.buildSpawnBlockedResult(
             `Error: a background fix agent of /autofix-pr is working in ${resolved.path}; its round goes on when it ends.`,
@@ -6590,6 +6620,7 @@ class AgentToolInvocation extends BaseToolInvocation<AgentParams, ToolResult> {
       });
 
       // Return immediately — teammate runs concurrently.
+      // すぐに戻る — チームメイトは並行して動く。
       const msg =
         `Teammate "${name}" is now running concurrently.` +
         ` Task: ${this.params.description}` +

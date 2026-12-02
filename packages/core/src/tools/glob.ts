@@ -3,6 +3,13 @@
  * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+// 【補足】このファイルの役割: LLM が呼び出す Glob ツール（ファイル名パターン検索）の定義。
+// GlobTool（ツールの宣言: 名前・説明・JSON スキーマ・引数検証）と GlobToolInvocation（1 回の呼び出しの実行）からなる。
+// 実際の走査は packages/core/src/tools/glob-search.ts の searchGlobDirectory() に委譲し、
+// executionTimeoutMs 指定時はワーカースレッド（glob-search-worker.ts）で実行してタイムアウトで強制終了できるようにする。
+// 登録元: packages/core/src/config/config.ts（ツールレジストリへの登録）、
+// packages/cli/src/serve/managed-runtime-tool-executor.ts（Managed Session 用に containmentRoot とタイムアウト付きで生成）。
+// 結果は「最近 24 時間以内に更新されたファイルを新しい順 → それ以外をパス名順」で並べて LLM に返す。
 
 import path from 'node:path';
 import { existsSync } from 'node:fs';
@@ -39,6 +46,9 @@ export type { GlobPath } from './glob-search.js';
 
 const debugLogger = createDebugLogger('GLOB');
 
+// 【補足】MAX_FILE_COUNT: LLM に表示する最大件数。MAX_GLOB_COLLECTED_ENTRIES: 並べ替えのために収集する最大件数
+// （表示件数の 10 倍まで集めてから新しい順に並べ、上位だけ表示する）。
+// normalizePathForComparison: 大文字小文字を区別しないファイルシステム（Windows/macOS）で重複排除するため小文字化する。
 const MAX_FILE_COUNT = 100;
 const MAX_GLOB_COLLECTED_ENTRIES = MAX_FILE_COUNT * 10;
 const normalizePathForComparison = (p: string) =>
@@ -50,6 +60,12 @@ const normalizePathForComparison = (p: string) =>
  * Sorts file entries based on recency and then alphabetically.
  * Recent files (modified within recencyThresholdMs) are listed first, newest to oldest.
  * Older files are listed after recent ones, sorted alphabetically by path.
+ *
+ * 日本語
+ * ファイルエントリを「新しさ」→「アルファベット順」で並べ替える。
+ * 最近のファイル（recencyThresholdMs 以内に更新）を先頭に新しい順で並べ、
+ * それより古いファイルはその後にパスのアルファベット順で並べる。
+ * 【補足】元の配列は変更せず、スプレッド構文 `[...entries]` で作ったコピーを sort して返す。
  */
 export function sortFileEntries(
   entries: GlobPath[],
@@ -78,15 +94,19 @@ export function sortFileEntries(
 
 /**
  * Parameters for the GlobTool
+ * （GlobTool の引数）
+ * 【補足】LLM がツール呼び出し時に渡す JSON 引数の型。GlobTool コンストラクタの JSON スキーマと対応する。
  */
 export interface GlobToolParams {
   /**
    * The glob pattern to match files against
+   * （ファイルとの一致判定に使う glob パターン）
    */
   pattern: string;
 
   /**
    * The directory to search in (optional, defaults to current directory)
+   * （検索するディレクトリ。省略可、省略時は現在のディレクトリ＝全ワークスペースディレクトリ）
    */
   path?: string;
 }
@@ -97,12 +117,20 @@ export interface GlobToolOptions {
    * nor reports anything whose real location is outside it, whatever the
    * pattern's grammar spells. Managed Sessions set it; the ordinary CLI
    * keeps external globs, which ask for permission instead.
+   *
+   * 日本語
+   * 検索が決して外に出ないディレクトリ。パターンの文法でどう書かれていても、実体の場所がこの外にあるものは
+   * 走査も報告もしない。Managed Session がこれを設定する。通常の CLI では外部への glob を許し、
+   * その代わりに権限確認を求める。
    */
   containmentRoot?: string;
-  /** Runs each search in a terminable worker; ordinary CLI callers omit it. */
+  /** Runs each search in a terminable worker; ordinary CLI callers omit it. （各検索を強制終了可能なワーカーで実行する際のタイムアウト(ms)。通常の CLI 呼び出し元は省略する） */
   executionTimeoutMs?: number;
 }
 
+// 【補足】1 回分のツール呼び出しを表すクラス。BaseToolInvocation<引数型, 結果型> はジェネリクスで、
+// Java の抽象クラス + 型パラメータと同様。コンストラクタ引数の `private config: Config` は
+// TypeScript の「パラメータプロパティ」で、宣言と同時にフィールドへ代入される。
 class GlobToolInvocation extends BaseToolInvocation<
   GlobToolParams,
   ToolResult
@@ -119,6 +147,7 @@ class GlobToolInvocation extends BaseToolInvocation<
     this.fileService = config.getFileService();
   }
 
+  // 【補足】UI の確認ダイアログやログに表示される、この呼び出しの短い説明（例: `'**/*.ts' in src`）。
   getDescription(): string {
     let description = `'${this.params.pattern}'`;
     if (this.params.path) {
@@ -135,10 +164,14 @@ class GlobToolInvocation extends BaseToolInvocation<
   /**
    * Returns 'ask' for paths outside the workspace, so that external glob
    * searches require user confirmation.
+   *
+   * 日本語
+   * ワークスペース外のパスには 'ask' を返し、外部への glob 検索にはユーザー確認を必須にする。
+   * 【補足】path 省略時とメモリのベースディレクトリ（~/.qwen 配下のメモリ）配下は 'allow'。
    */
   override async getDefaultPermission(): Promise<PermissionDecision> {
     if (!this.params.path) {
-      return 'allow'; // Default workspace directory
+      return 'allow'; // Default workspace directory （既定のワークスペースディレクトリ）
     }
     const workspaceContext = this.config.getWorkspaceContext();
     const resolvedPath = resolvePath(
@@ -154,6 +187,8 @@ class GlobToolInvocation extends BaseToolInvocation<
     return 'ask';
   }
 
+  // 【補足】1 ディレクトリ分の検索を実行する。executionTimeoutMs が未指定なら同一スレッドで
+  // searchGlobDirectory() を直接呼び、指定されていればワーカースレッドで実行してタイムアウト/中断時に terminate する。
   private async globInDirectory(
     searchDir: string,
     pattern: string,
@@ -175,11 +210,17 @@ class GlobToolInvocation extends BaseToolInvocation<
 
     signal.throwIfAborted();
     // A timer on the matching thread cannot interrupt a backtracking regexp.
+    // マッチングを行っているのと同じスレッド上のタイマーでは、バックトラッキング中の正規表現を中断できない。
+    // 【補足】JavaScript はシングルスレッドなので、同期的に重い処理が走るとタイマーのコールバックが実行されない。
+    // そのため別スレッド（Worker）で実行し、メインスレッドからスレッドごと終了させる。
     const workerFile = path.join(
       resolveBundleDir(import.meta.url),
       'glob-search-worker.js',
     );
     // tsx must register its loader inside a worker running source files.
+    // TypeScript ソースのまま実行しているワーカーでは、ワーカー内で tsx のローダーを登録する必要がある。
+    // 【補足】開発時（`npm run dev` で .ts を直接実行し、ビルド済み worker の .js が無い場合）は、
+    // tsx を register してから glob-search-worker.ts を import する data: URL のモジュールをワーカーとして起動する。
     const workerEntry =
       import.meta.url.endsWith('.ts') && !existsSync(workerFile)
         ? new URL(
@@ -191,6 +232,12 @@ class GlobToolInvocation extends BaseToolInvocation<
     const worker = new Worker(workerEntry, { workerData: options });
     let timer: ReturnType<typeof setTimeout> | undefined;
     let onAbort = () => {};
+    // 【補足】ワーカーの結果を Promise に変換する。以下のいずれか最初に起きたもので決着する:
+    //  1. 'message' → 結果を GlobPath 形式に戻して resolve
+    //  2. 'error' / 'exit'（結果前の終了）→ reject
+    //  3. タイムアウト → 絞り込みを促すエラーで reject
+    //  4. AbortSignal の中断 → signal.reason で reject
+    // finally で必ずタイマー解除・リスナー解除・ワーカー終了を行い、スレッドのリークを防ぐ。
     try {
       return await new Promise<{ entries: GlobPath[]; hitLimit: boolean }>(
         (resolve, reject) => {
@@ -230,14 +277,18 @@ class GlobToolInvocation extends BaseToolInvocation<
     }
   }
 
+  // 【補足】ツールの実行本体。ツールスケジューラ（packages/core/src/core/coreToolScheduler.ts 等）から
+  // 権限確認後に呼ばれる【推測】。エラーは例外にせず ToolResult.error に詰めて返す（LLM にエラー内容を伝えるため）。
   async execute(signal: AbortSignal): Promise<ToolResult> {
     try {
       // Determine which directories to search
+      // 検索対象のディレクトリを決める
       const searchDirs: string[] = [];
       let searchLocationDescription: string;
 
       if (this.params.path) {
         // User specified a path — search only that directory
+        // パスが指定された場合 — そのディレクトリだけを検索する
         const searchDirAbs = resolveAndValidatePath(
           this.config,
           this.params.path,
@@ -247,6 +298,7 @@ class GlobToolInvocation extends BaseToolInvocation<
         searchLocationDescription = `within ${searchDirAbs}`;
       } else {
         // No path specified — search all workspace directories
+        // パス未指定 — すべてのワークスペースディレクトリを検索する
         const workspaceDirs = this.config
           .getWorkspaceContext()
           .getDirectories();
@@ -258,6 +310,8 @@ class GlobToolInvocation extends BaseToolInvocation<
       }
 
       // Collect entries from all search directories
+      // すべての検索ディレクトリからエントリを集める
+      // 【補足】合計 MAX_GLOB_COLLECTED_ENTRIES 件に達したら打ち切る。残り枠（remainingEntries）を各ディレクトリの上限として渡す。
       const pattern = this.params.pattern;
       const allFilteredEntries: GlobPath[] = [];
       const seenPaths = new Set<string>();
@@ -279,6 +333,7 @@ class GlobToolInvocation extends BaseToolInvocation<
         hitCollectionLimit ||= hitLimit;
         for (const entry of entries) {
           // Deduplicate entries that might appear in overlapping directories
+          // 重複するディレクトリ（ネストしたワークスペース等）で同じファイルが現れる場合に重複を除く
           const normalized = normalizePathForComparison(entry.fullpath());
           if (!seenPaths.has(normalized)) {
             seenPaths.add(normalized);
@@ -297,10 +352,12 @@ class GlobToolInvocation extends BaseToolInvocation<
       }
 
       // Set filtering such that we first show the most recent files
+      // 最近のファイルを先に表示するよう並べ替え条件を設定する
       const oneDayInMs = 24 * 60 * 60 * 1000;
       const nowTimestamp = new Date().getTime();
 
       // Sort the filtered entries using the new helper function
+      // 新しいヘルパー関数で絞り込み済みのエントリを並べ替える
       const sortedEntries = sortFileEntries(
         filteredEntries,
         nowTimestamp,
@@ -308,6 +365,7 @@ class GlobToolInvocation extends BaseToolInvocation<
       );
 
       const totalFileCount = sortedEntries.length;
+      // 【補足】表示件数は MAX_FILE_COUNT と設定の「ツール出力の最大行数」の小さい方。
       const fileLimit = Math.min(
         MAX_FILE_COUNT,
         this.config.getTruncateToolOutputLines(),
@@ -315,6 +373,7 @@ class GlobToolInvocation extends BaseToolInvocation<
       const truncated = hitCollectionLimit || totalFileCount > fileLimit;
 
       // Limit to fileLimit if needed
+      // 必要なら fileLimit 件に制限する
       const entriesToShow = truncated
         ? sortedEntries.slice(0, fileLimit)
         : sortedEntries;
@@ -330,6 +389,8 @@ class GlobToolInvocation extends BaseToolInvocation<
       resultMessage += `, sorted by modification time (newest first):\n---\n${fileListDescription}`;
 
       // Add truncation notice if needed
+      // 必要なら切り詰めの通知を追加する
+      // 【補足】収集上限に達した場合は「総数が不明」なので絞り込みを促し、表示上限だけの場合は省略件数を示す。
       if (hitCollectionLimit) {
         resultMessage += `\n---\n[Results truncated after scanning ${totalFileCount} matching files. Narrow the pattern or path.]`;
       } else if (truncated) {
@@ -338,12 +399,15 @@ class GlobToolInvocation extends BaseToolInvocation<
         resultMessage += `\n---\n[${omittedFiles} ${fileTerm} truncated] ...`;
       }
 
+      // 【補足】llmContent は LLM に返す本文、returnDisplay は UI 表示用の短い要約。
       return {
         llmContent: resultMessage,
         returnDisplay: `${hitCollectionLimit ? 'Found at least' : 'Found'} ${totalFileCount} matching file(s)${truncated ? ' (truncated)' : ''}`,
         resultFilePaths: sortedAbsolutePaths,
         // The certified count covers the collected set, not the display
         // slice — containment consumers must check this, never the slice.
+        // 保証された件数は表示用のスライスではなく収集した全体を対象とする。
+        // 封じ込め（containment）を利用する側は必ずこちらを確認し、スライスを見てはならない。
         collectedFilePaths: sortedEntries.map((entry) => entry.fullpath()),
       };
     } catch (error) {
@@ -362,6 +426,7 @@ class GlobToolInvocation extends BaseToolInvocation<
     }
   }
 
+  // 【補足】設定のファイルフィルタ（gitignore/qwenignore 尊重など）を取得し、未設定の項目は既定値で埋める。
   private getFileFilteringOptions(): FileFilteringOptions {
     const options = this.config.getFileFilteringOptions?.();
     return {
@@ -380,6 +445,9 @@ class GlobToolInvocation extends BaseToolInvocation<
 
 /**
  * Implementation of the Glob tool logic
+ * （Glob ツールのロジックの実装）
+ * 【補足】ツールの宣言（名前・LLM 向けの説明文・引数の JSON スキーマ）を持ち、
+ * 呼び出しごとに createInvocation() で GlobToolInvocation を生成する。Kind.Search は読み取り専用の検索系ツールの分類。
  */
 export class GlobTool extends BaseDeclarativeTool<GlobToolParams, ToolResult> {
   static readonly Name = ToolNames.GLOB;
@@ -413,6 +481,7 @@ export class GlobTool extends BaseDeclarativeTool<GlobToolParams, ToolResult> {
 
   /**
    * Validates the parameters for the tool.
+   * （ツールの引数を検証する。問題があればエラーメッセージ文字列、問題なければ null を返す）
    */
   protected override validateToolParamValues(
     params: GlobToolParams,
@@ -426,6 +495,8 @@ export class GlobTool extends BaseDeclarativeTool<GlobToolParams, ToolResult> {
     }
 
     // Only validate path if one is provided
+    // パスが指定された場合のみ検証する
+    // 【補足】ここで params.path をエスケープ解除・トリムした値に書き換えている（引数オブジェクトを直接変更する点に注意）。
     if (params.path) {
       params.path = unescapePath(params.path.trim());
       try {
@@ -440,6 +511,7 @@ export class GlobTool extends BaseDeclarativeTool<GlobToolParams, ToolResult> {
     return null;
   }
 
+  // 【補足】検証済みの引数から実行用の Invocation を生成する。containmentRoot とタイムアウトはツール生成時のオプションから引き継ぐ。
   protected createInvocation(
     params: GlobToolParams,
   ): ToolInvocation<GlobToolParams, ToolResult> {

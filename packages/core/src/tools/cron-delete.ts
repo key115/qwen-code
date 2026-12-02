@@ -1,6 +1,18 @@
 /**
  * cron_delete tool — deletes a cron job by ID (in-session or durable).
+ *
+ * 日本語
+ * cron_delete ツール ―― ID を指定して cron ジョブ（セッション内限定、または永続（durable））を削除する。
  */
+
+// 【補足】このファイルの役割: モデルが CronCreate / LoopWakeup で登録した定期実行ジョブや起床予約を
+// キャンセルするためのツール。
+// - 登録: packages/core/src/config/config.ts で isCronEnabled() のときに遅延登録される。
+// - 実処理: packages/core/src/services/cronScheduler.ts の CronScheduler（delete() / removeDurable()）と
+//   packages/core/src/services/cronTasksFile.ts（永続タスクファイルの読み書き）に委譲する。
+// - 関連ツール: cron-create.ts（作成）、cron-list.ts（一覧）。
+// 永続ジョブは「どのセッションに束縛（bound）されているか」で区別されるため、同じ ID が複数の所有者に
+// 存在しうる点に注意（その場合は曖昧としてエラーにする）。
 
 import type { ToolInvocation, ToolResult } from './tools.js';
 import { BaseDeclarativeTool, BaseToolInvocation, Kind } from './tools.js';
@@ -33,6 +45,14 @@ class CronDeleteInvocation extends BaseToolInvocation<
     return this.params.id;
   }
 
+  // 【補足】削除の流れ:
+  //   1. 永続タスクファイルを読み、同じ ID のタスク（matches）を探す
+  //      - 読めなかった場合: メモリ上に同 ID の永続ジョブがあれば所有者が不明なので例外を再送出。
+  //        なければセッション限定ジョブ/起床として scheduler.delete() を試す
+  //   2. matches が 2 件以上 → 所有セッションが曖昧なのでエラーを返す
+  //   3. matches が 1 件 → その所有セッションを指定して removeDurable()（ファイルからも削除）
+  //   4. 0 件で未削除 → runtimeOnly でメモリ上のジョブだけ削除し、ファイルには墓標（tombstone）だけを残す
+  // ファイル書き込み失敗時はスケジューラ側がジョブを復元するので、「キャンセルした」とは報告しない。
   async execute(): Promise<ToolResult> {
     const scheduler = this.config.getCronScheduler();
     let deleted = false;
@@ -44,6 +64,7 @@ class CronDeleteInvocation extends BaseToolInvocation<
         );
       } catch (error) {
         // Never resolve a default unbound durable while ownership is unreadable.
+        // 所有者情報が読めない間は、既定の未束縛（unbound）永続ジョブとして解決してはならない。
         if (
           scheduler
             .list()
@@ -63,6 +84,8 @@ class CronDeleteInvocation extends BaseToolInvocation<
         };
       }
       if (matches.length === 1) {
+        // 【補足】`matches[0]!` の `!` は非 null アサーション（null/undefined でないとコンパイラに伝える）。
+        // sessionId が無い（未束縛）タスクは `?? null` で null を渡す。
         await scheduler.removeDurable(
           this.params.id,
           matches[0]!.sessionId ?? null,
@@ -70,6 +93,9 @@ class CronDeleteInvocation extends BaseToolInvocation<
         deleted = true;
       } else if (!deleted) {
         // Without a stable file snapshot, never reselect a newly written durable.
+        // 安定したファイルのスナップショットが無い状態で、新しく書き込まれた永続ジョブを選び直してはならない。
+        // 【補足】runtimeOnly: true ならメモリ上のセッション限定ジョブ/起床だけを消す。
+        // tombstoneOnly はタスクを消さずに削除意図（墓標）だけファイルに残し、他プロセスとの競合に備える。
         deleted = await scheduler.delete(this.params.id, undefined, {
           runtimeOnly: true,
         });
@@ -80,6 +106,8 @@ class CronDeleteInvocation extends BaseToolInvocation<
     } catch (error) {
       // Durable removal failed to persist — the job is restored, so don't
       // claim it was cancelled.
+      // 永続ジョブの削除がディスクに保存できなかった ―― ジョブは復元されているので、
+      // キャンセルできたとは報告しない。
       const message = `Failed to cancel job ${this.params.id}: ${getErrorMessage(error)}`;
       return {
         llmContent: message,
@@ -103,6 +131,9 @@ class CronDeleteInvocation extends BaseToolInvocation<
   }
 }
 
+// 【補足】ツール定義。引数は削除対象の id のみ。super() の後半の位置引数は行末コメントのとおり
+// （isOutputMarkdown / canUpdateOutput / shouldDefer / alwaysLoad / 検索ヒント）。
+// shouldDefer: true は、モデルへの初期ツール宣言には含めず、ツール検索で必要時に読み込む遅延ツール扱いにする指定。
 export class CronDeleteTool extends BaseDeclarativeTool<
   CronDeleteParams,
   ToolResult
@@ -129,10 +160,10 @@ export class CronDeleteTool extends BaseDeclarativeTool<
         required: ['id'],
         additionalProperties: false,
       },
-      true, // isOutputMarkdown
-      false, // canUpdateOutput
-      true, // shouldDefer — only needed after CronCreate/CronList
-      false, // alwaysLoad
+      true, // isOutputMarkdown （出力を Markdown として描画する）
+      false, // canUpdateOutput （実行中に出力を逐次更新しない）
+      true, // shouldDefer — only needed after CronCreate/CronList （CronCreate/CronList の後でしか必要にならない）
+      false, // alwaysLoad （常時ロードはしない）
       'cron delete cancel remove stop clear scheduled task loop wakeup',
     );
   }

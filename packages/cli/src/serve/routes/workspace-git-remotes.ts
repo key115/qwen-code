@@ -24,6 +24,17 @@ import {
 } from '../workspace-route-runtime.js';
 import { sendGitError } from './workspace-git-branches.js';
 
+// 【補足】このファイルの役割: `qwen serve` デーモンの Git リモート（remote）管理ルートを登録する。
+// - `GET  /workspaces/:workspace/git/remotes`        リモート一覧（読み取り）
+// - `POST /workspaces/:workspace/git/remote`         リモート追加（ボディ: name, url）
+// - `POST /workspaces/:workspace/git/remote/remove`  リモート削除（ボディ: name）
+// git 操作と入力検証は packages/core/src/utils/git-remotes.ts（fetchGitRemotes / gitRemoteAdd /
+// gitRemoteRemove / isValidRemoteName 等）。git エラーの HTTP 変換は ./workspace-git-branches.ts の
+// sendGitError を共用する。呼び出し元: packages/cli/src/serve/server.ts。
+// 変更系 2 ルートは mutate({ strict: true })（auth.ts の createMutationGate）で認可を厳格化している。
+
+// 【補足】リモート一覧の取得処理。env はランタイムの実効環境変数（git 子プロセスに渡す）。
+// 世代クローズ由来のエラーは sendGenerationClosedError、それ以外の git エラーは sendGitError で応答する。
 async function handleRemotes(
   res: Response,
   cwd: string,
@@ -46,6 +57,12 @@ async function handleRemotes(
 // Both mutations answer with the fresh remote list: the scoped config read
 // costs milliseconds server-side and saves the client a second round trip
 // before it can re-render.
+//
+// 日本語
+// 追加・削除のどちらも、最新のリモート一覧を応答として返す。スコープを絞った config 読み取りは
+// サーバー側で数ミリ秒で済み、クライアントが再描画する前に 2 回目の往復をしなくて済む。
+// 【補足】name は isValidRemoteName、url は isValidRemoteUrl（先頭 `-` によるオプション注入や
+// 実行系 transport-helper 形式、制御文字を拒否）で検証し、不正なら 400 を返す。
 async function handleRemoteAdd(
   req: Request,
   res: Response,
@@ -77,6 +94,8 @@ async function handleRemoteAdd(
   }
 }
 
+// 【補足】リモート削除。isRemovableRemoteName は `/` を含む名前を拒否する（追跡ブランチ ref の
+// 名前空間が入れ子になり、削除後の掃除で他リモートの ref を消しかねないため。詳細は core 側コメント）。
 async function handleRemoteRemove(
   req: Request,
   res: Response,
@@ -103,6 +122,13 @@ async function handleRemoteRemove(
 
 // Scoped-only by design (same precedent as the GitHub-PRs routes): the sole
 // consumer is the Web Shell, which always addresses a workspace by cwd.
+//
+// 日本語
+// 設計上、ワークスペース指定版（scoped）のみを提供する（GitHub PR ルートと同じ前例）。
+// 唯一の利用者は Web Shell で、常に cwd でワークスペースを指定するため。
+// 【補足】読み取り（GET）では resolveContainedCwd（不正な `?cwd=` はワークスペースルートに
+// フォールバック）を、変更系では resolveContainedCwdOrFail（不正なら null → 400）を使い分けている。
+// 変更操作が意図しないディレクトリ（ルート）で黙って実行されるのを防ぐためのフェイルクローズ設計。
 export function registerWorkspaceQualifiedGitRemotesRoutes(
   app: Application,
   deps: {

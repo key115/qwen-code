@@ -1259,7 +1259,7 @@ function expandCollapsed(tree: string, rel: Buffer, out: Buffer[]): void {
   }
 }
 
-/** `<tree>/<rel>` with the relative part kept byte-exact. */
+/** `<tree>/<rel>` with the relative part kept byte-exact. （`<tree>/<rel>`。相対部分はバイト単位で正確に保つ。） */
 function joinBytes(tree: string, rel: Buffer): Buffer {
   return Buffer.concat([Buffer.from(`${tree}${sep}`), rel]);
 }
@@ -1272,6 +1272,14 @@ function joinBytes(tree: string, rel: Buffer): Buffer {
  * unchanged — which `utf8` does not (see `gitOutZ`). ASCII paths, which is
  * all of them in practice, are unchanged by it and stay readable in the
  * file.
+ *
+ * 日本語
+ * バイトパスを、情報を失わずにオブジェクトのキーにする。
+ *
+ * `latin1` は各バイトを U+0000〜U+00FF のちょうど 1 コードポイントに対応させるので、
+ * どんなバイト列を含むファイル名も JSON の記録を往復して変わらない — `utf8` ではそうは
+ * ならない（`gitOutZ` 参照）。実際にはほぼすべてである ASCII のパスはこれで変わらず、
+ * ファイル上でも読みやすいまま。
  */
 function inventoryKey(rel: Buffer): string {
   return rel.toString('latin1');
@@ -1293,11 +1301,33 @@ function inventoryKey(rel: Buffer): string {
  * file that happens to carry a marker's NAME is inventory like any other:
  * recorded when the build leaves it, and an unrecorded extra when the
  * reviewed code plants it.
+ *
+ * 日本語
+ * ビルドが残す未追跡インベントリ。ファイルごとに、再利用フェンスが比較する stat の組を
+ * 持つ — 所属（集合に含まれるか）だけでは、記録済みパスのその場での書き換えが見えない
+ * （`dist/cli.js` は名前を保ったまま中身がレビュー対象のコードに変わりうる）。組がサイズと
+ * ctime である理由は `BuiltTreeStat` 参照。
+ *
+ * 何も除外しない。このコマンドがかつて書いていたツリー内のマーカーファイルは廃止された —
+ * 信頼ストアにあるモジュール自身の理由づけ参照: マウントされたツリーへの書き込みはすべて、
+ * レビュー対象コードがそのパスに残したもの経由の書き込みになる（マーカー名の
+ * シンボリックリンクは「人間向けのメモ」を任意のホストファイルの切り詰めに変え、FIFO は
+ * どの `catch` も届かないハングに変えた）。そして誰も読まないメモにはどちらの価値も無い。
+ * だからたまたまマーカーの「名前」を持つファイルも他と同じインベントリである: ビルドが
+ * 残せば記録され、レビュー対象コードが仕込めば未記録の余分となる。
+ * 【補足】戻り値は「ツリー相対パス（latin1 文字列）→ BuiltTreeStat」のマップで、
+ * lib/base-tree-trust.ts の recordBuiltTree() でビルド完了時に記録され、再利用時に
+ * inventoryMatches() で現在のツリーと比較される。
  */
 function untrackedInventory(tree: string): Record<string, BuiltTreeStat> {
   // No prototype: a path literally named `__proto__` is a legal filename,
   // and the plain-object setter would swallow it — recorded nowhere, so a
   // plant at that path would be invisible to the fence.
+  // プロトタイプ無し: 文字どおり `__proto__` という名前のパスは正当なファイル名で、通常の
+  // オブジェクトのセッターはそれを飲み込んでしまう — どこにも記録されず、そのパスへの
+  // 仕込みはフェンスから見えなくなる。
+  // 【補足】Object.create(null) はプロトタイプチェーンを持たない「素の辞書」を作る
+  // （Java の HashMap に近い用途。{} だと Object.prototype のキーと衝突しうる）。
   const inventory: Record<string, BuiltTreeStat> = Object.create(null);
   // BOTH spellings of the tree root. A link that resolves back INSIDE the
   // tree is enumerated on its own account by the walk, so it needs no target
@@ -1315,6 +1345,25 @@ function untrackedInventory(tree: string): Record<string, BuiltTreeStat> {
   // entries are built from raw bytes (`joinBytes`) and carried as `latin1`
   // strings; comparing them against a root spelled in UTF-8 put every link
   // on a non-ASCII path on the wrong side of the containment test.
+  //
+  // 日本語
+  // ツリールートの「両方の」綴り。ツリーの内側へ解決されるリンクは走査によってそれ自体
+  // 列挙されるので、ターゲットの stat は不要である。それを正規化したルートだけで判定すると、
+  // 祖先自体がリンクであるホスト（macOS の `/tmp` が日常的な例）ではそうしたリンクを
+  // すべて誤読し、冗長な 2 つ目の stat の組を記録し、その変動が誠実な再ビルドを二重に
+  // 辞退させていた。
+  // 基準は 1 つ: 正規化したツリールート。比較対象も正規化されているからである
+  // （`escapesTree` はターゲットを realpath する）。realpath を字面上のルートと比較する
+  // ことこそ、祖先自体がリンクであるホストですべてのツリー内リンクを誤読する原因である —
+  // macOS の `/tmp` が日常的な例。字面上の綴りは、ツリーをまったく解決できない場合の
+  // フォールバックで、その場合はいずれにせよ呼び出し元自身のゲートが判定する。
+  // この関数が判定するすべてのパスと同じく `latin1` のバイト空間で扱う。エントリは生の
+  // バイト列（`joinBytes`）から作られて `latin1` 文字列として運ばれる。それを UTF-8 で
+  // 綴ったルートと比較すると、非 ASCII パス上のすべてのリンクが包含判定の誤った側に
+  // 置かれていた。
+  // 【注意: 実装との差異】最初の段落は「両方の綴り」と述べるが、続く段落と実装は
+  // 正規化したルート 1 つ（treeRoot）だけを基準にしている。最初の段落は旧実装の説明が
+  // 残ったものと思われる【推測】。
   let treeRoot: string;
   try {
     treeRoot = realpathSync(Buffer.from(resolve(tree)), {
@@ -1341,6 +1390,19 @@ function untrackedInventory(tree: string): Record<string, BuiltTreeStat> {
    * answer that cannot be checked cheaply, and recording the sentinel for it
    * is what makes a later ask that CAN resolve it a change rather than a
    * silent match.
+   *
+   * 日本語
+   * このリンクのターゲットはツリーの外にあるか？
+   *
+   * 字面ではなく「解決後」で判定する。字面のテストは
+   * `node_modules/.bin/tool -> ../pkg/payload.js` をツリー内と読み、そのターゲットの
+   * 組を記録しない — しかし `node_modules/pkg` 自体が外へのリンクなら、実際に実行される
+   * ファイルはツリーの外にあって監視されない。realpath はバイト列がどこにあるかに答え、
+   * 字面の綴りは名前がどこを指すかにしか答えない。
+   *
+   * 解決できないターゲットは逃げているとみなす: それは安価に確認できない唯一の答えで、
+   * そのために番兵値を記録しておけば、後でそれを解決「できた」問い合わせが黙って一致する
+   * のではなく変化として扱われる。
    */
   const escapesTree = (target: string): boolean => {
     try {
@@ -1355,6 +1417,16 @@ function untrackedInventory(tree: string): Record<string, BuiltTreeStat> {
       // nothing, the catch answered "escaping" for EVERY link in the tree,
       // and an in-tree workspace link to an in-tree directory was then
       // refused as undescribable — the lane dead for that whole repository.
+      // 解決後のパスが決め、その前に字面での短絡判定は置かない: 綴りが内側に見えた時点で
+      // 「内側」と答えることこそがバグの全体である — `../pkg-real` は字面上ツリー内だが、
+      // `pkg-real` 自体が外へのリンクなら、実際に実行されるファイルは外にあり監視されて
+      // いなかった。
+      // 下の `statSync` と同様に Buffer のパスを使う: 文字列版のオーバーロードは `latin1`
+      // のパスを UTF-8 として再エンコードするので、パス上のどこかに 0x80 以上のバイトが
+      // 1 つでもあると（非 ASCII のホームディレクトリで十分）何にも解決されず、catch が
+      // ツリー内の「すべての」リンクについて「逃げている」と答え、ツリー内ディレクトリへの
+      // ワークスペースリンクが記述不能として拒否されていた — そのリポジトリ全体でレーンが
+      // 死んでいた。
       return !insideAnyRoot(
         realpathSync(Buffer.from(target, 'latin1'), {
           encoding: 'buffer',
@@ -1364,6 +1436,8 @@ function untrackedInventory(tree: string): Record<string, BuiltTreeStat> {
       // Unresolvable counts as escaping: it is the one answer that cannot be
       // checked cheaply, and recording the sentinel for it is what makes a
       // later ask that CAN resolve it a change rather than a silent match.
+      // 解決不能は逃げているとみなす: 安価に確認できない唯一の答えであり、そのために
+      // 番兵値を記録しておけば、後で解決できた問い合わせが黙って一致せず変化として扱われる。
       return true;
     }
   };
@@ -1389,6 +1463,17 @@ function untrackedInventory(tree: string): Record<string, BuiltTreeStat> {
       //
       // Only ENOENT. Any other errno is a tree this walk cannot describe,
       // and an inventory that silently omits a subtree is not a baseline.
+      //
+      // 日本語
+      // 一覧取得と stat の間に消えた。これは兄弟 shard が A/B を実行しているかもしれない
+      // ツリーでのありふれた変動で、致命的にしては「ならない」: ここで throw するとビルド
+      // 時に記録がまったく書かれず、以後の shard はそのラウンドの残り全体で辞退する —
+      // 動いたファイル 1 つで A/B レーンが殺される。スキップはそれ自体でフェイルクローズで
+      // ある: そのパスはこのインベントリに載らないだけなので、後の問い合わせでそこに
+      // 見つかれば未記録の余分として辞退する。
+      //
+      // ENOENT のみ。それ以外の errno はこの走査が記述できないツリーであり、サブツリーを
+      // 黙って省いたインベントリはベースラインではない。
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
       throw err;
     }
@@ -1405,6 +1490,17 @@ function untrackedInventory(tree: string): Record<string, BuiltTreeStat> {
       // inside the tree is enumerated on its own account by the walk above,
       // so stat-ing it here would record the same file twice and make an
       // honest rebuild's ctime churn read as two mismatches instead of one.
+      //
+      // 日本語
+      // `lstat` は「リンク」を記述する。仕込まれたリンクを見つけるには正しい選択だが、
+      // A/B のベース側が実際に実行するものを記述するには誤った選択である: ターゲットを
+      // 書き換えても、リンクのサイズも ctime も動かない。だからターゲットも記録する。
+      //
+      // ターゲットの名前はすべてのリンクについて記録し（張り替えられた
+      // `node_modules/.bin/x` は stat の組では見えない書き換えである）、ターゲットの stat
+      // はターゲットがツリーの外へ「逃げる」場合だけ記録する — ツリー内のターゲットは上の
+      // 走査でそれ自体列挙されるので、ここで stat すると同じファイルを 2 回記録し、誠実な
+      // 再ビルドの ctime 変動が 1 つではなく 2 つの不一致として読まれてしまう。
       entry.link = readlinkSync(abs, 'buffer').toString('latin1');
       const resolved = resolve(dirname(abs.toString('latin1')), entry.link);
       if (escapesTree(resolved)) {
@@ -1415,6 +1511,11 @@ function untrackedInventory(tree: string): Record<string, BuiltTreeStat> {
           // is enough — addressed a path that does not exist, the catch
           // recorded the dangling sentinel for a LIVE target, and a later
           // rewrite recomputed the same sentinel and matched.
+          // Buffer のパスを使い、元のバイト列へ latin1 でエンコードし直す。`statSync` に
+          // 文字列を渡すと UTF-8 として再エンコードされるので、パス上のどこかに 0x80 以上の
+          // バイトがあると — 非 ASCII のホームディレクトリで十分 — 存在しないパスを指し、
+          // catch が「生きている」ターゲットに宙吊り（dangling）の番兵値を記録し、後の
+          // 書き換えも同じ番兵値を再計算して一致してしまっていた。
           const target = statSync(Buffer.from(resolved, 'latin1'));
           entry.targetSize = target.size;
           entry.targetCtimeMs = target.ctimeMs;
@@ -1426,6 +1527,12 @@ function untrackedInventory(tree: string): Record<string, BuiltTreeStat> {
             // produces, and a tree that holds one is not a tree this fence
             // can describe. `-2` is distinct from the dangling `-1`, so the
             // two never silently compare equal.
+            // ディレクトリ自身のサイズと ctime は、子がその場で書き換えられても動かない
+            // ので、その組は何が実行されるかについて何も語らない。取り繕う代わりに、
+            // ターゲットがディレクトリであることを記録する — ツリー外のディレクトリへの
+            // リンクはこのパイプラインのビルドが生むものではなく、それを含むツリーは
+            // このフェンスが記述できるツリーではない。`-2` は宙吊りの `-1` と区別され、
+            // 両者が黙って等しいと比較されることはない。
             entry.targetSize = -2;
             entry.targetCtimeMs = -2;
             entry.targetUndescribable = true;
@@ -1433,6 +1540,8 @@ function untrackedInventory(tree: string): Record<string, BuiltTreeStat> {
         } catch {
           // A dangling escape: recorded as such, so a later ask that finds
           // it resolvable is a change rather than a silent match.
+          // 宙吊りの逃げるリンク: そのように記録するので、後でそれが解決可能になった
+          // 問い合わせは黙って一致するのではなく変化として扱われる。
           entry.targetSize = -1;
           entry.targetCtimeMs = -1;
         }
@@ -1503,6 +1612,52 @@ function untrackedInventory(tree: string): Record<string, BuiltTreeStat> {
  * fix for that half is not here — it is for the A/B's base side to run in a
  * throwaway copy of the certified tree rather than in the tree itself, which
  * is `test-delta`'s to make and is filed as follow-up.
+ *
+ * 日本語
+ * この実行が「記録した」ものがすべて、変わらずに残っているか。
+ *
+ * 比較は `recorded` を反復し、反復しない 2 方向はどちらも意図的である。
+ *
+ * かつては代わりに `current` を反復しており、書き換えと追加は捕まえたが「削除」を見逃した —
+ * そのため `dist/cli.js`（このモジュール自身のドキュメントが「まさにホスト側の A/B が
+ * 実行するもの」と呼ぶファイル）を削除してもフェンスを通過し、ベース側はビルド済み実行
+ * ファイルの欠けたツリーに対して実行され、「ベースでも失敗する」と読まれていた。その半分は
+ * 塞がれた: 記録済みのすべてのパスが同じ stat の組で存在し続けなければならない。
+ *
+ * 次に「両方」を反復したところ、追加の分岐がパイプライン自身の正規の使い方で発火すると
+ * 分かった。`test-delta` はベース側を cwd をこのツリーの「中」にして実行するので、A/B
+ * 自身のキャッシュとカバレッジ出力が未追跡ファイルとしてここに置かれる。一覧は意図的に
+ * フィルタしていないのでそれらが見え、そのラウンドの以後の shard はすべて辞退した — 1 回の
+ * 誠実な A/B の後に 3 回連続の問い合わせで測定。フェンス導入前のマージベースなら再利用して
+ * いた場面である。`available: false` のベースツリーはエージェントをパスルールへ
+ * フォールバックさせるので、その辞退は触れられていないファイルの本物の回帰を見逃して
+ * しまう。攻撃者は関与していない: 誠実なラウンドが自分自身にしていることである。
+ *
+ * そこで「追加」は「ここでは」許容し、`executableAddition` が実行権を与える形の追加 —
+ * リンク、実行ビット、npm の PATH 上のコマンドや Node の解決走査上のパッケージ、
+ * パッケージマネージャーの設定 — を取り戻す。許容し続けるのは新しいパスにある素の
+ * データファイルで、それは本当の損失であり、取り繕わずに名指ししておく: 何らかのツールが
+ * パスや名前でコードとして「読み込む」ファイルは、どちらの比較にも見えない —
+ * `node_modules/.vite/deps` 配下のチャンク、CommonJS ビルドが残した `foo/index.js` の隣の
+ * `foo.js`、ビルドが残したものより優先されるテストランナーの設定（`vite.config.ts` の隣の
+ * `vitest.config.mjs`、`jest.config.js`）。
+ *
+ * それでもこちらがより小さな損失である理由は 2 つ。誠実なラウンドのたびにレーンが死ぬのは
+ * 機能の全損であり、`available: false` のベースツリーはエージェントをパスルールへ
+ * フォールバックさせ、A/B が捕まえるために存在する回帰をまさに見逃す。そして識別手段が
+ * 無い: A/B のベース側はこのツリーの「中で」レビュー対象リポジトリ自身のテストコードを
+ * 実行するので、「実行が書いた」と「レビュー対象コードが書いた」は同じ出来事である —
+ * 余分を再記録すると仕込みを「この実行がビルドしたもの」に格上げすることになり、記録
+ * そのものに虚偽を書き込むことになる。ビルドロックでゲートしても識別できるのはビルド中
+ * だけで、A/B が書くのはそのときではない。（かつてはここに 3 つ目の理由 — 1 つ上の階層の
+ * `node_modules/.bin` がどのみちツリー内のものより優先される — があったが、
+ * `unfencedResolutionAncestor` がまさにその祖先を拒否し始めた時点で成り立たなくなった。）
+ *
+ * だからこの関数が行う主張は正確に述べておく。それはフェンスが実際に守れる主張である:
+ * この実行が「ビルドした」ものは今もここにあり、今も当時のままである。ツリーが他に何も
+ * 持っていないとは主張しない。その半分の恒久的な修正はここには無い — A/B のベース側を
+ * ツリーそのものではなく認定済みツリーの使い捨てコピーで実行することで、それは
+ * `test-delta` が行うべきもので、フォローアップとして登録されている。
  */
 function inventoryMatches(
   current: Record<string, BuiltTreeStat>,
@@ -1519,6 +1674,9 @@ function inventoryMatches(
     // `Object.prototype.hasOwnProperty.call`, not `current[p]`: a path named
     // `constructor` would otherwise resolve to an inherited value. (`current`
     // is null-prototype, `recorded` is parsed from JSON and is not.)
+    // `current[p]` ではなく `Object.prototype.hasOwnProperty.call` を使う: そうしないと
+    // `constructor` という名前のパスが継承された値に解決されてしまう。（`current` は
+    // プロトタイプ無しだが、`recorded` は JSON からパースしたものでそうではない。）
     if (!Object.prototype.hasOwnProperty.call(current, p)) return false;
     if (!same(current[p], recorded[p])) return false;
   }
@@ -1534,6 +1692,15 @@ function inventoryMatches(
  * invisible to the stat pair while being exactly what the A/B's base side
  * would execute through the link. Refusing rather than declining silently:
  * the note names the path, so an operator can see what to remove.
+ *
+ * 日本語
+ * 記録済みエントリが「フェンスは指す先を記述できない」と言っているパス — ツリー外の
+ * 「ディレクトリ」へのシンボリックリンク — 無ければ null。
+ *
+ * フラグは記録時に設定され、効いてくるのはここである。そうしたものを含むツリーは認定でき
+ * ない。そのディレクトリ配下のどのファイルの書き換えも stat の組からは見えないのに、まさに
+ * A/B のベース側がリンク経由で実行するものだからである。黙って辞退するのではなく拒否する:
+ * note がパスを名指しするので、オペレーターは何を削除すればよいか分かる。
  */
 function undescribableEntry(
   inventory: Record<string, BuiltTreeStat>,
@@ -1568,6 +1735,30 @@ function undescribableEntry(
  * directory is not this command's to delete, and certifying a tree whose
  * execution environment is the reviewed code's is the one thing this fence
  * exists to prevent.
+ *
+ * 日本語
+ * ベースツリーより「上」、マウントされたレビュー用一時ディレクトリの中にあって、
+ * モジュール解決の状態を持つディレクトリ — 無ければ null。
+ *
+ * フェンスの範囲はツリーに限られ、ツリー自身の親は、サンドボックスがレビュー対象コードに
+ * 読み書き可能で渡すディレクトリである。A/B のベース側が実行するものは両方とも、そこを
+ * 「上へ」辿る: npm は祖先のすべての `node_modules/.bin` を継承した PATH の前に追加し、
+ * Node は祖先の `node_modules` を辿って素の指定子を解決する。だから
+ * `<repo>/.qwen/tmp/node_modules/.bin/node` — コンテナ化されたフェーズ中に書かれ、
+ * ベースツリーには一切触れない — は、shard が認定済みツリー内で実行するすべてのコマンドで、
+ * コンテナの外、「ホスト上で」`/usr/bin/node` より優先される。npm 10 / node 22 で測定:
+ * 祖先の `node_modules/.bin` のエントリが実行され、素の `require` が祖先の `node_modules`
+ * から解決された。
+ *
+ * 走査はレビュー用一時ディレクトリのルートで止まる: その上はユーザー自身の配置であり、
+ * `node_modules` があるのは普通のことで、レビュー対象コードが置いたものではない。
+ *
+ * 辞退ではなく拒否し、掃除ではなく拒否する: そのディレクトリはこのコマンドが削除すべき
+ * ものではなく、実行環境がレビュー対象コードのものであるツリーを認定することこそ、この
+ * フェンスが防ぐために存在する唯一のことである。
+ * 【注意: 実装との差異】この JSDoc は内容から unfencedResolutionAncestor() の説明だが、
+ * 直後にあるのは undescribableNote()（記述不能なリンクがある場合の辞退メッセージを作る
+ * 関数）である。
  */
 function undescribableNote(where: string): string {
   return (
@@ -1609,6 +1800,21 @@ function unfencedResolutionAncestor(tree: string): string | null {
   // dir — which the outer reviewed code holds, as `trustRootFor`'s own
   // comment says — still wins for every command the inner shard runs, and
   // the walk stopped one directory short of ever looking at it.
+  //
+  // 日本語
+  // マウントのルートは `process.cwd()` からではなく、ツリーから字面で導く。
+  // `REVIEW_TMP_DIR` は相対パスの定数なので、プロセスのディレクトリに対して解決すると、
+  // たまたまコマンドが実行されたディレクトリについての答えになり、入れ子の配置では
+  // ツリーのリポジトリではなく、テストでは fixture のものでもない。ベースツリーは常に
+  // `<root>/.qwen/tmp/<name>-base` にあるので、そのパス上のマーカーが答えになる。
+  //
+  // 「最初の」出現 — このパス上で「最も外側の」レビュー用一時ディレクトリ — を使う。
+  // `trustRootFor` と `leaseDirectory` の両方が適用するのと同じ再ルート化である。最も内側で
+  // 区切るのは、この関数が存在する理由そのもののせいで誤りだった: 解決は最も近い祖先では
+  // なく「すべての」祖先を辿る。入れ子の配置では、外側のレビューの読み書き可能な一時
+  // ディレクトリ — `trustRootFor` 自身のコメントが言うとおり外側のレビュー対象コードが
+  // 保持する — に仕込まれた `node_modules` は、内側の shard が実行するすべてのコマンドで
+  // 依然として優先されるのに、走査はそれを見る 1 ディレクトリ手前で止まっていた。
   const resolved = resolve(tree);
   const marker = `${sep}${REVIEW_TMP_DIR}${sep}`;
   const at = resolved.indexOf(marker);
@@ -1631,6 +1837,20 @@ function unfencedResolutionAncestor(tree: string): string | null {
     // A plant there reaches what the launch already exposed: the inner review
     // runs with that checkout as its repository and working directory. The
     // name is the grammar `reviewTargetOf` keys on.
+    //
+    // 日本語
+    // ツリーを「囲む」レビュー worktree — 最も外側のマウント内でツリーより上にある任意の
+    // `review-pr-<n>` ディレクトリ — はスキップする。最も近いものは内側のレビューが起動
+    // されたチェックアウトであり、そのチェックアウトがインストール済みなら必ず
+    // `node_modules` がある: それで拒否すると、インストール済みの Node チェックアウトの
+    // 入れ子レビューをすべて拒否していた。
+    //
+    // これは見落としではなく、明示したトレードオフである。外側のレビュー対象コードは
+    // そのディレクトリを読み書き可能で保持しているので、そこへの仕込みは可能だ — そして
+    // 周囲の一時ディレクトリ（こちらは引き続き検査される）も、書き込みの難しさは変わらない。
+    // このディレクトリが他と違うのは、誠実な住人がいることである。そこへの仕込みが届くのは
+    // 起動時にすでに露出していたもの: 内側のレビューはそのチェックアウトをリポジトリかつ
+    // 作業ディレクトリとして実行される。名前は `reviewTargetOf` が基準にする文法である。
     if (
       !/^review-pr-\d+$/.test(basename(dir)) &&
       existsSync(join(dir, 'node_modules'))
@@ -1652,10 +1872,21 @@ function unfencedResolutionAncestor(tree: string): string | null {
  * past the bound a default-budget sibling computes, and that sibling swept its
  * live lock. So the holder records the bound it is entitled to — host-side,
  * where nothing else writes — and every reader honours the larger of the two.
+ *
+ * 日本語
+ * ビルドロックの保持者が、自分自身の「古さ（staleness）の上限」を書き込むファイル。
+ *
+ * 上限は呼び出しの予算から決まり、「尋ねる側」の予算は保持者の予算ではない: より大きな
+ * `--timeout` で開始した shard は、デフォルト予算の兄弟が計算する上限を過ぎてもまだ
+ * ビルドしていることがあり、その兄弟は生きているロックを掃除してしまっていた。そこで
+ * 保持者は自分に権利のある上限を記録し — ホスト側、他に誰も書かない場所に — すべての
+ * 読み手は両者のうち大きい方を尊重する。
+ * 【補足】ロックはディレクトリ（mkdir の原子性を利用）で、その中にこのファイルと
+ * LOCK_HOLDER_FILE を置く。
  */
 const LOCK_BOUND_FILE = 'stale-after-ms';
 
-/** The file a build lock's holder writes its own random token into. */
+/** The file a build lock's holder writes its own random token into. （ビルドロックの保持者が自分のランダムなトークンを書き込むファイル。） */
 const LOCK_HOLDER_FILE = 'holder';
 
 /**
@@ -1667,6 +1898,16 @@ const LOCK_HOLDER_FILE = 'holder';
  * build deleted THAT holder's live lock, and let a third builder in over a
  * tree two were already using. `holder` null means this call could not write
  * its token, and the removal is unconditional, as before tokens existed.
+ *
+ * 日本語
+ * この呼び出しが取ったビルドロックを解放する — ただし、それがまだこの呼び出しのもので
+ * ある場合に限る。
+ *
+ * ロックは生きている保持者の下から取り除かれうる（どの上限よりも長く走った保持者の
+ * 掃除）し、その後兄弟に取り直されうる。すべてのビルドの最後に行っていたパス指定の無条件
+ * 削除は、その「別の」保持者の生きたロックを消し、すでに 2 者が使っているツリーに 3 人目の
+ * ビルダーを入れてしまっていた。`holder` が null なのは、この呼び出しがトークンを書け
+ * なかったことを意味し、その場合はトークン導入以前と同様に無条件で削除する。
  */
 function releaseBuildLock(lock: string, holder: string | null): void {
   if (holder !== null) {
@@ -1674,7 +1915,7 @@ function releaseBuildLock(lock: string, holder: string | null): void {
     try {
       standing = readFileSync(join(lock, LOCK_HOLDER_FILE), 'utf8');
     } catch {
-      return; // gone, or not a lock this call can prove it holds
+      return; // gone, or not a lock this call can prove it holds （消えているか、この呼び出しが保持を証明できないロック）
     }
     if (standing !== holder) return;
   }
@@ -1682,13 +1923,19 @@ function releaseBuildLock(lock: string, holder: string | null): void {
     rmSync(lock, { recursive: true, force: true });
   } catch {
     // A corpse the next sweep collects.
+    // 残骸は次の掃除が回収する。
   }
 }
 
+// 【補足】ロックを「古い（stale）」とみなす経過時間の上限を返す。尋ねる側の上限 own と、
+// 保持者がロック内に書いた上限のうち大きい方を採用する。
 function lockStaleBound(lock: string, own: number): number {
   // An asker's bound that is not a finite number vouches for no age at all —
   // under NaN every lock read as a corpse, a live builder's included — so it
   // licenses no sweep: never stale.
+  // 有限の数値でない尋ねる側の上限は、どんな経過時間も保証しない — NaN の下では生きた
+  // ビルダーのものを含むすべてのロックが残骸と読まれていた — ので、掃除を一切許可しない:
+  // 決して古くならない（Infinity）。
   if (!Number.isFinite(own)) return Infinity;
   try {
     const held = Number(readFileSync(join(lock, LOCK_BOUND_FILE), 'utf8'));
@@ -1696,6 +1943,8 @@ function lockStaleBound(lock: string, own: number): number {
   } catch {
     // No holder's word — a lock from before the file existed, or one caught
     // between its `mkdir` and the write: the asker's own bound applies.
+    // 保持者の申告が無い — このファイルの導入以前のロックか、`mkdir` と書き込みの間に
+    // 捕まったロック: 尋ねる側自身の上限を適用する。
     return own;
   }
 }
@@ -1715,6 +1964,22 @@ function lockStaleBound(lock: string, own: number): number {
  * check and the remove has its LIVE lock deleted, after which both shards
  * enter the build and the opening sweep destroys the tree the other is
  * mid-`npm ci` in — verbatim the incident this lock exists for.
+ *
+ * 日本語
+ * ビルドロックを、存在し「かつ」残骸である場合に限って削除する。
+ *
+ * テストのために export している。それが重要な区別を観測する唯一の方法だからである:
+ * 答えの違いは削除が起きたかどうかにあり、削除自体は存在しないパスでは何もしないので、
+ * 下流の何も、推測による掃除とスキップされた掃除を区別できない。
+ *
+ * `statSync` の例外がガードのすべてである。代わりに「ビルダーが保持しているか」という
+ * 述語で判断すると、ホットパス上の「確認してから破棄（check-then-destroy）」になる。その
+ * 述語は「ロックが無い」と「残骸」の両方に `false` を返すからだ: 確認と削除の間の窓で
+ * ロックを取った兄弟は「生きた」ロックを消され、その後両 shard がビルドに入り、冒頭の
+ * 掃除がもう一方が `npm ci` の最中のツリーを破壊する — このロックが存在する理由となった
+ * 事故そのものである。
+ * 【補足】戻り値: 'removed'（古いので削除した）/ 'fresh'（まだ新しいので残した）/
+ * 'absent'（存在しない）/ 'unremovable'（削除に失敗した）。
  */
 export function sweepStaleLock(
   lock: string,
@@ -1729,6 +1994,9 @@ export function sweepStaleLock(
   // By age, and only by age. A holder whose process is gone does NOT mean its
   // build stopped: the build's commands run in containers a dead client cannot
   // stop, which go on writing into the tree past its budget.
+  // 経過時間で、経過時間だけで判断する。保持者のプロセスが消えていても、そのビルドが
+  // 止まったことは意味しない: ビルドのコマンドは死んだクライアントでは止められない
+  // コンテナ内で走っており、予算を過ぎてもツリーに書き込み続ける。
   if (age <= lockStaleBound(lock, staleMs)) return 'fresh';
   try {
     rmSync(lock, { recursive: true, force: true });
@@ -1737,11 +2005,23 @@ export function sweepStaleLock(
     // `mkdirSync` that meets the corpse and answers BUSY — telling the
     // operator a live builder holds a lock nothing holds, for the rest of the
     // review. That answer was never "honest": no builder exists.
+    // 握りつぶさずに報告する。`removed` と答えると、呼び出し元は残骸にぶつかる
+    // `mkdirSync` に進んで BUSY と答え — 誰も保持していないロックを生きたビルダーが
+    // 保持していると、レビューの残りの間ずっとオペレーターに告げてしまっていた。その
+    // 答えは決して「誠実」ではなかった: ビルダーは存在しないのだから。
     return 'unremovable';
   }
   return 'removed';
 }
 
+// 【補足】base-tree コマンドの本体。baseTreeCommand.handler のほか、
+// host-execution.canary.test.ts などのテストから直接呼ばれる。大まかな手順:
+//   1. 引数・プランの検証（mergeBaseSha の形式、baseFetchFailed）
+//   2. ホスト側のリース／信頼記録（lib/base-tree-trust.ts）とプランの mergeBaseSha の照合
+//   3. 既存ツリーの再利用判定（記録・HEAD・インベントリ・設定フィルタ等の多重チェック）
+//   4. 再利用できなければロックを取り、worktree を作り直して runBuildTest(buildOnly) を実行
+//   5. ビルド後のツリーを検査して記録（recordBuiltTree）し、BaseTreeReport を返す
+// どの失敗でも「ツリーを壊さず辞退する（available: false）」方向に倒すのが設計方針。
 export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
   const unavailable = (note: string): BaseTreeReport => ({
     available: false,
@@ -1755,6 +2035,11 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
   // swept and a second builder entered — and under Infinity no corpse ever
   // was. Refused at the one boundary every call crosses, before anything
   // destructive, the way `build-test` refuses it.
+  // yargs の `type: 'number'` は `--timeout 30m` を拒否せず NaN に変換し、このコマンドは
+  // そこからビルドロックの古さの上限を導く: NaN の下ではすべてのロックが残骸と読まれ —
+  // 生きたビルダーのロックが掃除されて 2 人目のビルダーが入り — Infinity の下ではどの残骸も
+  // 残骸と読まれなかった。`build-test` と同様に、すべての呼び出しが通る唯一の境界で、
+  // 破壊的なことを何かする前に拒否する。
   if (!Number.isFinite(args.timeout)) {
     return unavailable(
       `base-tree: --timeout must be a finite number of seconds (got ${String(args.timeout)}); nothing was built or swept`,
@@ -1789,6 +2074,19 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
     // this the one command that refuses an honest capture — accusing it of
     // tampering and killing the A/B lane for every round of every SHA-256
     // review.
+    //
+    // 日本語
+    // どの git 呼び出しよりも前に、下のホスト側アンカーとは独立して形を検査する: プランは
+    // マウントの中にあり、下流のすべて — `worktree add`、`rev-parse HEAD` との比較、note の
+    // 文言 — はこの文字列を信用して受け取る。キャプチャがここに書くのは完全な小文字の
+    // オブジェクト名だけである。
+    //
+    // 「両方の」長さを受け付けるのがこのコードベースの流儀（`repo-context.ts`、
+    // `scratch-tree.ts`、`pr-context.ts` はいずれも 40 か 64 を受け付ける）。
+    // `--object-format=sha256` で作られたリポジトリは 64 桁の 16 進のマージベースに解決され、
+    // `fetch-pr` はそれを書くので、ここで 40 桁限定のゲートにすると、このコマンドだけが
+    // 誠実なキャプチャを拒否し — 改ざんを疑い — すべての SHA-256 レビューのすべての
+    // ラウンドで A/B レーンを殺すことになる。
     return unavailable(
       "the plan's mergeBaseSha is not a full object name (40 or 64 " +
         'lowercase hex), and ' +
@@ -1800,6 +2098,9 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
     // A local review, a bare `plan-diff`, or a PR whose merge base could not be
     // resolved. There is no "before" to build, and saying so plainly beats
     // guessing at one — an A/B against the wrong base is worse than no A/B.
+    // ローカルレビュー、素の `plan-diff`、またはマージベースを解決できなかった PR。
+    // ビルドすべき「変更前」が無く、推測するより率直にそう言うほうがよい — 誤った
+    // ベースとの A/B は A/B が無いより悪い。
     return unavailable(
       'the plan carries no mergeBaseSha, so there is no base commit to build ' +
         '(a local review, or a merge base that could not be resolved)',
@@ -1809,6 +2110,10 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
   // `mergeBaseSha` possibly stale — pointing at whatever the local ref happened
   // to be. A comparison against a stale base attributes the base branch's own
   // movement to this PR, which is the same class of error two-dot diffs made.
+  // `fetch-pr` はベースブランチを取得できなかったときにこれを設定する。その場合
+  // `mergeBaseSha` は古い可能性がある — たまたまローカルの ref が指していたものを指す。
+  // 古いベースとの比較は、ベースブランチ自身の動きをこの PR のせいにしてしまい、それは
+  // two-dot diff が犯していたのと同じ種類の誤りである。
   if (plan.baseFetchFailed === true) {
     return unavailable(
       'the base branch could not be fetched, so mergeBaseSha may be stale; an ' +
@@ -1823,6 +2128,7 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
 
   const tree = baseWorktreePath(worktree);
   // Assigned beside the trust file once its path is known — see below.
+  // 信頼ファイルのパスが分かった時点で、その隣に割り当てる — 下を参照。
   let lock = '';
   /**
    * How long a build lock may stand before it is a corpse rather than a
@@ -1834,6 +2140,16 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
    * sibling swept, putting two builders in the critical section. The holder
    * also writes its bound into the lock (`LOCK_BOUND_FILE`), because the
    * asker's budget is not the holder's.
+   *
+   * 日本語
+   * ビルドロックが、ビルダーではなく残骸とみなされるまで存在してよい時間: 30 分で、かつ
+   * この呼び出しの呼び出し全体予算の 2 倍を下回らない。インストールとビルドの各ステップは
+   * その予算の残りで制限される（`npm-toolchain` は各ステップに
+   * `min(コマンドごと, 残り)` を与える）ので、その 2 倍より古いロックには生きた保持者が
+   * いない — 一方、固定の 30 分では、より大きな `--timeout` が遅い誠実なビルドを兄弟が
+   * 掃除する「残骸」に老化させ、2 人のビルダーをクリティカルセクションに入れてしまって
+   * いた。尋ねる側の予算は保持者の予算ではないので、保持者は自分の上限もロックに書く
+   * （`LOCK_BOUND_FILE`）。
    */
   const LOCK_STALE_MS = Math.max(
     30 * 60 * 1000,
@@ -1850,6 +2166,17 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
    * flight?". `worktree add` creates the tree as its first act and the record
    * lands only after the whole install+build, so the in-flight window is
    * several minutes wide and is not an anomaly.
+   *
+   * 日本語
+   * 兄弟が「今まさに」ビルドしているか？
+   *
+   * `recursive` 無しの `mkdirSync` が下でのアトミックな test-and-set であり、ロック
+   * ディレクトリの mtime は作成時に設定される（そして数ミリ秒後、保持者が上限を書き込む
+   * ときにもう一度。その後は何も触らない）。だからこれは再利用分岐が必要とする問いに
+   * 答える: 「ツリーが記録無しで存在する — それは書き込み途中の破損か、それとも進行中の
+   * ビルドの普通の状態か？」。`worktree add` は最初の動作としてツリーを作り、記録は
+   * インストール＋ビルド全体の後にしか書かれないので、進行中の窓は数分の幅があり、
+   * 異常ではない。
    */
   const buildLockHeld = (): boolean => {
     try {
@@ -1892,6 +2219,29 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
   // one (with a bare `readFileSync` a planted FIFO turned into a hang).
   // Without the record no tree is reused and no failure is settled, so its
   // absence fails the command, not the fence.
+  //
+  // 日本語
+  // 冪等な高速経路 — かつ「並行性」のガード。Step 4 は検証役の shard をまとめて起動し、
+  // 指示書はそのすべてにこのコマンドを提供し、すべてが同じパスに解決される。これが無いと、
+  // shard B の冒頭の掃除が shard A が A/B の最中のツリーを破壊し、A のベース側は黙って
+  // 空の出力として読まれる — 決定的な出典タグ付きの捏造された差になる。存在し、正しい
+  // コミットを保持し、この実行が書いたホスト側の記録を持つツリーはそのまま返す: 同じ答え、
+  // 上書き無し、重複したインストール＋ビルドのコストも無し。（ロックではない: 「最初の」
+  // ビルドを競う 2 つの shard はまだ衝突しうる — 窓は狭く、失敗はビルドエラーであって誤った
+  // 判定ではない。誤った SHA の記録 — 実行間のリベース — は下の再ビルドへフォールスルー
+  // する。）
+  // フェンスはこの実行の信頼記録を読む。それはマウントの「外」、worktree のリースの隣に
+  // 保持される（lib/base-tree-trust.ts 参照）。以前は実行ごとの秘密値を刻んだツリー内の
+  // マーカーファイルを読んでいた — しかしマーカーはサンドボックスが読み書き可能でマウント
+  // するディレクトリの中にあり、マウントから読める秘密値は何も認証しない: レビュー対象
+  // コードはそれを偽造した失敗マーカーにコピーして、ラウンド全体の A/B レーンを
+  // 「インフラ問題」として決着させたり、自分が形作ったツリーに ok マーカーを刻んだりできた。
+  // だから記録 — マウントが提供できないもの — がフェンスのすべてであり、ツリー内の
+  // マーカーは格下げではなく完全に廃止された: 残すと、このコマンドがまだツリーに「書き」
+  // （レビュー対象コードがそのパスに残したもの経由で）、まだ「読む」（仕込まれた FIFO が
+  // ハングに変えた素の `readFileSync` で）ことになっていた。記録が無ければどのツリーも
+  // 再利用されず、どの失敗も決着しないので、記録の欠如はフェンスではなくコマンドを
+  // 失敗させる。
   let trustPath: string;
   let trust: TrustState;
   let identityMs: number;
@@ -1901,6 +2251,9 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
     // `runIdentity` first: it is the one that refuses a worktree with no
     // host-side lease naming it, and `baseTreeTrustPath` keys under the same
     // target — so a refusal here must happen before any path is derived.
+    // `runIdentity` を先に: ホスト側のリースがそれを名指ししていない worktree を拒否する
+    // のはこれで、`baseTreeTrustPath` も同じ対象をキーにする — なのでここでの拒否は、
+    // どのパスを導くよりも前に起きなければならない。
     const identity = runIdentity(worktree);
     trustPath = baseTreeTrustPath(worktree, args.plan);
     // The build lock lives HOST-SIDE, beside the trust file. Beside the tree
@@ -1913,6 +2266,15 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
     // releases it only once the tree it guards is gone; otherwise the lock
     // only ages out, because a builder killed with its client can still be
     // writing into the tree from its container.
+    // ビルドロックはホスト側、信頼ファイルの隣に置く。ツリーの隣に置いていた頃は、
+    // サンドボックスが読み書き可能でマウントするディレクトリの直接の子だったので、その
+    // mtime — 古さ判定のすべて — はレビュー対象コードが過去に戻せ、ロック自体も削除
+    // できた。どちらでも 2 人のビルダーが同時にクリティカルセクションに入った。この
+    // ディレクトリは何もマウントしない。リースを解放してもロックは残す — finalizer は、
+    // 自分が開始したビルダーがまだインストール中に走りうる — そして `cleanup` がそれを
+    // 解放するのは、守っているツリーが消えた後だけ。そうでなければロックは老化で失効する
+    // だけである。クライアントごと kill されたビルダーも、コンテナからツリーに書き込み
+    // 続けている可能性があるからだ。
     lock = baseTreeLockPath(worktree);
     identityMs = identity.identity;
     anchoredBaseSha = identity.mergeBaseSha;
@@ -1945,6 +2307,28 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
   // authority again on exactly the rounds where the capture could not record
   // one — the whole of the original hole, on a branch that merely looked like
   // an edge case.
+  //
+  // 日本語
+  // プランはマウントの中にあり、リースは外にある。この実行がビルドの基準にしてよいのは
+  // キャプチャが解決したマージベースであり、プランがそれと一致することは前提条件であって
+  // 情報源ではない。
+  //
+  // ピン留め（pin）だけではこれを担えなかった。ピンはプランを「最初の」問い合わせが読んだ
+  // プランに対して認証するが、コンテナ化された build/test フェーズはどの `base-tree`
+  // 問い合わせよりも前に走る — なのでレビュー対象コードは最初の読み取りより前にプランを
+  // 読み書き可能で保持している。`mergeBaseSha` を PR の head（実在するコミットなので
+  // `worktree add` は成功する）に書き換えると、実行は PR が選んだ「ベース」をビルドし、
+  // 認定し、ピン留めし、その後 A/B の両側が同一の出力を出していた。
+  //
+  // これは `establishTrust` より「前に」判定し、その順序が要である: 先にピン留めすると、
+  // 改ざんされた最初の問い合わせが改ざんされた sha をこの実行の権威あるピンにし、その後
+  // セッション内のすべての「誠実な」キャプチャが「プランが動いた」として辞退されていた —
+  // 攻撃の代償が攻撃終了後にオペレーターに降りかかり、本当のリベース以外に回復手段が無い。
+  //
+  // そしてアンカーが「無い」場合は通すのではなく拒否する。リースがマージベースを持たない
+  // ときにチェックを飛ばすと、キャプチャがそれを記録できなかったまさにそのラウンドで、
+  // マウントから書き込めるプランが再び唯一の権威になっていた — 元の穴そのものが、単なる
+  // 端のケースに見える分岐にあった。
   if (anchoredBaseSha === undefined) {
     return unavailable(
       "this review's capture recorded no merge base host-side, so the only " +
@@ -1969,6 +2353,10 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
     // The plan carries the same flag, but the plan is inside the mount and
     // the reviewed code can flip it to "fresh" before the first ask; this
     // copy it cannot reach.
+    // キャプチャ「自身の」ホスト側の判定: ベースブランチを取得できなかったので、この sha は
+    // 古いかもしれないローカルの ref から解決された。プランも同じフラグを持つが、プランは
+    // マウントの中にあり、レビュー対象コードは最初の問い合わせ前にそれを「新しい」に
+    // 反転できる。こちらのコピーには届かない。
     return unavailable(
       'the base branch could not be fetched when this review was captured, ' +
         'so mergeBaseSha may be stale (recorded host-side); an A/B against ' +
@@ -1990,6 +2378,12 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
     // value authoritative, so the answer is to decline. A genuine rebase
     // arrives through a fresh capture — a new identity (minted host-side
     // when the capture records a moved merge base), a rotation, a clean pin.
+    // プランが、この実行が確立時にピン留めしたものと異なるマージベースを指している。
+    // プランはマウントの中にあるので、実行途中での `mergeBaseSha` の書き換えは、レビュー
+    // 対象コードが以後のすべての A/B が認定するベースを選ぶ手段になる。ピンを付け直すと
+    // 書き換えられた値が権威になってしまうので、答えは辞退である。本当のリベースは新しい
+    // キャプチャを通じて届く — 新しい同一性（キャプチャが動いたマージベースを記録した
+    // ときにホスト側で発行される）、ローテーション、きれいなピン。
     return unavailable(
       'the plan now names a different merge base than the one this run ' +
         'pinned when it started, and the plan lives inside the review temp ' +
@@ -2005,6 +2399,13 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
     // finished or re-serving the truncation as an answer. It falls through to
     // `buildBaseTree`, whose opening `dropBuiltTree` clears the entry before
     // the sweep.
+    // `state: 'truncated'` を意図的にこの条件に「含めない」: 予算が以前の問い合わせの
+    // ビルドを途中で切ったことは、この sha について何も語らないので、この問い合わせは
+    // 完成していないツリーを再利用したり切り詰めを答えとして再提供したりせず、ビルドを
+    // やり直す。`buildBaseTree` へフォールスルーし、その冒頭の `dropBuiltTree` が掃除の前に
+    // エントリを消す。
+    // 【補足】ここからが再利用（高速経路）分岐。recorded.state は 'ok' | 'failed' | 'truncated'
+    // のいずれかで、失敗も「決着済みの答え」として再利用する。
     if (
       existsSync(tree) &&
       recorded !== null &&
@@ -2019,6 +2420,11 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
         // install+build to relearn the same "unavailable" — and the sweep
         // destroys the evidence tree the failure deliberately leaves
         // standing.
+        // ビルドに「失敗した」ベースも決着済みの答えである — それを決着させるのは
+        // ツリー内のマーカーではなく記録である: この分岐はビルドをまったく伴わずに答える
+        // ので、仕込まれたメモがそこに届いてはならない。記録が無いと、問い合わせるすべての
+        // shard が掃除してインストール＋ビルドを払い直して同じ「利用不可」を学び直し —
+        // その掃除が、失敗時に意図的に残しておく証拠ツリーを破壊してしまう。
         return {
           available: false,
           path: tree,
@@ -2045,6 +2451,21 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
       // overwrites the tracked sources while HEAD never moves — and the
       // A/B's BASE side is then the reviewed code's own, so a test the PR
       // breaks fails identically on both sides and reads as pre-existing.
+      //
+      // 日本語
+      // …そして「この」実行が本当にそれをビルドした: 記録はマウントの外にあるので、
+      // マウント内の書き手がそれを書いたり更新したりはできない。`cleanStale` は `-base` を
+      // 決して解放しないので、以前のラウンドのツリーが、コンテナ化された build/test
+      // フェーズ全体を挟んでこのラウンドまで残る — レビュー対象コードがここに未追跡の
+      // 実行ファイルを置くのに十分な時間であり、ホスト側の A/B が実行するのは
+      // `dist/cli.js` である。
+      // 再利用経路は「return する」ので、再ビルドの下にあるゲートはこの経路では決して
+      // 走らない — そしてこれらの分岐が確かめる 2 つの事実はどちらもマウントの中から来る:
+      // `rev-parse HEAD` はそのツリー自身の `.git` 経由で解決され、作業ファイルは
+      // サンドボックスが読み書き可能でマウントするディレクトリの直接の子である。仕込まれた
+      // リポジトリは、何を含む作業ツリーに対しても正しい sha を答える。素のコピーは HEAD を
+      // 動かさずに追跡ソースを上書きする — すると A/B の「ベース」側はレビュー対象コード
+      // 自身のものになり、PR が壊すテストは両側で同じように失敗し、既存の失敗として読まれる。
       const pointerWhy = untrustedGitfile(tree);
       const head = pointerWhy === null ? readHead(tree) : null;
       if (pointerWhy === null && head === null) {
@@ -2056,6 +2477,11 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
         // move HEAD. Not the busy arm — the discard-and-rebuild below is
         // exactly what sweeps the plant, and declining here would leave it
         // standing for the rest of the run.
+        // 書き換えられたポインタや動いた HEAD には無害な原因が「無い」: この実行の
+        // ビルドはどちらにも触れず、並行する A/B も HEAD を動かさない。busy 分岐では
+        // ない — 下の「破棄して再ビルド」こそが仕込みを掃除するもので、ここで辞退すると
+        // 実行の残りの間それを残してしまう。
+        // 【補足】この分岐は空で、try ブロックの後ろの再ビルド処理へフォールスルーする。
       } else {
         // Tracked dirt OR an untracked change. Both have benign causes
         // on a tree this run built: a concurrent shard's snapshot
@@ -2077,6 +2503,23 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
         // inventory that cannot be re-measured declines like a failed one:
         // "could not enumerate" is not evidence worth destroying a live
         // tree over.
+        //
+        // 日本語
+        // 追跡ファイルの汚れ、または未追跡の変化。どちらもこの実行がビルドしたツリーでは
+        // 無害な原因がありうる: 並行する shard が A/B の最中に行うスナップショット
+        // `--update`、A/B 自身のキャッシュ出力。（追跡ファイルを書き換えるビルドはもう
+        // その原因の 1 つではない — ビルド後の段階がそのツリーを認定しないから。）どちらも
+        // 仕込みの見た目でもある — その曖昧さこそ、答えが破棄ではなく「辞退」である理由で
+        // ある: この信号で破棄すると、別の shard が A/B の最中かもしれない生きたツリーを
+        // 掃除してしまう（この高速経路が防ぐために存在する並行 shard による上書き）。一方、
+        // ここに挟まった本物の仕込みは決して実行されず、次の実行のローテーションが破棄する。
+        //
+        // 追跡分岐では `--untracked-files=no`: パイプライン自身のビルドがここに
+        // `node_modules/` と `dist/` を残すので、未追跡を含むチェックでは正しくビルドされた
+        // すべてのツリーが汚れていることになり、再利用が完全に無効になる — 未追跡の面は
+        // インベントリ分岐の担当で、ビルド時にホスト側で記録される。再測定できない
+        // インベントリは失敗したものと同様に辞退する: 「列挙できなかった」は、生きた
+        // ツリーを破壊するに値する証拠ではない。
         let inventory: Record<string, BuiltTreeStat> | null;
         try {
           inventory = untrackedInventory(tree);
@@ -2120,6 +2563,38 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
         // nothing; blanked, it judges the bytes on disk. And a filter that is
         // missing or exits non-zero — a global `filter.lfs.required=true`
         // with no git-lfs on PATH — no longer reaches the check at all.
+        //
+        // 日本語
+        // ポインタの問いを「もう一度」尋ねる — この分岐で安全な読み取りではない唯一の
+        // コマンドの直前に。
+        //
+        // 上の入口のチェックは、その時点のポインタについて答えた。その間のインベントリ
+        // 走査は実ツリーで約 1 秒（約 10 万回の lstat）かかり、同じ読み書き可能なマウント下の
+        // 兄弟ツリーがあれば、レビュー対象コードはその窓で `<base>/.git` を書き換えられる。
+        // `git status` は「インデックスを更新する」: stat が汚れた追跡ファイルをすべて再
+        // ハッシュし、それは解決されたリポジトリの `filter.<driver>.clean` を実行する —
+        // ホスト上で、レビューユーザーとして。そうしたフィルタを持つ仕込まれた commondir を
+        // 指すよう書き換えられたポインタは、このチェックを実行に変えてしまう。ここで尋ねると、
+        // 窓は「インベントリ走査 1 回分」から、この呼び出しと spawn の間の 2 文に縮まる。
+        //
+        // `gitOut` の `-c` 固定は、キーが「固定された」2 つの実行経路 `core.fsmonitor` と
+        // `core.hooksPath` を無効化する。3 つ目は `filter.<driver>.clean|process` で、その
+        // キーは固定されていない — リポジトリローカルの名前はスクリーンが列挙してこの spawn
+        // で名前ごとに無効化し、グローバルとシステムのスコープは spawn が「一切」読まない
+        // （`NO_USER_CONFIG_ENV`）: そこで定義されたドライバーも同じく実行可能で、ツリー自身の
+        // `.gitattributes` がそれを選び、その名前は「最後まで読む」基準ではスクリーンでき
+        // ない。拒否するのは、スクリーンが最後まで読めなかったリポジトリローカルの設定の
+        // 場合だけである。リポジトリローカルの半分は、兄弟の `worktreeResidue` が同じ
+        // `status` 更新で行っていることと同じ。（1 ラウンドの間、この分岐は代わりに
+        // フィルタが 1 つでもあれば拒否しており、git-lfs を `--local` でインストールした
+        // リポジトリはビルドした問い合わせでしかベースツリーを得られなかった。）
+        //
+        // 無効化は判定に意味を持たせるためでもある。正規化する `clean` フィルタ（LFS、
+        // フォーマッター、RCS キーワード展開）があると `status` は「フィルタ後の」バイト列で
+        // 判定するので、フィルタ後の形がインデックス済み blob に戻る書き換えは何も出力
+        // しなかった。無効化すれば、ディスク上のバイト列で判定する。そして欠けている、
+        // あるいは非 0 で終了するフィルタ — PATH に git-lfs が無いのにグローバルで
+        // `filter.lfs.required=true` — は、もうチェックにまったく届かない。
         args.onReuseWindow?.();
         const unfenced = unfencedResolutionAncestor(tree);
         if (unfenced !== null) {
@@ -2134,6 +2609,8 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
         if (typeof blanks === 'string') {
           // No "remove the tree" here: the config named is the repository's,
           // not the tree's, and a rebuild would meet it again.
+          // ここでは「ツリーを削除せよ」とは言わない: 名指しされた設定はツリーではなく
+          // リポジトリのもので、再ビルドしても再びそれに出会う。
           return unavailable(unseenConfigNote(baseSha, blanks));
         }
         const stillTrusted = untrustedGitfile(tree);
@@ -2175,6 +2652,18 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
           // The earlier text prescribed "retry when the probe finishes",
           // which for the residue shape is advice that can never succeed —
           // the residue is still there at the retry.
+          //
+          // 日本語
+          // 実行内では終端であり、それは意図的である。双方向のインベントリ比較では欠落も
+          // 辞退になり、自分自身を再記録できる辞退は、ツリーを変えたものなら何でもフェンスを
+          // 自分の変更に合わせて再ベースライン化できてしまう — それはこの分岐が存在する
+          // 性質そのものである。だからここで示す回復手段は、実際に機能し、マウントの中から
+          // 操作できないもの: ツリーを削除すること。そうすれば次の問い合わせがそれを再
+          // ビルドする。以前の文言は「probe が終わったら再試行せよ」と指示していたが、残留物の
+          // 形ではそれは決して成功しない助言だった — 再試行時にも残留物はそこにある。
+          // 【注意: 実装との差異】「双方向（two-way）のインベントリ比較」とあるが、現在の
+          // inventoryMatches() は recorded 側だけを反復する一方向の比較で、追加は
+          // executableAddition() が別途判定する（inventoryMatches の JSDoc 参照）。
           return unavailable(
             `the base tree at ${baseSha.slice(0, 9)} was built by this run ` +
               'but no longer holds exactly what this run recorded (a ' +
@@ -2192,6 +2681,8 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
           // Declined like the compare above, for the same reason: discarding
           // sweeps a tree a sibling may be mid-A/B in, and a plant wedged
           // here is never run.
+          // 上の比較と同じ理由で辞退する: 破棄すると兄弟が A/B の最中かもしれないツリーを
+          // 掃除してしまい、ここに挟まった仕込みは決して実行されない。
           return unavailable(
             `the base tree at ${baseSha.slice(0, 9)} was built by this run, ` +
               `but ${executable} has appeared in it since — a path that ` +
@@ -2226,14 +2717,34 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
       // read-write, which could be planted to force this decline (and whose
       // bare `readFileSync` hung the shard outright on a FIFO). The trust
       // file answers it strictly better, so the marker is gone.
+      //
+      // 日本語
+      // この実行の信頼ファイルに記録の「無い」ツリーが存在する。形は 2 つ: この実行が履歴を
+      // 持たない残骸（以前の実行のツリー、仕込み、記録前にクラッシュしたビルド — 再ビルドが
+      // 掃除する）と、「この」実行がビルドしたが記録が書かれなかったか破損したツリー
+      // （ビルドロックがビルダーを直列化するので、そのツリーは兄弟 shard で A/B の最中かも
+      // しれない — 帳簿の欠落を理由に破棄するのは、このフェンスが防ぐために存在する上書き
+      // である）。
+      //
+      // 両者を区別するのは `established` であり、それ「だけ」である: `adopted` はこの実行の
+      // 以前の shard が信頼ファイルを発行したこと、`healed` はこの実行のファイルが破損した
+      // ことを意味する。どちらもこの実行がここに来たことのホスト側の証拠である。以前の版は
+      // 同じ問いにツリー内のマーカーを読んでいた — レビュー対象コードが読み書き可能で保持
+      // する面の中のファイルで、この辞退を強制するために仕込めた（そして素の
+      // `readFileSync` は FIFO で shard を完全にハングさせた）。信頼ファイルのほうが厳密に
+      // よく答えるので、マーカーは廃止された。
       const pointerWhy = untrustedGitfile(tree);
       const head = pointerWhy === null ? readHead(tree) : null;
       // A HEAD that could not be READ is not a moved one: it rebuilds only a
       // leftover no run of ours vouches for, and declines below for a tree
       // this run built.
+      // 「読めなかった」HEAD は動いた HEAD ではない: 我々のどの実行も保証しない残骸だけを
+      // 再ビルドし、この実行がビルドしたツリーについては下で辞退する。
       if (pointerWhy !== null || (head !== null && head !== baseSha)) {
         // The same no-benign-cause arm as above: a rewritten pointer is the
         // plant the rebuild sweeps, whatever the bookkeeping says.
+        // 上と同じ「無害な原因が無い」分岐: 帳簿が何と言おうと、書き換えられたポインタは
+        // 再ビルドが掃除すべき仕込みである。
       } else if (buildLockHeld()) {
         // A sibling is building RIGHT NOW. `worktree add` creates the tree
         // as its first act and the record lands only after the whole
@@ -2243,6 +2754,13 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
         // with a recovery ("remove the tree") that is the concurrent-shard
         // clobber this fast path exists to prevent, and which the agent
         // briefs forbid verbatim. The busy answer is retryable and true.
+        // 兄弟が「今まさに」ビルドしている。`worktree add` は最初の動作としてツリーを作り、
+        // 記録はインストール＋ビルド全体の後にしか書かれないので、「記録無しでツリーが
+        // 存在する」は最初のビルドの数分間の「普通の」状態であって、書き込み途中の破損では
+        // ない。ここで破損時の辞退を答えるのは誤った主張であり、その回復手段（「ツリーを
+        // 削除せよ」）はこの高速経路が防ぐために存在する並行 shard による上書きで、
+        // エージェントの指示書が文字どおり禁じているものだった。busy の答えは再試行可能で、
+        // しかも真実である。
         return unavailable(BUSY_NOTE);
       } else if (
         trust.established === 'adopted' ||
@@ -2267,12 +2785,33 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
         // Narrowing this to `adopted` alone was the wrong repair: within a
         // run, a torn write really is this run's bookkeeping, and declining
         // on it is what keeps a sibling's live tree from being swept.
+        //
+        // 日本語
+        // 両方を対象にするが、`healed` はより弱い主張なので独自の正当化が要る: それは読め
+        // ないファイルがそこにあったことを意味し、読めないファイルが「この実行の破損した
+        // 書き込みでしかありえない」場合に限って出自の証拠になる。
+        //
+        // 今はそう言える。到達可能な反例は、ホストのリセットで 0 バイトのまま残された以前の
+        // 実行の信頼ファイルだった — `wx` での作成が flush 無しで公開され、数分間のビルドの
+        // 間バイト列がページキャッシュに留まっていた — そして同じ PR の次のレビューがそれを
+        // 修復して「この実行が既存のツリーをビルドした」として使ってしまい、それは偽りで、
+        // 指示された回復手段は並行 shard による上書きだった。今は `establishTrust` の作成が
+        // fsync されるので、クラッシュしても「内容のある」ファイルが残る。次のレビューは
+        // 異なる同一性を読んで `rotated` を得て、残骸にふさわしい再ビルドへフォールスルー
+        // する。
+        //
+        // これを `adopted` だけに絞るのは誤った修正だった: 実行内では、破損した書き込みは
+        // 本当にこの実行の帳簿であり、それを理由に辞退することが、兄弟の生きたツリーが
+        // 掃除されるのを防ぐ。
         if (head === null) {
           return unavailable(unreadableNote(baseSha, tree, 'its HEAD'));
         }
         // A tree the post-build stage refused because the repository's config
         // could not be read to the bottom lands here too, and removing it is
         // no recovery for that: the rebuild meets the same config. Say so.
+        // リポジトリの設定を最後まで読めなかったためにビルド後の段階が拒否したツリーも
+        // ここに来るが、それを削除してもその回復にはならない: 再ビルドは同じ設定に出会う。
+        // それをはっきり言う。
         const unseen = statusFilterBlanks(tree);
         if (typeof unseen === 'string') {
           return unavailable(unseenConfigNote(baseSha, unseen));
@@ -2297,8 +2836,16 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
     // (removing a plant with it) and creates a fresh one through the review
     // worktree's pointer, which the gate before `worktree add` checks. Same
     // shape as `scratch-tree`'s reuse path, for the same reason.
+    // ツリーが無い、記録が無い、異なるベースを指す記録（ピンにより同一実行内のプラン
+    // 書き換えからは到達不能なので、残るのは矛盾 — 仕込みの証拠と「なる」唯一の不一致
+    // 状態）、または外来のマーカー: 拒否ではない。使えない残骸こそ再ビルドが存在する
+    // 理由である。フォールスルーするとツリーを破棄し（仕込みもろとも）、レビュー worktree の
+    // ポインタ経由で新しいツリーを作る。そのポインタは `worktree add` 前のゲートが検査する。
+    // `scratch-tree` の再利用経路と同じ形で、理由も同じ。
   } catch {
     // No marker, an unanswerable tree: rebuild.
+    // マーカーが無い、答えられないツリー: 再ビルドする。
+    // 【補足】再利用判定中の想定外の例外はすべて握りつぶし、下の再ビルド処理に進む。
   }
   // A real mutual-exclusion lock around sweep+add+build, not just the marker.
   // The reuse fast path covers the AFTER-build window; this covers the build
@@ -2312,6 +2859,19 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
   // A lock older than any plausible install+build is a corpse — sweep it and
   // take the build. `buildLockHeld` above reads the same bound, so the reuse
   // arm's busy answer and this sweep can never disagree about which it is.
+  //
+  // 日本語
+  // マーカーだけでなく、掃除＋追加＋ビルドを囲む本物の相互排他ロック。再利用の高速経路は
+  // ビルド「後」の窓をカバーし、これはビルドそのものをカバーする: レビューで測定した
+  // ところ、shard B の冒頭の掃除が shard A が `npm ci` 中のツリーを削除し、両者が同じ
+  // ディレクトリにインストールし、先に終わった方が、もう一方がまだ変更中のツリーに
+  // マーカーを刻んでいた。`recursive` 無しの `mkdirSync` がアトミックな test-and-set で
+  // あり、負けた側は数分かかるビルドを待たずに busy を返す。
+  // 古さ: finally を実行せずに kill されたビルダーはロックを永遠に残し、同じレビュー内では
+  // 以後のすべての probe が cleanup まで busy を報告する。妥当なインストール＋ビルドの
+  // どれよりも古いロックは残骸である — 掃除してビルドを引き受ける。上の `buildLockHeld` も
+  // 同じ上限を読むので、再利用分岐の busy の答えとこの掃除が、どちらなのかについて
+  // 食い違うことはない。
   if (sweepStaleLock(lock, LOCK_STALE_MS) === 'unremovable') {
     return unavailable(
       `the base-tree build lock ${lock} is stale — no build has held it for ` +
@@ -2327,6 +2887,9 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
     // Only EEXIST means "another builder holds it". EPERM/EROFS/ENOSPC is a
     // real failure this run owns — reporting it as busy sends the caller into
     // a retry loop against a lock that will never appear.
+    // EEXIST だけが「別のビルダーが保持している」を意味する。EPERM/EROFS/ENOSPC はこの
+    // 実行が責任を持つ本物の失敗である — busy と報告すると、呼び出し元は決して現れない
+    // ロックに対する再試行ループに送られてしまう。
     if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
       return unavailable(
         `could not take the base-tree build lock: ${(err as Error).message}`,
@@ -2343,7 +2906,11 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
   } catch {
     // Unwritten: a sibling falls back to its own bound, which is the answer
     // before a holder could state one, and the release is unconditional.
+    // 書けなかった: 兄弟は自分自身の上限にフォールバックする（保持者が上限を述べられる
+    // ようになる前の答え）、そして解放は無条件になる。
   }
+  // 【補足】ロックを取った後にビルド本体を実行し、成功・失敗・例外のいずれでも finally で
+  // 自分のロックだけを解放する（Java の try-finally と同じ）。
   try {
     return buildBaseTree(baseSha);
   } finally {
@@ -2351,6 +2918,11 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
   }
 
   // The parameter re-narrows: TS narrowing does not cross function scopes.
+  // 引数で改めて型を絞り込む: TypeScript の型の絞り込み（narrowing）は関数スコープを
+  // またがない。
+  // 【補足】関数宣言は巻き上げ（hoisting）されるので、return の後ろに書いても上の try から
+  // 呼べる。外側の baseSha は `string` と判定済みだが、内側の関数からは `unknown` 由来の
+  // 型に見えるため、引数として渡し直している。
   function buildBaseTree(baseSha: string): BaseTreeReport {
     let sweep: SweepResult | undefined;
     try {
@@ -2360,9 +2932,16 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
       // record — so a surviving entry would certify a tree that was never
       // built. Dropping before the sweep means a crash in between leaves the
       // recoverable state, not the certifying one.
+      // 記録を「先に」消す。それが記述するツリーが存在しなくなる前に: `trees` はパスを
+      // キーにしており、ベースツリーのパスはレビュー中固定で、呼び出し全体の予算が途中で
+      // 切った再ビルドは新しい記録を書かない — なので残ったエントリは一度もビルドされて
+      // いないツリーを認定してしまう。掃除の前に消しておけば、その間にクラッシュしても
+      // 残るのは回復可能な状態であって、認定する状態ではない。
       dropBuiltTree(trustPath, identityMs, tree);
       // Clear a stale base tree left by a crashed run — it would fail `add`. Its
       // stderr is kept, because it is usually what explains that failure.
+      // クラッシュした実行が残した古いベースツリーを片付ける — 残っていると `add` が失敗
+      // する。その stderr は保持する。たいていそれがその失敗の説明になるから。
       sweep = discardWorktree(worktree, tree);
       // The same question the probe phase asks before its own `worktree add`:
       // this resolves the repository through the REVIEW worktree's gitfile,
@@ -2370,6 +2949,12 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
       // which the build/test phase already gave the reviewed code a chance to
       // rewrite. `worktree add` checks files out, so it runs whatever that
       // pointer leads to, on the host. See `untrustedGitfile`.
+      // probe フェーズが自身の `worktree add` の前に尋ねるのと同じ問い: これは「レビュー」
+      // worktree の gitfile 経由でリポジトリを解決し、その gitfile はサンドボックスが読み
+      // 書き可能でマウントするディレクトリの中にあり、build/test フェーズがすでにレビュー
+      // 対象コードに書き換える機会を与えている。`worktree add` はファイルをチェックアウト
+      // するので、そのポインタが導く先にあるものを何でもホスト上で実行してしまう。
+      // `untrustedGitfile` 参照。
       const untrusted = untrustedGitfile(worktree);
       if (untrusted !== null) {
         throw new Error(`refusing to create a base tree: ${untrusted}`);
@@ -2381,10 +2966,13 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
       );
     }
     // Before the build opens the window, never after — see the function.
+    // ビルドが窓を開ける前に行い、決して後には行わない — 関数の説明参照。
     try {
       settleCheckoutIndex(tree, args.onSettleWindow);
     } catch {
       // Best effort: an unsettled index only makes the blanked checks refuse.
+      // ベストエフォート: 落ち着いていないインデックスは、フィルタ無効化済みのチェックを
+      // 拒否させるだけである。
     }
 
     const build = args.build
@@ -2397,6 +2985,9 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
           // The base tree's own suite says nothing about this PR — it was green
           // before the PR existed. What the A/B needs from here is a compiled
           // tree to run against.
+          // ベースツリー自身のスイートはこの PR について何も語らない — PR が存在する前から
+          // グリーンだった。A/B がここに求めるのは、実行対象となるコンパイル済みのツリーで
+          // ある。
           buildOnly: true,
         });
 
@@ -2406,6 +2997,13 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
     // by measurement — and waves a real regression through. But it is not a
     // settled answer about this SHA either (with more budget it may build
     // fully), so NO marker is written — a later shard may repay and succeed.
+    // 呼び出し全体の予算に切り詰められたビルドは利用可能では「ない」: 一度もコンパイル
+    // されていないパッケージに対して PR の失敗ファイルを再実行すると、「ベースでも失敗する」
+    // — 測定上は既存の失敗 — と読める失敗をでっち上げ、本物の回帰を見逃してしまう。しかし
+    // それはこの SHA についての決着済みの答えでもない（予算が増えれば完全にビルドできる
+    // かもしれない）ので、マーカーは書かない — 後の shard が払い直して成功するかもしれない。
+    // 【注意: 実装との差異】「マーカーは書かない」とあるが、直後の処理は state: 'truncated'
+    // の記録をホスト側に書く（ツリー内マーカーを書かないという意味と思われる【推測】）。
     if ((build.notBuilt?.length ?? 0) > 0) {
       // Recorded as `truncated`, not left as an absence. A standing tree
       // with NO record is ambiguous — either this, or a record that never
@@ -2413,6 +3011,10 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
       // answer for both. Saying which one this is, host-side, lets the next
       // shard repay the build (the note's own promise) while a torn record
       // still declines.
+      // 不在のままにせず `truncated` として記録する。記録の「無い」既存ツリーは曖昧で —
+      // これか、書かれなかった／破損した記録のどちらか — 不在を読む分岐は両方に 1 つの
+      // 答えを選ばねばならない。これがどちらなのかをホスト側で述べておけば、次の shard は
+      // ビルドを払い直せ（note 自身の約束）、破損した記録の場合は引き続き辞退する。
       try {
         recordBuiltTree(trustPath, identityMs, tree, {
           baseSha,
@@ -2422,6 +3024,8 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
       } catch {
         // Unwritable: the next shard meets the ambiguous absence, which
         // declines. Fail-closed, and never a certification.
+        // 書けない: 次の shard は曖昧な不在に出会い、辞退する。フェイルクローズであり、
+        // 決して認定にはならない。
       }
       return {
         available: false,
@@ -2443,6 +3047,11 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
     // nothing to compile. Such a tree was never built, so it cannot be run against;
     // stamping it `available` would let an A/B read the absence of a build as a
     // behavioural difference.
+    // `ok: true` だけでは不十分: `runBuildTest` は何もビルドしなかった引き渡しにも
+    // `ok: true` を返す — `unsupported` ツールチェーン（マージベースではどのパッケージにも
+    // 対応しない変更ディレクトリ。例: この PR が追加するパッケージ）や、コンパイルするものが
+    // 何も無い npm のスコープ。そうしたツリーは一度もビルドされておらず実行対象にできない。
+    // `available` と刻むと、A/B がビルドの不在を挙動の差として読んでしまう。
     if (!build.ok || build.toolchain !== 'npm' || build.build.length === 0) {
       // Two outcomes wear one shape here, and only ONE of them is settled.
       //
@@ -2496,6 +3105,58 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
       // build's resolution path — the very condition the success path below
       // refuses to certify under. Settling either made one plant, or one flag,
       // the run's permanent answer; both are `truncated`, and repaid.
+      //
+      // 日本語
+      // ここでは 2 つの結果が同じ形をしており、決着済みなのは「片方」だけである。
+      //
+      // `!build.ok` は本当にコンパイルに失敗したベース: この sha についての事実であり、
+      // ビルドを払い直さずに以後のすべての shard へ再提供する価値があり、ツリーを残して
+      // おく価値もある（いずれにせよ `cleanup` がレビューの最後に掃除する）。
+      //
+      // 「何もビルドしなかった」はそれではない。`runBuildTest` は導いたスコープが空のとき、
+      // 空のビルド一覧で `ok: true` と答える — そしてそのスコープはプランの `files` から
+      // 来て、それはどの `base-tree` 問い合わせよりも前から、サンドボックスが読み書き可能で
+      // マウントするディレクトリの中にある。だから `files` を `[]` に書き換えると、レビュー
+      // 対象コードはビルドが何も生まないよう「誘導」でき、それを `failed` と記録すると
+      // 実行全体で A/B レーンが「インフラ問題」として決着していた — ホスト側で、このモジュールが
+      // 「マウントには提供できないもの」と称する記録の中で。記録を偽造できないので、代わりに
+      // その内容を選んだわけだ。
+      //
+      // だから空のビルドは `truncated`: 利用不可で、決して決着せず、次の shard が払い直す。
+      // 誠実な何もしないスコープではビルドの繰り返しというコストがかかるが、残された唯一の
+      // ホスト側の抑止手段を取り戻せる。
+      // `!build.ok` だけでは広すぎる。`runBuildTest` は、明らかにこの sha についての事実では
+      // ない 2 つの形にも `ok: false` を返し、決着済みの `failed` 状態は再ビルド無しで以後の
+      // すべての shard に再提供される:
+      //   - コマンドごとのタイムアウト。`npm-toolchain` は自分が書く note でそう述べており
+      //     （"ran out of time … an infrastructure result, not a defect in the diff"）、この
+      //     コマンド自身の `--timeout` のデフォルト（300 秒）は、予算モジュールがこの
+      //     リポジトリのレビューで最も遅い単一コマンドとして記録する 540 秒を下回る — なので
+      //     普通の大きなワークスペースが恒久的な失敗として決着してしまう。
+      //   - サンドボックスの拒否（`toolchain: 'refused'`）。これはコマンドを 1 つも実行して
+      //     いない: コンテナランタイムの probe の一時的な失敗 1 回で、実行全体のレーンが
+      //     決着してしまう。
+      // どちらも `truncated`: 利用不可で、次の shard が払い直す。
+      //
+      // そしてその次のラウンドで、除外リストがまだ列挙にすぎないことが分かった:
+      // `npm-toolchain` は、レジストリの一時的な不調で失敗したインストール、作動した
+      // ディスクの事前チェック、インストール開始前に使い切った予算にも、「環境の失敗で
+      // あって diff の欠陥ではない」という note 付きで、空のビルド一覧と `ok: false` を
+      // 返す。そこでルールを肯定形で述べ直す: 失敗が決着するのは、ビルドステップが
+      // 「実際に実行され」、期限で kill されることなく自ら非 0 で終了した場合だけである。
+      // それがこの sha についての事実である唯一の形だ。
+      //
+      // そして実行されて失敗したステップでさえ、見える 2 つの形では sha ではなく「この
+      // 問い合わせ」についての事実である: 問い合わせがインストールを飛ばした（新しい
+      // チェックアウトでの `--no-install` は依存の欠落でどのビルドも失敗させる）、または
+      // マウント内の祖先の `node_modules` がビルドの解決経路上にあった — 下の成功経路が
+      // その下での認定を拒否する、まさにその条件である。どちらかを決着させると、仕込み
+      // 1 つ、あるいはフラグ 1 つがその実行の恒久的な答えになってしまう。どちらも
+      // `truncated` で、払い直される。
+      // 【補足】まとめると settled（= 'failed' として記録）になるのは
+      //   ranAndFailed（タイムアウト以外の非 0 終了のビルドステップがある）かつ
+      //   environmental === null（--no-install でも祖先 node_modules 汚染でもない）
+      // の場合だけ。それ以外はすべて 'truncated'。
       const ranAndFailed =
         !build.ok &&
         build.build.some(
@@ -2526,6 +3187,11 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
         // record saying `truncated`, which is exactly what failed to land —
         // so the honest statement is that this answer was not settled and
         // the next shard's is a decline, not a retry.
+        // 記録を書けなかった。次の shard は記録の無い既存ツリー、つまり曖昧な不在に出会う:
+        // ビルダーがロックを保持している間は BUSY と答え、そうでなければ破損記録の分岐で
+        // 辞退する。このビルドを払い直すことは「ない」— それには `truncated` と述べる記録が
+        // 必要で、まさにそれが書けなかったのだから — なので誠実な言い方は、この答えは決着
+        // しておらず、次の shard の答えは再試行ではなく辞退になる、である。
       }
       return {
         available: false,
@@ -2557,6 +3223,13 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
     // `untrackedInventory` resolves the repository through that pointer, and
     // through a plant its reads would answer for — and run config out of —
     // whatever the plant names, on the host, outside the container.
+    // 【補足】ここからはビルド成功後の「認定（certify）」段階。ポインタ再確認 → 追跡
+    // ファイルの検査 → 祖先 node_modules の検査 → インベントリ取得 → 記録、の順に進む。
+    // コンテナ化されたビルドは数分間このツリーを読み書き可能で保持していた — レビュー
+    // 対象コードがその `.git` を書き換えるのに十分な時間である。記録のための証拠集めの前に
+    // ポインタの問いを再度尋ねる: `untrackedInventory` はそのポインタ経由でリポジトリを
+    // 解決し、仕込みを経由すると、その読み取りは仕込みが指すものについて答え — そこから
+    // 設定を実行し — ホスト上で、コンテナの外で行われてしまう。
     const pointerWhy = untrustedGitfile(tree);
     if (pointerWhy !== null) {
       return unavailable(
@@ -2584,6 +3257,22 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
     // tree with no record and declines without discarding — the answer the
     // reuse arm gives tracked dirt — except when HEAD moved, which that ask's
     // pointer-and-HEAD arm rebuilds, as it would for any tree.
+    //
+    // 日本語
+    // そして再利用分岐がポインタと並んで常に尋ねる 2 つの問い。コンテナ化されたビルドは
+    // これらの作業ファイルを数分間読み書き可能で保持し、レビュー対象コード自身のテストも
+    // その窓で同じマウント下で実行される: PR のソースを追跡ファイルの上に素でコピーしても、
+    // ポインタは変わらず HEAD もそのままで、下の記録は追跡ファイルのベースラインを持たない —
+    // なのでこれが無いとそのコピーが `ok` と認定され、それをビルドした問い合わせは、再利用
+    // 分岐の `status` が見る前に、レビュー対象コードのプログラムをマージベースのものとして
+    // 提供されてしまう。何がそれらを変えたにせよ（そのコピーにせよ、追跡ソースを書き換える
+    // ビルドにせよ）、追跡ファイルがマージベースのものでないツリーはマージベースの
+    // プログラムではない。
+    //
+    // 何も記録せず、ツリーは残しておく。後の問い合わせは記録の無いツリーに出会い、破棄
+    // せずに辞退する — 再利用分岐が追跡ファイルの汚れに返すのと同じ答え — ただし HEAD が
+    // 動いた場合は、その問い合わせのポインタと HEAD の分岐が、どのツリーでもそうするように
+    // 再ビルドする。
     const blanksAfterBuild = statusFilterBlanks(tree);
     if (typeof blanksAfterBuild === 'string') {
       return unavailable(
@@ -2603,6 +3292,10 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
         // re-ask, for the same window: the screen and the HEAD read above
         // take spawns of their own, and a sibling under the same read-write
         // mount can rewrite `<base>/.git` inside them.
+        // ポインタの問いを「もう一度」、この段階でインデックスを更新する唯一の spawn の
+        // 直前に尋ねる — 再利用分岐の R1-60 の再確認と同じ窓のため: 上のスクリーンと HEAD の
+        // 読み取りはそれ自体 spawn を伴い、同じ読み書き可能なマウント下の兄弟はその間に
+        // `<base>/.git` を書き換えられる。
         args.onCertifyWindow?.();
         const rewritten = untrustedGitfile(tree);
         if (rewritten !== null) {
@@ -2645,6 +3338,11 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
     // repository THROUGH this pointer — so a rewrite landing in that window
     // was certified `ok`. The reuse arm asks in the other order for the same
     // reason.
+    // ポインタの問いをさらにもう一度、上のインデックス更新と下のインベントリ自身の spawn の
+    // 間で尋ねる。`status` は最大 `GIT_TIMEOUT_MS` 走り、`untrackedInventory` の
+    // `ls-files --others` と `--stage` はこのポインタ「経由で」リポジトリを解決する — なので
+    // その窓に入った書き換えが `ok` と認定されていた。再利用分岐は同じ理由で逆の順序で
+    // 尋ねる。
     args.onInventoryWindow?.();
     const rewrittenBeforeInventory = untrustedGitfile(tree);
     if (rewrittenBeforeInventory !== null) {
@@ -2662,6 +3360,9 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
     // mount outranks the tree's own on npm's PATH and on Node's resolution
     // walk, so certifying here would certify a tree whose commands are the
     // reviewed code's to choose.
+    // 認定されたツリーが「使われる」実行環境を、記録を書く前に尋ねる: マウント内の祖先の
+    // `node_modules` は npm の PATH と Node の解決走査でツリー自身のものより優先されるので、
+    // ここで認定すると、コマンドをレビュー対象コードが選べるツリーを認定することになる。
     const unfencedAfterBuild = unfencedResolutionAncestor(tree);
     if (unfencedAfterBuild !== null) {
       return unavailable(unfencedNote(unfencedAfterBuild));
@@ -2670,6 +3371,9 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
     // before it becomes a certification: an entry the fence cannot describe
     // — an escaping link to a directory — must not be written into the
     // record as though the pair beside it meant something.
+    // インベントリは「1 回だけ」取り、それが自分自身について言うことを、認定になる前に
+    // 判定する: フェンスが記述できないエントリ — ツリー外のディレクトリへのリンク — を、
+    // 隣の stat の組に意味があるかのように記録へ書いてはならない。
     let built: Record<string, BuiltTreeStat> | null;
     try {
       built = untrackedInventory(tree);
@@ -2685,6 +3389,13 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
       // subdirectory of a nested repository, or one past the walk's cap, is
       // enough — and the tree it certified could hold exactly the entry the
       // skipped check exists to refuse.
+      // 残留物の走査が例外を投げた。このモジュールの他のすべての分岐は「列挙できなかった」を
+      // 拒否として扱うのに、ここだけはかつて記述不能チェックを飛ばしたうえで
+      // `available: true` を返していた — 他のどこでもフェイルクローズする方向で、フェンスが
+      // フェイルオープンしていた。この例外はマウントの中から到達可能である: 入れ子
+      // リポジトリの読めないサブディレクトリや、走査の上限を超えるもので十分 — そして
+      // 認定されたツリーは、飛ばされたチェックが拒否するために存在するまさにそのエントリを
+      // 含みえた。
       return unavailable(
         `the base tree at ${baseSha.slice(0, 9)} was built, but its residue ` +
           'could not be enumerated, so there is nothing to certify it ' +
@@ -2704,6 +3415,11 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
     // the containerized build held it — a symlink there makes the write an
     // arbitrary host-file truncate, and a FIFO makes it a hang inside
     // `open(2)` that no surrounding `catch` can reach.
+    // ホスト側の記録がフェンスのすべてである。その隣でツリーの中には何も書かない: ツリー内の
+    // メモは、コンテナ化されたビルドがそこを保持していた数分間にレビュー対象コードがその
+    // パスに残したもの経由の、ホスト側の書き込みになる — そこにシンボリックリンクがあれば
+    // 書き込みは任意のホストファイルの切り詰めになり、FIFO があれば周囲のどの `catch` も
+    // 届かない `open(2)` 内のハングになる。
     try {
       recordBuiltTree(trustPath, identityMs, tree, {
         baseSha,
@@ -2715,6 +3431,10 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
       // call's answer stands — the build just succeeded in front of us —
       // and later shards decline on the missing record rather than reusing
       // what they cannot verify or discarding what a sibling may be using.
+      // 記録を書けなかった（ディスクフル、rename の破損）。「この」呼び出しの答えは
+      // 有効である — ビルドは目の前で成功したばかり — そして後の shard は、検証できない
+      // ものを再利用したり兄弟が使っているかもしれないものを破棄したりせず、記録の欠如を
+      // 理由に辞退する。
     }
     return {
       available: true,
@@ -2729,6 +3449,9 @@ export function runBaseTree(args: BaseTreeArgs): BaseTreeReport {
   }
 }
 
+// 【補足】yargs のコマンド定義。handler は runBaseTree() の結果を --out（親ディレクトリを
+// 作成してから）と stdout に JSON で書き、note を stderr にも出す。例外時は stderr に
+// メッセージを出して終了コード 1 にする。
 export const baseTreeCommand: CommandModule = {
   command: 'base-tree',
   describe:

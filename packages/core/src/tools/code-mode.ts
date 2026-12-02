@@ -12,12 +12,30 @@ import {
 import type { AnyDeclarativeTool } from './tools.js';
 import { ToolNames } from './tool-names.js';
 
+// 【補足】このファイルの役割: 「コードモード（code mode）」でのツール公開範囲の判定と、`exec` ツールの
+// 説明文（モデル向けプロンプト）を生成する。コードモードでは、モデルは個々のツールを直接呼ぶ代わりに
+// `exec` ツールに JavaScript を渡し、その中から `tools.<jsName>(args)` で各ツールを呼び出す。
+// - packages/core/src/tools/tool-registry.ts の getCodeModeFunctionDeclarations() / getCodeModeBindingPlan() が
+//   planCodeModeBindings() と buildExecDeclaration() でモデルに渡す宣言を組み立てる。
+// - packages/core/src/core/coreToolScheduler.ts が isCodeModeToolCallAllowed() で呼び出し可否を判定する。
+// - ToolMode は config.ts の getToolMode() の値で、権限管理・サブエージェント等が CodeModeOnly かを見る。
+// - 実際の JavaScript 実行環境は packages/core/src/code-mode/（host.ts / protocol.ts など）。
+
+// 【補足】ツールの公開区分（文字列リテラルのユニオン型）:
+//   'exec'               = exec ツール自身（モデルが直接呼ぶ）
+//   'direct-only'        = モデルが直接呼ぶだけで、exec 内の JavaScript からは呼べない制御系ツール
+//   'code-mode-callable' = exec 内から tools.xxx() で呼べる通常ツール
+//   'hidden'             = どちらからも見せない
 export type ToolExposure =
   | 'exec'
   | 'direct-only'
   | 'code-mode-callable'
   | 'hidden';
 
+// 【補足】ツールモードの定数。`as const` でプロパティを読み取り専用のリテラル型に固定し、
+// 下の同名の type で値のユニオン型（'direct' | 'code_mode_only'）を作る。値と型に同じ名前を使えるのは
+// TypeScript の特徴（値の名前空間と型の名前空間が別）で、Java の enum の代わりによく使われる書き方。
+// Direct = 従来どおり各ツールを直接公開、CodeModeOnly = exec 経由でのみ通常ツールを使わせる。
 export const ToolMode = {
   Direct: 'direct',
   CodeModeOnly: 'code_mode_only',
@@ -25,8 +43,12 @@ export const ToolMode = {
 
 export type ToolMode = (typeof ToolMode)[keyof typeof ToolMode];
 
+// 【補足】コードモードで完全に隠すツール名。
 const HIDDEN_TOOLS = new Set<string>(['tool_call']);
 
+// 【補足】exec 内の JavaScript からは呼ばせず、モデルの直接呼び出しに限るツール群。
+// ツール検索・サブエージェント・ユーザーへの質問・プランモード切替・ワークツリー操作など、
+// 会話の制御やユーザーとの対話・同意が絡むものをスクリプトから自動実行させないためと考えられる【推測】。
 const DIRECT_ONLY_TOOLS = new Set<string>([
   ToolNames.TOOL_SEARCH,
   ToolNames.AGENT,
@@ -39,11 +61,13 @@ const DIRECT_ONLY_TOOLS = new Set<string>([
   ToolNames.EXIT_WORKTREE,
   ToolNames.CREATE_SUB_SESSION,
   // Its confirmations are the user's consent to push and to run unattended.
+  // このツールの確認ダイアログは、push と無人実行に対するユーザーの同意そのものである（だから直接呼び出しに限る）。
   ToolNames.AUTOFIX_PR,
   'speak_to_user',
   'wait_threads',
 ]);
 
+// 【補足】ツール名から公開区分を判定する。判定順は exec → hidden → direct-only → それ以外は callable。
 export function getToolExposure(name: string): ToolExposure {
   if (name === ToolNames.EXEC) return 'exec';
   if (HIDDEN_TOOLS.has(name)) return 'hidden';
@@ -51,6 +75,10 @@ export function getToolExposure(name: string): ToolExposure {
   return 'code-mode-callable';
 }
 
+// 【補足】コードモード時にそのツール呼び出しを許可するか。source は呼び出し元:
+//   'code_mode' = exec 内の JavaScript から → callable なツールで、かつ allowedNames（あれば）に含まれる場合のみ
+//   'model'     = モデルの直接呼び出し → exec か direct-only のツールのみ
+// packages/core/src/core/coreToolScheduler.ts から呼ばれる。
 export function isCodeModeToolCallAllowed(
   name: string,
   source: 'model' | 'code_mode',
@@ -63,6 +91,8 @@ export function isCodeModeToolCallAllowed(
     : exposure === 'exec' || exposure === 'direct-only';
 }
 
+// 【補足】exec 内の `tools` オブジェクトに載せる 1 ツール分の束縛情報。name は登録名、jsName は
+// JavaScript の識別子として使える形に正規化した名前、deferred は遅延ツール（ツール検索で取得するもの）か。
 export interface CodeModeToolBinding {
   name: string;
   jsName: string;
@@ -71,6 +101,8 @@ export interface CodeModeToolBinding {
   deferred: boolean;
 }
 
+// 【補足】束縛計画。bindings は採用したツール、collisions は jsName が衝突して除外したツールの記録
+// （kept = 採用された側、omitted = 除外された側）。packages/core/src/code-mode/host-client.ts にも渡される。
 export interface CodeModeBindingPlan {
   bindings: CodeModeToolBinding[];
   collisions: Array<{
@@ -80,12 +112,20 @@ export interface CodeModeBindingPlan {
   }>;
 }
 
+// 【補足】ツール名を JavaScript の識別子に変換する。英数字・`_`・`$` 以外は `_` に置換し、
+// 先頭が数字なら `_` を前置する。例: 'mcp__github__get-issue' → 'mcp__github__get_issue'、'1tool' → '_1tool'。
 export function normalizeCodeModeToolName(name: string): string {
   const normalized = name.replace(/[^A-Za-z0-9_$]/g, '_');
   if (normalized.length === 0) return '_';
   return /^[A-Za-z_$]/.test(normalized) ? normalized : `_${normalized}`;
 }
 
+// 【補足】登録済みツールから exec 用の束縛計画を作る。
+//   1. 名前順にソート（結果を決定的にし、衝突時にどちらが残るかを安定させる。プロンプトキャッシュにも有利）
+//   2. callable でない・allowedNames に無いツールを除外
+//   3. jsName が既に使われていれば衝突として記録して除外、そうでなければ採用
+// isDeferred はレジストリ側から渡される判定関数（tool-registry.ts の isDeferredAndHidden():
+// 遅延ツールで、まだこのセッションでツール検索により公開されていないもの）。
 export function planCodeModeBindings(
   tools: AnyDeclarativeTool[],
   isDeferred: (name: string) => boolean,
@@ -120,6 +160,8 @@ export function planCodeModeBindings(
   return { bindings, collisions };
 }
 
+// 【補足】値が（配列でない）オブジェクトなら Record として返し、そうでなければ undefined。
+// unknown 型を安全に扱うための小さな型変換ヘルパー。
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -130,6 +172,10 @@ function literal(value: unknown): string {
   return value === undefined ? 'undefined' : JSON.stringify(value);
 }
 
+// 【補足】JSON Schema を TypeScript 風の型表記文字列に変換する（モデルに見せる関数シグネチャ用）。
+// anyOf/oneOf → `A | B`、enum/const → リテラルのユニオン、number は min/max をコメントで付記、
+// array → `Array<T>`、object → `{ "a": T; "b"?: U }`（required に無いものは `?` 付き、キー名順）。
+// 再帰的に処理し、解釈できないものは 'unknown' にする。
 function schemaToType(schema: unknown): string {
   const node = asRecord(schema);
   if (!node) return 'unknown';
@@ -195,11 +241,19 @@ function schemaToType(schema: unknown): string {
   return 'unknown';
 }
 
+// 【補足】1 ツール分の宣言行を作る。例: `tools.read_file(args: { "file_path": string }): Promise<CodeModeToolResult>;`
 export function describeCodeModeBinding(binding: CodeModeToolBinding): string {
   const params = schemaToType(binding.parametersJsonSchema);
   return `tools.${binding.jsName}(args: ${params}): Promise<CodeModeToolResult>;`;
 }
 
+// 【補足】exec ツールの説明文（モデルへのプロンプト）を組み立てる。内容は:
+//   - 実行環境の説明（隔離ランタイム、tools 経由の呼び出し、並列化の指針、結果は text()/image() 等で明示的に返す）
+//   - 使えるグローバル関数の一覧とメディアの上限
+//   - 使えるツールの型付き宣言と ALL_TOOLS メタデータ、名前衝突の一覧
+// searchAvailable が true（tool_search が使える）なら、遅延ツールの宣言は省き、tool_search で
+// スキーマを取得するよう指示する（プロンプトを短く保つため）。衝突一覧もこの場合は出さない。
+// 注意: 返り値のテンプレートリテラル内にある `//` 始まりの文字列はプロンプトの一部であり、コードのコメントではない。
 export function buildExecDescription(
   plan: CodeModeBindingPlan,
   searchAvailable = false,
@@ -254,6 +308,8 @@ ${JSON.stringify(allTools)}
 ${collisionText ? `\nName collisions:\n${collisionText}` : ''}`;
 }
 
+// 【補足】exec ツールのスキーマ（引数定義）はそのまま使い、description だけ動的に生成したものへ差し替えた
+// Function Calling 用の宣言（FunctionDeclaration）を返す。tool-registry.ts の getCodeModeFunctionDeclarations() から呼ばれる。
 export function buildExecDeclaration(
   execTool: AnyDeclarativeTool,
   plan: CodeModeBindingPlan,

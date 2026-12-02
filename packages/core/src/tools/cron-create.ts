@@ -1,6 +1,20 @@
 /**
  * cron_create tool — creates a new cron job (in-session or durable).
+ *
+ * 日本語
+ * cron_create ツール ―― 新しい cron ジョブ（セッション内限定、または永続（durable））を作成する。
  */
+
+// 【補足】このファイルの役割: モデルが「X 時にリマインドして」「5 分ごとに確認して」のような依頼を
+// 受けたときに、将来のある時刻にプロンプトをキュー投入する定期/単発ジョブを登録するツール。
+// - 登録: packages/core/src/config/config.ts で isCronEnabled() のときに遅延登録される。
+// - 実際のスケジューリングは packages/core/src/services/cronScheduler.ts の CronScheduler
+//   （create() / createDurable()）が行い、永続ジョブは packages/core/src/services/cronTasksFile.ts のファイルに書かれる。
+// - 「現在の会話に束縛」モード（sessionMode: 'current'）では、`qwen serve` デーモン経由で
+//   packages/cli/src/acp-integration/session/Session.ts が登録する作成関数を使う。
+// - ゲート（gate）は発火のたびにモデル外で実行されるシェルコマンドで、詳細は
+//   packages/core/src/services/cron-gate.ts。無人実行されるため権限確認（Monitor ツールと同じ exec ダイアログ）が重要。
+// - 関連ツール: cron-list.ts（一覧）、cron-delete.ts（削除）。
 
 import type {
   ToolCallConfirmationDetails,
@@ -32,7 +46,7 @@ import {
 } from '../utils/shell-utils.js';
 import { extractCommandRules } from '../utils/shellAstParser.js';
 
-/** "1 day" / "7 days" / "0.5 days". Callers handle the Infinity case. */
+/** "1 day" / "7 days" / "0.5 days". Callers handle the Infinity case. （日数を "1 day" / "7 days" / "0.5 days" の形に整形する。Infinity（無期限）の場合の扱いは呼び出し側の責任） */
 function formatDays(days: number): string {
   return days === 1 ? '1 day' : `${days} days`;
 }
@@ -42,6 +56,12 @@ function formatDays(days: number): string {
  * (settings / QWEN_CODE_CRON_MAX_AGE_DAYS) at construction time —
  * changing it requires a restart, so baking it into the static
  * description is safe. Infinity (setting 0) disables expiry.
+ *
+ * 日本語
+ * ツール説明文に入れる「有効期限」の段落。最大日数はツール生成時に設定
+ * （settings / 環境変数 QWEN_CODE_CRON_MAX_AGE_DAYS）から取る ―― 変更には再起動が必要なので、
+ * 静的な説明文に埋め込んでも安全。Infinity（設定値 0）は期限切れを無効にする。
+ * 【補足】この文はモデルに「ユーザーに期限を伝えよ」と指示するプロンプトの一部になる。
  */
 function recurringExpiryBlurb(maxAgeDays: number): string {
   if (!Number.isFinite(maxAgeDays)) {
@@ -60,21 +80,26 @@ function recurringExpiryBlurb(maxAgeDays: number): string {
   );
 }
 
+// 【補足】モデルから渡される引数。cron は 5 フィールドの cron 式（ローカル時刻）、prompt は発火時に
+// キュー投入する指示文、recurring は既定 true（定期）、durable は既定 false（メモリのみ）、
+// sessionMode は文字列リテラルのユニオン型（'unbound' | 'current' のどちらかしか取れない。Java の enum に近い）。
 export interface CronCreateParams {
   cron: string;
   prompt: string;
   recurring?: boolean;
   durable?: boolean;
   sessionMode?: 'unbound' | 'current';
-  /** Shell command run at each fire, outside the model; see cron-gate.ts. */
+  /** Shell command run at each fire, outside the model; see cron-gate.ts. （発火のたびにモデル外で実行されるシェルコマンド。cron-gate.ts 参照） */
   gate?: string;
 }
 
+// 【補足】1 回の cron_create 呼び出し。確認ダイアログ（getConfirmationDetails）→ 権限判定
+// （getDefaultPermission）→ 実行（execute）の順にツールスケジューラから呼ばれる。
 class CronCreateInvocation extends BaseToolInvocation<
   CronCreateParams,
   ToolResult
 > {
-  /** The exec dialog for the gate was answered with a proceed outcome. */
+  /** The exec dialog for the gate was answered with a proceed outcome. （ゲート用の exec ダイアログに「続行」系の回答があったか） */
   private gateConfirmed = false;
 
   constructor(
@@ -96,6 +121,16 @@ class CronCreateInvocation extends BaseToolInvocation<
    * also lets the scheduler run it after a restart. The command shown is the
    * string the scheduler persists and runs, not Monitor's re-spelled spawn
    * command. Without a gate the generic info dialog stands.
+   *
+   * 日本語
+   * ゲートは無人で実行されるシェルコマンドなので、その確認ダイアログは同じコマンドに対して `Monitor` が
+   * 出す exec ダイアログ（コマンド、そのルートコマンド、`Monitor(...)` ルール）と同じにする。こうすると
+   * 「常に許可」で保存されるルールが、再起動後にスケジューラがそのコマンドを実行することも許可する。
+   * 表示するコマンドは、スケジューラが保存して実行する文字列そのものであり、Monitor が書き直した
+   * 起動用コマンドではない。ゲートが無ければ汎用の情報ダイアログのままにする。
+   * 【補足】手順: 1) ゲートを正規化 2) シェル AST から権限ルール候補を抽出（失敗時はコマンド全体を 1 ルールに）
+   * 3) 警告（無人実行である旨 + 危険なシェル構文の警告）を付けた exec ダイアログを返す
+   * 4) onConfirm で proceed_* が選ばれたら gateConfirmed を立てる（後で assertGateApproved() が参照）。
    */
   override async getConfirmationDetails(
     abortSignal: AbortSignal,
@@ -110,6 +145,7 @@ class CronCreateInvocation extends BaseToolInvocation<
       ].map((rule) => `Monitor(${rule})`);
     } catch {
       // Conservative fallback below: a rule for the whole command.
+      // 下で保守的なフォールバックを行う: コマンド全体に対する 1 つのルール。
     }
     if (permissionRules.length === 0) {
       permissionRules = [`Monitor(${normalized.safetyCommand})`];
@@ -129,6 +165,7 @@ class CronCreateInvocation extends BaseToolInvocation<
         _payload?: ToolConfirmationPayload,
       ) => {
         // Every approving outcome is a `proceed_*` value; cancel is not.
+        // 承認系の結果はすべて `proceed_*` という値で、キャンセルはそうではない。
         if (String(outcome).startsWith('proceed_')) this.gateConfirmed = true;
       },
     };
@@ -151,6 +188,24 @@ class CronCreateInvocation extends BaseToolInvocation<
    * its input — unless that bare allow rule took the allow fast path around
    * it, in which case nobody has looked at the command and it is held to the
    * default-mode check.
+   *
+   * 日本語
+   * ゲートを `monitor` コマンドとして明示的に拒否（deny）するルールがあれば、どのモードでも、ダイアログでの
+   * 承認があってもタスクを拒否する: ランナーは毎回の発火時に何よりも先に deny をチェックするので、
+   * そのようなタスクは必ずブロックされるだけになる。
+   *
+   * それ以外の場合、このツールがシェルコマンドを実行できなかった頃に保存された素の `cron_create` 許可ルールが、
+   * 単独でゲートを承認してはならない。ダイアログが出ず、かつそのモードなら確認を求めていたはずの場合、
+   * ゲートは `monitor` コマンドとして通る必要がある: 保存済みの `Monitor(...)`/`Bash(...)` ルール、
+   * または読み取り専用チェックによって。
+   *
+   * Yolo モードは何も確認せず、いずれにせよ Yolo モードではゲートは無人実行される。Auto モードの安全網は
+   * 分類器（classifier）で、分類器は入力にゲートを含めて判断する ―― ただし、素の許可ルールが分類器を
+   * 迂回する「許可の高速経路」を通った場合は誰もコマンドを見ていないので、既定モードと同じチェックを課す。
+   *
+   * 【補足】判定順: deny → ダイアログ承認済み → YOLO → AUTO（cron_create 自体が allow ルールで
+   * 高速通過していなければ分類器が見たので OK）→ monitor として allow なら OK → それ以外は例外。
+   * `this.config.getPermissionManager?.()` の `?.()` は「メソッドが存在すれば呼ぶ」オプショナル呼び出し。
    */
   private async assertGateApproved(gate: string): Promise<void> {
     const pm = this.config.getPermissionManager?.();
@@ -172,6 +227,10 @@ class CronCreateInvocation extends BaseToolInvocation<
       // The same context the permission flow evaluated for this call, so a
       // rule that took the allow fast path there — bare, or scoped to these
       // parameters (`cron_create(prompt:…)`) — is seen here too.
+      // この呼び出しで権限フローが評価したのと同じコンテキストを使う。こうすると、そこで許可の高速経路を
+      // 通ったルール ―― 素のルールでも、これらのパラメータに絞ったルール（`cron_create(prompt:…)`）でも ――
+      // がここでも見える。
+      // 【補足】`as unknown as Record<string, unknown>` は型の互換性がない変換を強制する二段階キャスト。
       const toolDecision = await pm?.evaluate(
         buildPermissionCheckContext(
           ToolNames.CRON_CREATE,
@@ -194,11 +253,27 @@ class CronCreateInvocation extends BaseToolInvocation<
    * `finalPermission === 'allow'` — the classifier never runs and an
    * arbitrary scheduled prompt is silently approved. `'ask'` routes
    * the call through the classifier (or manual approval in DEFAULT).
+   *
+   * 日本語
+   * 予約されたプロンプトは cron の発火時にエージェントに対して実行され、全ツールへのアクセス権を持つ。
+   * CronCreateTool の L3（ツール既定）の権限を 'allow' にしてはならない。AUTO モードは
+   * `finalPermission === 'allow'` のとき L4 で短絡するため、分類器が一切走らず、任意の予約プロンプトが
+   * 黙って承認されてしまう。`'ask'` にすると、呼び出しが分類器（DEFAULT モードでは手動承認）を通る。
+   * 【補足】L3 / L4 は権限判定の段階を指す（packages/core/src/core/permissionFlow.ts:
+   * L3 = ツール固有の既定権限、L4 = PermissionManager のルールによる上書き）。
    */
   override async getDefaultPermission(): Promise<PermissionDecision> {
     return 'ask';
   }
 
+  // 【補足】実行の流れ:
+  //   1. 引数の既定値を解決（recurring は未指定なら true、durable は明示 true のみ）
+  //   2. standalone セッションでの永続ジョブは不可
+  //   3. cron 式の構文検証と「実在する日付に一致するか」の検証
+  //   4. sessionMode/gate の組み合わせ検証とゲート承認チェック
+  //   5. current モードならデーモンの作成関数、それ以外はローカルの CronScheduler でジョブ作成
+  //   6. モデル向け（保存先・期限・ゲートの説明付き）とユーザー向けの結果文を組み立てる
+  // 例外はすべて catch して error 付きの ToolResult に変換する（モデルにエラー内容を伝えるため）。
   async execute(): Promise<ToolResult> {
     const recurring = this.params.recurring !== false;
     const durable = this.params.durable === true;
@@ -220,10 +295,13 @@ class CronCreateInvocation extends BaseToolInvocation<
 
     try {
       // Validate cron expression before creating the job
+      // ジョブを作る前に cron 式を検証する
       parseCron(this.params.cron);
       // Reject expressions that parse but never match a real date
       // (e.g. "0 0 30 2 *") — otherwise the job would be accepted and
       // silently never fire. Throws with a clear message.
+      // 構文としては正しいが実在する日付に一致しない式（例: "0 0 30 2 *" = 2 月 30 日）を拒否する ――
+      // さもないとジョブが受理されたまま黙って一度も発火しない。分かりやすいメッセージ付きで例外を投げる。
       nextFireTime(this.params.cron, new Date());
 
       if (useCurrentSession && !durable) {
@@ -233,6 +311,7 @@ class CronCreateInvocation extends BaseToolInvocation<
       }
       // A one-shot has no next slot: a quiet gate would consume it with
       // nothing delivered and no trace.
+      // 単発ジョブには次のスロットが無い: ゲートが何も出力しないと、何も届けず痕跡も残さずに消費されてしまう。
       if (gate && !recurring) {
         throw new Error(
           'A gate needs a recurring task: a one-shot whose gate prints nothing would be consumed with nothing delivered. Schedule it recurring (it still auto-expires) and delete it when done.',
@@ -242,6 +321,9 @@ class CronCreateInvocation extends BaseToolInvocation<
 
       let job: { id: string; cronExpr: string };
       if (useCurrentSession) {
+        // 【補足】current モード: デーモン（`qwen serve`）経由でこの会話に束縛したタスクを作る。
+        // creator は packages/cli/src/acp-integration/session/Session.ts がデーモン稼働時のみ登録する関数。
+        // promptId は AsyncLocalStorage（promptIdContext）から取得する、現在処理中のプロンプトの ID。
         const creator = this.config.getCurrentSessionScheduledTaskCreator();
         const promptId = promptIdContext.getStore();
         if (!creator || !promptId) {
@@ -258,6 +340,8 @@ class CronCreateInvocation extends BaseToolInvocation<
         });
         // A daemon that predates gated tasks stored the task without its
         // gate: left alone it would run the prompt at every slot.
+        // ゲート付きタスクに未対応の古いデーモンは、タスクをゲート無しで保存してしまう: 放置すると毎スロットで
+        // プロンプトが実行される。そのため削除してエラーにする（削除にも失敗したらその旨を伝える）。
         if (gate && created.gate !== gate) {
           try {
             await scheduler.removeDurable(
@@ -275,11 +359,15 @@ class CronCreateInvocation extends BaseToolInvocation<
         }
         // The daemon writes the task and this session's scheduler installs
         // it on its next reload; carry the confirmation over to that job.
+        // タスクはデーモンが書き込み、このセッションのスケジューラは次の再読み込みでそれを組み込む。
+        // 今回の確認（承認）をそのジョブへ引き継ぐ。
         if (gate) {
           scheduler.approveGate(created.id, gate, this.config.getSessionId());
         }
         job = { id: created.id, cronExpr: created.cron };
       } else {
+        // 【補足】通常モード: durable ならファイルにも書く createDurable()（非同期）、
+        // そうでなければメモリ上のみの create()（同期）を使う。
         const created = durable
           ? await scheduler.createDurable(
               this.params.cron,
@@ -291,10 +379,14 @@ class CronCreateInvocation extends BaseToolInvocation<
         // The command was confirmed just now (dialog, classifier or a
         // permissive mode); the runner trusts that until a restart, where a
         // saved rule or the approval mode decides instead.
+        // コマンドはたった今確認された（ダイアログ、分類器、または許可的なモードで）。ランナーは再起動までは
+        // それを信頼し、再起動後は保存済みのルールか承認モードが代わりに判断する。
         if (gate) created.gateApproved = true;
         job = created;
       }
 
+      // 【補足】ここから結果文の組み立て。returnDisplay はユーザー向けの 1 行、llmContent はモデル向けで、
+      // 保存先・自動期限切れ・ゲートの動作を説明し、モデルがユーザーに正しく伝えられるようにする。
       const display = humanReadableCron(job.cronExpr);
       const returnDisplay = `Scheduled ${job.id} (${display})${durable ? ' [durable]' : ''}${useCurrentSession ? ' [current conversation]' : ''}${gate ? ' [gated]' : ''}`;
 
@@ -333,9 +425,13 @@ export class CronCreateTool extends BaseDeclarativeTool<
 > {
   static readonly Name = ToolNames.CRON_CREATE;
 
+  // 【補足】ツールの説明文（下記の長い文字列）はモデルへのプロンプトそのもの。cron 式の書き方、単発/定期の
+  // 使い分け、:00/:30 を避ける（全ユーザーの要求が同時刻に集中して API に負荷がかかるのを防ぐ）指示、
+  // 永続化・セッション束縛・ゲート・実行時の挙動・期限切れを説明している。
   constructor(private config: Config) {
     // Resolved once: each call re-reads/re-parses the env var and an
     // invalid value would warn on every call site below.
+    // 一度だけ解決する: 呼び出すたびに環境変数を読み直して解析し、不正な値なら下の各使用箇所で毎回警告が出てしまうため。
     const maxAgeDays = config.getCronRecurringMaxAgeDays();
     super(
       CronCreateTool.Name,
@@ -413,10 +509,10 @@ export class CronCreateTool extends BaseDeclarativeTool<
         required: ['cron', 'prompt'],
         additionalProperties: false,
       },
-      true, // isOutputMarkdown
-      false, // canUpdateOutput
-      true, // shouldDefer — scheduling is infrequent
-      false, // alwaysLoad
+      true, // isOutputMarkdown （出力を Markdown として描画する）
+      false, // canUpdateOutput （実行中に出力を逐次更新しない）
+      true, // shouldDefer — scheduling is infrequent （スケジュール登録は頻度が低いので遅延ロード）
+      false, // alwaysLoad （常時ロードはしない）
       'cron schedule reminder recurring timer',
     );
   }
@@ -427,6 +523,8 @@ export class CronCreateTool extends BaseDeclarativeTool<
     return new CronCreateInvocation(this.config, params);
   }
 
+  // 【補足】実行前の引数検証。prompt が空でないこと、gate があれば cron-gate.ts の gateCommandError() で
+  // 空コマンド・長さ上限などを検査する。エラー文字列を返すと実行されない。
   protected override validateToolParamValues(
     params: CronCreateParams,
   ): string | null {
@@ -447,6 +545,13 @@ export class CronCreateTool extends BaseDeclarativeTool<
    * this override the default projection returns `''` and the classifier
    * sees `cron_create({})` — blind to what the agent will be asked to
    * do in 8 hours.
+   *
+   * 日本語
+   * プロンプトと周期を分類器（Auto モードの安全判定）に渡す。予約されたプロンプトは発火時にキュー投入され
+   * エージェントに対して実行されるので、直接のコマンドと同じ審査を通す必要がある。このオーバーライドが
+   * 無いと既定の射影は `''` を返し、分類器には `cron_create({})` しか見えない ―― 8 時間後にエージェントが
+   * 何を頼まれるのか分からない状態になる。
+   * 【補足】未指定の引数は execute() と同じ既定値で埋めて渡す（`??` は null/undefined のときだけ右辺を使う演算子）。
    */
   override toAutoClassifierInput(
     params: CronCreateParams,
@@ -458,6 +563,7 @@ export class CronCreateTool extends BaseDeclarativeTool<
       durable: params.durable ?? false,
       sessionMode: params.sessionMode ?? 'unbound',
       // The gate is a shell command that will run unattended on the schedule.
+      // ゲートはスケジュールどおりに無人実行されるシェルコマンドなので、分類器にも見せる。
       ...(params.gate ? { gate: params.gate } : {}),
     };
   }

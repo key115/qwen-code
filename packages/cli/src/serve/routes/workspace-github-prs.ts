@@ -26,9 +26,21 @@ import {
 } from '../workspace-route-runtime.js';
 import { applyReadHeaders } from './workspace-file-read.js';
 
+// 【補足】このファイルの役割: `qwen serve` デーモンの GitHub Pull Request 関連ルートを登録する。
+// - `GET  /workspaces/:workspace/github/prs`                PR 一覧（CI 状態のロールアップ付き、TTL キャッシュあり）
+// - `GET  /workspaces/:workspace/github/prs/:number/files`  PR の変更ファイル一覧（同時リクエストを合流）
+// - `POST /workspaces/:workspace/github/prs/create`         PR 作成（mutate({ strict: true }) で認可）
+// - `GET  /workspaces/:workspace/github/default-branch`     既定ブランチ名（取得できなければ 'origin/main'）
+// 実処理はデーモンのホストにある GitHub CLI（`gh`）を子プロセスで起動する
+// packages/core/src/utils/github-prs.ts（fetchGitHubPullRequests など）。
+// gh のエラー文にはホストの絶対パスが含まれうるので、伏せ字にしてからクライアントへ返す。
+// 呼び出し元: packages/cli/src/serve/server.ts の registerWorkspaceQualifiedGitHubPrsRoutes(...)。
+
+// 【補足】PR 一覧キャッシュの既定 TTL（60 秒）。`60_000` の `_` は数値区切り文字で、Java と同じく可読性のためのもの。
 const DEFAULT_CACHE_TTL_MS = 60_000;
 const debugLogger = createDebugLogger('GITHUB_PRS');
 
+// 【補足】メッセージ中のワークスペースパス（完全一致）を `<workspace>` に置換する。
 function sanitizeMessage(message: string, workspaceCwd: string): string {
   return message.split(workspaceCwd).join('<workspace>');
 }
@@ -36,6 +48,10 @@ function sanitizeMessage(message: string, workspaceCwd: string): string {
 // The resolved fallback binary can contain spaces (`/Users/John Smith/...`),
 // which a whitespace-bounded token sweep cannot own; redacting the exact value
 // the producer reported removes it whole.
+//
+// 日本語
+// 解決されたフォールバックのバイナリパスは空白を含みうる（`/Users/John Smith/...`）ので、空白区切りの
+// トークン一掃では担当できない。生成側が報告した正確な値を伏せ字にすれば、丸ごと取り除ける。
 function redactKnownValue(message: string, value: string | undefined): string {
   return value === undefined || value === ''
     ? message
@@ -54,6 +70,18 @@ function redactKnownValue(message: string, value: string | undefined): string {
 // from gh's own stderr, `` `/Users/…` `` from Node), while `:` and `/` stay
 // excluded so `https://…` and a mid-path slash are never re-matched, and `>`
 // stays excluded so the `<workspace>/sub` label survives.
+//
+// 日本語
+// 解決された gh のバイナリはインストール先の絶対パスでありうる（launchd 形式のデーモンの PATH には
+// パッケージマネージャの bin ディレクトリが含まれない）し、Node の spawn エラーはそれを埋め込む —
+// gh 自身の stderr も同様。どんな文に包まれていても、生き残った絶対パスのトークンをすべて一掃する。
+// これは既知の 2 つのパス置換の「後」（それらが自分のペイロードにラベルを付けられるように）、かつ
+// 呼び出し元が切り詰める「前」に行う: 表示上限が、伏せ字にする前のパスを途中で切ってはならない。
+//
+// 否定後読み（negative lookbehind）がトークンの開始判定を正確に保つ: `=`、`,`、`[`、バッククォートの後に
+// くっついたパスもパスである（gh 自身の stderr の `open=/Users/…`、Node の `` `/Users/…` ``）。一方 `:` と `/` は
+// 除外したままにして `https://…` やパス途中のスラッシュに再度一致しないようにし、`>` も除外したままにして
+// `<workspace>/sub` のラベルが残るようにする。
 function sweepAbsolutePaths(message: string): string {
   return message.replace(
     /(?<![\w~.:/\\<>-])(?:\/|[A-Za-z]:[\\/]|\\\\)[^\s'"<>]*/g,
@@ -61,13 +89,15 @@ function sweepAbsolutePaths(message: string): string {
   );
 }
 
+// 【補足】ルート登録本体。キャッシュはこの関数のクロージャ内に閉じ込められ、server.ts から 1 回だけ
+// 呼ばれるので、デーモンプロセスにつき 1 つのキャッシュになる。
 export function registerWorkspaceQualifiedGitHubPrsRoutes(
   app: Application,
   deps: {
     workspaceRegistry: WorkspaceRegistry;
     sendBridgeError: SendBridgeError;
     mutate: (opts?: { strict?: boolean }) => RequestHandler;
-    /** Coalescing/refresh window for the cached PR list. Defaults to 60s. */
+    /** Coalescing/refresh window for the cached PR list. Defaults to 60s. （キャッシュした PR 一覧の合流・更新ウィンドウ。既定は 60 秒） */
     cacheTtlMs?: number;
   },
 ): void {
@@ -81,12 +111,26 @@ export function registerWorkspaceQualifiedGitHubPrsRoutes(
   // settles. Only `ok` results are cached — `cli_unavailable` / `failed` /
   // `not_a_repo` clear the entry so the next open retries (gh may since have
   // been installed or authed, or the workspace may have become a repo).
+  //
+  // 日本語
+  // クロージャスコープで、ワークスペースごとの PR キャッシュ（1 プロセスに 1 デーモン）。CI ロールアップ付きの
+  // `gh pr list` が遅い部分（GitHub との往復で数秒）で、パネルはちらっと見るものなので、短い TTL で
+  // 繰り返し開いたときに即座に表示できる。読み込み中のものは経過時間に関係なく再利用するので、
+  // TTL より長くかかっても同時に開いた要求は 1 つの `gh` 起動を共有する。TTL の窓は読み込みが
+  // 完了してから始まる。キャッシュするのは `ok` の結果だけ — `cli_unavailable` / `failed` /
+  // `not_a_repo` はエントリを消して次回に再試行させる（その間に gh がインストール・認証されたり、
+  // ワークスペースがリポジトリになったりしているかもしれないため）。
+  // 【補足】settledAt が null = 読み込み中。キャッシュには結果ではなく Promise を入れるので、
+  // 読み込み中の同時リクエストも同じ Promise を await できる（single-flight パターン）。
   interface PrsCacheEntry {
     promise: Promise<FetchGitHubPullRequestsResult>;
     settledAt: number | null;
   }
   const cache = new Map<string, PrsCacheEntry>();
 
+  // 【補足】キャッシュが新鮮（読み込み中 or TTL 内）ならそれを返し、そうでなければ gh を起動する。
+  // `.then` 内の `cache.get(workspaceCwd) !== entry` チェックは、その後に別エントリへ差し替わっていた
+  // 場合に古い結果で上書き・削除しないためのもの。
   const getPullRequests = (
     workspaceCwd: string,
     env?: Readonly<Record<string, string | undefined>>,
@@ -120,6 +164,12 @@ export function registerWorkspaceQualifiedGitHubPrsRoutes(
   // cwd+number+repo share one `gh` spawn, mirroring the PR-list cache's
   // pending-load reuse. Entries clear once settled so a later open re-reads
   // fresh data rather than a stale snapshot.
+  //
+  // 日本語
+  // ファイル一覧ルートの実行中リクエストの合流: 同じ cwd + 番号 + repo への同時リクエストは
+  // 1 つの `gh` 起動を共有する（PR 一覧キャッシュの読み込み中再利用と同じ考え方）。エントリは完了時に
+  // 消すので、後で開いたときは古いスナップショットではなく新しいデータを読む。
+  // 【補足】キーの区切りに `\u0000`（NUL 文字）を使い、値に含まれうる文字との衝突を避けている。
   const prFilesInFlight = new Map<
     string,
     Promise<FetchGitHubPullRequestFilesResult>
@@ -142,6 +192,9 @@ export function registerWorkspaceQualifiedGitHubPrsRoutes(
     return promise;
   };
 
+  // 【補足】PR 一覧。キャッシュキーは runtime.workspaceCwd で、このルートは `?cwd=` を見ない。
+  // result.kind（判別共用体）で応答を切り替える: ok → 200、not_a_repo → available: false の 200、
+  // cli_unavailable → 502（gh 未インストール）、failed → 伏せ字済みメッセージで 502。
   app.get('/workspaces/:workspace/github/prs', async (req, res) => {
     const route = 'GET /workspaces/:workspace/github/prs';
     const runtime = resolveWorkspaceRuntimeFromParam(
@@ -187,6 +240,9 @@ export function registerWorkspaceQualifiedGitHubPrsRoutes(
           // Raw text stays server-side: the wire body is redacted, and the
           // sweep deletes exactly the token an operator needs to tell which
           // binary or config file failed.
+          // 生のテキストはサーバー側に留める: 送信されるボディは伏せ字済みで、一掃処理は運用者が
+          // どのバイナリや設定ファイルが失敗したかを知るのに必要なトークンこそを消してしまうため
+          // （だからデバッグログにだけ生のメッセージを残す）。
           debugLogger.debug('GitHub PR list failed', {
             workspaceCwd: runtime.workspaceCwd,
             gitRoot: result.gitRoot,
@@ -194,6 +250,9 @@ export function registerWorkspaceQualifiedGitHubPrsRoutes(
           });
           // Sanitize workspace paths before truncating so a path straddling
           // the display boundary is redacted rather than cut mid-token.
+          // 切り詰める前にワークスペースのパスを伏せ字にし、表示境界をまたぐパスがトークンの途中で
+          // 切れるのではなく伏せ字にされるようにする。
+          // 【補足】適用順: gh バイナリパス → ワークスペース cwd → Git ルート → 残りの絶対パス一掃 → 長さ制限。
           const error = sweepAbsolutePaths(
             sanitizeMessage(
               sanitizeMessage(
@@ -210,6 +269,7 @@ export function registerWorkspaceQualifiedGitHubPrsRoutes(
           });
           return;
         }
+        // 【補足】型上は到達しないはずの分岐（網羅性の保険）。新しい kind が追加された場合に検出する。
         default:
           throw new Error(
             `unexpected fetchGitHubPullRequests result: ${JSON.stringify(result)}`,
@@ -220,6 +280,8 @@ export function registerWorkspaceQualifiedGitHubPrsRoutes(
     }
   });
 
+  // 【補足】PR の変更ファイル一覧。:number は正の整数のみ。`?cwd=`（セッション worktree）と
+  // `?repo=`（別リポジトリ・Enterprise ホストの PR の場合）を受け付ける。
   app.get(
     '/workspaces/:workspace/github/prs/:number/files',
     async (req, res) => {
@@ -258,6 +320,13 @@ export function registerWorkspaceQualifiedGitHubPrsRoutes(
       // value is not a slug, so reject both rather than silently dropping them
       // and answering with a same-numbered local PR. The core helper validates
       // the slug before `gh --repo`.
+      //
+      // 日本語
+      // 紐づいた PR がセッションのチェックアウトとは別のリポジトリ（または Enterprise ホスト）にある場合の、
+      // 任意の [host/]owner/repo 指定。未指定（番号をセッションのリポジトリで解決する）と、指定されたが
+      // 使えない値を区別する: 重複したキーは配列としてパースされ、空の値はスラッグではないので、
+      // どちらも黙って捨てて同じ番号のローカル PR を返すのではなく拒否する。core のヘルパーが
+      // `gh --repo` の前にスラッグを検証する。
       const rawRepo = req.query['repo'];
       let repo: string | undefined;
       if (rawRepo !== undefined) {
@@ -314,6 +383,9 @@ export function registerWorkspaceQualifiedGitHubPrsRoutes(
             // helper refuses it before any process starts. Classify by the
             // machine-readable reason, not the prose — a reword of the message
             // must not silently turn this into a retryable 502.
+            // 不正なスラッグは gh の失敗ではなく呼び出し元のエラー: core のヘルパーはプロセスを起動する前に
+            // それを拒否する。文章ではなく機械可読な reason で分類する — メッセージの言い回しが変わっても、
+            // これが黙って再試行可能な 502 に変わってはならない。
             if (result.reason === 'invalid_repo') {
               res.status(400).json({
                 errorKind: 'parse_error',
@@ -354,6 +426,9 @@ export function registerWorkspaceQualifiedGitHubPrsRoutes(
     },
   );
 
+  // 【補足】PR 作成。ボディ: title（必須）、body / base / head（任意の文字列）。成功時は 201 Created で
+  // 作成された PR の URL と番号を返す。gh は `?cwd=` で解決したディレクトリ（セッション worktree 可）で実行される。
+  // `as const` により配列要素がリテラル型 'body' | 'base' | 'head' となり、body[field] のキーとして型安全に使える。
   app.post(
     '/workspaces/:workspace/github/prs/create',
     deps.mutate({ strict: true }),
@@ -426,6 +501,7 @@ export function registerWorkspaceQualifiedGitHubPrsRoutes(
             return;
           case 'failed':
             // Raw text stays server-side; the wire body is redacted.
+            // 生のテキストはサーバー側に留め、送信するボディは伏せ字にする。
             debugLogger.debug('GitHub PR create failed', {
               workspaceCwd: runtime.workspaceCwd,
               gitRoot: result.gitRoot,
@@ -433,6 +509,8 @@ export function registerWorkspaceQualifiedGitHubPrsRoutes(
             });
             // Sanitize both the workspace cwd and the git root (gh runs at the
             // git root, which may be a parent of the workspace) before truncating.
+            // 切り詰める前に、ワークスペースの cwd と Git ルートの両方を伏せ字にする（gh は Git ルートで
+            // 実行され、それはワークスペースの親ディレクトリでありうるため）。
             res.status(502).json({
               error: sweepAbsolutePaths(
                 sanitizeMessage(
@@ -456,6 +534,8 @@ export function registerWorkspaceQualifiedGitHubPrsRoutes(
     },
   );
 
+  // 【補足】既定ブランチ名を返す。判定できなければ（null/undefined）'origin/main' を既定値として返す。
+  // PR 作成ダイアログの base 初期値などに使われる【推測】。
   app.get('/workspaces/:workspace/github/default-branch', async (req, res) => {
     const route = 'GET /workspaces/:workspace/github/default-branch';
     const runtime = resolveWorkspaceRuntimeFromParam(
