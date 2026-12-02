@@ -5,6 +5,18 @@
  */
 
 // Japanese translations for Qwen Code CLI
+// Qwen Code CLI の日本語訳
+//
+// 【補足】このファイルの役割: CLI の UI 文言の日本語辞書（TranslationDict）。
+// キーは英語の原文、値は日本語訳。`{{name}}` はプレースホルダーで、
+// packages/cli/src/i18n/index.ts の t(key, params) が interpolate() で実引数に置き換える。
+// 読み込みは同ファイルの loadTranslationsAsync() が担い、~/.qwen/locales/ja.js（ユーザー上書き）→
+// ビルド済み dist/locales/ja.js → バンドル内の ./locales/ja.js の順に動的 import() で探す。
+// キーが無い場合は t() が英語のキーをそのまま返す（英語フォールバック）。
+// 値に配列を置いたキーは ta() で取得する。英語へのフォールバックを禁止するキーは
+// packages/cli/src/i18n/mustTranslateKeys.ts に列挙され、テストで訳の有無が検査される。
+// 【補足】`export default { ... }` は ESM のデフォルトエクスポート。Java の static な Map 定数に近いが、
+// キーは識別子として有効なら引用符を省略できる（例: `user:`）。
 
 export default {
   user: 'ユーザー',

@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: セッションのトランスクリプト（`<sessionId>.jsonl`、ChatRecord を
+// 1 行 1 レコードで追記したログ）を読み取り専用で解析する「リーダー」の中核。
+// 主な機能:
+//   1. JSONL を走査して uuid → バイト位置（セグメント）の索引 TranscriptIndex を作り、
+//      プロセス内 LRU キャッシュ（indexCache）に保持する（追記分だけ再走査する増分構築あり）。
+//   2. その索引を使い、ページ単位（前方/後方）の読み出し、ターン一覧（ナビゲーション）、
+//      セッション再開（resume）用のランタイム状態の復元（SessionRestoreProjection）を行う。
+//   3. ページング用カーソル/スナップショットを HMAC 署名付き base64url 文字列として発行・検証する。
+//   4. 「最後のユーザー入力時刻」をサイドカーファイル（session-prompt-time-sidecar.ts）と併用して求める。
+// 書き込み側は chatRecordingService.ts（ChatRecord の定義もそこ）。daemon の HTTP ルートや
+// Managed セッション（managed-runtime/）からも呼ばれる。巨大ファイル対策としてサイズ上限・
+// 協調的 yield（CooperativeReadScheduler）・同時構築数制限（TranscriptBuildSemaphore）を備える。
+
 import {
   mergeHookExecution,
   parseHookLifecycle,
@@ -129,6 +142,10 @@ import {
 // `limit` counts active ChatRecords (replay uuids), not replay events: one
 // record can produce several events, and a backward page may expand past
 // `limit` to keep turn and tool-call/result boundaries intact.
+// `limit` は再生（replay）イベント数ではなく、有効な ChatRecord（replay uuid）の数を数える。
+// 1 レコードが複数イベントを生むことがあり、後方ページはターンやツール呼び出し/結果の
+// 境界を壊さないよう `limit` を超えて広がることがある。
+// 【補足】以下はページサイズ・バイト上限などの定数群。*_BYTES はすべてバイト単位。
 export const SESSION_TRANSCRIPT_DEFAULT_LIMIT = 100;
 export const SESSION_TRANSCRIPT_MAX_LIMIT = 500;
 export const SESSION_TRANSCRIPT_CURSOR_VERSION = 1 as const;
@@ -147,6 +164,15 @@ export const SESSION_TRANSCRIPT_MAX_PAGE_BYTES = 4 * 1024 * 1024;
 // both caps (the always-take-one-record rule admits it so pagination
 // cannot dead-end), in which case that anchor reports
 // transcript_page_too_large.
+//
+// 日本語
+// 後方ページ 1 回分のソースバイト数のハード上限。ターン境界合わせやペア（ツール呼び出し/結果）
+// 拡張によって、緩い選択予算 `maxBytes` を超えて追加される分もすべて含めて数える。
+// これは最後の安全弁であり唯一の制限ではない: 各拡張は呼び出し元の `maxBytes` の一定倍にも
+// 制限される。workspace ルートはシリアライズ後のレスポンスをこの値の 2 倍で打ち切り、
+// エンベロープ分の余裕を残す。ただし集約済みの単一レコードは両方の上限を超え得る
+// （ページングが行き詰まらないよう「必ず 1 レコードは取る」規則がそれを許容する）。
+// その場合そのアンカーは transcript_page_too_large を報告する。
 export const SESSION_TRANSCRIPT_MAX_EXPANDED_PAGE_BYTES = 16 * 1024 * 1024;
 
 export class InvalidSessionTranscriptCursorError extends Error {
@@ -231,13 +257,16 @@ export interface SessionTranscriptCursorState {
   fileIdentity: SessionTranscriptFileIdentity;
   snapshotSize: number;
   position: number;
-  /** Omitted for legacy oldest-to-newest cursors. */
+  /** Omitted for legacy oldest-to-newest cursors. （従来の古い→新しい順カーソルでは省略される） */
   direction?: 'backward';
   leafUuid: string;
   startTime: string;
   lastUpdated: string;
   replay?: unknown;
 }
+// 【補足】SessionTranscriptCursorState はページングカーソルの中身。fileIdentity（dev/ino）と
+// snapshotSize でファイルの同一性と読み取り時点を固定し、position は次に読む位置。
+// encodeCursorState() で HMAC 署名付き base64url 文字列にしてクライアントへ渡す。
 
 export interface SessionTranscriptSnapshotState {
   v: typeof SESSION_TRANSCRIPT_TURN_INDEX_VERSION;
@@ -286,13 +315,13 @@ export interface SessionTranscriptTurnIndexPage {
 
 export interface SessionTranscriptReadPageOptions {
   cursor?: string;
-  /** Start a forward page containing this navigation turn record. */
+  /** Start a forward page containing this navigation turn record. （このナビゲーションターンのレコードを含む前方ページから開始する） */
   atRecordId?: string;
-  /** Freeze an explicit anchor to a turn-index snapshot. */
+  /** Freeze an explicit anchor to a turn-index snapshot. （明示アンカーをターン索引スナップショットに固定する） */
   snapshot?: string;
-  /** Start a newest-to-oldest snapshot immediately before this active record. */
+  /** Start a newest-to-oldest snapshot immediately before this active record. （この有効レコードの直前から新しい→古い順のスナップショットを開始する） */
   beforeRecordId?: string;
-  /** Start at the persisted tail and page newest-to-oldest. */
+  /** Start at the persisted tail and page newest-to-oldest. （永続化済みの末尾から新しい→古い順にページングする） */
   direction?: 'backward';
   limit?: number;
   maxBytes?: number;
@@ -344,7 +373,7 @@ export interface SessionRuntimeResumeState extends SessionSourcesRestoreState {
   completedToolCallIds?: string[];
   resumeTokenCounts?: ResumeTokenCounts;
   uiTelemetryEvents: UiEvent[];
-  /** Original conversation clock, retained after the outer projection is consumed. */
+  /** Original conversation clock, retained after the outer projection is consumed. （元の会話開始時刻。外側の projection を消費した後も保持される） */
   conversationStartTime?: string;
   attributionSnapshot?: AttributionSnapshot;
   historyGaps?: HistoryGap[];
@@ -368,12 +397,19 @@ export interface SessionRuntimeResumeState extends SessionSourcesRestoreState {
   artifactSnapshot?: RebuiltSessionArtifactSnapshot;
   /** Damage warnings from the artifact rebuild, present even when no
    * readable record produced a snapshot (an all-refused journal). The
-   * first-open seed gates on these like the load funnel does. */
+   * first-open seed gates on these like the load funnel does.
+   * （アーティファクト再構築時の破損警告。読めるレコードがスナップショットを生まなかった場合
+   * （すべて拒否されたジャーナル）でも存在する。初回オープンの seed は load funnel と同様に
+   * これで判定する） */
   artifactJournalWarnings?: readonly string[];
   /** Whether the transcript read completed (no torn tail). The first-open
    * projection seed gates on this exactly like the load seed's
    * sourceReadComplete; sourcesUnavailable is broader (it also flags a
-   * damaged sources snapshot, which does not narrow artifact delivery). */
+   * damaged sources snapshot, which does not narrow artifact delivery).
+   * （トランスクリプトの読み取りが完了したか（末尾が書きかけで途切れていないか）。初回オープンの
+   * projection seed は load seed の sourceReadComplete と全く同様にこれで判定する。
+   * sourcesUnavailable はより広い条件（破損した sources スナップショットも示すが、
+   * それはアーティファクト配信を狭めない）） */
   sourceReadComplete?: boolean;
   goalRecords: GoalRecoveryRecord[];
   goalRecoverySourceUuid?: string;
@@ -404,7 +440,9 @@ interface ManagedSessionRestoreProjectionInput {
   readonly titleSource?: TitleSource;
 }
 
-/** Rebuilds the existing runtime resume shape from a durable Managed journal. */
+/** Rebuilds the existing runtime resume shape from a durable Managed journal. （永続化された Managed ジャーナルから既存のランタイム再開用の形を再構築する） */
+// 【補足】JSONL 索引を使わず、メモリ上のレコード配列を 1 回走査して各種 Accumulator
+// （API 履歴・トークン数・ターン状態・ファイル履歴）に流し込み、最後に finish() で値を確定させる。
 function buildManagedSessionRestoreProjection(
   input: ManagedSessionRestoreProjectionInput,
 ): SessionRestoreProjection {
@@ -435,6 +473,9 @@ function buildManagedSessionRestoreProjection(
       // and publishes it unvalidated, so a malformed batch does reach here;
       // skip it as the Legacy dispatch path does rather than failing the
       // whole restore.
+      // シンク（書き込み側）は systemPayload を持つ file_history_snapshot を検証せずに
+      // 受け入れ公開するため、不正なバッチは実際にここへ届く。復元全体を失敗させるのではなく、
+      // Legacy のディスパッチ経路と同様にスキップする。
       debugLogger.warn(
         `restore projection: skipping malformed file_history_snapshot: ${error}`,
       );
@@ -461,6 +502,7 @@ function buildManagedSessionRestoreProjection(
       }
     }
     // The last one, as a Legacy restore reads it.
+    // Legacy の復元と同様に、最後のものを採用する。
     if (record.type === 'system' && record.subtype === 'session_source') {
       sessionSource = record.systemPayload as
         | SessionSourceRecordPayload
@@ -484,6 +526,8 @@ function buildManagedSessionRestoreProjection(
     // The managed projection rebuilds from the committed journal in full,
     // so the first-open seed's read-completeness gate holds by construction
     // (keeps the seed's managed behavior identical to the load funnel's).
+    // managed projection はコミット済みジャーナル全体から再構築するので、初回オープン seed の
+    // 読み取り完了ゲートは構造上必ず満たされる（seed の managed での挙動を load funnel と同一に保つ）。
     sourceReadComplete: true,
     ...(restoredTokenCounts ? { resumeTokenCounts: restoredTokenCounts } : {}),
     uiTelemetryEvents,
@@ -650,6 +694,11 @@ interface TranscriptIndex {
    * Present when the index was projected rather than scanned from the file.
    * Such an index must not reach the index cache: its byte estimate does not
    * account for these records.
+   *
+   * 日本語
+   * 索引がファイル走査ではなく投影（projection）で作られた場合に存在する。
+   * そのような索引は索引キャッシュに入れてはならない: バイト見積もりがこれらのレコードを
+   * 考慮していないため。
    */
   projectedRecords?: ReadonlyMap<string, ChatRecord>;
 }

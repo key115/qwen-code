@@ -5,6 +5,16 @@
  */
 
 // Traductions françaises pour Qwen Code CLI
+// Qwen Code CLI のフランス語訳
+//
+// 【補足】このファイルの役割: CLI の UI 文言のフランス語辞書（TranslationDict）。
+// キーは英語の原文、値はフランス語訳。`{{name}}` はプレースホルダーで、
+// packages/cli/src/i18n/index.ts の t(key, params) が interpolate() で実引数に置き換える。
+// 読み込みは同ファイルの loadTranslationsAsync() が担い、~/.qwen/locales/fr.js（ユーザー上書き）→
+// ビルド済み dist/locales/fr.js → バンドル内の ./locales/fr.js の順に動的 import() で探す。
+// キーが無い場合は t() が英語のキーをそのまま返す（英語フォールバック）。
+// 値が英語のままのエントリ（例: ' (not in model registry)'）は未翻訳で、英語表示と同じになる。
+// 【補足】このファイル内のセクション見出しコメントはフランス語で書かれている（英語ではない）。
 
 export default {
   user: 'utilisateur',
@@ -59,6 +69,7 @@ export default {
 
   // ============================================================================
   // Aide / Composants UI
+  // ヘルプ / UI コンポーネント
   // ============================================================================
   '↑ to manage attachments': '↑ pour gérer les pièces jointes',
   '← → select, Delete to remove, ↓ to exit':
@@ -140,6 +151,7 @@ export default {
 
   // ============================================================================
   // Informations système
+  // システム情報
   // ============================================================================
   'Qwen Code': 'Qwen Code',
   Runtime: 'Environnement',
@@ -156,6 +168,7 @@ export default {
 
   // ============================================================================
   // Commandes - Général
+  // コマンド - 全般
   // ============================================================================
   'Analyzes the project and creates a tailored QWEN.md file.':
     'Analyse le projet et crée un fichier QWEN.md personnalisé.',
@@ -289,6 +302,7 @@ export default {
 
   // ============================================================================
   // Commandes - Agents
+  // コマンド - エージェント
   // ============================================================================
   'Manage subagents for specialized task delegation.':
     'Gérer les sous-agents pour la délégation de tâches spécialisées.',
@@ -299,6 +313,7 @@ export default {
 
   // ============================================================================
   // Agents - Boîte de dialogue de gestion
+  // エージェント - 管理ダイアログ
   // ============================================================================
   Agents: 'Agents',
   'Choose Action': 'Choisir une action',
@@ -379,6 +394,7 @@ export default {
 
   // ============================================================================
   // Agents - Assistant de création
+  // エージェント - 作成ウィザード
   // ============================================================================
   'Project Level (.qwen/agents/)': 'Niveau projet (.qwen/agents/)',
   'User Level (~/.qwen/agents/)': 'Niveau utilisateur (~/.qwen/agents/)',
@@ -463,6 +479,7 @@ export default {
 
   // ============================================================================
   // Extensions - Boîte de dialogue de gestion
+  // 拡張機能 - 管理ダイアログ
   // ============================================================================
   'Manage Extensions': 'Gérer les extensions',
   'Extension Details': "Détails de l'extension",
@@ -522,6 +539,7 @@ export default {
 
   // ============================================================================
   // Commandes - Général (suite)
+  // コマンド - 全般（続き）
   // ============================================================================
   'View and edit Qwen Code settings':
     'Voir et modifier les paramètres de Qwen Code',
@@ -530,6 +548,7 @@ export default {
     'Pour voir les changements, Qwen Code doit être redémarré. Appuyez sur r pour quitter et appliquer les changements maintenant.',
   // ============================================================================
   // Étiquettes des paramètres
+  // 設定項目のラベル
   // ============================================================================
   'Vim Mode': 'Mode Vim',
   'Attribution: commit': 'Attribution : commit',
@@ -797,6 +816,7 @@ export default {
 
   // ============================================================================
   // Choix de plugin / Marketplace
+  // プラグインの選択 / マーケットプレイス
   // ============================================================================
   'No plugins available in this marketplace.':
     'Aucun plugin disponible dans ce marketplace.',
@@ -849,6 +869,7 @@ export default {
 
   // ============================================================================
   // Commandes - Hooks
+  // コマンド - フック（Hooks）
   // ============================================================================
   'Manage Qwen Code hooks': 'Gérer les hooks Qwen Code',
   'List all configured hooks': 'Lister tous les hooks configurés',
@@ -998,6 +1019,7 @@ export default {
     'Les hooks ne sont pas activés. Activez les hooks dans les paramètres pour utiliser cette fonctionnalité.',
   // ============================================================================
   // Commandes - Export de session
+  // コマンド - セッションのエクスポート
   // ============================================================================
   'Export current session message history to a file':
     "Exporter l'historique des messages de la session actuelle vers un fichier",
@@ -1009,12 +1031,14 @@ export default {
 
   // ============================================================================
   // Commandes - Insights
+  // コマンド - インサイト（Insights）
   // ============================================================================
   'generate personalized programming insights from your chat history':
     'générer des insights de programmation personnalisés depuis votre historique de chat',
 
   // ============================================================================
   // Commandes - Historique de session
+  // コマンド - セッション履歴
   // ============================================================================
   'Resume a previous session': 'Reprendre une session précédente',
   'Fork the current conversation into a new session':
@@ -1047,6 +1071,7 @@ export default {
 
   // ============================================================================
   // Commandes - Langue
+  // コマンド - 言語
   // ============================================================================
   'Invalid language. Available: {{options}}':
     'Langue invalide. Disponibles : {{options}}',
@@ -1083,6 +1108,7 @@ export default {
 
   // ============================================================================
   // Commandes - Mode d'approbation
+  // コマンド - 承認モード
   // ============================================================================
   'Tool Approval Mode': "Mode d'approbation des outils",
   'Analyze only, do not modify files or execute commands':
@@ -1113,6 +1139,7 @@ export default {
   'Authentication successful.': 'Authentification réussie.',
   // ============================================================================
   // Boîte de dialogue de gestion MCP
+  // MCP 管理ダイアログ
   // ============================================================================
   'Manage MCP servers': 'Gérer les MCP servers',
   'Server Detail': 'Détail du serveur',
@@ -1190,6 +1217,7 @@ export default {
     'Les outils doivent avoir un nom et une description pour être utilisés par le LLM.',
   // ===========================================================
   // Commandes - Résumé
+  // コマンド - 要約
   // ============================================================================
   'Generate a project summary and save it to .qwen/PROJECT_SUMMARY.md':
     "Générer un résumé du projet et l'enregistrer dans .qwen/PROJECT_SUMMARY.md",
@@ -1222,6 +1250,7 @@ export default {
 
   // ============================================================================
   // Commandes - Modèle
+  // コマンド - モデル
   // ============================================================================
   'Switch the model for this session (--fast for suggestion model, [model-id] to switch immediately).':
     'Changer le modèle pour cette session (--fast pour le modèle de suggestion)',

@@ -163,10 +163,17 @@ function historyFits(
   );
 }
 
+// 【補足】CSI ファイルワーカーを起動するエントリポイント。
+// 引数 bootDocument はコントロールプレーンから渡される起動文書（セッション ID・プロファイル・
+// ストレージ情報・マウントルート等）。戻り値は ready 文書と close() を持つハンドル。
+// 呼び出し元: managed-runtime-attestation-worker.ts。boot.version（5/6 など）によって
+// 有効になるルートが変わる（5 以上で history/execute、6 で finalize）。
 export async function startManagedCsiFileWorker(
   bootDocument: ManagedCsiFileBoot,
 ): Promise<ManagedCsiFileWorkerHandle> {
   const boot = parseManagedCsiFileBoot(bootDocument);
+  // 【補足】Pod の身元は Kubernetes の Downward API で環境変数に注入される想定。
+  // boot 文書の namespace と一致するか検証してから freeze（不変化）する。
   const pod = {
     uid: process.env['QWEN_POD_UID'],
     namespace: process.env['QWEN_POD_NAMESPACE'],
@@ -179,6 +186,18 @@ export async function startManagedCsiFileWorker(
     boot.storage.diskSerial,
   );
   const installations = new ManagedContextInstallations(boot.context);
+  // 【補足】以下はワーカー全体の可変状態（クロージャ変数）。主なもの:
+  // - closed: close() 済み。以降の要求はすべて拒否。
+  // - originalMount: 起動時に観測したマウント情報。finalize の検証に使う。
+  // - retirementId: 退役（drain/finalize）開始後に設定され、新規作業の受付を止める。
+  // - operationFailed: track() 管理下の非同期処理が 1 つでも失敗したら true（finalize 不可になる）。
+  // - preCut / finalization: finalize の observe / 確定処理の Promise をキャッシュし、同一要求の
+  //   再送（リトライ）に同じ結果を返す（冪等化）。
+  // - composition: ファイルツール群と履歴管理をまとめたもの（bind 時に生成）。
+  // - binding / bindIdentity: bind 処理の Promise と、その時点のインストール済みコンテキストの指紋。
+  // - historyFailed: 履歴 prepare の途中失敗で状態が不整合になった印。以後は退役が必要。
+  // - preparingHistory / activeExecutions: prepare とツール実行を同時に走らせないための排他フラグ。
+  // - observationTail: 履歴観測処理を直列化するための Promise チェーンの末尾。
   let closed = false;
   let originalMount: ManagedCsiMountReceipt | undefined;
   let retirementId: string | undefined;
@@ -205,6 +224,9 @@ export async function startManagedCsiFileWorker(
     }
   >();
   const operations = new Set<Promise<unknown>>();
+  // 【補足】実行中の非同期処理を operations に登録し、完了時に削除するヘルパー。
+  // 失敗した場合は operationFailed を立てる。close() や finalize はこの集合が空になるのを待つ。
+  // `<T>(...)` はアロー関数のジェネリクス（Java のジェネリックメソッドに相当）。
   const track = <T>(operation: Promise<T>): Promise<T> => {
     operations.add(operation);
     void operation.then(
@@ -216,11 +238,15 @@ export async function startManagedCsiFileWorker(
     );
     return operation;
   };
+  // 【補足】新しい作業（コンテキスト導入・ツール実行など）を受け付けてよい状態かの判定。
+  // 非同期処理の各 await の後で何度も再確認しているのは、待機中に close/退役が起きうるため。
   const canInstall = () =>
     !closed &&
     !historyFailed &&
     retirementId === undefined &&
     mount.isAvailable;
+  // 【補足】ツール実行器。ツール集合の解決関数を渡し、受付可能かつ同一セッションのときだけ
+  // composition のツールを返す（それ以外は undefined = 実行不可）。
   const executor = new ManagedToolExecutor(async (reference) =>
     canInstall() && reference.sessionId === boot.identity.sessionId
       ? composition?.tools
@@ -237,6 +263,10 @@ export async function startManagedCsiFileWorker(
       code,
       error: 'Managed CSI file context is unavailable or conflicts.',
     });
+  // 【補足】全ルート共通のミドルウェア: キャッシュ禁止ヘッダー、認証（authorizeManagedRuntime）、
+  // インカネーション名の付与、JSON パース（圧縮不可・16KiB 上限・厳格モード）。
+  // verify で独自パーサーによる追加検証を行い、失敗時は SyntaxError を投げて
+  // handleManagedRuntimeJsonError に処理させる。
   const middleware = [
     managedRuntimeNoStore,
     authorizeManagedRuntime(boot.context),
@@ -255,6 +285,8 @@ export async function startManagedCsiFileWorker(
       },
     }),
   ];
+  // 【補足】context-attest: 指定コンテキストがこのワーカーのものと一致するか検証し、
+  // マウントを再観測できたら証明レスポンスを返す。
   app.post(
     `${MANAGED_CSI_FILE_PREFIX}/context-attest`,
     ...middleware,
@@ -282,6 +314,9 @@ export async function startManagedCsiFileWorker(
     },
     handleManagedRuntimeJsonError,
   );
+  // 【補足】context: セッションコンテキストのインストール。sessionId・cwdRelative（'.' 固定）・
+  // contextConfigRef（CONFIG と一致）を手書きの型ガードで検証する。version 5/6 では
+  // 後続の native リクエスト形式として妥当かも readCsiNativeRequest でダミー ID を使って事前検証する。
   app.post(
     `${MANAGED_CSI_FILE_PREFIX}/context`,
     ...middleware,

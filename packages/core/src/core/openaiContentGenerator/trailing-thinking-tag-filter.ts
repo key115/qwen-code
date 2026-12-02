@@ -4,22 +4,52 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 開きタグ無しで本文（content）の末尾にだけ漏れ出た孤立した閉じタグ
+// （例: 回答の最後の行の `</think>`）を取り除くストリーミング用フィルター。
+// 末尾の行が閉じタグ（またはその途中）に見える間は、その部分を保留（pending）して出力を遅らせ、
+// ストリームが正常完了した時点で閉じタグだけの行なら捨てる。一方、コードブロックやタグを例示する
+// 回答など「閉じタグがリテラルとして意図されている可能性」がある場合は literalContent ラッチを立て、
+// 以後は一切取り除かずにそのまま返す（誤って本文を削らないことを優先）。
+// 呼び出し元: core/openaiContentGenerator/converter.ts の convertOpenAITextToParts()
+// （contentOnlyThinkingTagLeaks が有効なとき）と、pipeline.ts のストリーム終了時のフラッシュ処理。
+// 【補足】回答の最終行に単独で現れる閉じタグ（改行 + 任意の空白 + </think> または </thinking> + 末尾空白）。
 const CLOSING_TAG_LINE = /\r?\n[ \t]*<\/(think|thinking)[ \t]*>[ \t\r\n]*$/i;
-/** Any already-released closing markup makes later suffix removal ambiguous. */
+/** Any already-released closing markup makes later suffix removal ambiguous. （既に出力済みのテキストに閉じマークアップが含まれていると、後の末尾除去が曖昧になる） */
 const RELEASED_CLOSING_MARKUP = /<\//;
 // The converter quarantines unresolved thinking-tag prefixes. Keep those
 // prefixes available to that quarantine logic; complete `<think` or
 // `<thinking` markup retains the existing literal-content behavior.
+//
+// 日本語
+// converter は未確定の思考タグ接頭辞（`<t`, `<thi` など）を隔離（quarantine）して扱う。そうした
+// 接頭辞はその隔離ロジックで使えるよう残しておく。完全な `<think` / `<thinking` のマークアップは
+// 従来どおりリテラル本文として扱う。
+// 【補足】否定先読み（`(?!...)`）で思考タグの途中形を除外したうえで、`<` の直後に英字・`!`・`?`
+// が続く箇所（HTML/XML 風のタグなど）を検出する。見つかれば literalContent を立てる。
 const LITERAL_OPENING_MARKUP =
   /<(?!(?:t|th|thi|thin|thinki|thinkin)\s*(?=<|$)|think(?=$)|thinking(?=$))[a-z!?]/i;
+// 【補足】保留できる候補（末尾の閉じタグ行）の最大長。これより長ければ閉じタグ行とはみなさない。
 const MAX_PENDING_LENGTH = 128;
 /**
  * Rolling window over released text. Wide enough to hold a closer split
  * across calls, so the ambiguity latch below does not depend on where the
  * provider happened to cut the deltas.
+ *
+ * 日本語
+ * 出力済みテキストに対するローリングウィンドウ（直近 N 文字の窓）。呼び出しをまたいで分割された
+ * 閉じタグを保持できる幅があるので、下の曖昧さラッチはプロバイダーがデルタをどこで区切ったかに
+ * 依存しない。
  */
 const EMITTED_TAIL_LENGTH = 12;
 
+// 【補足】1 つのレスポンス（ストリーム）ごとに 1 インスタンス。主な状態:
+// - pending: まだ出力していない（末尾の閉じタグ候補かもしれない）テキスト
+// - hasVisibleText: 空白以外の本文を一度でも出力したか（本文が無ければ除去しない）
+// - literalContent: 閉じタグがリテラルの可能性があるので除去を止めるラッチ（一度 true になると戻らない）
+// - markerTail / emittedTail: チャンク境界をまたぐマーカー検出用の直近テキスト
+// - previousLineBlank / currentLineBlank / lineIndent: Markdown のインデントコードブロック検出用
+// - sanitizedTagName: 実際に除去したタグ名。呼び出し側（converter.ts / pipeline.ts）が読み取って
+//   protocolTagSanitized として記録した後、undefined に戻す。
 export class TrailingThinkingTagFilter {
   private pending = '';
   private hasVisibleText = false;
@@ -31,14 +61,22 @@ export class TrailingThinkingTagFilter {
   private lineIndent = 0;
   sanitizedTagName?: 'think' | 'thinking';
 
+  // 【補足】text: 新しく届いた本文デルタ。final: これが最後の呼び出しか。
+  // completed: ストリームが正常に完了したか（途中切断なら除去せず全部返す）。
+  // 戻り値: 今回呼び出し側に渡してよい（確定した）テキスト。
   parse(text: string, final: boolean, completed: boolean): string {
     this.pending += text;
     const markers = this.markerTail + text;
     // Bare closing tags are ambiguous in code or tagged examples. Keep those
     // answers verbatim rather than guessing which occurrence was intentional.
+    // コードやタグ付きの例の中の素の閉じタグは曖昧である。どの出現が意図的なものかを
+    // 推測するのではなく、そうした回答はそのまま（verbatim）残す。
+    // 【補足】バッククォート、`~~~`（コードフェンス）、HTML 風の開きタグを検出したらラッチを立てる。
+    // `||=` は「左辺が falsy のときだけ代入」する論理代入演算子。
     this.literalContent ||=
       /`|~{3}/.test(markers) || LITERAL_OPENING_MARKUP.test(markers);
     this.markerTail = markers.replace(/\s+$/, ' ').slice(-12);
+    // 【補足】行ごとの空行判定とインデント幅（最大 4、タブは次の 4 の倍数まで）を追跡する。
     for (const character of text) {
       if (character === '\n') {
         this.previousLineBlank = this.currentLineBlank;
@@ -55,6 +93,10 @@ export class TrailingThinkingTagFilter {
       } else {
         // Indented code cannot interrupt a paragraph; one newline and four
         // spaces alone must still allow the known orphan suffix to be stripped.
+        // インデントされたコードは段落を中断できない（Markdown の仕様）。改行 1 つと 4 スペース
+        // だけの場合は、既知の孤立した末尾（閉じタグ）をなお除去できなければならない。
+        // 【補足】前の行も現在の行も空行で始まり、4 桁以上インデントされた非空白文字が来たら
+        // インデントコードブロックとみなしてラッチを立てる。
         this.literalContent ||=
           this.currentLineBlank &&
           this.previousLineBlank &&

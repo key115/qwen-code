@@ -4,6 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// ACP（Agent Client Protocol）モードで動く Qwen Code の「エージェント側」本体。
+// 標準入出力（stdio）上の JSON-RPC 接続を受け、セッションの作成・読み込み（load/resume）・
+// プロンプト実行・キャンセル・モデル/承認モード切替・MCP サーバー管理・設定編集・
+// ワークフロー/ゴール制御・ワークスペースメモリなどの ACP 標準メソッドと独自拡張メソッド
+// （`qwen/...` 名前空間）を処理する。
+// - エントリポイントは runAcpAgent()（packages/cli/src/llm.tsx から ACP モード時（config.getExperimentalZedIntegration() が真）に
+//   動的 import されて呼ばれる）。
+// - リクエスト処理の中心は QwenAgent クラス（ACP SDK の `Agent` インターフェースの実装）で、
+//   個々のセッションは ./session/ 配下の Session クラスに委譲する。
+// - 上位のデーモン/ブリッジ（packages/acp-bridge, packages/cli/src/serve 等）から子プロセスとして
+//   起動されることが多く、bridgeTypes の独自メタキー（`_meta`）やタイムアウト値と整合させている。
+// 【補足】約 1.9 万行の巨大ファイルで、前半はヘルパー関数・設定正規化、後半が QwenAgent クラス。
+
 import { QWEN_SUBSCRIPTION_BASE_URL } from '@qwen-code/qwen-code-core/qwen/oauth-config.js';
 import { isSubscriptionSessionExpired } from '@qwen-code/qwen-code-core/qwen/subscription-errors.js';
 import { filterModelEntriesForDisplay } from '../utils/model-display-order.js';
@@ -621,7 +635,7 @@ function isSessionOwnedWorkflowTool(
   );
 }
 
-/** What a `workflow-action` answers. */
+/** What a `workflow-action` answers. （`workflow-action` リクエストが返す結果の形） */
 type WorkflowActionResult = {
   changed: boolean;
   status?: WorkflowStatus;
@@ -631,6 +645,10 @@ type WorkflowActionResult = {
 /**
  * The run a `retry` or `rerun` starts from: a live registry entry, or the
  * snapshot of a run no registry holds any more.
+ *
+ * 日本語
+ * `retry`（再開）や `rerun`（再実行）の起点となる実行（run）。レジストリにまだ登録されている
+ * 実行中エントリか、もはやどのレジストリにも保持されていない過去の実行のスナップショットのどちらか。
  */
 interface WorkflowRestartSource {
   runId: string;

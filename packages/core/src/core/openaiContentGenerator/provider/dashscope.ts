@@ -1017,6 +1017,16 @@ export class DashScopeOpenAICompatibleProvider extends DefaultOpenAICompatiblePr
    * Add cache control flag to specified message(s) for DashScope providers.
    * Tool definitions get no marker: DashScope ignores `cache_control` on
    * tools, and the system marker already covers them (they render first).
+   *
+   * 日本語
+   * DashScope プロバイダー向けに、指定したメッセージにキャッシュ制御フラグを付ける。
+   * ツール定義にはマーカーを付けない: DashScope はツール上の `cache_control` を無視し、
+   * ツールは最初に描画されるため system のマーカーが既にそれらをカバーしている。
+   *
+   * 【補足】cacheControl が 'system_only' なら system メッセージだけ、'all' なら
+   * 加えて会話のアンカー（最後の安定メッセージ）にも付ける。元の配列は変更せず新しい配列を返す。
+   * プレフィックスキャッシュは「先頭から一致する部分」を再利用するので、マーカーの位置が
+   * キャッシュの境界になる。
    */
   private addDashScopeCacheControl(
     request: OpenAI.Chat.ChatCompletionCreateParams,
@@ -1034,6 +1044,10 @@ export class DashScopeOpenAICompatibleProvider extends DefaultOpenAICompatiblePr
     // gateway's cache boundary is message-level, and an anchor inside the
     // message carrying the region restores no reuse (issue #11627). Otherwise
     // keep the historical "last block of the last message" anchor.
+    // 揮発性の再添付領域が会話の末尾にある場合、ブレークポイントはその領域より完全に前にある
+    // 最後のメッセージに置かなければならない — ゲートウェイのキャッシュ境界はメッセージ単位であり、
+    // 領域を含むメッセージの内側にアンカーを置いても再利用は回復しない（issue #11627）。
+    // それ以外の場合は、従来どおり「最後のメッセージの最後のブロック」をアンカーにする。
     const stableBlock =
       reattachBlockCount > 0 && lastIndex >= 0
         ? this.lastStableBlock(messages, reattachBlockCount)
@@ -1079,6 +1093,16 @@ export class DashScopeOpenAICompatibleProvider extends DefaultOpenAICompatiblePr
    * region, walking back through messages as needed. Returns the owning
    * message index plus how many trailing blocks of that message to skip when
    * stamping the conversation `cache_control` breakpoint.
+   *
+   * 日本語
+   * 末尾の再添付領域より完全に前にある最後のメッセージを、必要に応じてメッセージを遡りながら探す。
+   * 該当メッセージのインデックスと、会話の `cache_control` ブレークポイントを付ける際に
+   * そのメッセージ末尾から何ブロック飛ばすかを返す。
+   *
+   * 【補足】例: reattachBlockCount=2 で、最後のメッセージが 3 ブロック（うち末尾 2 つが再添付）の場合、
+   * そのメッセージは領域を含むので飛ばし、1 つ前の内容のあるメッセージをアンカーにする。
+   * 実装上、return 時点で remaining は常に 0 なので excludeTail は実質 0 になる。
+   * 見つからなければ undefined（呼び出し側では会話アンカーなしになる）。
    */
   private lastStableBlock(
     messages: OpenAI.Chat.ChatCompletionMessageParam[],
@@ -1091,6 +1115,9 @@ export class DashScopeOpenAICompatibleProvider extends DefaultOpenAICompatiblePr
       // turn) carries no stable block; score it zero so the walk continues to
       // a message with real content instead of anchoring on a fabricated
       // zero-length text block.
+      // 空文字列（空のツール結果や、思考のみのアシスタントターン）は安定したブロックを持たない。
+      // ゼロと数えて、長さゼロのテキストブロックを捏造してアンカーにするのではなく、
+      // 実際の内容を持つメッセージまで遡り続ける。
       const blockCount =
         typeof content === 'string'
           ? content.length > 0
@@ -1105,6 +1132,9 @@ export class DashScopeOpenAICompatibleProvider extends DefaultOpenAICompatiblePr
         // itself carries the volatile region, a block-level anchor inside it
         // restores no reuse. Keep walking to a message lying entirely before
         // the region (issue #11627).
+        // ゲートウェイのキャッシュ境界はメッセージ単位である: このメッセージ自体が揮発性の領域を
+        // 含む場合、その内側にブロック単位のアンカーを置いても再利用は回復しない。
+        // 領域より完全に前にあるメッセージまで遡り続ける（issue #11627）。
         if (remaining > 0) {
           remaining = 0;
           continue;
@@ -1118,6 +1148,8 @@ export class DashScopeOpenAICompatibleProvider extends DefaultOpenAICompatiblePr
 
   /**
    * Add cache control to message content, handling both string and array formats
+   * （文字列形式と配列形式の両方に対応して、メッセージの content にキャッシュ制御を付ける）
+   * 【補足】`NonNullable<T>` は T から null/undefined を除いた型。
    */
   private addCacheControlToContent(
     content: NonNullable<OpenAI.Chat.ChatCompletionMessageParam['content']>,
@@ -1125,9 +1157,13 @@ export class DashScopeOpenAICompatibleProvider extends DefaultOpenAICompatiblePr
     cacheMarker: DashScopeCacheControl = { type: 'ephemeral' },
   ): ChatCompletionContentPartWithCache[] {
     // Convert content to array format if it's a string
+    // content が文字列なら配列形式に変換する
     const contentArray = this.normalizeContentToArray(content);
 
     // Add cache control to the last text item or create one if needed
+    // 最後のテキスト項目にキャッシュ制御を付ける（必要なら作成する）
+    // 【注意: 実装との差異】addCacheControlToContentArray は新しい項目を作成しない。また excludeTail が 0 の
+    // ときは種類を問わず最後の項目（画像でも）に付ける。テキストまで遡るのは excludeTail > 0 のときだけ。
     return this.addCacheControlToContentArray(
       contentArray,
       excludeTail,

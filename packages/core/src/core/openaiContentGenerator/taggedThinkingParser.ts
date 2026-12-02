@@ -160,6 +160,8 @@ export class TaggedThinkingParser {
     this.buffer = '';
     // Safety net: log when flushing an unclosed thought buffer
     // to make this silent data-loss scenario observable.
+    // 安全策: 閉じられていない思考バッファを吐き出すときはログに残し、
+    // 気付かれずにデータが失われるケースを観測できるようにする。
     if (this.mode === 'thought' && segment) {
       debugLogger.warn(
         `taggedThinking: flushing ${segment.length} chars of unclosed thought on stream end`,

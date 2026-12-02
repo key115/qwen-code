@@ -18,6 +18,13 @@ import { useAnimationFrame } from '../hooks/useAnimationFrame.js';
 import { isNarrowWidth } from '../utils/isNarrowWidth.js';
 import { t } from '../../i18n/index.js';
 
+// 【補足】このファイルの役割: LLM 応答待ち・ストリーミング中に入力欄の上に出る 1 行のステータス表示。
+// スピナー、ローディングフレーズ、経過時間、出力トークン数の推定値（文字数 / 4）、任意で t/s（毎秒トークン数）、
+// 「esc to cancel」ヒントを表示する。StreamingState が Idle のときは何も描画しない。
+// 呼び出し元: packages/cli/src/ui/components/Composer.tsx と agent-view/AgentComposer.tsx。
+// ストリーミング中の文字数は ref（streamingCharsRef）で受け取り、このコンポーネント内だけで
+// アニメーション再描画することで、親（Composer）や InputPrompt の再描画とちらつきを防いでいる。
+
 interface LoadingIndicatorProps {
   currentLoadingPhrase?: string;
   elapsedTime: number;
@@ -31,15 +38,24 @@ interface LoadingIndicatorProps {
    * together with `isStreaming`, the indicator animates a token estimate
    * (chars / 4) internally, so the animation never re-renders `Composer` or
    * the input prompt.
+   *
+   * 日本語
+   * ストリーミング応答の文字数をリアルタイムに保持するカウンター。`isStreaming` と一緒に渡されると、
+   * インジケーターが内部でトークン数の推定値（文字数 / 4）をアニメーション表示する。
+   * そのためアニメーションによって `Composer` や入力プロンプトが再描画されることはない。
+   * 【補足】React.RefObject は値が変わっても再描画を起こさない「箱」。親は .current を更新するだけでよい。
    */
   streamingCharsRef?: React.RefObject<number>;
-  /** Whether to poll `streamingCharsRef` (true during Responding/WaitingForConfirmation). */
+  /** Whether to poll `streamingCharsRef` (true during Responding/WaitingForConfirmation). （`streamingCharsRef` をポーリングするかどうか。Responding / WaitingForConfirmation 中は true） */
   isStreaming?: boolean;
-  /** Show live response speed next to the token counter. */
+  /** Show live response speed next to the token counter. （トークン数の横に現在の応答速度を表示するか） */
   showResponseTokensPerSecond?: boolean;
   /**
    * True when receiving content (shows ↓ arrow), false when waiting for API
    * response (shows ↑ arrow).
+   *
+   * 日本語
+   * コンテンツ受信中なら true（↓ 矢印を表示）、API の応答待ち（送信側）なら false（↑ 矢印を表示）。
    * @default true
    */
   isReceivingContent?: boolean;

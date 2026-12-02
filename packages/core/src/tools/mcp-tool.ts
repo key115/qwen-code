@@ -1053,7 +1053,8 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
 
   // 【補足】ツールに MCP App の UI リソース（appResourceUri）がある場合、resources/read で HTML を読み込み、
   // サイズ上限・タイムアウト・MIME タイプを検証して、UI 表示用の McpAppResultDisplay を組み立てる。
-  // 読み込みに失敗した場合は fallbackText（通常のテキスト表示）で表示できるよう undefined 等を返す。
+  // App リソースが無い / readResource 非対応 / 中断された場合は undefined（通常のテキスト表示のまま）。
+  // 読み込みに失敗した場合は html を空にし、警告文 + fallbackText を表示用テキストとして返す。
   private async loadMcpAppDisplay(
     toolResult: McpCallToolResult,
     fallbackText: string,
@@ -1097,6 +1098,19 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
     // given: an explicit `appResourceTimeoutMs` outranks the App resource
     // default, so naming the constant would point the operator at a number
     // the read never uses.
+    //
+    // 日本語
+    // 書かれているが有限数でないサーバーの `timeout` について、失敗経路ではなくここで、2 つの兄弟キーと並べて
+    // 警告する: 値が無視されたことを、読み込みがタイムアウトしたときだけでなく毎回の読み込みで運用者に知らせる
+    // 必要があるため。戻り値は意図的に使わない — 期限は上の `defaultTimeoutMs` が持ち、それは既定値適用済みの
+    // `mcpTimeout` に基づいたままでなければならない。
+    //
+    // 書かれた `null` は、2 つの兄弟キーと全く同じく、このキーでも未設定として読む — 方針とその理由は
+    // `appResourceLimit` にあるので、この呼び出しも兄弟と同様に無条件で渡す。
+    //
+    // フォールバックとして示す値は、この読み込みに実際に与えられる期限である `timeoutMs`: 明示的な
+    // `appResourceTimeoutMs` は App リソースの既定値より優先されるので、定数を示すと、読み込みが決して使わない
+    // 数値を運用者に案内してしまう。
     this.appResourceLimit(
       this.appResourceLimits?.timeout,
       timeoutMs,
@@ -1113,6 +1127,8 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
           signal: AbortSignal.any([signal, timeoutSignal]),
         },
       );
+      // 【補足】検証: 要求した URI の内容があるか → MIME が mcp-app か → text（または base64 の blob）が
+      // あるか → バイト数が上限以下か。いずれかに違反すれば例外を投げ、下の catch で警告表示に切り替える。
       const content = resource.contents.find(
         (entry) => entry.uri === this.appResourceUri,
       );
@@ -1179,6 +1195,21 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
       // finite number (a hand-edited `"60000"` string -- `mcpServers` is not
       // validated at runtime) is ignored by `boundedAppLimit` too, so the
       // App resource default owns the deadline and is the key to name.
+      //
+      // 日本語
+      // この期限を生んだキーを示す — そして、そのキーが既に App リソースの上限に張り付いている場合は、上限を
+      // 超えられる方のキーも示す。
+      //
+      // 明示的な `appResourceTimeoutMs` が無い場合、期限はサーバーの `timeout` から
+      // `boundedAppLimit(mcpTimeout, DEFAULT, 1, DEFAULT)` で導かれるので、DEFAULT 以上の `timeout` はちょうど
+      // DEFAULT になる。そこで `appResourceTimeoutMs` だけを報告すると、どのキーが制限を生んだのかも、なぜそれを
+      // 上げても何も変わらなかったのかも隠れてしまい、運用者が設定していないキーを指すことになる。DEFAULT 未満
+      // なら上限は効いておらず `timeout` を上げれば効果があるので、上限を示すと誤解を招くだけである。
+      //
+      // 「`timeout` から導かれた」かどうかは、`mcpTimeout` ではなく「書かれた」値で判断する: `mcpTimeout` は
+      // `timeout ?? MCP_DEFAULT_TIMEOUT_MSEC` であり、何も書かれていなくても有限数だからである。有限数でない
+      // 書かれた値（手で編集した `"60000"` という文字列 — `mcpServers` は実行時に検証されない）は
+      // `boundedAppLimit` でも無視されるので、App リソースの既定値が期限を持ち、それが示すべきキーとなる。
       const hasExplicitAppTimeout =
         effectiveAppResourceTimeoutMs(configuredTimeoutMs) !== null;
       const writtenServerTimeout = this.appResourceLimits?.timeout;
@@ -1205,6 +1236,9 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
       // On the timeout branch `reason` replaces the underlying message, so
       // keep it on the log line; on the passthrough branch it is the same
       // string and appending it again would just duplicate it.
+      // 日本語
+      // タイムアウトの分岐では `reason` が元のメッセージを置き換えるので、元のメッセージもログ行に残す。
+      // そのまま渡す分岐では同じ文字列なので、もう一度付けても重複するだけ。
       debugLogger.warn(
         reason === cause ? warning : `${warning} (cause: ${cause})`,
       );
@@ -1227,6 +1261,10 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
   /**
    * Fallback: execute using the @google/genai CallableTool wrapper.
    * This path does NOT support progress notifications.
+   *
+   * 日本語
+   * フォールバック: @google/genai の CallableTool ラッパーを使って実行する。
+   * この経路は進捗通知に対応していない。
    */
   private async executeWithCallableTool(
     signal: AbortSignal,
@@ -1244,6 +1282,7 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
     const parentAbortRace = createParentAbortRace(signal);
 
     // Race MCP tool call with abort signal to respect cancellation
+    // （キャンセルを尊重するため、MCP ツール呼び出しと中断シグナルを競わせる）
     try {
       const callPromise = this.mcpTool.callTool(functionCalls);
       const outcome = await Promise.race([

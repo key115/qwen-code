@@ -15,11 +15,21 @@ import type {
   UpdateChoice,
 } from '../hooks/useProviderUpdates.js';
 
+// 【補足】このファイルの役割: 組み込みプロバイダー（built-in provider）のモデル定義が
+// 新バージョンで更新されたときに、差分（追加・削除されたモデル）を表示し、
+// 「すべて更新 / このバージョンをスキップ / 後で通知」をユーザーに選ばせるプロンプト。
+// 呼び出し元: packages/cli/src/ui/components/DialogManager.tsx。
+// 更新の検出と選択結果の適用は ../hooks/useProviderUpdates.js 側が担当し、
+// このコンポーネントは onConfirm で選択（UpdateChoice）を返すだけ。
+
+// 【補足】entries は更新があったプロバイダーごとの差分情報の配列。
 interface ProviderUpdatePromptProps {
   entries: ProviderUpdateEntry[];
   onConfirm: (choice: UpdateChoice) => void;
 }
 
+// 【補足】1 プロバイダー分の差分表示。追加モデルは緑の「+」、削除モデルは赤の「-」で表示し、
+// モデルの増減がない場合はパラメーター（コンテキストウィンドウ長や機能）のみ更新された旨を表示する。
 const ProviderDiffSection = ({ entry }: { entry: ProviderUpdateEntry }) => {
   const { providerLabel, diff } = entry;
   const hasModelChanges = diff.added.length > 0 || diff.removed.length > 0;
@@ -58,6 +68,8 @@ export const ProviderUpdatePrompt = ({
   entries,
   onConfirm,
 }: ProviderUpdatePromptProps) => {
+  // 【補足】Esc キーは「後で通知（later）」と同じ扱いにする。useCallback で関数を固定し、
+  // useKeypress の購読が毎レンダリングで張り直されないようにしている。
   const handleKeypress = useCallback(
     (key: Key) => {
       if (key.name === 'escape') {
@@ -68,8 +80,11 @@ export const ProviderUpdatePrompt = ({
   );
   useKeypress(handleKeypress, { isActive: true });
 
+  // 【補足】現在選択中のモデルが削除対象に含まれるプロバイダーがあれば、警告文を出すために探す。
   const affectedEntry = entries.find((e) => e.diff.currentModelAffected);
 
+  // 【補足】1 件ならプロバイダー名入りのタイトル、複数件なら汎用タイトル。
+  // `entries[0]!` の `!` は非 null アサーション（TypeScript に「undefined ではない」と伝える。実行時の検査はない）。
   const title =
     entries.length === 1
       ? t('Built-in Provider Update · {{provider}}', {
