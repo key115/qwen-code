@@ -189,8 +189,8 @@ function extractLastAssistantText(messages: Message[]): string {
 }
 
 // 【補足】まだ結果が返っていないツール呼び出し ID の集合を更新する。
-// assistant の tool_use で追加し、user の tool_result で削除する。中断時に「実行中だったツール」を
-// 特定するのに使う【推測】。
+// assistant の tool_use で追加し、user の tool_result で削除する。runAgent() 内の onEvent で、
+// タスクレジストリへメッセージを追記する際に「まだ結果待ちのツール呼び出し」として一緒に渡される。
 function updateInProgressToolUseIds(
   event: QueryEvent,
   unresolvedIds: Set<string>,
@@ -1214,6 +1214,10 @@ export async function runAgent(
       failureStage = 'runtime_setup';
     }
 
+    // 【補足】実効作業ディレクトリ: 明示上書き → worktree のパス → 現在の cwd の順。
+    // worktree が独自ブランチを作っていない場合は、現在の git ブランチを最大 2 秒でバックグラウンド観測し、
+    // メタデータ（gitBranchObservation）に記録する。`void` は Promise を意図的に待たないことを示す。
+    // AbortSignal.any([...]) はいずれかが中断されたら中断される合成シグナル。
     const effectiveWorkingDirectory =
       cwdOverride ?? worktreeInfo?.path ?? getCwd();
     const transcriptGitBranch = worktreeCreateResult?.worktreeBranch;
@@ -1248,10 +1252,15 @@ export async function runAgent(
         })
         .catch(() => {
           // Optional metadata must never fail startup or produce an unhandled rejection.
+          // 任意のメタデータ取得で起動を失敗させたり、未処理の Promise 拒否（unhandled rejection）を起こしてはならない。
         });
     }
     const worktreeBranch = worktreeInfo ? transcriptGitBranch : undefined;
     const promptId = context.promptId;
+    // 【補足】セッション永続化が有効なら、サイドチェーン・トランスクリプト書き込み器を作り、
+    // メタデータ（エージェント種別・説明・worktree 情報など）を書き出し、タスク記録を更新する。
+    // ファイルアクセス拒否（権限不足など）の場合だけは警告して劣化モード（トランスクリプトなし）で続行し、
+    // それ以外のエラーは再送出して起動失敗にする。
     if (sessionPersistence) {
       try {
         transcriptWriter = await runStartupStage('transcript_writer', () =>
@@ -1324,6 +1333,7 @@ export async function runAgent(
       );
     }
 
+    // 【補足】エージェントチームのチームメイトとして動く場合は、チーム用ツール（SendMessage 等）を追加する。
     const isTeammate =
       taskType === IN_PROCESS_TEAMMATE_TASK_TYPE && Boolean(teamName);
     const teammateName = invocationName?.trim() || definition.name;
@@ -1338,6 +1348,8 @@ export async function runAgent(
         ]
       : additionalTools;
 
+    // 【補足】サブエージェント専用のツールレジストリと AgentLoopContext（schedulerContext）を構築する
+    // （agent-setup.ts）。onCompletedToolCall で、ツール完了ごとに進捗表示（tracker）を更新する。
     registries = await runStartupStage('registries', () =>
       buildSubagentRegistries(definition, context, promptId, {
         agentId,
@@ -1366,6 +1378,8 @@ export async function runAgent(
       // Snapshot the effective tool list AFTER tools/disallowedTools/MCP
       // discovery have been applied. SDK consumers rely on this for
       // deterministic verification of AgentDefinition.tools / disallowedTools.
+      // tools/disallowedTools/MCP 検出が適用された「後」の実効ツール一覧をスナップショットする。
+      // SDK 利用側はこれを使って AgentDefinition.tools / disallowedTools を確実に検証する。
       const effectiveTools = registries.toolRegistry.getAllToolNames();
       enqueueSubagentSdkEvent(
         rootSessionId,
@@ -1382,6 +1396,9 @@ export async function runAgent(
       );
     }
 
+    // 【補足】子のレジストリ内の Agent ツールに対して、fork 由来であること（クエリ発生源）や
+    // チームメイト文脈であることを設定する。型アサーションでオプショナルなメソッドとして扱い、
+    // `?.()` で「メソッドがあれば呼ぶ」ようにしている。
     if (isForkPath) {
       const childAgentTool = registries.toolRegistry.getTool(
         AGENT_TOOL_NAME,
@@ -1404,6 +1421,7 @@ export async function runAgent(
         modelOverride,
         parentModel,
       ));
+    // 【補足】親と同じモデルを使う場合のみ、親のモデル解決結果（modelResolution）を再利用する。
     const parentSelection =
       parentSnapshot?.model === model
         ? parentSnapshot.modelResolution
@@ -1431,6 +1449,8 @@ export async function runAgent(
         )
       : baseSystemPrompt;
 
+    // 【補足】fork パスは親の会話を引き継ぐため独自の初期入力を作らない（下で fork 用プロンプトを作る）。
+    // チームメイトの初回は、プロンプトの後ろにチーム文脈のリマインダーをテキストブロックとして追加する。
     const subagentRequest = isForkPath
       ? undefined
       : await runStartupStage('request', () =>
@@ -1461,6 +1481,8 @@ export async function runAgent(
       ];
     }
 
+    // 【補足】SubagentStart フックを発火する。フックが返した additionalContext は下で添付として
+    // サブエージェントの次のモデルリクエストに渡される。
     const hookSystem = context.config.getHookSystem();
     const hookCustomContext = snapshotCustomContext(customContext);
     const startHookOutput = hookSystem
@@ -1482,6 +1504,9 @@ export async function runAgent(
     // This includes fork-backed Agent invocations and /subtask: they execute
     // through a child schema registry and therefore can produce hook
     // feedback that must reach their own next model request.
+    // ツールを使えるローカルエージェントはすべて独立した添付チャネルを必要とする。
+    // fork ベースの Agent 呼び出しや /subtask も含む: これらは子のスキーマレジストリを通じて実行されるため、
+    // 自分自身の次のモデルリクエストに届けるべきフックのフィードバックを生じうる。
     const attachmentCtx = createAttachmentContext(
       effectiveWorkingDirectory,
       agentId,
@@ -1497,10 +1522,14 @@ export async function runAgent(
       });
     }
     // SubagentStart "cannot block" per docs — only consume additionalContext above.
+    // ドキュメント上 SubagentStart は「ブロックできない」— 上の additionalContext を使うだけ。
 
     // Create a hook coordinator that fires SubagentStop (instead of Stop)
     // inside the query loop, enabling blocking semantics identical to the
     // main agent's Stop hook.
+    // クエリループ内で（Stop の代わりに）SubagentStop を発火するフックコーディネーターを作る。
+    // これにより、メインエージェントの Stop フックと同じブロッキングの意味論が使える
+    // （フックが終了を阻止して処理を続けさせられる）。
     const baseSubagentHookCoordinator = hookSystem
       ? new SubagentHookCoordinator(
           hookSystem,
@@ -1529,6 +1558,11 @@ export async function runAgent(
 
     const inProgressToolUseIds = new Set<string>();
 
+    // 【補足】クエリループからの各イベントを処理するコールバック:
+    //   1. 呼び出し元のコールバックと進捗トラッカーへ渡す
+    //   2. 永続メッセージ（assistant/user/system）はタスクレジストリに追記（実行中ツール ID と共に）
+    //   3. SDK 側イベントが有効なら、子のメッセージ・ストリームを SDK キューへ転送し（チームメイトは除く）、
+    //      ツール使用があれば task_progress を送る
     const onEvent = (event: QueryEvent) => {
       onQueryEvent?.(event);
       tracker.handleQueryEvent(event);
@@ -1576,6 +1610,9 @@ export async function runAgent(
         }
       }
     };
+    // 【補足】定義に最大実行時間があれば AbortSignal.timeout() でタイムアウト用シグナルを作り、
+    // 呼び出し元の中断シグナルと合成する。終了理由の判定でタイムアウトか通常の中断かを区別するため、
+    // timeoutSignal は別に保持しておく（mapTerminalReasonToAgentTerminateMode 参照）。
     const maxTimeMinutes = definition.runConfig?.maxTimeMinutes;
 
     const timeoutSignal =
@@ -1594,6 +1631,12 @@ export async function runAgent(
         );
         failureStage = 'query_loop';
       }
+      // 【補足】ここで実際にエージェントを実行する。3 通りに分岐する:
+      //   (a) finalResult が既に確定している → 実行せずその値を使う
+      //   (b) fork パス → 親の会話・システムプロンプト・ツールスキーマを再利用して runForkedAgent()
+      //   (c) 通常パス → 独立したコンテキストで runSubagent()
+      // いずれも runWithCwdOverride（作業ディレクトリの上書き）と runWithAgentContext（エージェント情報の
+      // 非同期コンテキスト）の中で実行される。
       const result =
         finalResult !== null
           ? {
@@ -1617,6 +1660,9 @@ export async function runAgent(
                   // 的前提就是本 agent 钉在 parent 模型上——这正是
                   // pinToParentModel 的定义，无需再拿 model 字符串去和
                   // getModel()/getActiveModel() 比一遍。
+                  // 親のモデル解決結果（generation / contextWindow を含む）を再利用する前提は、
+                  // このエージェントが親のモデルに固定されていること。これはまさに pinToParentModel の
+                  // 定義なので、model 文字列を getModel()/getActiveModel() と改めて比較する必要はない。
                   const useParentResolvedModel =
                     parentSnapshot != null &&
                     definition.pinToParentModel === true;
@@ -1626,6 +1672,8 @@ export async function runAgent(
                   // A cache-safe snapshot can only be replayed verbatim to the
                   // model it was projected for. Rebuild cross-model forks from
                   // runtime history so provider-specific reasoning is removed.
+                  // キャッシュ安全なスナップショットは、それを投影した対象のモデルにしかそのまま再送できない。
+                  // モデルをまたぐ fork はランタイム履歴から作り直し、プロバイダー固有の推論情報を取り除く。
                   const replaysParentSnapshot =
                     parentSnapshot?.model === forkModel;
                   const forkContextMsgs = replaysParentSnapshot
@@ -1662,6 +1710,9 @@ export async function runAgent(
 
                   // A cache-safe prefix excludes tools completed after that request.
                   // Older/custom snapshots without a baseline must not inherit live state.
+                  // キャッシュ安全な接頭辞には、そのリクエスト以降に完了したツールは含まれない。
+                  // 基準（baseline）を持たない古い／独自のスナップショットは、生きた状態を継承してはならない。
+                  // 【補足】ファイル読み込み状態はクローンして渡し、子の変更が親に波及しないようにする。
                   const inheritedReadState = parentSnapshot
                     ? parentSnapshot.fileReadState
                     : context.fileReadState;
@@ -1708,6 +1759,8 @@ export async function runAgent(
                     onCompleted: (completion) => {
                       subagentCredits = getForkCompletionBilling(completion).credits;
                     },
+                    // 【補足】親モデルに固定されている場合は、生成設定・コンテキストウィンドウ・最大出力トークン・
+                    // 思考予算・推論強度まで親と同一にし、プロンプトキャッシュを共有しやすくする。
                     ...(useParentResolvedModel
                       ? {
                           generation: parentSnapshot.generation,
@@ -1730,6 +1783,8 @@ export async function runAgent(
                     querySelection,
                     agentId,
                     prompt: subagentRequest!.prompt,
+                    // 【補足】再開時は、過去の会話履歴の後ろに今回の文脈メッセージを続ける。
+                    // `!`（non-null assertion）は、通常パスでは subagentRequest が必ず存在することを前提にしている。
                     contextMessages: resumeState
                       ? [
                           ...resumeState.messages,
@@ -1762,6 +1817,13 @@ export async function runAgent(
               );
 
       context.taskRegistry?.flushMessages(registryTaskId);
+
+      // 【補足】ここから結果の解釈。中断されていれば中断エラーを投げて下の catch で ABORTED にする。
+      // そうでなければ:
+      //   - クエリループの終了理由から AgentTerminateMode を求める（タイムアウト/中断/エラー/最大ターン）
+      //   - finalResult: タイムアウト・中断なら定型文、それ以外は最後のアシスタントテキスト（無ければ定型文）
+      //   - 特別な終了理由が無ければ、使用量とメッセージがあれば GOAL（目標達成）、無ければ ERROR
+      //   - 最後のアシスタントメッセージが API エラーなら apiError に記録する
 
       if (combinedSignal.aborted) {
         throw createUserAbortError();
@@ -1815,6 +1877,9 @@ export async function runAgent(
         `[SubagentRun] finish agentId=${agentId} taskId=${taskId} sessionId=${context.config.getSessionId()} terminateReason=${terminateReason} transcriptPath=${transcriptPath ?? ''} worktreePath=${worktreeInfo?.path ?? ''}`,
       );
     } catch (error) {
+      // 【補足】`??=` は左辺が null/undefined のときだけ代入する（最初に失敗した段階を保持）。
+      // AbortError のうち、タイムアウト側だけが中断されていれば TIMEOUT、それ以外の中断は ABORTED。
+      // 中断以外のエラーは再送出して外側の catch（失敗記録・通知）へ回す。
       recordedFailureStage ??= failureStage;
       runLogger.error(
         `[SubagentRun] error agentId=${agentId} taskId=${taskId} sessionId=${context.config.getSessionId()} parentToolUseId=${parentToolUseId ?? ''}`,
@@ -1849,12 +1914,16 @@ export async function runAgent(
       }
       failureStage = 'cleanup';
       // AbortSignal.timeout() is self-cleaning; no manual clearTimeout needed.
+      // AbortSignal.timeout() は自動で後始末されるので、手動の clearTimeout は不要。
       teammateHookCoordinator?.dispose();
 
       // SubagentStop hook is now fired inside the query loop by
       // SubagentHookCoordinator (via hookCoordinator.fireAfter), which
       // enables proper blocking semantics (loop re-entry on block).
       // Only frontmatter cleanup is needed here.
+      // SubagentStop フックは今では SubagentHookCoordinator によりクエリループ内で
+      // （hookCoordinator.fireAfter 経由で）発火され、正しいブロッキングの意味論
+      // （ブロック時はループに再突入）を実現している。ここではフロントマターのフック解除だけが必要。
       if (hookSystem) {
         clearFrontmatterHooks(hookSystem, agentId);
       }
@@ -1866,6 +1935,9 @@ export async function runAgent(
 
       registries?.toolRegistry.dispose();
 
+      // 【補足】このエージェントが起動したシェル（バックグラウンドプロセス等）を止める。
+      // ただしチームメイトが 1 ターンを正常に終えて待機（idle）に入るだけなら止めず、
+      // 「シェルが残っていないか」だけを確認する。シェルが解放され、worktree に変更が無ければ worktree を削除する。
       const teammateIdle =
         taskType === IN_PROCESS_TEAMMATE_TASK_TYPE &&
         preserveTaskOnTeammateIdle &&
@@ -1887,6 +1959,8 @@ export async function runAgent(
           if (!hasChanges) {
             const hookSystem = context.config.getHookSystem();
             // Try hook-based removal first, fall back to git
+            // まずフック（WorktreeRemove）での削除を試み、無ければ git にフォールバックする。
+            // 【補足】フック削除前にも予約を取り、所有者確認と「変更が無いこと」の再確認を行う（作成時と同じ安全策）。
             const hookRemoveAdapter = hookSystem
               ? {
                   hasWorktreeRemoveHook: () =>
@@ -1924,6 +1998,7 @@ export async function runAgent(
                 worktreeInfo = undefined;
               } else {
                 // owner 不可验证或 Hook 未删除时，保留路径供调用方继续处理。
+                // 所有者を確認できない、またはフックが削除しなかった場合は、呼び出し元が後で処理できるようパスを残す。
                 runLogger.warn(
                   `Agent worktree cleanup was refused or its remove hook did not complete; preserving ${worktreeInfo.path}.`,
                 );
@@ -1940,6 +2015,8 @@ export async function runAgent(
               } else {
                 // Match the hook path: if removal failed, keep the resource in
                 // the Agent result/task record so a caller can recover it.
+                // フック経路と揃える: 削除に失敗したら、呼び出し元が回収できるよう、
+                // そのリソースを Agent の結果／タスク記録に残しておく。
                 runLogger.warn(
                   `Failed to remove agent worktree ${worktreeInfo.path}; preserving it.`,
                 );
@@ -1948,12 +2025,14 @@ export async function runAgent(
           }
         } catch {
           // Keep best-effort cleanup semantics.
+          // 後始末はベストエフォートの意味論を保つ（失敗しても結果は返す）。
         }
       }
 
       await transcriptWriter?.close();
     }
 
+    // 【補足】ここから結果の受け渡し（delivery）段階。中断ならキャンセル表示・停止通知の後に中断エラーを投げる。
     failureStage = 'delivery';
     if (terminateReason === AgentTerminateMode.ABORTED) {
       updateOutput?.(tracker.makeProgress('cancelled'));
@@ -1970,6 +2049,8 @@ export async function runAgent(
       : undefined;
     // A turn-limited partial result is still a normal tool delivery. Hard
     // failures preserve their content but enter the tool failure lifecycle.
+    // ターン数上限で途中までの結果は、通常のツール結果として渡す。深刻な失敗は内容を保ったまま、
+    // ツール失敗のライフサイクル（isError: true）に入る。
     const isFailure =
       terminateReason === AgentTerminateMode.ERROR ||
       terminateReason === AgentTerminateMode.TIMEOUT ||
@@ -1983,6 +2064,8 @@ export async function runAgent(
       updateOutput?.(progress);
     }
 
+    // 【補足】親モデルに返すテキストを組み立てる。最大ターン到達なら通知文＋部分結果、
+    // 失敗なら「タスクを完了しなかった（理由）」＋エラーメッセージ＋結果本文を空行区切りで連結する。
     const resultContent = finalResult ?? 'No result.';
     let modelResultContent = resultContent;
     if (terminationNotice) {
@@ -1999,6 +2082,8 @@ export async function runAgent(
       modelResultContent = parts.join('\n\n');
     }
 
+    // 【補足】永続化が有効ならタスク記録を完了（または失敗）として確定する。チームメイトが正常に 1 ターンを
+    // 終えた場合は、次の指示を待つためタスクを running のまま更新するだけにする。
     appendOutput?.(`Result: ${finalResult ?? 'No result.'}\n`);
     if (sessionPersistence) {
       const recordUpdate = {
@@ -2047,6 +2132,9 @@ export async function runAgent(
     );
 
     captureExtensionResult();
+    // 【補足】toolResult は親エージェントの LLM と UI に返すツール結果:
+    //   llmContent: モデルに見せるテキスト、returnDisplay: UI 表示用、
+    //   toolUseResult: 構造化された完了結果（SDK など向け）、data: タスク ID やパス等の付随情報。
     return {
       taskId,
       agentId,
@@ -2092,6 +2180,9 @@ export async function runAgent(
     };
   } catch (error) {
     // Startup or final delivery can fail outside the query loop’s cleanup.
+    // 起動処理や最終的な受け渡しは、クエリループの後始末の外側で失敗しうる。
+    // 【補足】そのためここでもシェル停止・タスク記録の失敗確定・チームメイト状態更新・SDK 通知を行い、
+    // 最後にエラーを再送出して呼び出し元（subagent-tool.ts など）に伝える。
     await ExecutionLifecycleService.stopShellsForAgent(rootSessionId, agentId);
     freezeBranchObservation();
     if (failureStage === 'worktree_setup') {
@@ -2141,6 +2232,9 @@ export async function runAgent(
   }
 }
 
+// 【補足】worktree を作る基準となるプロジェクトルートを決める。WorktreeCreate フックを使う場合は
+// フックに任せて設定値をそのまま使う。組み込み git worktree の場合は、親が worktree 内にいても
+// 正規のメインチェックアウトを探して使う（入れ子の worktree を防ぐ）。探索失敗時は設定値にフォールバック。
 export async function resolveAgentWorktreeProjectRoot(
   configuredProjectRoot: string,
   usesCreateHook: boolean,

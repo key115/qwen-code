@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./channel-editor-state.ts（チャネル編集ダイアログの状態ロジック）の単体テスト。
+// - createChannelEditorDraft（保存済み設定 → フォーム用下書き）、validateChannelEditorDraft（下書きの検証）、
+//   buildChannelUpsertRequest（下書き → デーモン保存 API のリクエスト）の 3 段を中心に、往復（round-trip）で
+//   設定が壊れない・勝手に広がらない（アクセス許可が意図せず拡大しない）ことを検証する。
+// - UI 側の利用者は ./ChannelEditorDialog.tsx。デーモン側の保存処理・検証との整合性は channel-editor-parity.test.ts でも見ている。
+// - 大きなテーマ: 送信専用（webhook）チャネル、出力モード・セッションスコープの既定値、DM / グループのアクセスポリシー、
+//   シークレットの preserve / replace / clear、数値フィールドの下限、GitHub / GitLab（リポジトリ専用）と Email（DM 専用）の
+//   特別扱い、リポジトリ単位の上書き設定（groups["owner/repo"]）、GitHub のポーリング間隔とリポジトリフィルター。
+// - テスト内の「store」はデーモン側の設定ストア（settings.json への保存と検証）、「runtime」はチャネル実行時（ChannelBase 等）を指す。
 import { describe, expect, it } from 'vitest';
 import type {
   DaemonChannelInstanceSnapshot,
@@ -25,6 +34,9 @@ import type {
   ChannelGroupOverrideDraft,
 } from './channel-editor-state';
 
+// 【補足】DingTalk チャネルのフィールド定義（記述子）のテスト用最小版。kind は入力欄の種類
+// （string / secret / enum / object など）、envResolvable は「$ENV_VAR 形式で環境変数から値を解決できる」の意味。
+// object 種別（interactiveCards）はフォームでは編集せず、既存値をそのまま保持する対象。
 const DINGTALK: DaemonChannelTypeDescriptor = {
   type: 'dingtalk',
   displayName: 'DingTalk',
@@ -66,6 +78,8 @@ const DINGTALK: DaemonChannelTypeDescriptor = {
   ],
 };
 
+// 【補足】受信を行わない送信専用（outboundOnly）の webhook チャネル 3 種を describe.each で同じ観点から検証する。
+// '%s' には種別名が入る。wecom-webhook だけは署名用シークレット（signingSecret）を持たない（signed=false）。
 describe.each(['dingtalk-webhook', 'feishu-webhook', 'wecom-webhook'])(
   '%s outbound-only channel editing',
   (type) => {
@@ -94,6 +108,8 @@ describe.each(['dingtalk-webhook', 'feishu-webhook', 'wecom-webhook'])(
       ],
     };
 
+    // 【補足】新規作成時、受信しないチャネルなので privatePolicy（DM の受け付けポリシー）を勝手に作らず ''（未設定）のままにし、
+    // 検証エラー無しで config には type だけが入ることを確認する。未入力の任意シークレット signingSecret は clear 操作になる。
     it('validates and saves without inventing a receive policy', () => {
       const draft = createChannelEditorDraft(descriptor);
       draft.name = 'notices';
@@ -113,6 +129,8 @@ describe.each(['dingtalk-webhook', 'feishu-webhook', 'wecom-webhook'])(
       });
     });
 
+    // 【補足】編集時は保存済みシークレットを preserve（値はブラウザに返らないので「維持」という操作で送る）にすること、
+    // 任意の signingSecret は clear してよいが、必須の webhookUrl を clear すると 'required' エラーになることを検証する。
     it('preserves required saved secrets but rejects clearing the endpoint', () => {
       const instance: DaemonChannelInstanceSnapshot = {
         name: 'notices',
@@ -154,6 +172,8 @@ describe.each(['dingtalk-webhook', 'feishu-webhook', 'wecom-webhook'])(
   },
 );
 
+// 【補足】DM（privatePolicy / allowedUsers）とグループ（groupPolicy）のアクセス制御フィールドを持つ DingTalk 記述子。
+// 実際のデーモンはレジストリがこれらのフィールドを管理可能なチャネルに注入する。
 const DINGTALK_WITH_ACCESS: DaemonChannelTypeDescriptor = {
   ...DINGTALK,
   fields: [
@@ -192,6 +212,7 @@ const DINGTALK_WITH_ACCESS: DaemonChannelTypeDescriptor = {
   ],
 };
 
+// 【補足】出力モード（outputMode: タスク単位 / 応答単位 / ターン単位で返信をまとめる）を持つ DingTalk 記述子。
 const DINGTALK_WITH_OUTPUT: DaemonChannelTypeDescriptor = {
   ...DINGTALK,
   fields: [
@@ -210,6 +231,9 @@ const DINGTALK_WITH_OUTPUT: DaemonChannelTypeDescriptor = {
   ],
 };
 
+// 【補足】保存済みチャネルインスタンスのスナップショット（デーモンが返す編集前の状態）。テストごとに新しいオブジェクトを
+// 返す関数にしているのは、テストがこれを書き換えても他のテストに影響しないようにするため。
+// model や interactiveCards はフォームに出ない「隠れた設定」で、保存時に失われないことを検証するために入れている。
 function configuredInstance(): DaemonChannelInstanceSnapshot {
   return {
     name: 'release-bot',
@@ -232,7 +256,9 @@ function configuredInstance(): DaemonChannelInstanceSnapshot {
   };
 }
 
+// 【補足】チャネル編集状態の基本的な振る舞い（既定値・往復保存・シークレット・数値検証など）をまとめたテスト群。
 describe('Channel editor state', () => {
+  // 【補足】outputMode が未設定なら、新規（editing=false）でも編集（editing=true）でも既定値 'per_turn' を選び、保存時にも書き込むこと。
   it.each([false, true])(
     'selects the per-turn default for an unconfigured output mode (editing=%s)',
     (editing) => {
@@ -251,6 +277,7 @@ describe('Channel editor state', () => {
     },
   );
 
+  // 【補足】明示的に設定済みの outputMode は、どの値でも下書き・保存リクエストでそのまま保持されること。
   it.each(['per_task', 'per_response', 'per_turn'])(
     'preserves explicitly configured output mode %s',
     (outputMode) => {
@@ -270,6 +297,7 @@ describe('Channel editor state', () => {
     },
   );
 
+  // 【補足】記述子に outputMode フィールドが無いチャネルでは、下書きにも保存設定にも outputMode を足さないこと。
   it('does not add output mode to descriptors that do not support it', () => {
     const instance = configuredInstance();
     const draft = createChannelEditorDraft(DINGTALK, instance);
@@ -281,6 +309,8 @@ describe('Channel editor state', () => {
     ).not.toHaveProperty('outputMode');
   });
 
+  // 【補足】outputMode だけが特別に既定値を補われる。他の任意 enum（customMode）は既定値 'safe' があっても編集時は
+  // ''（未設定）のままにし、保存設定にも書き込まないこと（ランタイム側の既定値を固定化しないため）。
   it('keeps unrelated optional enums unset when editing', () => {
     const descriptor: DaemonChannelTypeDescriptor = {
       ...DINGTALK_WITH_OUTPUT,
@@ -307,6 +337,13 @@ describe('Channel editor state', () => {
   });
 
   it.each([
+    // 【補足】旧形式の設定からの DM ポリシーの読み取りを検証する。[旧設定, 期待される privatePolicy] の組:
+    // - 何も無ければ安全側の 'allowlist'
+    // - 旧キー senderPolicy があればそれを使う
+    // - dmPolicy: 'disabled' は senderPolicy より優先
+    // - 新キー privatePolicy があれば最優先
+    // 保存時は旧キー（senderPolicy / dmPolicy）も削除せず残すことを toMatchObject で確認する。
+    // '%j' はテスト名に引数を JSON として埋め込む書式。
     [{}, 'allowlist'],
     [{ senderPolicy: 'pairing' }, 'pairing'],
     [{ senderPolicy: 'open', dmPolicy: 'disabled' }, 'disabled'],
@@ -341,6 +378,8 @@ describe('Channel editor state', () => {
     },
   );
 
+  // 【補足】新規作成で、入力値・既定値（sessionScope 'user'、privatePolicy 'pairing'）とシークレットの replace 操作から
+  // 保存リクエスト全体が正しく組み立てられることを検証する。expectedRevision は楽観的排他制御（optimistic locking）用のリビジョン。
   it('builds a new typed configuration with an explicit secret replacement', () => {
     const draft = createChannelEditorDraft(DINGTALK);
     draft.name = 'release-bot';
@@ -367,6 +406,7 @@ describe('Channel editor state', () => {
     });
   });
 
+  // 【補足】編集時、フォームに出ない設定（model、interactiveCards の入れ子など）と保存済みシークレットが失われないこと。
   it('preserves hidden public settings and stored secrets when editing', () => {
     const instance = configuredInstance();
     const draft = createChannelEditorDraft(DINGTALK, instance);
@@ -393,6 +433,9 @@ describe('Channel editor state', () => {
     });
   });
 
+  // 【補足】カンマ区切りの入力文字列が、ランタイムの設定形式（allowedUsers は文字列配列、許可グループは groups の
+  // キー）に変換されることを検証する。`as ReturnType<...> & { allowedGroupIds?: string }` は下書き型に任意プロパティを
+  // 足すための交差型（intersection type）キャスト。
   it('serializes sender and group allowlists in the runtime config shapes', () => {
     const draft = createChannelEditorDraft(DINGTALK_WITH_ACCESS) as ReturnType<
       typeof createChannelEditorDraft
@@ -426,6 +469,7 @@ describe('Channel editor state', () => {
     });
   });
 
+  // 【補足】非推奨の sessionScope 'thread' も、既存インスタンスの保存値ならそのまま保持すること（勝手に書き換えない）。
   it('preserves the deprecated thread scope when editing', () => {
     const instance = configuredInstance();
 
@@ -442,6 +486,7 @@ describe('Channel editor state', () => {
     ).toBe('thread');
   });
 
+  // 【補足】新規作成時は、プラグインの既定値が旧 'thread' でも後継の 'chat_thread' を選ぶこと。
   it('uses chat_thread for a new Channel whose plugin default is legacy thread', () => {
     const descriptor: DaemonChannelTypeDescriptor = {
       ...DINGTALK,
@@ -455,6 +500,7 @@ describe('Channel editor state', () => {
     expect(draft.values.sessionScope).toBe('chat_thread');
   });
 
+  // 【補足】選択肢に chat_thread が無いプラグインでは、画面に存在する選択肢（'user'）を選ぶこと。
   it('uses a visible scope for a new Channel without chat_thread support', () => {
     const descriptor: DaemonChannelTypeDescriptor = {
       ...DINGTALK,
@@ -476,6 +522,8 @@ describe('Channel editor state', () => {
     expect(draft.values.sessionScope).toBe('user');
   });
 
+  // 【補足】既存インスタンスに sessionScope が無く、プラグインの既定値 'thread' を継承して動いている場合は、
+  // 編集時も 'thread' を保持して保存すること（実際の動作を変えないため）。
   it('preserves an inherited legacy thread default when editing', () => {
     const descriptor: DaemonChannelTypeDescriptor = {
       ...DINGTALK,
@@ -499,6 +547,7 @@ describe('Channel editor state', () => {
     ).toBe('thread');
   });
 
+  // 【補足】sessionScope の既定値を 'chat_thread' にした記述子を作るヘルパー（multiSession 関連のテストで使う）。
   const chatThreadDefaultDescriptor = (): DaemonChannelTypeDescriptor => ({
     ...DINGTALK,
     fields: DINGTALK.fields.map((field) =>
@@ -508,6 +557,8 @@ describe('Channel editor state', () => {
     ),
   });
 
+  // 【補足】以下の multiSession 関連テスト: multiSession（1 チャネルで複数セッション）を有効にしたチャネルは
+  // スコープ 'user' でしか動かないため、未設定なら 'user' を事前入力すること、明示値は書き換えないことを検証する。
   it('pre-fills user for a multiSession instance whose plugin default is non-user', () => {
     const descriptor = chatThreadDefaultDescriptor();
     const instance = configuredInstance();
@@ -518,6 +569,8 @@ describe('Channel editor state', () => {
 
     // A multiSession channel only runs scope 'user'; submitting the plugin's
     // 'chat_thread' default would make the store reject every save.
+    // 日本語: multiSession のチャネルはスコープ 'user' でしか動かない。プラグインの既定値 'chat_thread' を送ると、
+    // ストアが毎回の保存を拒否してしまう。
     expect(draft.values.sessionScope).toBe('user');
     expect(
       buildChannelUpsertRequest(
@@ -529,6 +582,7 @@ describe('Channel editor state', () => {
     ).toBe('user');
   });
 
+  // 【補足】multiSession でなければ、プラグインの既定値 'chat_thread' をそのまま使うこと（'user' への補正は multiSession 限定）。
   it('preserves a non-user default for an instance without multiSession', () => {
     const descriptor = chatThreadDefaultDescriptor();
     const instance = configuredInstance();
@@ -543,6 +597,9 @@ describe('Channel editor state', () => {
     // The legacy `field.default === 'thread'` branch below returns 'thread'
     // for an existing instance, which the store rejects for multiSession —
     // this is the QQ plugin's own shape.
+    // 日本語: 旧来の `field.default === 'thread'` 分岐（実装側）は既存インスタンスに対して 'thread' を返すが、
+    // multiSession ではストアがそれを拒否する — これは QQ プラグイン自身の形である。
+    // 【補足】そのため、この分岐よりも multiSession の 'user' 補正が優先されることを確認する。
     const descriptor: DaemonChannelTypeDescriptor = {
       ...DINGTALK,
       fields: DINGTALK.fields.map((field) =>
@@ -566,6 +623,7 @@ describe('Channel editor state', () => {
     ).toBe('user');
   });
 
+  // 【補足】sessionScope に既定値が無いプラグインでも、multiSession なら 'user' を事前入力すること。
   it('pre-fills user for a multiSession instance whose sessionScope field has no default', () => {
     const descriptor: DaemonChannelTypeDescriptor = {
       ...DINGTALK,
@@ -592,9 +650,13 @@ describe('Channel editor state', () => {
 
     // Not pre-fill: the stored value is explicit, so the editor must not
     // silently rewrite it; the store's compatibility check rejects the save.
+    // 日本語: 事前入力はしない。保存値は明示的に指定されたものなので、エディターがそれを黙って書き換えてはならない。
+    // 保存はストアの互換性チェックが拒否する（利用者にエラーとして見せる）。
     expect(draft.values.sessionScope).toBe('chat_thread');
   });
 
+  // 【補足】ポリシーが無い旧インスタンスの編集では、安全側の既定値（DM は 'allowlist'、グループは記述子既定の 'disabled'）
+  // で埋め、そのまま検証エラー無しで保存できること。
   it('fills safe policy defaults when editing a legacy instance', () => {
     const instance = configuredInstance();
     delete instance.config.privatePolicy;
@@ -608,6 +670,8 @@ describe('Channel editor state', () => {
     );
   });
 
+  // 【補足】グループ許可リストの入力欄（allowedGroupIds、カンマ区切り）を書き換えたとき、ワイルドカード '*' の設定と、
+  // 残したグループ（group-a）の個別設定は保持され、外したグループ（group-removed）は削除、新規グループは空の {} で追加されること。
   it('changes group allowlist membership without losing wildcard or retained group settings', () => {
     const instance: DaemonChannelInstanceSnapshot = {
       ...configuredInstance(),
@@ -647,6 +711,7 @@ describe('Channel editor state', () => {
     });
   });
 
+  // 【補足】グループ内の発言者ポリシー（groups["*"].senders）が未設定なら、下書きは ''、保存時も書き足さないこと。
   it('leaves an unset group senders default out of the saved config', () => {
     const instance: DaemonChannelInstanceSnapshot = {
       ...configuredInstance(),
@@ -669,6 +734,8 @@ describe('Channel editor state', () => {
     ).toEqual({ '*': { requireMention: false } });
   });
 
+  // 【補足】発言者ポリシーとメンバーを選ぶと groups["*"] の既存設定（requireMention）の横に書き込まれ、
+  // メンバーは重複除去（'alice' が 1 つになる）され、他のグループ（ops）の設定は触られないこと。
   it('writes the chosen group senders into groups["*"] beside its other settings', () => {
     const instance: DaemonChannelInstanceSnapshot = {
       ...configuredInstance(),
@@ -702,6 +769,7 @@ describe('Channel editor state', () => {
     });
   });
 
+  // 【補足】保存済みの senders / allowedUsers を読み込み、何も変えずに保存すると同じ形に戻ること（往復の不変性）。
   it('round-trips configured group senders and their member list', () => {
     const instance: DaemonChannelInstanceSnapshot = {
       ...configuredInstance(),
@@ -725,6 +793,8 @@ describe('Channel editor state', () => {
     ).toEqual({ '*': { senders: 'allowlist', allowedUsers: ['alice'] } });
   });
 
+  // 【補足】明示的な空配列 []（誰も許可しない）を、未設定（= 既定へのフォールバックで範囲が広がりうる）に変えてしまわないこと。
+  // 入力欄は '' と表示されるが、保存時は [] のまま。値を入れれば ['admin'] になる。
   it('keeps an explicitly empty list instead of widening it to unset', () => {
     const descriptor: DaemonChannelTypeDescriptor = {
       ...DINGTALK_WITH_ACCESS,
@@ -752,6 +822,8 @@ describe('Channel editor state', () => {
     ).toEqual(['admin']);
   });
 
+  // 【補足】'__proto__' のようなキーはオブジェクトのプロトタイプ汚染（prototype pollution）につながるため、
+  // グループ ID として検証段階で 'invalidGroupId' として拒否すること。
   it('rejects unsafe group allowlist keys before building the request', () => {
     const draft = createChannelEditorDraft(DINGTALK_WITH_ACCESS);
     draft.name = 'release-bot';
@@ -769,6 +841,7 @@ describe('Channel editor state', () => {
     ).toMatchObject({ allowedGroupIds: 'invalidGroupId' });
   });
 
+  // 【補足】グループポリシーが allowlist 以外（open）のときは許可リスト欄は非表示なので、そこに残った値は検証も保存もしないこと。
   it('ignores a hidden group allowlist outside allowlist policy', () => {
     const draft = createChannelEditorDraft(DINGTALK_WITH_ACCESS);
     draft.name = 'release-bot';
@@ -790,6 +863,8 @@ describe('Channel editor state', () => {
     ).not.toHaveProperty('groups');
   });
 
+  // 【補足】allowlist から open に切り替えると、「許可リストへの所属」だけを表す空エントリ（group-a: {}）は削除されるが、
+  // 挙動に関わる設定（requireMention、dispatchMode 等）を持つエントリは保持されること。
   it('removes allowlist-only groups but keeps behavior settings when leaving allowlist', () => {
     const instance: DaemonChannelInstanceSnapshot = {
       ...configuredInstance(),
@@ -821,6 +896,7 @@ describe('Channel editor state', () => {
     });
   });
 
+  // 【補足】allowlist 以外のポリシー（pairing）のまま無関係な項目だけを編集した場合、groups はそのまま保持されること。
   it('preserves stored group settings for an unchanged non-allowlist policy', () => {
     const groups = {
       '*': { requireMention: false },
@@ -847,6 +923,7 @@ describe('Channel editor state', () => {
     ).toEqual(groups);
   });
 
+  // 【補足】sessionScope が無い旧インスタンスでは、実際に有効な既定値（記述子の default 'user'）を表示すること。
   it('shows the effective scope default for a legacy instance', () => {
     const instance = configuredInstance();
     delete instance.config.sessionScope;
@@ -856,6 +933,7 @@ describe('Channel editor state', () => {
     expect(draft.values.sessionScope).toBe('user');
   });
 
+  // 【補足】保存済みシークレットを明示的に削除（clear 操作）できること。
   it('supports explicitly clearing a stored secret', () => {
     const instance = configuredInstance();
     const draft = createChannelEditorDraft(DINGTALK, instance);
@@ -869,6 +947,7 @@ describe('Channel editor state', () => {
     });
   });
 
+  // 【補足】シークレットの値は trim（前後空白の除去）しないこと。空白も値の一部である可能性があるため、改変せずそのまま送る。
   it('does not change whitespace in a replacement secret', () => {
     const draft = createChannelEditorDraft(DINGTALK);
     draft.name = 'release-bot';
@@ -888,6 +967,7 @@ describe('Channel editor state', () => {
     });
   });
 
+  // 【補足】空白だけの置換値を「削除（clear）」と解釈して必須シークレットを消してしまわないこと（replace のまま送る）。
   it('does not clear a required secret from a blank replacement', () => {
     const draft = createChannelEditorDraft(DINGTALK);
     draft.name = 'release-bot';
@@ -901,6 +981,8 @@ describe('Channel editor state', () => {
     });
   });
 
+  // 【補足】新規作成時の検証: 名前の重複（第 3 引数は既存チャネル名の一覧）、必須項目の未入力、必須シークレットの未入力、
+  // DM ポリシー未選択がそれぞれのエラーコードで報告されること。
   it('requires a unique name, required fields, a replacement secret, and an access policy', () => {
     const draft = createChannelEditorDraft(DINGTALK);
     draft.name = 'existing';
@@ -914,11 +996,14 @@ describe('Channel editor state', () => {
     });
   });
 
+  // 【補足】object 種別のフィールドはフォームで扱わないので、下書きの values に含めないこと。
   it('keeps object fields out of the editor draft', () => {
     const draft = createChannelEditorDraft(DINGTALK, configuredInstance());
     expect(draft.values).not.toHaveProperty('interactiveCards');
   });
 
+  // 【補足】object 種別は required でも検証対象外にすること（入力欄が無いのに 'required' を出すと保存できなくなる）。
+  // `as unknown as ...['fields']` は型定義上許されない組み合わせ（object + required）をテストのために押し通すキャスト。
   it('ignores object fields during validation even when marked required', () => {
     const descriptor: DaemonChannelTypeDescriptor = {
       type: 'example',
@@ -941,6 +1026,7 @@ describe('Channel editor state', () => {
     expect(validateChannelEditorDraft(descriptor, draft, [])).toEqual({});
   });
 
+  // 【補足】数値フィールドの exclusiveMinimum（その値ちょうどは不可の下限）で 0 が 'outOfRange' になり、正の値は通ること。
   it('rejects number values at or below the exclusive minimum', () => {
     const descriptor: DaemonChannelTypeDescriptor = {
       type: 'example',
@@ -974,6 +1060,10 @@ describe('Channel editor state', () => {
     // exclusiveMinimum: -1, which admits (-1, 0). The editor accepted -0.5 and
     // the adapter refused it at save, so the operator learned the constraint
     // only after pressing Save.
+    // 日本語: このテストが塞ぐ穴: 実際の下限が 0 のフィールドは、以前は exclusiveMinimum: -1 としか表現できず、
+    // (-1, 0) の範囲を許してしまっていた。エディターは -0.5 を受け入れ、保存時にアダプターが拒否したため、
+    // 運用者は Save を押した後で初めて制約を知ることになった。
+    // 【補足】inclusive な minimum（その値ちょうどは可）と maximum の両方を検証する。
     const descriptor: DaemonChannelTypeDescriptor = {
       type: 'example',
       displayName: 'Example',
@@ -999,6 +1089,7 @@ describe('Channel editor state', () => {
     }
 
     // 0 is the point of the inclusive bound — it disables the gate.
+    // 日本語: 0 を許すことこそ inclusive な下限の目的である — 0 はそのゲート（機能）を無効にする値。
     for (const value of ['0', '200', '200.5', '5000']) {
       const draft = createChannelEditorDraft(descriptor);
       draft.name = 'example';
@@ -1007,6 +1098,7 @@ describe('Channel editor state', () => {
     }
   });
 
+  // 【補足】exclusiveMinimum と minimum が両方ある場合は、より厳しい方の下限が適用されること。
   it('applies the stricter floor when both lower bounds are declared', () => {
     const descriptor: DaemonChannelTypeDescriptor = {
       type: 'example',
@@ -1024,6 +1116,7 @@ describe('Channel editor state', () => {
     };
 
     // exclusiveMinimum: 0 is stricter than minimum: -1, so 0 stays refused.
+    // 日本語: exclusiveMinimum: 0 は minimum: -1 より厳しいので、0 は拒否されたままになる。
     const draft = createChannelEditorDraft(descriptor);
     draft.name = 'example';
     draft.values.reserve = '0';
@@ -1041,6 +1134,9 @@ describe('Channel editor state', () => {
     // The store forgives an unchanged stored number for the whole range, so the
     // editor has to forgive the inclusive bound too. Otherwise a channel whose
     // settings file predates the floor cannot be edited at all.
+    // 日本語: ストアは「変更されていない保存済みの数値」を範囲全体について大目に見るので、エディターも inclusive な下限について
+    // 同様に見逃す必要がある。そうしないと、下限が宣言される前から settings ファイルにある値を持つチャネルは、一切編集できなくなる。
+    // 【補足】保存値 -0.5 のままなら検証を通すが、利用者が新たに範囲外の値（-0.2）を入力した場合は拒否することを確認する。
     const descriptor: DaemonChannelTypeDescriptor = {
       type: 'example',
       displayName: 'Example',
@@ -1076,6 +1172,7 @@ describe('Channel editor state', () => {
     );
   });
 
+  // 【補足】空白だけの数値入力は「不正値」ではなく「未入力」として扱い、保存設定にもキーを書かないこと。
   it('treats a whitespace-only number draft as empty instead of invalid', () => {
     const descriptor: DaemonChannelTypeDescriptor = {
       type: 'example',
@@ -1101,6 +1198,7 @@ describe('Channel editor state', () => {
     ).toEqual({ type: 'example', privatePolicy: 'pairing' });
   });
 
+  // 【補足】数値として解釈できない入力は 'number' エラーになること。
   it('rejects a non-numeric value for a number field', () => {
     const descriptor: DaemonChannelTypeDescriptor = {
       type: 'example',
@@ -1125,6 +1223,8 @@ describe('Channel editor state', () => {
   });
 });
 
+// 【補足】GitHub チャネルの記述子（テスト用）。token（個人アクセストークン）か useLocalGh（ローカルの gh CLI 認証を使う）の
+// どちらかが必要。groupPolicy / privatePolicy / allowedUsers は記述子自身が宣言している（ハードコードされた経路を使わない）。
 const GITHUB: DaemonChannelTypeDescriptor = {
   type: 'github',
   displayName: 'GitHub',
@@ -1175,6 +1275,9 @@ const GITHUB: DaemonChannelTypeDescriptor = {
 
 // GitLab declares groupPolicy itself and receives the same injected
 // privatePolicy/allowedUsers as GitHub; its adapter is group-only too.
+// 日本語: GitLab は groupPolicy を自分で宣言し、GitHub と同じく注入された privatePolicy / allowedUsers を受け取る。
+// GitLab のアダプターもグループ専用（すべてリポジトリ＝プロジェクト単位のグループ通信）である。
+// 【補足】GitHub との違いは、グループ ID が `group/subgroup/project` のような多階層パスを取りうる点。
 const GITLAB: DaemonChannelTypeDescriptor = {
   type: 'gitlab',
   displayName: 'GitLab',
@@ -1219,6 +1322,9 @@ const GITLAB: DaemonChannelTypeDescriptor = {
   ],
 };
 
+// 【補足】GitHub の PR 監視イベント（prWatchEvents、非推奨キー）と、PR に紐づいたセッションへの配信
+// （deliverToBoundSessions）との関係の検証。テスト名は「bound delivery が必要」だが、非推奨キーなので現在は
+// delivery がオフでも拒否しない（デーモンと同じ寛容さ）ことを確認している。
 describe('GitHub watch events require bound delivery', () => {
   const BOUND: DaemonChannelTypeDescriptor = {
     ...GITHUB,
@@ -1241,6 +1347,7 @@ describe('GitHub watch events require bound delivery', () => {
     ],
   };
 
+  // 【補足】useLocalGh で資格情報の検証を通し、prWatchEvents だけを変えた下書きを作るヘルパー。
   function draftWithEvents(events: string): ChannelEditorDraft {
     const draft = createChannelEditorDraft(BOUND);
     draft.name = 'my-bot';
@@ -1249,18 +1356,21 @@ describe('GitHub watch events require bound delivery', () => {
     return draft;
   }
 
+  // 【補足】bound delivery がオフでも、非推奨の監視イベント選択はエラーにしないこと。
   it('accepts the deprecated watch selection while bound delivery is off', () => {
     expect(
       validateChannelEditorDraft(BOUND, draftWithEvents('ci_failure'), []),
     ).toEqual({});
   });
 
+  // 【補足】bound delivery がオンなら当然許可されること。
   it('allows the selection once bound delivery is on', () => {
     const draft = draftWithEvents('ci_failure');
     draft.values.deliverToBoundSessions = true;
     expect(validateChannelEditorDraft(BOUND, draft, [])).toEqual({});
   });
 
+  // 【補足】未選択ならエラーにならないこと。
   it('leaves an empty selection alone with delivery off', () => {
     expect(validateChannelEditorDraft(BOUND, draftWithEvents(''), [])).toEqual(
       {},
@@ -1270,12 +1380,17 @@ describe('GitHub watch events require bound delivery', () => {
   it('accepts an unknown deprecated watch value', () => {
     // The daemon accepts the deprecated key and warns at connect; blocking the
     // save here would leave the editor stricter than the authority it mirrors.
+    // 日本語: デーモンはこの非推奨キーを受け付け、接続時に警告を出すだけである。ここで保存をブロックすると、
+    // エディターが本来の権威（デーモン）より厳しくなってしまう。
+    // 【補足】そのため選択肢に無い値（typo_event）でもエラーにしない。
     expect(
       validateChannelEditorDraft(BOUND, draftWithEvents('typo_event'), []),
     ).toEqual({});
   });
 });
 
+// 【補足】「レビュー / 検証セッションでは監視中であることを必須にする」ゲート（requireBoundWatch）は、
+// bound delivery がオンのときだけ意味を持つため、オフのままオンにすると検証エラーにすることを確認する。
 describe('GitHub requireBoundWatch requires bound delivery', () => {
   const BOUND: DaemonChannelTypeDescriptor = {
     ...GITHUB,
@@ -1294,6 +1409,7 @@ describe('GitHub requireBoundWatch requires bound delivery', () => {
     ],
   };
 
+  // 【補足】requireBoundWatch の値だけを変えた下書きを作るヘルパー。
   function draftWithGate(on: boolean): ChannelEditorDraft {
     const draft = createChannelEditorDraft(BOUND);
     draft.name = 'my-bot';
@@ -1302,18 +1418,21 @@ describe('GitHub requireBoundWatch requires bound delivery', () => {
     return draft;
   }
 
+  // 【補足】delivery オフでゲートをオンにすると 'requiresBoundDeliveryForWatchGate' エラーになること。
   it('refuses the gate while bound delivery is off', () => {
     expect(validateChannelEditorDraft(BOUND, draftWithGate(true), [])).toEqual({
       requireBoundWatch: 'requiresBoundDeliveryForWatchGate',
     });
   });
 
+  // 【補足】delivery オンならゲートをオンにできること。
   it('allows the gate once bound delivery is on', () => {
     const draft = draftWithGate(true);
     draft.values.deliverToBoundSessions = true;
     expect(validateChannelEditorDraft(BOUND, draft, [])).toEqual({});
   });
 
+  // 【補足】両方オフならエラーは出ないこと。
   it('leaves the gate off alone with delivery off', () => {
     expect(validateChannelEditorDraft(BOUND, draftWithGate(false), [])).toEqual(
       {},
@@ -1321,7 +1440,11 @@ describe('GitHub requireBoundWatch requires bound delivery', () => {
   });
 });
 
+// 【補足】記述子が privatePolicy 等を自分で宣言しているチャネル（GitHub など）での、記述子主導のフォーム生成・検証・保存の検証。
+// privatePolicy をフォームの通常フィールド（draft.values.privatePolicy）として扱い、
+// 共通の DM ポリシー UI（draft.privatePolicy、4 択のラジオカード）は使わない。
 describe('Descriptor-driven privatePolicy', () => {
+  // 【補足】新規作成時の enum 既定値が入り、共通の draft.privatePolicy は ''（使わない）になること。
   it('defaults enum fields to the first option for new channels', () => {
     const draft = createChannelEditorDraft(GITHUB);
     expect(draft.values.groupPolicy).toBe('open');
@@ -1329,6 +1452,7 @@ describe('Descriptor-driven privatePolicy', () => {
     expect(draft.privatePolicy).toBe('');
   });
 
+  // 【補足】保存済みの enum 値と文字列リスト（配列 → 'alice, bob' のカンマ区切り文字列）を下書きに読み込むこと。
   it('reads stored enum and string-list values when editing', () => {
     const instance: DaemonChannelInstanceSnapshot = {
       name: 'my-bot',
@@ -1348,6 +1472,8 @@ describe('Descriptor-driven privatePolicy', () => {
     expect(draft.values.allowedUsers).toBe('alice, bob');
   });
 
+  // 【補足】保存値が無い旧インスタンスでは、記述子の default ではなくランタイムが実際に使うフォールバック値
+  // （グループは 'disabled'、DM は 'allowlist'）を表示すること。動作中の挙動と画面表示を一致させるため。
   it('uses runtime policy fallbacks when editing an instance that lacks them', () => {
     const instance: DaemonChannelInstanceSnapshot = {
       name: 'legacy-bot',
@@ -1361,6 +1487,8 @@ describe('Descriptor-driven privatePolicy', () => {
     expect(draft.values.privatePolicy).toBe('allowlist');
   });
 
+  // 【補足】privatePolicy を記述子のフィールドとして保存すること（共通 UI 用のハードコード経路ではない）。
+  // type を 'dws'（リポジトリ専用ではない種別）にして、DM 設定が実際に書かれるケースを確認している。
   it('writes privatePolicy via descriptor fields, not the hardcoded path', () => {
     const descriptor: DaemonChannelTypeDescriptor = {
       ...GITHUB,
@@ -1382,6 +1510,7 @@ describe('Descriptor-driven privatePolicy', () => {
     });
   });
 
+  // 【補足】トークンも useLocalGh も無ければ 'credential' エラーになること（GitHub API に認証できないため）。
   it('requires a token or explicit local gh authentication', () => {
     const draft = createChannelEditorDraft(GITHUB);
     draft.name = 'my-bot';
@@ -1391,6 +1520,7 @@ describe('Descriptor-driven privatePolicy', () => {
     });
   });
 
+  // 【補足】useLocalGh を選べばトークン無しで保存でき、空白だけのトークン置換は clear として送られること。
   it('allows a new GitHub channel to opt into local gh authentication', () => {
     const draft = createChannelEditorDraft(GITHUB);
     draft.name = 'my-bot';
@@ -1403,6 +1533,7 @@ describe('Descriptor-driven privatePolicy', () => {
     expect(request.secrets).toEqual({ token: { operation: 'clear' } });
   });
 
+  // 【補足】保存済みの useLocalGh: true が下書き・保存リクエストで保持されること。
   it('round-trips useLocalGh from an existing channel draft', () => {
     const instance: DaemonChannelInstanceSnapshot = {
       name: 'my-bot',
@@ -1422,6 +1553,7 @@ describe('Descriptor-driven privatePolicy', () => {
     expect(request.config).toMatchObject({ useLocalGh: true });
   });
 
+  // 【補足】任意（required でない）シークレットは、空白だけの置換値を clear として扱うこと（必須シークレットとの違いに注意）。
   it('clears an existing optional secret from a blank replacement', () => {
     const instance: DaemonChannelInstanceSnapshot = {
       name: 'my-bot',
@@ -1443,6 +1575,7 @@ describe('Descriptor-driven privatePolicy', () => {
     ).toEqual({ token: { operation: 'clear' } });
   });
 
+  // 【補足】空白でない値なら通常どおり replace で送ること。
   it('replaces an existing optional secret with a non-blank value', () => {
     const instance: DaemonChannelInstanceSnapshot = {
       name: 'my-bot',
@@ -1464,6 +1597,7 @@ describe('Descriptor-driven privatePolicy', () => {
     ).toEqual({ token: { operation: 'replace', value: 'ghp_new' } });
   });
 
+  // 【補足】保存済みトークン（present: true）を変更していなければ、資格情報の検証を通ること。
   it('keeps an unchanged stored token valid while editing an existing channel', () => {
     const instance: DaemonChannelInstanceSnapshot = {
       name: 'my-bot',
@@ -1481,6 +1615,7 @@ describe('Descriptor-driven privatePolicy', () => {
     expect(validateChannelEditorDraft(GITHUB, draft, [])).toEqual({});
   });
 
+  // 【補足】記述子が privatePolicy を宣言していれば、共通 UI 用の privatePolicy 検証（'policy' エラー）は行わないこと。
   it('skips privatePolicy validation when descriptor declares it', () => {
     const draft = createChannelEditorDraft(GITHUB);
     draft.name = 'my-bot';
@@ -1490,6 +1625,7 @@ describe('Descriptor-driven privatePolicy', () => {
     expect(errors).toEqual({});
   });
 
+  // 【補足】空の文字列リスト入力は保存設定から省くこと（明示的な空配列が保存済みだった場合は別テストで保持を確認済み）。
   it('omits empty string-list fields from the upsert config', () => {
     const draft = createChannelEditorDraft(GITHUB);
     draft.name = 'my-bot';
@@ -1500,6 +1636,7 @@ describe('Descriptor-driven privatePolicy', () => {
     expect(request.config).not.toHaveProperty('allowedUsers');
   });
 
+  // 【補足】enum に明示的な default があれば、先頭の選択肢より優先すること。
   it('uses an explicit enum default over the first option for new channels', () => {
     const descriptor: DaemonChannelTypeDescriptor = {
       type: 'example',
@@ -1523,6 +1660,7 @@ describe('Descriptor-driven privatePolicy', () => {
     expect(draft.values.policy).toBe('disabled');
   });
 
+  // 【補足】選択肢付きの文字列リストで、選択肢外の値は 'invalidOption'。大文字小文字は区別しない（'Mention' は可）。
   it('flags string-list values outside the declared options', () => {
     const descriptor: DaemonChannelTypeDescriptor = {
       type: 'example',
@@ -1558,7 +1696,12 @@ describe('Descriptor-driven privatePolicy', () => {
 // The registry injects privatePolicy/allowedUsers into every manageable
 // channel, but GitHub traffic is always group traffic, so the adapter never
 // reads them and group IDs are repository full names.
+// 日本語: レジストリは管理可能なすべてのチャネルに privatePolicy / allowedUsers を注入するが、GitHub のトラフィックは
+// 常にグループ通信なので、アダプターはそれらを読まず、グループ ID はリポジトリのフルネーム（owner/repo）になる。
+// 【補足】この describe では、リポジトリ専用チャネルで DM 設定を保存しないこと、リポジトリ ID の形式検証・正規化
+// （小文字化）、大文字小文字違いの別名（alias）の扱いを検証する。
 describe('Repository-only channel access config', () => {
+  // 【補足】GitHub では allowedUsers を入力しても、DM 用の privatePolicy / allowedUsers を保存設定に書かないこと。
   it('does not persist the direct-message policy', () => {
     const draft = createChannelEditorDraft(GITHUB);
     draft.name = 'release-bot';
@@ -1573,6 +1716,7 @@ describe('Repository-only channel access config', () => {
     });
   });
 
+  // 【補足】以前の保存で残った DM 設定の残骸（privatePolicy / allowedUsers）を、再保存時に取り除くこと。
   it('drops the private-access residue stored by an earlier save', () => {
     const instance: DaemonChannelInstanceSnapshot = {
       name: 'release-bot',
@@ -1593,6 +1737,7 @@ describe('Repository-only channel access config', () => {
     expect(request.config).not.toHaveProperty('allowedUsers');
   });
 
+  // 【補足】同じ残骸の除去が GitLab でも行われること。
   it('drops the private-access residue for GitLab too', () => {
     const instance: DaemonChannelInstanceSnapshot = {
       name: 'release-bot',
@@ -1613,6 +1758,7 @@ describe('Repository-only channel access config', () => {
     expect(request.config).not.toHaveProperty('allowedUsers');
   });
 
+  // 【補足】GitLab ではサブグループを含む多階層パス（mygroup/subgroup/project）を許可リストに入れられ、groups のキーとして保存されること。
   it('admits a nested GitLab project path and saves it as a group key', () => {
     const draft = createChannelEditorDraft(GITLAB);
     draft.name = 'release-bot';
@@ -1627,6 +1773,7 @@ describe('Repository-only channel access config', () => {
     });
   });
 
+  // 【補足】GitLab でも 1 階層だけ（'solo'）はプロジェクト ID として不正で 'invalidRepoId' になること。
   it('still rejects a malformed GitLab allowlist entry', () => {
     const draft = createChannelEditorDraft(GITLAB);
     draft.name = 'release-bot';
@@ -1639,6 +1786,7 @@ describe('Repository-only channel access config', () => {
     });
   });
 
+  // 【補足】GitHub は厳密に owner/repo の 2 階層だけを許し、3 階層は拒否すること。
   it('keeps GitHub strict to owner/repo for the allowlist', () => {
     const draft = createChannelEditorDraft(GITHUB);
     draft.name = 'release-bot';
@@ -1655,6 +1803,8 @@ describe('Repository-only channel access config', () => {
     // The stored-entry tolerance is GitLab-only (the newly admitted platform).
     // GitHub must keep rejecting an off-shape key even when it is present in
     // storage, so its behavior is unchanged by this PR.
+    // 日本語: 保存済みエントリに対する寛容さ（形式チェックの免除）は GitLab 専用（新たに対象になったプラットフォーム）である。
+    // GitHub はストレージに既に存在する場合でも形式外のキーを拒否し続けなければならず、この PR で挙動は変わらない。
     const instance: DaemonChannelInstanceSnapshot = {
       name: 'release-bot',
       config: {
@@ -1678,6 +1828,10 @@ describe('Repository-only channel access config', () => {
     // typed during this visit survives the switch back to Open. With the
     // GitHub shape (the default if the channel type is not threaded) the
     // 3-segment path is filtered out and its restriction silently vanishes.
+    // 日本語: Allowlist 以外で保存する経路では、下書きにしか無いリポジトリを repositoryAllowlistIds で射影（抽出）する。
+    // その際は GitLab の形式を使わなければならない: この編集中に入力した多階層パスが、Open に戻した後も残るように。
+    // GitHub の形式（チャネル種別を引き回さなかった場合の既定）だと、3 階層のパスは除外され、そのリポジトリへの制限が黙って消える。
+    // 【補足】「一時的に Allowlist にして行の設定を絞り、Open に戻して保存」という操作で、絞り込み（senders/allowedUsers）が残ることを確認する。
     const instance: DaemonChannelInstanceSnapshot = {
       name: 'release-bot',
       config: {
@@ -1711,6 +1865,9 @@ describe('Repository-only channel access config', () => {
     // repoFilter is GitHub-only; a GitLab channel may carry it as a preserved
     // unmanaged key. The save path must not canonicalize it (the daemon rejects
     // a modified unmanaged field), matching the GitHub-gated validator.
+    // 日本語: repoFilter は GitHub 専用の設定である。GitLab チャネルが管理外（unmanaged）キーとして保持していることがあり得る。
+    // 保存経路でそれを正規化（小文字化など）してはならない（デーモンは変更された管理外フィールドを拒否する）。
+    // これは GitHub に限定されたバリデーターと同じ扱いである。
     const instance: DaemonChannelInstanceSnapshot = {
       name: 'release-bot',
       config: {
@@ -1735,6 +1892,10 @@ describe('Repository-only channel access config', () => {
     // this pins both halves of the tolerance: the case-insensitive comparison
     // (the draft seeds the lower-cased 'mygroup') and the round-trip — the
     // entry must be preserved with its sender policy, not silently dropped.
+    // 日本語: 1 階層のキーは、GitLab がリポジトリ専用の集合に加わる前は保存可能だった。そのエントリが一度も受けていない
+    // 形式チェックによって、無関係な編集がブロックされてはならない。保存済みのキーは大文字小文字混在かつ空でない設定にしてあり、
+    // 寛容さの両面を固定している: 大文字小文字を区別しない比較（下書きには小文字化した 'mygroup' が入る）と、
+    // 往復保存 — エントリは発言者ポリシーと一緒に保持され、黙って捨てられてはならない。
     const instance: DaemonChannelInstanceSnapshot = {
       name: 'release-bot',
       config: {
@@ -1758,6 +1919,7 @@ describe('Repository-only channel access config', () => {
     });
   });
 
+  // 【補足】保存済みエントリへの寛容さは、新たに入力された不正なエントリ（'solo'）には及ばないこと。
   it('still rejects a newly typed malformed GitLab entry', () => {
     const instance: DaemonChannelInstanceSnapshot = {
       name: 'release-bot',
@@ -1781,6 +1943,9 @@ describe('Repository-only channel access config', () => {
     // The stored-entry tolerance must not exempt the '*' wildcard: it is not a
     // project id, and assignGroups skips it, so tolerating it would report a
     // successful save that admits nothing. The storedIds filter excludes '*'.
+    // 日本語: 保存済みエントリへの寛容さで '*' ワイルドカードを免除してはならない: '*' はプロジェクト ID ではなく、
+    // assignGroups はそれを読み飛ばすので、許容すると「保存は成功したが誰も許可されない」状態を報告してしまう。
+    // 実装側の storedIds フィルターは '*' を除外している。
     const instance: DaemonChannelInstanceSnapshot = {
       name: 'release-bot',
       config: {
@@ -1799,6 +1964,7 @@ describe('Repository-only channel access config', () => {
     });
   });
 
+  // 【補足】大文字小文字混在で保存された GitLab プロジェクトが、再保存でも設定ごと残ること。
   it('keeps a stored mixed-case GitLab project and its sender policy across a re-save', () => {
     const instance: DaemonChannelInstanceSnapshot = {
       name: 'release-bot',
@@ -1822,6 +1988,7 @@ describe('Repository-only channel access config', () => {
       .config['groups'] as Record<string, unknown>;
     // Assert the behaviour (the project survives with its settings), not the
     // spelling the editor canonicalizes to.
+    // 日本語: エディターがどの綴りに正規化するかではなく、振る舞い（プロジェクトが設定ごと残ること）を検証する。
     const entry = Object.entries(groups).find(
       ([id]) => id.toLowerCase() === 'calcprogrammer1/openrgb',
     );
@@ -1832,6 +1999,7 @@ describe('Repository-only channel access config', () => {
     });
   });
 
+  // 【補足】GitHub の許可リストには owner/repo 形式が必要で、'qwen-code' 単体は不正、ドットを含む名前（widgets.js）は可。
   it('requires owner/repo for an allowlisted repository', () => {
     const draft = createChannelEditorDraft(GITHUB);
     draft.name = 'release-bot';
@@ -1850,6 +2018,8 @@ describe('Repository-only channel access config', () => {
   it('stores repository allowlists under the canonical lower-case key', () => {
     // The adapter matches the canonical `owner/repo` GitHub reports, so the
     // editor must not certify a spelling that never matches at runtime.
+    // 日本語: アダプターは GitHub が報告する正規形の `owner/repo` と照合するので、エディターは実行時に一致しない綴りを
+    // 正しいものとして通してはならない。【補足】入力の大文字小文字に関係なく小文字のキーで保存されることを確認する。
     for (const typed of ['qwenlm/qwen-code', 'QwenLM/Qwen-Code']) {
       const draft = createChannelEditorDraft(GITHUB);
       draft.name = 'release-bot';
@@ -1868,6 +2038,9 @@ describe('Repository-only channel access config', () => {
     // Both spellings are one repository to GitHub, but the runtime resolves an
     // exact key first. Collapsing them would keep the empty entry and drop the
     // sender restriction on a save the operator meant as a no-op.
+    // 日本語: どちらの綴りも GitHub にとっては同じリポジトリだが、ランタイムはまず完全一致するキーを解決する。
+    // それらを 1 つに畳むと空のエントリが残り、発言者の制限が落ちる — 運用者は何も変えないつもりの保存なのに。
+    // 【補足】そのため、設定の異なる別名が保存されている場合は 'conflictingRepoAliases' で保存を拒否する。
     const instance: DaemonChannelInstanceSnapshot = {
       name: 'release-bot',
       config: {
@@ -1890,6 +2063,7 @@ describe('Repository-only channel access config', () => {
     });
   });
 
+  // 【補足】設定が同一の別名なら、小文字の正規キー 1 つに安全に畳んでよいこと。
   it('collapses repository aliases that carry identical settings', () => {
     const instance: DaemonChannelInstanceSnapshot = {
       name: 'release-bot',
@@ -1917,6 +2091,8 @@ describe('Repository-only channel access config', () => {
   it('treats aliases that differ only in key or allowlist order as identical', () => {
     // Neither ordering carries meaning, so reporting a conflict here would
     // block an unrelated save with a message that does not match the reason.
+    // 日本語: キーの順序も許可リスト内の順序も意味を持たないので、ここで衝突を報告すると、理由と合わないメッセージで
+    // 無関係な保存をブロックしてしまう。
     const orderings: Array<[Record<string, unknown>, Record<string, unknown>]> =
       [
         [
@@ -1957,6 +2133,7 @@ describe('Repository-only channel access config', () => {
     }
   });
 
+  // 【補足】保存済みキーが大文字混在でも、小文字の正規キーへ移す際にリポジトリ単位の設定が引き継がれること。
   it('keeps per-repository settings when the allowlist case changes', () => {
     const instance: DaemonChannelInstanceSnapshot = {
       name: 'release-bot',
@@ -1983,6 +2160,7 @@ describe('Repository-only channel access config', () => {
     });
   });
 
+  // 【補足】useLocalGh が有効なら、保存済みトークンは使われないので下書きの時点で clear にし、保存時に削除すること。
   it('drops a stored token once local gh authentication is selected', () => {
     const instance: DaemonChannelInstanceSnapshot = {
       name: 'release-bot',

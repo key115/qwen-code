@@ -15,7 +15,7 @@ import type { Part } from '@google/genai';
 
 // 【補足】このファイルの役割: Gemini SDK 形式の Part 配列（@google/genai。CLI 内部のメッセージ表現）を、
 // Core のモデル入力用コンテンツブロック（ModelInputContentBlock: text / image）に変換する。
-// acpSessionHost.ts / acpPromptContent.ts で、ACP クライアントから届いたプロンプトをモデルへ送る形に整える際に使われる。
+// acpPromptContent.ts の resolveAcpPromptContent() で、ACP クライアントから届いたプロンプトをモデルへ送る形に整える最終段で使われる。
 
 // 【補足】変換規則:
 //   1. text を持つ Part → text ブロック

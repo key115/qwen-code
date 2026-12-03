@@ -18,7 +18,29 @@ import { normalizePluginMarketplaceMetadata } from '@qwen-code/resource';
  *
  * Merges the logic previously split across SubagentTool, SubagentToolWrapper,
  * and LocalSubagentInvocation into a single class.
+ *
+ * 日本語
+ * 統合 Agent ツール — すべてのサブエージェント実行の唯一の入口。
+ *
+ * 単一 Agent ツール方式:
+ *   - ToolRegistry には「Agent」という 1 つのツールとして登録される
+ *   - `subagent_type` パラメータで具体的なエージェント種別に振り分ける
+ *   - エージェント種別の説明はツールの説明文に埋め込まれる
+ *     【注意: 実装との差異】現在の buildAgentToolDescription() は、利用可能な種別を
+ *     ツール説明ではなく `agent_listing_delta` の system-reminder で別途告知している（下の JSDoc 参照）。
+ *
+ * 以前は SubagentTool・SubagentToolWrapper・LocalSubagentInvocation に分かれていた
+ * ロジックを 1 つのクラスに統合したもの。
  */
+
+// 【補足】このファイルの役割: LLM が呼び出す「Agent」ツールの定義（AgentTool）と、
+// 1 回の呼び出しを表す AgentInvocation の実装。
+// - AgentTool: 入力スキーマ・説明文の生成、許可/禁止されたエージェント種別の管理、呼び出しの生成。
+//   生成元: config/config.ts（メインセッション用に new AgentTool(...)）、workflows/workflow-agent-adapter.ts。
+//   子エージェント用には agent-setup.ts の buildSubagentRegistries() が clone して設定を変える。
+// - AgentInvocation: 種別解決・深さ／同時実行数のチェック・タスク登録・同期／バックグラウンド実行・
+//   チームメイト起動・SDK イベント送出などを行い、最終的に run-agent.ts の runAgent() を呼ぶ。
+// 実行経路の全体像は同ディレクトリの AGENTS.md「执行链」を参照。
 
 import { MODEL_ONLY_HINTS } from '../codemode/types.js';
 import {
@@ -158,8 +180,12 @@ import { runLogger } from '../utils/runLogger.js';
 
 // ---------------------------------------------------------------------------
 // Unified Agent tool input schema
+// 統合 Agent ツールの入力スキーマ
 // ---------------------------------------------------------------------------
 
+// 【補足】LLM が Agent ツールを呼ぶときの引数。description（3〜5 語の短い説明）と prompt（タスク本文）が必須。
+// subagent_type 省略時は general-purpose エージェント。mode はパーミッションモードの上書き、
+// run_in_background はバックグラウンド実行、name はチームメイト名／実行名、isolation は worktree 隔離の指定。
 export interface AgentToolParams {
   description: string;
   prompt: string;
@@ -172,6 +198,8 @@ export interface AgentToolParams {
   isolation?: 'default' | 'worktree';
 }
 
+// 【補足】LLM に提示する JSON Schema。`as const` はリテラル型として固定する指定
+// （'string' を string 型でなく 'string' という値の型にする）。description 文字列は LLM へのプロンプトの一部なので変更しない。
 const AGENT_TOOL_INPUT_SCHEMA = {
   type: 'object' as const,
   properties: {
@@ -223,6 +251,10 @@ const AGENT_TOOL_INPUT_SCHEMA = {
   required: ['description', 'prompt'] as const,
 };
 
+// 【補足】実際にモデルへ見せるスキーマを組み立てる:
+//   1. cwd はモデルからは隠す（分割代入で取り除き、残りを modelVisibleProperties にする。`void _cwd` は未使用変数警告の回避）
+//   2. チームメイト機能が有効なら name の説明を「SendMessage で宛先指定できる名前」に差し替える
+//   3. チームメイト文脈、またはエージェントセッション無効時は name / run_in_background を隠す（同期実行しかできないため）
 function buildAgentToolInputSchema(teammateContext = false): unknown {
   const { cwd: _cwd, ...modelVisibleProperties } =
     AGENT_TOOL_INPUT_SCHEMA.properties;
@@ -253,11 +285,15 @@ function buildAgentToolInputSchema(teammateContext = false): unknown {
   };
 }
 
+// 【補足】subagent_type が省略されたら general-purpose を使う。
 function resolveRequestedAgentType(input: AgentToolParams): string {
   return input.subagent_type ?? GENERAL_PURPOSE_AGENT_NAME;
 }
 
-/** Match Agent types the same way across exact dispatch and model variations. */
+/** Match Agent types the same way across exact dispatch and model variations. （厳密な振り分けとモデルの表記揺れの両方で、Agent 種別を同じ方法で照合する。） */
+// 【補足】NFKC 正規化（全角→半角など）→ 小文字化 → 空白・ダッシュ類・アンダースコアを除去。
+// 例: 'General_Purpose' / 'general-purpose' / 'ｇｅｎｅｒａｌ purpose' → 'generalpurpose'。
+// 正規表現の \p{White_Space} \p{Pd} は Unicode プロパティ（u フラグが必要）。
 export function normalizeAgentTypeName(name: string): string {
   return name
     .normalize('NFKC')
@@ -269,6 +305,11 @@ export function normalizeAgentTypeName(name: string): string {
  * Canonical Agent-type names a requested spelling could mean. `[]` means the
  * type is unknown; more than one entry means the spelling is ambiguous.
  * Registry names are unique by construction, so no dedup is needed.
+ *
+ * 日本語
+ * 要求された表記が意味しうる正式な Agent 種別名の一覧。`[]` は未知の種別、
+ * 2 件以上は表記が曖昧であることを意味する。レジストリの名前は構造上一意なので重複除去は不要。
+ * 【補足】照合順: fork（合成種別）→ レジストリでの完全一致 → 正規化後の一致。
  */
 function matchAgentTypeCandidates(
   requested: string,
@@ -276,6 +317,7 @@ function matchAgentTypeCandidates(
 ): string[] {
   const normalized = normalizeAgentTypeName(requested);
   // `fork` is synthetic — it never appears in the registry.
+  // `fork` は合成された種別で、レジストリには決して現れない。
   if (normalized === normalizeAgentTypeName(FORK_SUBAGENT_TYPE)) {
     return [FORK_SUBAGENT_TYPE];
   }
@@ -298,17 +340,27 @@ function resolveCanonicalAgentType(
     );
   }
   // Fall back to the caller's spelling so the unknown-type error names it.
+  // 一致が無ければ呼び出し側の表記をそのまま返し、「未知の種別」エラーでその名前が示されるようにする。
   return matches[0] ?? requested;
 }
 
 // ---------------------------------------------------------------------------
 // AgentTool — the single unified tool registered in ToolRegistry
+// AgentTool — ToolRegistry に登録される唯一の統合ツール
 // ---------------------------------------------------------------------------
 
 /**
  * Builds the stable Agent tool contract. Available agent types are announced
  * separately through `agent_listing_delta` system reminders so registry and
  * policy changes do not invalidate the earlier tool-schema cache prefix.
+ *
+ * 日本語
+ * 安定した Agent ツールの契約（説明文）を組み立てる。利用可能なエージェント種別は
+ * `agent_listing_delta` の system-reminder で別途告知されるため、レジストリやポリシーが
+ * 変わっても、それ以前のツールスキーマのキャッシュ接頭辞を無効にしない。
+ * 【補足】ツール説明はリクエストの先頭付近に入るので、ここが変わるとプロンプトキャッシュが効かなくなる。
+ * bundle が 'lean' なら短い版、'full' なら使い方の注意・fork の使い方・プロンプトの書き方を含む長い版を返す。
+ * 文字列はすべて LLM へのプロンプトなので変更しない。
  */
 function buildAgentToolDescription(
   agentRegistry: AgentRegistry,
@@ -435,6 +487,8 @@ The initial prompt defines the delegated task scope. If the user's request expli
 
   // Order is meaningful: the background/lifecycle notes stay grouped together,
   // ahead of the per-call configuration and prompting notes.
+  // 順序には意味がある: バックグラウンド／ライフサイクルの注意はまとめて、
+  // 呼び出しごとの設定やプロンプトの注意より前に置く。
   const usageNotes = [
     '- Always include a short description summarizing what the agent will do.',
     '- When the agent is done, it will return a single message back to you. The result returned by the agent is not visible to the user. To show the user the result, send a text message back to the user with a concise summary of the result.',
@@ -483,6 +537,8 @@ The initial prompt defines the delegated task scope. If the user's request expli
 
   // Sections carry no surrounding blank lines of their own; the join owns all
   // separation so an omitted section cannot leave a double blank line behind.
+  // 各セクションは前後に空行を持たない。区切りはすべて join が担うので、省略されたセクションが
+  // 二重の空行を残すことはない（filter(Boolean) で空文字のセクションを除いてから連結する）。
   return [
     baseDescription,
     selectionGuidance,
@@ -495,6 +551,7 @@ The initial prompt defines the delegated task scope. If the user's request expli
     .join('\n\n');
 }
 
+// 【補足】ローカルエージェント実行の結果（run-agent.ts の RunAgentResult とほぼ同じ形）。
 interface LocalAgentRunOutcome {
   taskId: string;
   agentId: string;
@@ -513,20 +570,31 @@ interface LocalAgentRunOutcome {
 
 /**
  * AgentTool definition
+ *
+ * 日本語
+ * AgentTool の定義。
+ * 【補足】BaseDeclarativeTool<引数型, 結果型> を継承し、AgentPolicyView（エージェント種別の
+ * 許可・禁止ポリシーを参照するためのインターフェース）を実装する。Java の「extends + implements」と同じ考え方。
+ * ツール本体は「宣言」（スキーマ・説明・検証）を担い、実行は createInvocation() が返す AgentInvocation が担う。
  */
 export class AgentTool
   extends BaseDeclarativeTool<AgentToolParams, ToolResult>
   implements AgentPolicyView
 {
+  // 【補足】このツールはモデル専用（コードモード等には公開しない）というヒント【推測】。
   override get exposureHints() {
     return MODEL_ONLY_HINTS;
   }
-  /** Agent types disabled via disallowedTools configuration. */
+  /** Agent types disabled via disallowedTools configuration. （disallowedTools 設定で無効化されたエージェント種別。） */
   private _disabledAgentTypes = new Set<string>();
   /**
    * When set, only these agent types may be invoked. Populated from
    * `Agent(name1, name2)` expressions in a parent's `toolConfig`.
    * Undefined means no restriction (all registered types are allowed).
+   *
+   * 日本語
+   * 設定されている場合、これらのエージェント種別だけを呼び出せる。親の `toolConfig` 内の
+   * `Agent(name1, name2)` 式から設定される。undefined は制限なし（登録済みの全種別を許可）。
    */
   private _allowedAgentTypes?: ReadonlySet<string>;
   /**
@@ -535,12 +603,22 @@ export class AgentTool
    * fork child and must not allow fork invocations. This metadata survives
    * auto-compact unlike the message-scan fallback.
    * Set via `setQuerySource()` after cloning into a fork child's registry.
+   *
+   * 日本語
+   * 再帰防止ガード用のクエリ発生源タグ。
+   * FORK_QUERY_SOURCE が設定されている場合、この Agent ツールのインスタンスは fork の子の中にあり、
+   * fork 呼び出しを許してはならない。このメタデータは、メッセージ走査によるフォールバックと違って
+   * 自動圧縮（auto-compact）後も失われない。
+   * fork の子のレジストリへ clone した後に `setQuerySource()` で設定される（run-agent.ts の runAgent() 参照）。
    */
   private _querySource?: string;
+  // 【補足】チームメイトとして動くエージェント内のツールなら true（name / run_in_background を使えなくする）。
   private _teammateContext = false;
-  /** undefined 表示待重新渲染（构造时、clone 后、以及每次策略变更后）。 */
+  /** undefined 表示待重新渲染（构造时、clone 后、以及每次策略变更后）。 （undefined は再描画待ちを表す（構築時、clone 後、ポリシー変更のたび）。） */
   private _renderedDescription?: string;
 
+  // 【補足】コンストラクタ引数に `private readonly` を付けると、その名前のフィールドの宣言と代入を
+  // 同時に行う（TypeScript のパラメータプロパティ。Java ならフィールド宣言＋this.x = x に相当）。
   constructor(
     private readonly agentRegistry: AgentRegistry,
     private context: AgentLoopContext,
@@ -549,11 +627,12 @@ export class AgentTool
       AGENT_TOOL_NAME,
       AGENT_TOOL_NAME,
       // Replaced below by a lazily-rendered accessor.
+      // 下で遅延描画のアクセサに置き換えられる（ここは仮の空文字）。
       '',
       Kind.Agent,
       buildAgentToolInputSchema(),
-      /* isOutputMarkdown */ true,
-      /* canUpdateOutput */ true,
+      /* isOutputMarkdown （出力を Markdown として扱う） */ true,
+      /* canUpdateOutput （実行中に出力を更新できる） */ true,
     );
     this.installDescriptionAccessor();
   }

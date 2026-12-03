@@ -18,26 +18,48 @@
  * taxonomy with per-type when/how/body-structure/examples, a NOT-TO-SAVE
  * section with an explicit-save escape clause, and a two-step save
  * procedure (file + MEMORY.md index).
+ *
+ * 日本語
+ * フォーク型サブエージェント向けの「記憶抽出」指示文。
+ *
+ * フォークはプロンプトキャッシュを揃えるため、親のシステムプロンプトとメッセージ履歴を引き継ぐ。
+ * この文字列はフォークへの最初のユーザー指示として渡される。モデルがツール呼び出しを含まない
+ * アシスタントメッセージを出した時点でフォークは自然に終了する（complete_task による終了合図は不要）。
+ *
+ * プロンプトの構成: フォークの対象を直近 N 件のメッセージに限定する厳格な冒頭文、
+ * 4 種類の分類（type ごとに保存のタイミング／使い方／本文構成／例を記載）、
+ * 「保存しないもの」セクション（ユーザーが明示的に保存を求めた場合の扱いも含む）、
+ * 2 段階の保存手順（個別ファイル + MEMORY.md 索引）。
+ *
+ * 【補足】このファイルの役割: 会話から「将来も役立つ情報（ユーザーの役割、フィードバック、プロジェクト事情、
+ * 外部リソースの場所）」を抽出して永続メモリに保存させる、LLM 向けの指示文（プロンプト）を組み立てる。
+ * 2 つの戦略がある:
+ *   - buildMemoryExtractionDirective: 親会話を引き継いだフォークに渡す（src/services/autoMemoryExtractionService.ts）
+ *   - buildIndependentIncrementalMemoryDirective: 別モデルで差分だけを処理する独立型
+ *     （src/services/auto-memory-generation/independent-model-incremental-agent.ts）
+ * メモリのスコープは USER（全プロジェクト共通）と PROJECT（このプロジェクトのみ）の 2 つで、
+ * 有効なルートの数に応じて保存先の振り分け指示を変える。
  */
 
 import * as path from 'node:path';
 import type { MemoryScope } from '../memory/structured-memory-store.js';
 
-/** A single memory root the extraction fork can write to. */
+/** A single memory root the extraction fork can write to. （抽出フォークが書き込める 1 つのメモリルート（保存先ディレクトリ）。） */
 export interface MemoryExtractionRoot {
   scope: MemoryScope;
-  /** Absolute path to the memory directory. */
+  /** Absolute path to the memory directory. （メモリディレクトリの絶対パス。） */
   dir: string;
-  /** Existing MEMORY.md index content for this root (may be empty). */
+  /** Existing MEMORY.md index content for this root (may be empty). （このルートの既存 MEMORY.md 索引の内容（空の場合もある）。） */
   index: string;
-  /** Existing memory file names in this root (excludes MEMORY.md). */
+  /** Existing memory file names in this root (excludes MEMORY.md). （このルート内の既存メモリファイル名（MEMORY.md は除く）。） */
   files: string[];
 }
 
+// 【補足】独立型の増分抽出で、前回コミット済みの抽出が書いたファイルのスナップショット。
 export interface PreviousGeneratedMemory {
-  /** Absolute path written by the previous incremental extraction. */
+  /** Absolute path written by the previous incremental extraction. （前回の増分抽出が書き込んだファイルの絶対パス。） */
   filePath: string;
-  /** Full file content captured after that extraction committed. */
+  /** Full file content captured after that extraction committed. （その抽出がコミットされた後に取得したファイル全文。） */
   content: string;
 }
 
@@ -45,6 +67,19 @@ export interface PreviousGeneratedMemory {
  * Builds the directive for the independent-model incremental strategy.
  * Conversation evidence is supplied separately as the raw transcript slice;
  * this directive supplies only the previous committed memory snapshot.
+ *
+ * 日本語
+ * 独立モデルによる増分（incremental）戦略用の指示文を組み立てる。
+ * 会話の証拠（evidence）は生のトランスクリプトの一部として別途渡されるので、
+ * この指示文は前回コミット済みのメモリのスナップショットだけを提供する。
+ *
+ * 【補足】処理の流れ:
+ *   1. 前回生成されたファイルのうち各ルート配下にあるもの（path.relative が `..` で始まらない）を、
+ *      そのルートの既存ファイル一覧へ追加する（Set で重複除去）
+ *   2. 前回生成メモリを `<previous-generated-memory>` タグで囲んで列挙
+ *   3. 「最短の実行手順」（変更なしならツールを呼ばず終了、読み込みと書き込みはそれぞれ 1 回の並列バッチ）
+ *      を明示し、ターン数・トークンを節約させる
+ *   4. メモリ種別・除外ルール・保存形式・スコープ振り分け・既存一覧・現在の索引を連結して返す
  */
 export function buildIndependentIncrementalMemoryDirective(
   roots: readonly MemoryExtractionRoot[],
@@ -177,7 +212,17 @@ export function buildIndependentIncrementalMemoryDirective(
  * (memory-design doc §2): two types pinned, two floating by cross-project
  * applicability. The pinned types are additionally enforced at the Write/Edit
  * tool layer, so this also warns the model that misrouting is rejected.
+ *
+ * 日本語
+ * ルートが 2 つある場合のスコープ振り分け案内。複数のルートが有効なときだけ描画される。
+ * auto-memory-prompt のシステムプロンプト側の振り分け（メモリ設計ドキュメント §2）と同じ内容で、
+ * 2 つの型は保存先が固定、残り 2 つはプロジェクトをまたいで当てはまるかどうかで振り分ける。
+ * 固定の型は Write/Edit ツール層でも強制されるので、誤った振り分けは拒否されることもモデルに警告する。
  */
+// 【注意: 実装との差異】上の JSDoc は「複数ルートのときだけ描画される」とあるが、実際には
+// roots が 1 件以上あれば呼ばれ、1 件の場合は「有効なスコープは 1 つだけ」という別の案内を返す。
+// 【補足】ルートが 2 つの場合: user 型は常に USER、project 型は常に PROJECT（ツール層でも強制）、
+// feedback は既定 USER、reference は既定 PROJECT、という振り分けルールをモデルに伝える。
 function buildScopeRoutingBlock(roots: readonly MemoryExtractionRoot[]): string {
   if (roots.length === 1) {
     const activeScope = roots[0].scope;
@@ -218,6 +263,15 @@ function buildScopeRoutingBlock(roots: readonly MemoryExtractionRoot[]): string 
 /**
  * Builds the memory-extraction directive (user message) for the fork. Accepts
  * one independently enabled root or both USER + PROJECT roots.
+ *
+ * 日本語
+ * フォーク用の記憶抽出指示（ユーザーメッセージ）を組み立てる。個別に有効化された 1 つのルート、
+ * または USER と PROJECT の両方のルートを受け付ける。
+ *
+ * 【補足】構成: 冒頭（直近 ~N 件だけを根拠にする、ターン予算が限られるので「1 ターン目で全 Read、
+ * 2 ターン目で全 Write/Edit」を並列で行う、ソース調査はしない）→ 4 種類のメモリ型の詳細（XML 風タグ）
+ * → 保存しないもの → 保存手順 → スコープ振り分け → 終了方法 → 現在の MEMORY.md。
+ * 呼び出し元: src/services/autoMemoryExtractionService.ts。
  */
 export function buildMemoryExtractionDirective(
   roots: readonly MemoryExtractionRoot[],

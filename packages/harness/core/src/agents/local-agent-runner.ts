@@ -44,6 +44,21 @@ import {
   type SubagentProgress,
 } from './types.js';
 
+// 【補足】このファイルの役割: ローカルエージェント（同一プロセス内で動くサブエージェント）を 1 回起動して
+// 最後まで実行する「外枠」。runAgent()（src/agents/run-agent.ts、実際のクエリループ）の前後で、
+// 次のような付帯処理を行う:
+//   1. 使用モデルの解決（resolveAgentModel）
+//   2. ExecutionLifecycleService への実行登録（実行 ID の払い出し、停止（kill）要求の受け口）
+//   3. トランスクリプト（会話記録）パス・出力ファイル（シンボリックリンク）の準備と、再開用状態の読み込み
+//   4. タスク記録の永続化（agent-task-runtime.ts）と、UI 用タスクレジストリへの登録
+//   5. 進捗トラッカー（ProgressTracker）の作成と、親の中断シグナル（AbortSignal）の連携
+//   6. 終了時（成功・失敗・中断）の状態更新と実行完了通知
+// 主な呼び出し元: src/agents/teams/agent-message-delivery.ts、src/agents/teams/agent-team-wakeup.ts、
+// src/workflows/workflow-agent-adapter.ts。
+
+// 【補足】runLocalAgentInvocation の引数。多くは runAgent() へそのまま渡される。
+// `Parameters<typeof runAgent>[0]['querySelection']` は「runAgent の第 1 引数の querySelection プロパティの型」
+// を指す型演算で、型定義を重複させずに済ませるための書き方。
 export interface RunLocalAgentInvocationParams {
   onExtensionResult?: RunAgentParams['onExtensionResult'];
   definition: LocalAgentDefinition;
@@ -61,7 +76,7 @@ export interface RunLocalAgentInvocationParams {
   parentToolUseId?: string;
   parentRequestSetId?: string;
   parentBusinessInfo?: Readonly<BusinessInfo>;
-  /** Opaque SDK context inherited from the parent turn. */
+  /** Opaque SDK context inherited from the parent turn. （親ターンから引き継ぐ、中身を解釈しない SDK 用コンテキスト。） */
   customContext?: Readonly<Record<string, string>>;
   updateOutput?: (output: ToolLiveOutput) => void;
   onQueryEvent?: (event: QueryEvent) => void;
@@ -86,6 +101,8 @@ export interface RunLocalAgentInvocationParams {
   }) => void;
 }
 
+// 【補足】ローカルエージェントを実行し、結果（RunAgentResult）を返す。例外は記録・通知した上で再スローする。
+// 分割代入の `completionBehavior = 'notify'` のような書き方は、未指定（undefined）時の既定値指定。
 export async function runLocalAgentInvocation(
   params: RunLocalAgentInvocationParams,
 ): Promise<RunAgentResult> {
@@ -131,6 +148,9 @@ export async function runLocalAgentInvocation(
     parentModel,
   );
 
+  // 【補足】この実行専用の AbortController。外部からの停止要求（ExecutionLifecycleService 経由の kill）と
+  // 親の中断シグナルの両方をここに集約し、runAgent にはこちらの signal を渡す。
+  // onKill コールバックは「中断 → runAgent の終了待ち（settlement）→ 終了バリア待ち」の順で完了する。
   const executionAbortController = new AbortController();
   const runLifecycle: { settlement?: Promise<void> } = {};
   const queryText = getAgentQueryText(agentArgs);
@@ -156,6 +176,8 @@ export async function runLocalAgentInvocation(
     throw new Error('Failed to allocate an execution ID for subagent task');
   }
 
+  // 【補足】agentId はエージェントの識別子（再開時は既存 ID を指定可能）、taskId は今回の実行ごとに新規発行。
+  // セッション永続化が有効な場合のみトランスクリプトパスを決め、resumeFromTranscript なら過去の会話を読み込んで再開状態にする。
   const agentId = requestedAgentId ?? createAgentId();
   const taskId = createAgentId();
   const sessionPersistence = context.config.getSessionPersistence();
@@ -200,6 +222,8 @@ export async function runLocalAgentInvocation(
     });
   }
 
+  // 【補足】UI（バックグラウンドタスク一覧など）向けのタスクレジストリへの登録。ID は `a-<agentId>` 形式。
+  // completionBehavior が 'silent' の場合は最初から notified=true とし、完了通知を出さない。
   const taskRegistry =
     registerTask && isAgentSessionsEnabled() ? context.taskRegistry : undefined;
   if (taskRegistry) {
@@ -258,6 +282,9 @@ export async function runLocalAgentInvocation(
     `Launching agent '${definition.name}'\n`,
   );
 
+  // 【補足】親の中断シグナルを子の AbortController に転送する（once: true で 1 回だけ）。finally で必ず解除する。
+  // runLifecycle.settlement は「runAgent が終わった」ことを kill 側が待つための Promise で、
+  // resolve 関数を外に取り出しておき finally で解決する（Java の CompletableFuture.complete に相当）。
   const onParentAbort = () => executionAbortController.abort(signal.reason);
   signal.addEventListener('abort', onParentAbort, { once: true });
   let resolveRunSettlement: (() => void) | undefined;
@@ -307,6 +334,8 @@ export async function runLocalAgentInvocation(
       internalExecutionOwner,
     });
 
+    // 【補足】GOAL（目的達成）なら成功扱い。チームメイトで preserveTaskOnTeammateIdle の場合は、
+    // 完了にせず「running かつ idle（待機中）」としてタスクを残し、後のメッセージで再開できるようにする。
     const isGoal = outcome.terminateReason === AgentTerminateMode.GOAL;
     taskRegistry?.update(
       `a-${agentId}`,
@@ -331,6 +360,9 @@ export async function runLocalAgentInvocation(
     });
     return outcome;
   } catch (error) {
+    // 【補足】例外時: 中断（AbortError またはメッセージに 'Aborted' を含む）か通常エラーかを判定し、
+    // タスク状態（killed/failed）、実行完了（中断は終了コード 130 = SIGINT 相当）、進捗表示を更新してから再スローする。
+    // エラーメッセージは sanitizeErrorMessage で無害化してから出力する。
     const errorMessage = error instanceof Error ? error.message : String(error);
     const isAbort =
       (error instanceof Error && error.name === 'AbortError') ||
@@ -363,6 +395,7 @@ export async function runLocalAgentInvocation(
   }
 }
 
+// 【補足】ToolLiveOutput がサブエージェント進捗（isSubagentProgress === true）かを判定する型ガード。
 function isSubagentProgressLike(value: unknown): value is SubagentProgress {
   return (
     typeof value === 'object' &&
@@ -371,11 +404,14 @@ function isSubagentProgressLike(value: unknown): value is SubagentProgress {
   );
 }
 
+// 【補足】エージェント入力の query が文字列なら取り出す（タスク表示用のプロンプト文字列）。
 function getAgentQueryText(agentArgs: AgentInputs): string | undefined {
   const value = agentArgs['query'];
   return typeof value === 'string' ? value : undefined;
 }
 
+// 【補足】進捗アクティビティ 1 件を、実行出力（バックグラウンドタスクの出力ログ）用の 1 行テキストに整形する。
+// 思考（thought）は内容をそのまま、ツール呼び出しは状態に応じて Completed/Failed/Cancelled/Running を付ける。
 function formatActivityForExecutionOutput(
   activity: SubagentProgress['recentActivity'][number],
 ): string {

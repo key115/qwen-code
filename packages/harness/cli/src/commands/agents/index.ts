@@ -8,6 +8,13 @@
 import { Command } from '@commander-js/extra-typings';
 import { createListCommand } from './list.js';
 
+// 【補足】このファイルの役割: `qwen agents`（別名 `qwen agent`）端末コマンドを組み立てる。
+// commands/index.ts でルートコマンドに addCommand(createAgentsCommand()) として登録される。
+// サブコマンドは現状 `list` のみで、サブコマンド省略時も一覧表示（handleList）を行う。
+// preAction フックでは、core が発行する出力イベントを端末へ流すリスナーを準備し、
+// それまでに溜まった出力をまとめて書き出す（utils/outputListeners.ts）。
+// 各モジュールは動的 import で遅延読み込みし、CLI 起動時間を短く保っている。
+
 export function createAgentsCommand(): Command {
   const cmd = new Command('agents')
     .alias('agent')

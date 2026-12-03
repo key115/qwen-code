@@ -18,6 +18,13 @@ import {
   type PluginManagerFactory,
 } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: `qwen agents list` の実装。設定と CLI 用 Config を読み込んで
+// エージェントレジストリを初期化し、発見したエージェント（サブエージェント定義）を
+// 読み込み元ごとにグループ化して標準出力へ表示する。
+// 呼び出し元: commands/agents/index.ts（親コマンドの既定アクションと list サブコマンド）。
+// 同名エージェントは優先度の高い読み込み元が勝ち、負けた側は「shadowed by ...」と表示される。
+
+// 【補足】表示順（= 優先度の高い順）。flag は CLI 引数で渡された定義、built-in は組み込み。
 const SOURCE_ORDER: AgentSource[] = [
   'flag',
   'project',
@@ -26,6 +33,9 @@ const SOURCE_ORDER: AgentSource[] = [
   'built-in',
 ];
 
+// 【補足】1 行分の表示文字列「名前 · モデル表示名」を作る。ローカル実行エージェントで
+// モデル指定がある場合だけ、モデルプロバイダーにモデル情報を問い合わせて表示名を得る
+// （取得失敗時は undefined を渡し、getDisplayString がキーをそのまま使う）。
 async function formatAgent(
   session: Config,
   agent: AgentDefinition,
@@ -88,6 +98,9 @@ export async function handleList(
     flagSettings: getFlagSettingsInput(),
   });
 
+  // 【補足】一覧表示専用の Config を作る。第 2 引数はセッション ID、第 3 引数は CLI 引数相当の
+  // 最小限の値（`as Partial<CliArgs> as CliArgs` は不足プロパティを承知で型を合わせる二段キャスト）。
+  // PermissionManager は即時実行関数 `(() => {...})()` で生成と初期化を 1 式にまとめている。
   const config = await loadCliConfig(
     settings,
     'agents-list-session',
@@ -119,6 +132,8 @@ export async function handleList(
     return;
   }
 
+  // 【補足】読み込み元（source）ごとにグループ化する。source 不明は built-in 扱い。
+  // `grouped.get(source)!` の `!` は直前で必ず set 済みなので undefined ではないという表明。
   const grouped = new Map<AgentSource, AgentDefinition[]>();
   for (const agent of agents) {
     const source = agent.metadata?.source ?? 'built-in';
@@ -142,6 +157,8 @@ export async function handleList(
     lines.push(`${AGENT_SOURCE_LABELS[source]}:`);
 
     for (const agent of group) {
+      // 【補足】getDefinition() は同名の中で実際に有効な定義を返す。その読み込み元が
+      // 現在のエージェントと異なれば、このエージェントは他の定義に隠されて（shadowed）いる。
       const activeAgent = registry.getDefinition(agent.name);
       const isShadowed =
         activeAgent && activeAgent.metadata?.source !== agent.metadata?.source;

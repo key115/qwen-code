@@ -10,6 +10,11 @@ import { getUiLocale, onUiLocaleChange } from '../ui/i18n/uiLocaleState.js';
 import { onUpdateSuccess } from '../utils/updateEventEmitter.js';
 import { fetchChangelogForLocale, getChangelogUrl } from './changelogFetch.js';
 
+// 【補足】このファイルの役割: TUI 起動中、変更履歴（changelog / リリースノート）を
+// バックグラウンドで取得・更新し続ける仕組みを開始する。ui/App.tsx の useEffect から
+// startChangelogRefresh() が呼ばれ、戻り値の停止関数はアンマウント時の後始末に使われる。
+// 取得結果はプロセス全体のキャッシュ（changelogFetch.ts）に入り、useChangelog.ts で参照される。
+
 /**
  * Keep the TUI's changelog aligned with its locale: fetch it for the locale
  * the UI renders in (and again whenever that changes), and refresh it after
@@ -23,6 +28,10 @@ export function startChangelogRefresh(
 ): () => void {
   let stopUpdateRefresh: (() => void) | undefined;
 
+  // 【補足】follow(locale): その言語の変更履歴を非同期で取得し（失敗はログのみ、
+  // Promise の .catch() で握りつぶして未処理の rejection を防ぐ）、
+  // 前の言語用の「更新成功時の再取得」購読を解除してから新しい言語で購読し直す。
+  // 第 3 引数 true（force）は fetchChangelog ではなく refreshChangelog を使う強制再取得。
   const follow = (locale: UiLocale) => {
     fetchChangelogForLocale(locale, getUrl).catch((error) => {
       runLogger.warn('Background changelog fetch failed:', error);

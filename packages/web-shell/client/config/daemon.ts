@@ -318,6 +318,13 @@ export function getDaemonToken(baseUrl?: string): string | undefined {
   return stored;
 }
 
+// 【補足】Web Shell がブラウザ拡張の iframe 内に埋め込まれている場合に、親フレーム（拡張）から
+// postMessage で届くトークンを最大 timeoutMs 待つ。client/main.tsx の起動処理から呼ばれる。
+// 安全のための条件:
+// 1. 自分が最上位ウィンドウ（parent === window）なら待たずに undefined。
+// 2. 接続先がページ自身のオリジンでなければ undefined（別 daemon 用のトークンは受け取らない）。
+// 3. 送信元が親フレームで、かつ chrome-extension:// / moz-extension:// のオリジンであるメッセージだけ受理。
+// `settled` フラグで、メッセージ受信とタイムアウトのどちらか先に来た方だけが Promise を解決する。
 export function waitForDaemonTokenMessage(
   timeoutMs = DEFAULT_TOKEN_MESSAGE_TIMEOUT_MS,
 ): Promise<string | undefined> {
@@ -354,6 +361,9 @@ export function waitForDaemonTokenMessage(
   });
 }
 
+// 【補足】起動時にトークンを読み取った後、アドレスバー・履歴からトークンを消す
+// （画面共有やブックマークでの漏洩防止）。`?token=` と `#token=` の両方を対象にし、
+// 実際に変更があった場合だけ history.replaceState で URL を差し替える。
 export function removeDaemonTokenFromUrl(): void {
   if (typeof window === 'undefined') return;
   const url = new URL(window.location.href);
@@ -379,6 +389,13 @@ export function getDaemonAuthHeaders(): HeadersInit | undefined {
   return token ? { Authorization: `Bearer ${token}` } : undefined;
 }
 
+// 【補足】ユーザー入力や URL パラメータの文字列を検証し、接続先として許可できる daemon の
+// オリジン（例: `https://host:4170`）を返す。不正なら空文字。拒否する条件:
+// - http/https 以外のスキーム
+// - ユーザー名・パスワード付き、パス（`/` 以外）・クエリ・フラグメント付き
+// - ホスト名に想定外の文字を含む
+// - 角括弧付き IPv6 リテラルでページ自身のオリジンでないもの（下の英語コメント参照）
+// CSP の connect-src に載せる値としても使われるため、厳格にオリジンだけを許す。
 export function getAllowedDaemonOrigin(raw: string): string {
   try {
     const parsed = new URL(raw);
@@ -400,6 +417,13 @@ export function getAllowedDaemonOrigin(raw: string): string {
     // "unreachable" with only a console violation as evidence. Exempt the
     // page's own origin: 'self' covers it, and qwen serve --hostname '[::1]'
     // is a documented deployment.
+    //
+    // 日本語
+    // 角括弧付きの IPv6 リテラルは CSP の host-source として有効ではない（CSP3 の host-part は
+    // '['、']'、':' を含まない）。無効なソース式は無視され、connect-src の残りは有効なままなので、
+    // リモートの http://[::1]:4170 という接続先はブロックされ続け、ゲート画面はコンソールの違反
+    // ログだけを手がかりに「到達不能」を繰り返すことになる。ページ自身のオリジンは例外とする:
+    // 'self' がカバーしており、qwen serve --hostname '[::1]' はドキュメント化された構成だから。
     if (
       parsed.hostname.startsWith('[') &&
       typeof window !== 'undefined' &&
@@ -413,6 +437,9 @@ export function getAllowedDaemonOrigin(raw: string): string {
   }
 }
 
+// 【補足】HTTPS のページから HTTP の daemon に接続しようとしている（混在コンテンツ /
+// mixed content としてブラウザにブロックされる）かを判定する。ループバックと `.localhost` は
+// ブラウザが安全なコンテキストとして扱うので対象外。UI で警告を出すために使われる【推測】。
 export function isDaemonMixedContent(daemonOrigin: string): boolean {
   if (typeof window === 'undefined' || window.location.protocol !== 'https:') {
     return false;
@@ -425,6 +452,10 @@ export function isDaemonMixedContent(daemonOrigin: string): boolean {
   );
 }
 
+// 【補足】別の daemon へ切り替えるための遷移先 URL を組み立てる。現在の URL を基に、
+// セッション/ワークスペース固有のパラメータ（workspace, context, split, token など）とハッシュを
+// 落とし、パスをセッション無しの形に戻したうえで `?daemon=` を設定（ページ自身のオリジンなら削除）する。
+// 接続先が不正なら undefined。
 export function buildDaemonConnectionUrl(
   raw: string,
   currentHref: string,
@@ -441,6 +472,8 @@ export function buildDaemonConnectionUrl(
   url.searchParams.delete('token');
   // Session-scoped like the rest: a `?split=` deep link names sessions of the
   // daemon being left behind.
+  // 日本語: 他と同様にセッション単位の値: `?split=` のディープリンクは、離れようとしている
+  // daemon のセッションを指しているため削除する。
   url.searchParams.delete('split');
   if (daemonOrigin === url.origin) {
     url.searchParams.delete('daemon');
@@ -453,6 +486,12 @@ export function buildDaemonConnectionUrl(
 
 // Target confirmation is separate from the persistent Connections catalog:
 // only the last confirmed origin is trusted automatically in this tab.
+//
+// 日本語
+// 接続先の確認状態は、永続的な「接続先一覧（Connections カタログ）」とは別管理:
+// このタブで自動的に信頼されるのは、最後に確認されたオリジン 1 つだけ。
+// 【補足】`?daemon=` 付きのリンクを踏まされて見知らぬ daemon に勝手に接続することを防ぐため、
+// client/main.tsx は isKnownDaemonTarget() が false の場合に確認画面を出す。
 const DAEMON_TARGET_CONFIRMATION_KEY = 'qwen-daemon-target-confirmed';
 
 export function confirmDaemonTarget(origin: string): void {
@@ -460,9 +499,11 @@ export function confirmDaemonTarget(origin: string): void {
     window.sessionStorage.setItem(DAEMON_TARGET_CONFIRMATION_KEY, origin);
   } catch {
     // Without storage the next load asks for confirmation again.
+    // 日本語: ストレージが無い場合、次の読み込みで再度確認を求める。
   }
 }
 
+// 【補足】ページ自身のオリジン、またはこのタブで最後に確認したオリジンなら true。
 export function isKnownDaemonTarget(origin: string): boolean {
   if (origin === window.location.origin) return true;
   try {
@@ -474,6 +515,16 @@ export function isKnownDaemonTarget(origin: string): boolean {
   }
 }
 
+// 【補足】指定した daemon へ接続先を切り替える（多くの場合ページ遷移を伴う）。
+// 戻り値は遷移/再読み込みを開始したら true、開始できなかったら false。
+// - token: 渡された場合、遷移先 daemon 用に保存してから遷移する。
+// - options.continueFlow: 遷移後に続ける UI フロー。'workspace' なら `?addRemoteWorkspace=browse`、
+//   'connection' なら `?addRemoteConnection=verify` を付けて、遷移先でダイアログを再開させる。
+// 処理の流れ:
+// 1. 遷移先 URL を組み立て、トークン保存・接続先確認（confirmDaemonTarget）を行う。
+// 2. 既に同じ接続先を使用中なら、URL を作り直さずに再読み込みだけする（開いているセッションを保つ）。
+// 3. 別の接続先なら split 状態を消去し、トークン保存に成功していることを確認してから location.assign。
+// 呼び出し元: client/config/remote-connections.ts、remote-workspace-add.ts、client/App.tsx。
 export function navigateToDaemon(
   raw: string,
   token?: string,
@@ -494,7 +545,10 @@ export function navigateToDaemon(
   if (continuation) {
     nextUrl.searchParams.set(continuation[0], continuation[1]);
   }
+  // 【補足】`as const` はタプルをリテラル型の読み取り専用タプルとして推論させる TypeScript の構文
+  // （Java には無い。ここでは [パラメータ名, 値] の組を型安全に保持するため）。
   // Read before the assign: getDaemonBaseUrl() follows the live URL.
+  // 日本語: assign の前に読むこと: getDaemonBaseUrl() は現在の URL に追従するため。
   const previousDaemonOrigin = getDaemonBaseUrl() || window.location.origin;
   if (token !== undefined) persistDaemonToken(token.trim(), daemonOrigin);
   confirmDaemonTarget(daemonOrigin);
@@ -502,6 +556,12 @@ export function navigateToDaemon(
   // this the gate's "return to local workspaces" escape hatch — which targets
   // the page origin, and `getDaemonBaseUrl()` reports the page origin for an
   // unresolvable override — would reload the same invalid URL and loop.
+  //
+  // 日本語
+  // 解決できない `?daemon=` であっても URL から書き換えて取り除く必要がある。これが無いと、
+  // ゲート画面の「ローカルのワークスペースに戻る」という脱出口 — 接続先はページ自身のオリジンで、
+  // 解決できない指定に対して `getDaemonBaseUrl()` はページのオリジン相当（空文字）を返す — が
+  // 同じ不正 URL を再読み込みしてループしてしまう。
   const requestedOverride = new URLSearchParams(window.location.search).get(
     'daemon',
   );
@@ -517,6 +577,15 @@ export function navigateToDaemon(
     // from it — so reloading is exactly the plain refresh this case means.
     // Unless the credential cannot outlive it: with storage disabled the
     // reloaded page would boot with no token at all, so stay on this one.
+    //
+    // 日本語
+    // 既に使用中の接続先への再接続。`nextUrl` は接続先の「変更」用に組み立てられている: パスを
+    // リセットし、`?workspace=`、`?context=`、`?split=`、ハッシュを落とすので、これを assign すると
+    // 通常の再読み込みなら保たれる開いているセッションからシェルが追い出されてしまう。現在の URL は
+    // すでにこの接続先を指しており、起動処理が `?token=` も除去済み — なので再読み込みこそが
+    // このケースの意味する「普通のリフレッシュ」そのものになる。
+    // ただし資格情報が再読み込み後に残らない場合は別: ストレージが無効だと再読み込み後のページは
+    // トークン無しで起動するので、このページに留まる（false を返す）。
     if (token !== undefined && !hasReloadSurvivableDaemonToken()) return false;
     if (continuation) {
       const currentUrl = new URL(window.location.href);
@@ -530,9 +599,21 @@ export function navigateToDaemon(
   // for the daemon being left, and a switch back to the page origin leaves one
   // just the same: this navigation stays in the same tab, so the entry would
   // survive and boot the next daemon into a split of sessions it has never had.
+  //
+  // 日本語
+  // タブ単位の分割表示セット（App.tsx の再読み込み時復元）は、離れようとしている daemon の
+  // セッション単位の状態であり、ページ自身のオリジンへ戻る切り替えでも同様に「離れる」ことになる:
+  // この遷移は同じタブ内で行われるのでエントリが残り、次の daemon を一度も持ったことのない
+  // セッションの分割表示で起動させてしまう。だから消去する。
   clearSplitSessions();
   // The fragment belongs to the rejected target, so do not persist it under
   // the page origin's storage key when the escape hatch changes targets.
+  //
+  // 日本語
+  // フラグメントは拒否された接続先のものなので、脱出口で接続先が変わる場合に、それを
+  // ページオリジン用のストレージキーで保存してはいけない。
+  // 【補足】ここでは「トークンを渡されたのに遷移先用のキーに保存できていない（ストレージ不可）」
+  // 場合は遷移しない。遷移後のページがトークン無しで起動して認証できなくなるのを防ぐため。
   if (
     token?.trim() &&
     readStoredDaemonToken(daemonTokenStorageKey(daemonOrigin)) === undefined

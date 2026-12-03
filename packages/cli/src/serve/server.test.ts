@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen serve`（HTTP デーモン）の Express アプリ全体を検証する巨大な統合ユニットテスト。
+// 対象は packages/cli/src/serve/server.ts の createServeApp() と、run-qwen-serve.ts の runQwenServe()、
+// および routes/ 配下の各 HTTP ルート（/session/*, /workspace/*, /capabilities, SSE の /events など）。
+// ACP（Agent Client Protocol）子プロセスとの橋渡しをする AcpSessionBridge は、本ファイル内の fakeBridge で
+// 置き換え、実際の LLM や子プロセスを起動せずに HTTP 層の振る舞い（ステータスコード・レスポンス形・
+// 認証/CORS/Host 検査・ミドルウェア順序・エラー変換）を supertest で確認する。
+// vi.mock() で git worktree・git ブランチ操作・node:os/node:fs の一部などを差し替えている（下記の各モック参照）。
+// 関連: packages/acp-bridge（ブリッジ実装）、packages/cli/src/serve/capabilities.ts（機能タグ一覧）。
 import { existsSync, realpathSync, promises as fsp } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { execFile } from 'node:child_process';
@@ -278,6 +286,14 @@ const execFileAsync = promisify(execFile);
 // the directory exists — test workspaces (/work/bound) don't. Replace
 // the class with a controllable mock; each worktree test sets
 // `mockWt.impl` to control instance behaviour.
+//
+// 日本語
+// ── Worktree（git worktree）モックの基盤 ──
+// GitWorktreeService のコンストラクタは simpleGit() を呼び、その中でディレクトリの実在を検証するが、
+// テスト用ワークスペース（/work/bound）は実在しない。そこでクラスを制御可能なモックに置き換え、
+// 各 worktree テストは `mockWt.impl` を設定してインスタンスの振る舞いを決める。
+// 【補足】vi.hoisted() は vi.mock() のファクトリより先に評価される値を作るための仕組み（vi.mock は
+// ファイル先頭へ巻き上げられるため、通常の const はまだ初期化されていない）。
 const mockWt = vi.hoisted(() => ({
   impl: undefined as ((cwd?: string) => Record<string, unknown>) | undefined,
   createMarker: undefined as
@@ -317,6 +333,10 @@ const { exportSessionTranscriptSpy } = vi.hoisted(() => ({
 // Delegates to the real exporter by default so existing export suites keep
 // their end-to-end behavior; individual cases can stub one call to observe
 // the config the daemon wiring passes down.
+//
+// 日本語
+// 既定では本物のエクスポーター（exporter）に委譲するので、既存の export 系テストはエンドツーエンドの
+// 挙動を保てる。個々のケースでは 1 回分の呼び出しだけをスタブ化し、デーモン側の配線が渡す設定を観測できる。
 vi.mock('./server/session-export.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('./server/session-export.js')>();
@@ -347,6 +367,14 @@ vi.mock('node:fs', async (importOriginal) => {
 // observe the same double. The dependency runs barrel → deep only: a deep
 // factory that imported the mocked barrel would deadlock, since the barrel's
 // own `importOriginal` reaches these modules.
+//
+// 日本語
+// worktree のテストダブルは、それを定義しているモジュール側に置いている。共有のリストア処理
+// （`server/session-restore.ts`）がバレル（barrel: まとめて再エクスポートする index）ではなく深いパスから
+// import しているためである。下のバレルのモックはそれらを再エクスポートするので、バレル経由で読むルートと
+// 深いパス経由で読むリストア処理は同じダブルを観測する。依存方向はバレル → 深いパスの一方向のみ:
+// 深いパス側のファクトリがモック済みバレルを import すると、バレル自身の `importOriginal` がこれらの
+// モジュールに到達するためデッドロックする。
 vi.mock(
   '@qwen-code/qwen-code-core/services/gitWorktreeService.js',
   async (importOriginal) => {
@@ -437,6 +465,12 @@ vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
 // ../server/git-branch-ops.js. Mock the module so the git-mutation
 // paths (exists, dirty, checkout -b, rollback) are testable without a
 // real repository.
+//
+// 日本語
+// ── ブランチ用 git 操作モックの基盤 ──
+// ブランチ作成ルートは git の変更操作を ../server/git-branch-ops.js に委譲している。このモジュールを
+// モックすることで、git 変更の各経路（存在済み、作業ツリーが汚れている、checkout -b、ロールバック）を
+// 実リポジトリなしでテストできる。
 const mockBranchOps = vi.hoisted(() => ({
   branchExists: undefined as (() => Promise<boolean>) | undefined,
   isDirtyTree: undefined as (() => Promise<boolean>) | undefined,
@@ -473,6 +507,11 @@ vi.mock('./server/git-branch-ops.js', () => ({
 // Observe the prompt route's binding hand-off without running the real
 // pipeline (which would query the platform). Only this export is replaced;
 // the backfill route registration stays real via importOriginal.
+//
+// 日本語
+// プロンプトルートがバインド処理へ引き渡す様子を、本物のパイプライン（プラットフォームへ問い合わせる）を
+// 動かさずに観測する。差し替えるのはこのエクスポートだけで、backfill ルートの登録自体は
+// importOriginal 経由で本物のままにする。
 const bindSessionPrsFromPromptCommandMock = vi.hoisted(() =>
   vi.fn(async () => {}),
 );
@@ -494,18 +533,29 @@ const baseOpts: ServeOptions = {
 // `createServeApp` does not own a socket, so a direct no-token embed may
 // declare a non-loopback hostname. It never receives trusted-loopback
 // authority and is the fail-closed fixture for strict-gate tests.
+//
+// 日本語
+// `createServeApp` はソケットを所有しないので、トークンなしで直接埋め込む場合はループバック以外の
+// ホスト名を宣言できる。この場合は「信頼されたループバック」の権限を得ず、厳格ゲートのテスト用の
+// フェイルクローズ（fail-closed: 迷ったら拒否）なフィクスチャになる。
 const nonTrustedEmbedOpts: ServeOptions = {
   ...baseOpts,
   hostname: '0.0.0.0',
 };
 
 // Direct app tests bypass runQwenServe's reconciler cleanup.
+//
+// 日本語
+// アプリを直接作るテストは runQwenServe のリコンサイラ（reconciler）による後始末を通らない。
+// 【補足】そのため createdApps / createdAppLifecycles に記録し、afterEach 等で自前で破棄する。
 const createdApps = new Set<ReturnType<typeof createServeAppImpl>>();
 const createdAppLifecycles = new Map<
   ReturnType<typeof createServeAppImpl>,
   { lifecycle: ServeAppLifecycle; server: ReturnType<typeof createServer> }
 >();
 
+// 【補足】supertest のラッパー。createServeApp() が実ソケットにバインドしたアプリ（liveConversationWorkspace 指定時）なら
+// その http.Server を、そうでなければ Express アプリそのものを supertest に渡す。以降のテストは基本的にこの request() を使う。
 function request(target: Parameters<typeof supertest>[0]) {
   const bound = createdAppLifecycles.get(
     target as ReturnType<typeof createServeAppImpl>,
@@ -513,6 +563,8 @@ function request(target: Parameters<typeof supertest>[0]) {
   return supertest(bound?.server ?? target);
 }
 
+// 【補足】本物の createServeApp（createServeAppImpl）を包むテスト用ヘルパー。生成したアプリを createdApps に記録し、
+// Live 会話ワークスペースを使う場合は実際に listen(0)（空きポート）させてライフサイクルに紐付ける。後始末は stopCreatedApps()。
 function createServeApp(...args: Parameters<typeof createServeAppImpl>) {
   const deps = args[2];
   const app = createServeAppImpl(
@@ -538,6 +590,8 @@ function createServeApp(...args: Parameters<typeof createServeAppImpl>) {
   return app;
 }
 
+// 【補足】各テスト後（afterEach）に、テスト中に作ったアプリの拡張機能リコンサイラ停止とライフサイクル close を行う。
+// これがないとタイマーやソケットが残り、次のテストへ状態が漏れたり vitest が終了しなくなる。
 async function stopCreatedApps() {
   for (const app of createdApps) {
     (
@@ -554,6 +608,8 @@ async function stopCreatedApps() {
 
 afterEach(stopCreatedApps);
 
+// 【補足】以下 2 つのトップレベル it は、上の後始末ヘルパー自体と、ライフサイクルの close() が
+// アプリ所有のリソース（デバイスフローのレジストリ、レートリミッター、リコンサイラ）を 1 回だけ破棄することを検証する。
 it('stops extension generation reconcilers for direct app tests', async () => {
   const stopExtensionGenerationReconciler = vi.fn();
   createdApps.add({
@@ -611,6 +667,7 @@ it('disposes app-owned resources during direct lifecycle shutdown', async () => 
   }
 });
 
+// 【補足】DaemonLogger のスタブ。各メソッドは vi.fn() なので、テストは呼び出し内容をアサートできる。
 function fakeDaemonLog(): DaemonLogger {
   return {
     info: vi.fn(),
@@ -633,6 +690,7 @@ function fakeDaemonLog(): DaemonLogger {
   };
 }
 
+// 【補足】DaemonStatusProvider のスタブ。/workspace/env や preflight 系ルートが参照する最小限の状態を返す。
 const fakeStatusProvider: DaemonStatusProvider = {
   async getEnvStatus(boundWorkspace, acpChannelLive) {
     return {
@@ -666,6 +724,8 @@ let serverTestEnvironmentRoot: string;
 let previousServerTestQwenHome: string | undefined;
 let previousServerTestRuntimeDir: string | undefined;
 
+// 【補足】スイート全体で QWEN_HOME / QWEN_RUNTIME_DIR を一時ディレクトリへ向け、開発者の実ホーム（~/.qwen）を汚さないようにする。
+// afterAll で元に戻して削除する。
 beforeAll(async () => {
   previousServerTestQwenHome = process.env['QWEN_HOME'];
   previousServerTestRuntimeDir = process.env['QWEN_RUNTIME_DIR'];
@@ -691,6 +751,9 @@ afterAll(async () => {
   });
 });
 
+// 【補足】外部から resolve/reject できる Promise を作るヘルパー（Deferred パターン）。非同期処理の完了タイミングを
+// テストから制御して、競合状態や「処理中」の状態を再現するのに使う。`let resolve!:` の `!` は「後で必ず代入される」と
+// TypeScript に伝える確定代入アサーション（definite assignment assertion）。
 function deferred<T = void>(): {
   promise: Promise<T>;
   resolve: (value: T | PromiseLike<T>) => void;
@@ -712,9 +775,17 @@ function deferred<T = void>(): {
 // as a literal makes the test fail on Windows CI even though the code
 // is correct. Mirror the pattern used by httpAcpBridge.test.ts (WS_A /
 // WS_B).
+//
+// 日本語
+// ワークスペースのフィクスチャは `path.resolve` を通して、ルートが生成する正規化済みの形と期待値が
+// どのプラットフォームでも一致するようにする。Windows では `path.resolve('/work/bound')` が
+// `D:\work\bound`（ドライブ相対の絶対パス）を返すので、`/work/bound` をリテラルで書くと、コードは
+// 正しくても Windows CI でテストが失敗する。httpAcpBridge.test.ts（WS_A / WS_B）と同じパターンに倣う。
 const WS_BOUND = path.resolve(path.sep, 'work', 'bound');
 const WS_DIFFERENT = path.resolve(path.sep, 'work', 'different');
 const WORK_A = path.resolve(path.sep, 'work', 'a');
+// 【補足】/capabilities が広告する常時有効の機能タグ（feature tag）の期待一覧。順序もクライアント契約の一部なので、
+// 配列の並びまで厳密に比較される（packages/cli/src/serve/capabilities.ts の SERVE_CAPABILITY_REGISTRY と対応）。
 const EXPECTED_STAGE1_FEATURES = [
   'health',
   'daemon_status',
@@ -799,30 +870,52 @@ const EXPECTED_STAGE1_FEATURES = [
   // guardrail surface (`--mcp-client-budget`, `clientCount` /
   // `budgets[]` on `/workspace/mcp`, `disabledReason: 'budget'` on
   // refused per-server cells).
+  //
+  // 日本語
+  // Issue #4175 PR 14。常時有効。デーモンは MCP クライアントのガードレール機能
+  // （`--mcp-client-budget`、`/workspace/mcp` の `clientCount` / `budgets[]`、拒否されたサーバー項目の
+  // `disabledReason: 'budget'`）をサポートする。
   'mcp_guardrails',
   'workspace_mcp_manage',
   // Issue #4175 PR 14b. Always-on. Daemon emits typed push events for
   // MCP budget state crossings (`mcp_budget_warning` with hysteresis,
   // `mcp_child_refused_batch` coalesced per pass).
+  //
+  // 日本語
+  // Issue #4175 PR 14b。常時有効。デーモンは MCP の予算（budget）状態の閾値越えを型付きプッシュイベントで通知する
+  // （ヒステリシス付きの `mcp_budget_warning`、1 パスごとにまとめた `mcp_child_refused_batch`）。
   'mcp_guardrail_events',
   // T2.8 (#4514). Always-on. Daemon supports runtime MCP server
   // mutation (add / remove) via POST/DELETE /workspace/mcp/servers.
+  //
+  // 日本語
+  // T2.8 (#4514)。常時有効。POST/DELETE /workspace/mcp/servers による実行時の MCP サーバー追加・削除をサポートする。
   'mcp_server_runtime_mutation',
   // Issue #4175 PR 19. Always-on. Daemon exposes the read-only file
   // surface: `GET /file`, `GET /list`, `GET /glob`, `GET /stat`.
+  //
+  // 日本語
+  // Issue #4175 PR 19。常時有効。読み取り専用のファイル API（`GET /file`, `GET /list`, `GET /glob`, `GET /stat`）を公開する。
   'workspace_file_read',
   // Issue #4175 PR 20. Always-on. Daemon exposes raw byte windows and
   // hash-aware text mutation routes behind the strict mutation gate.
+  //
+  // 日本語
+  // Issue #4175 PR 20。常時有効。生バイトの範囲読み取りと、ハッシュを考慮したテキスト変更ルートを厳格な変更ゲートの背後で公開する。
   'workspace_file_bytes',
   'workspace_file_read_cursor',
   'workspace_file_write',
   // Binary file upload (never overwrites; auto-numbers occupied names).
+  // バイナリファイルのアップロード（上書きはせず、名前が使用済みなら自動で連番を付ける）。
   'workspace_file_upload',
   'workspace_file_delete',
   'workspace_directory_create',
   'workspace_directory_delete',
   // Mutation control routes (approval mode, workspace tool/skill toggles,
   // init scaffold, and MCP server restart).
+  //
+  // 日本語
+  // 変更系の制御ルート（承認モード、ワークスペースのツール/スキル切り替え、init の雛形生成、MCP サーバー再起動）。
   'session_approval_mode_control',
   'workspace_tool_toggle',
   'workspace_skill_settings_toggle',
@@ -845,21 +938,38 @@ const EXPECTED_STAGE1_FEATURES = [
   'workspace_mcp_restart',
   // #4175 follow-up. Daemon hosts `POST /session/:id/recap` (wraps
   // core's `generateSessionRecap` for one-sentence session summaries).
+  //
+  // 日本語
+  // #4175 のフォローアップ。デーモンは `POST /session/:id/recap` を提供する（コアの `generateSessionRecap` を包み、
+  // セッションを 1 文で要約する）。
   'session_recap',
   // `POST /session/:id/mod-row` asks the session's Mods for a row.
+  // `POST /session/:id/mod-row` はセッションの Mods に 1 行分の表示を問い合わせる。
   'session_mod_rows',
   // Side question (/btw) against the session's conversation context.
+  // セッションの会話コンテキストに対する脇道の質問（/btw）。
   'session_btw',
   // Issue #4175 PR 21 — auth device-flow surface advertised unconditionally.
   // Registry order on origin/main has PR 21 appended last, so the
   // baseline assertion below mirrors that even though PR 21 landed
   // before PR 17 chronologically.
+  //
+  // 日本語
+  // Issue #4175 PR 21 — 認証のデバイスフロー（device flow）機能は無条件で広告される。
+  // origin/main のレジストリでは PR 21 が最後に追加されているため、PR 21 が時系列上は PR 17 より先に
+  // マージされていても、下のベースラインのアサーションはその順序に合わせている。
   'auth_device_flow',
   // #4175 F3 Commit 6. Daemon advertises which permission mediation
   // policies it can run (`modes: [first-responder, designated, consensus,
   // local-only]`) so SDK clients can pre-flight before relying on
   // `permission_partial_vote` / `permission_forbidden` SSE events. Always-
   // on; runtime-active policy is at `/capabilities` body `policy.permission`.
+  //
+  // 日本語
+  // #4175 F3 Commit 6。デーモンは自分が実行できる権限調停（permission mediation）ポリシー
+  // （`modes: [first-responder, designated, consensus, local-only]`）を広告し、SDK クライアントが
+  // `permission_partial_vote` / `permission_forbidden` の SSE イベントに頼る前に事前確認できるようにする。
+  // 常時有効。実行時に有効なポリシーは `/capabilities` 本文の `policy.permission` にある。
   'permission_mediation',
   'non_blocking_prompt',
   'session_language',
@@ -894,6 +1004,10 @@ const EXPECTED_STAGE1_FEATURES = [
   'session_worktree_handoff_v1',
   // Baseline (always advertised) — presence means the `/voice/stream`
   // endpoint exists; the WS errors if no voice model is configured.
+  //
+  // 日本語
+  // ベースライン（常に広告される）— 存在は `/voice/stream` エンドポイントがあることを意味する。音声モデルが
+  // 未設定なら WebSocket 側でエラーになる。
   'voice_transcribe',
 ] as const;
 
@@ -905,6 +1019,14 @@ const EXPECTED_STAGE1_FEATURES = [
 // matches the real ordering.
 //
 // Conditional tags registered in capabilities.ts registry order.
+//
+// 日本語
+// Issue #4175 PR 15。`require_auth` はレジストリに登録されているが条件付きで広告される
+// （`--require-auth` 指定時のみ）ので、レジストリの一覧は常時有効一覧の真の上位集合になる。
+// レジストリの正となる順序では `require_auth` は PR 11（`session_metadata`）と PR 21（`auth_device_flow`）の
+// 間にあるため、アサーションが実際の順序と一致するようここでもそれを反映する。
+// 条件付きタグは capabilities.ts のレジストリ順で並べる。
+// 【補足】レジストリに登録された全タグ（条件付きタグを含む）の期待一覧。getRegisteredServeFeatures() と比較される。
 const EXPECTED_REGISTERED_FEATURES = [
   // Same order as `SERVE_CAPABILITY_REGISTRY` declaration:
   // ...always-on PR16/17/19/20/21 features, then F2's conditional
@@ -914,6 +1036,14 @@ const EXPECTED_REGISTERED_FEATURES = [
   // All four conditional tags filtered from the stage1 baseline so
   // they appear here in their registry-declaration order, not the
   // stage1 order.
+  //
+  // 日本語
+  // `SERVE_CAPABILITY_REGISTRY` の宣言と同じ順序:
+  // …常時有効な PR16/17/19/20/21 の機能、次に F2 の条件付きペア（mcp_workspace_pool + mcp_pool_restart を
+  // workspace_mcp_restart の後に挿入）、次に条件付きの `require_auth`、次に `auth_device_flow`、
+  // 最後に F3 の `permission_mediation`（最新）。
+  // 4 つの条件付きタグはすべて stage1 ベースラインから除外されているので、ここでは stage1 の順序ではなく
+  // レジストリ宣言順で現れる。
   ...EXPECTED_STAGE1_FEATURES.flatMap((feature) => {
     if (feature === 'workspace_skill_settings_batch_toggle') {
       return [feature, 'user_skill_activation'];
@@ -959,6 +1089,9 @@ const EXPECTED_REGISTERED_FEATURES = [
     }
     // Conditional, so it is absent from the stage1 baseline above but present
     // in the registry, declared immediately after `workspace_agent_generate`.
+    //
+    // 日本語
+    // 条件付きなので上の stage1 ベースラインには無いがレジストリには存在し、`workspace_agent_generate` の直後に宣言されている。
     if (feature === 'workspace_agent_generate') {
       return [feature, 'agent_collaboration_v1'];
     }
@@ -1123,17 +1256,28 @@ const EXPECTED_REGISTERED_FEATURES = [
   'web_terminal',
 ] as const;
 
+// 【補足】fakeBridge() の挙動をテストごとに差し替えるためのオプション。ほとんどが「既定実装を上書きする関数」で、
+// 指定しなければ無難な既定値（空・成功など）になる。
 interface FakeBridgeOpts {
   /**
    * #4282 fold-in 1 (gpt-5.5 C2): tests that exercise workspace
    * mutation routes with `X-Qwen-Client-Id` set need the fakeBridge
    * to advertise those ids as "known", or the new client-id
    * validator returns 400. Defaults to an empty set.
+   *
+   * 日本語
+   * #4282 取り込み 1（gpt-5.5 C2）: `X-Qwen-Client-Id` を付けてワークスペース変更ルートを叩くテストでは、
+   * fakeBridge がそれらの ID を「既知」として広告する必要がある。そうしないと新しいクライアント ID
+   * 検証器が 400 を返す。既定は空集合。
    */
   knownClientIds?: Iterable<string>;
   /**
    * Drives the `POST /session/:id/mid-turn-message` route. Default accepts.
    * Throw (e.g. `SessionNotFoundError`) to exercise the error branch.
+   *
+   * 日本語
+   * `POST /session/:id/mid-turn-message` ルートを駆動する。既定では受け付ける。
+   * 例外（例: `SessionNotFoundError`）を投げるとエラー分岐を検証できる。
    */
   enqueueMidTurnImpl?: (
     sessionId: string,
@@ -1148,7 +1292,7 @@ interface FakeBridgeOpts {
     context?: BridgeClientRequestContext,
   ) => { removed: boolean };
   sendMidTurnNowImpl?: (sessionId: string) => { requested: boolean };
-  /** Drives `GET /session/:id/mid-turn-messages`. Default: empty snapshot. */
+  /** Drives `GET /session/:id/mid-turn-messages`. Default: empty snapshot. （`GET /session/:id/mid-turn-messages` を駆動する。既定: 空のスナップショット。） */
   getMidTurnMessagesImpl?: (sessionId: string) => {
     messages: Array<{
       messageId: string;
@@ -1470,6 +1614,8 @@ interface FakeCloseSessionOpts {
   requireAgentClose?: boolean;
 }
 
+// 【補足】AcpSessionBridge を拡張したテスト用の型。本物のブリッジのメソッドに加え、promptCalls / killCalls などの
+// 「呼び出し記録」配列を持ち、テストは HTTP ルートがブリッジへ何を渡したかを検査できる。
 interface FakeBridge extends AcpSessionBridge {
   readonly liveScreenContextHandler: Parameters<
     NonNullable<AcpSessionBridge['setLiveScreenContextCaptureHandler']>
@@ -1762,6 +1908,9 @@ interface FakeBridge extends AcpSessionBridge {
   shutdownCalls: number;
 }
 
+// 【補足】このファイルの中心となる偽ブリッジ（fake bridge）の生成関数。本物は ACP 子プロセス（qwen --acp）を起動して
+// JSON-RPC で通信するが、ここではメモリ上のマップと記録配列だけで AcpSessionBridge インターフェースを満たす。
+// createServeApp(opts, undefined, { bridge: fakeBridge(...) }) のように依存注入（DI）して使う。
 function fakeBridge(opts: FakeBridgeOpts = {}): FakeBridge {
   const calls: BridgeSpawnRequest[] = [];
   const loadCalls: BridgeRestoreSessionRequest[] = [];
@@ -2507,11 +2656,19 @@ function fakeBridge(opts: FakeBridgeOpts = {}): FakeBridge {
     // The fake stands in for production bridges built through
     // `createSpawnChannelFactory`, which carry the forwarding attestation
     // the Conversations runtime publication gate requires.
+    //
+    // 日本語
+    // このフェイクは `createSpawnChannelFactory` で作られる本番ブリッジの代役であり、本番ブリッジは
+    // Conversations ランタイムの公開ゲートが要求する転送証明（forwarding attestation）を持っている。
     mandatoryLeaseAttested: true,
     // F3 Commit 6 — `AcpSessionBridge.permissionPolicy` is required so
     // `/capabilities` can expose `policy.permission`. Tests don't
     // exercise mediation; pin to the pre-F3 default ('first-responder')
     // so existing assertions stay shape-compatible.
+    //
+    // 日本語
+    // F3 Commit 6 — `/capabilities` が `policy.permission` を公開できるよう `AcpSessionBridge.permissionPolicy` は必須。
+    // テストは調停を検証しないので、F3 以前の既定値（'first-responder'）に固定して既存アサーションの形を保つ。
     permissionPolicy: 'first-responder' as const,
     get liveScreenContextHandler() {
       return liveScreenContextHandler;
@@ -2698,6 +2855,10 @@ function fakeBridge(opts: FakeBridgeOpts = {}): FakeBridge {
       return { ...result, sourceType: 'standalone' };
     },
     // Keep non-async so prompt admission failures can throw synchronously.
+    //
+    // 日本語
+    // プロンプト受付の失敗を同期的に throw できるよう、async にしない。
+    // 【補足】async 関数にすると throw が Promise の reject に変わり、呼び出し側の同期 try/catch で捕まらなくなる。
     sendPrompt(sessionId, req, signal, context) {
       promptCalls.push({
         sessionId,
@@ -2714,6 +2875,7 @@ function fakeBridge(opts: FakeBridgeOpts = {}): FakeBridge {
     subscribeEvents(sessionId, subOpts) {
       if (opts.subscribeImpl) return opts.subscribeImpl(sessionId, subOpts);
       // Default: empty stream
+      // 既定: 空のストリーム
       return (async function* () {
         // empty
       })();
@@ -3289,10 +3451,17 @@ function fakeBridge(opts: FakeBridgeOpts = {}): FakeBridge {
       // route-level test files (workspace-memory.test.ts /
       // workspace-agents.test.ts) where the real fan-out behavior is
       // exercised against a live bridge.
+      //
+      // 日本語
+      // Issue #4175 PR 16 — fakeBridge の既定は何もしない（no-op）。ワークスペースへのファンアウトを検証するテストは、
+      // 専用のルート単位テスト（workspace-memory.test.ts / workspace-agents.test.ts）で本物のブリッジ相手に上書きして確認する。
     },
     knownClientIds() {
       // Default empty set; tests pass `{knownClientIds: ['client-1']}`
       // to opt into validation success on workspace mutation routes.
+      //
+      // 日本語
+      // 既定は空集合。テストは `{knownClientIds: ['client-1']}` を渡してワークスペース変更ルートの検証成功側を選ぶ。
       return new Set<string>(opts.knownClientIds ?? []);
     },
     async killSession(sessionId, killOptions) {
@@ -3359,6 +3528,7 @@ function fakeBridge(opts: FakeBridgeOpts = {}): FakeBridge {
     },
     async queryWorkspaceStatus<T>(method: string, idle: () => T): Promise<T> {
       // Dispatch based on method to mirror ACP child routing.
+      // ACP 子プロセスのルーティングを模して、メソッド名で振り分ける。
       if (method === 'qwen/status/workspace/mcp') {
         workspaceMcpCalls += 1;
         return workspaceMcpImpl() as Promise<T>;
@@ -3415,6 +3585,7 @@ function fakeBridge(opts: FakeBridgeOpts = {}): FakeBridge {
   };
 }
 
+// 【補足】マルチワークスペース構成（WorkspaceRegistry）のテスト用に、WorkspaceRuntime オブジェクトを最小限の値で組み立てる。
 function makeWorkspaceRuntimeForTest(input: {
   workspaceId: string;
   workspaceCwd: string;
@@ -3445,7 +3616,12 @@ function makeWorkspaceRuntimeForTest(input: {
 
 /**
  * Wenshao review #4335 / 3272581557 — detectFromLoopback tests.
+ *
+ * 日本語
+ * Wenshao のレビュー #4335 / 3272581557 — detectFromLoopback のテスト。
  */
+// 【補足】detectFromLoopback(req) は接続元 IP（req.socket.remoteAddress）がループバックかを判定する。権限投票の
+// `fromLoopback` 判定などに使われる。
 describe('detectFromLoopback (#4335 / 3272581557)', () => {
   function fakeReq(addr: string | undefined): {
     socket?: { remoteAddress?: string | undefined };
@@ -3488,6 +3664,8 @@ describe('detectFromLoopback (#4335 / 3272581557)', () => {
   });
 });
 
+// 【補足】createServeApp が組み立てる Express アプリの各 HTTP ルートを、偽ブリッジ相手に検証する巨大な describe。
+// 内側の describe はルート（URL）または機能単位にまとまっている。
 describe('createServeApp', () => {
   it.each([
     'managed',
@@ -3675,6 +3853,7 @@ describe('createServeApp', () => {
     ).toThrow(/deps\.bridge requires deps\.clientMcpSenderRegistry/);
   });
 
+  // 【補足】機能タグのレジストリ（capabilities.ts）の内容・順序・条件付き広告の述語を検証する。
   describe('serve capability registry', () => {
     it('returns a fresh ordered registered feature list', () => {
       const features = getRegisteredServeFeatures();
@@ -3690,6 +3869,10 @@ describe('createServeApp', () => {
       // Conditional tags (currently `require_auth`) are absent unless
       // a runtime toggle is supplied; this is the "no toggles passed"
       // baseline that older clients see on a default-loopback daemon.
+      //
+      // 日本語
+      // 条件付きタグ（現在は `require_auth`）は実行時トグルを渡さない限り存在しない。これは「トグルなし」の
+      // ベースラインで、既定のループバックデーモンに対して古いクライアントが見る形である。
       expect(getAdvertisedServeFeatures()).toEqual(EXPECTED_STAGE1_FEATURES);
       expect(getServeFeatures()).toEqual(getAdvertisedServeFeatures());
     });
@@ -3698,6 +3881,10 @@ describe('createServeApp', () => {
       // Tag presence = behavior is on. SDK clients use it to surface a
       // "this deployment requires auth" hint; the toggle must therefore
       // map exactly to `--require-auth` and stay off everywhere else.
+      //
+      // 日本語
+      // タグがある = その動作が有効。SDK クライアントはこれで「このデプロイは認証必須」というヒントを出すので、
+      // トグルは `--require-auth` と厳密に対応し、それ以外では常にオフでなければならない。
       expect(
         getAdvertisedServeFeatures(undefined, { requireAuth: true }),
       ).toContain('require_auth');
@@ -3719,6 +3906,10 @@ describe('createServeApp', () => {
       // A configured token / `--require-auth` no longer suppresses voice: the
       // browser carries the bearer token via the WS subprotocol, which the
       // upgrade listener verifies.
+      //
+      // 日本語
+      // トークン設定や `--require-auth` があっても、もはや音声は抑止されない: ブラウザは WS のサブプロトコルで
+      // ベアラートークンを運び、アップグレード時のリスナーがそれを検証する。
       expect(
         getAdvertisedServeFeatures(undefined, {
           requireAuth: true,
@@ -3751,6 +3942,15 @@ describe('createServeApp', () => {
       // entry must keep. We also assert the inverse: with toggles {} the
       // predicate must be false, otherwise the tag would fail the
       // "default-off" property baseline tags get for free.
+      //
+      // 日本語
+      // Map を反復するので、今後ここに追加された条件付きタグの述語（predicate）が `getAdvertisedServeFeatures` で
+      // 尊重されていなければスイートが失敗する。このテストが「条件付き機能は述語で広告する」という契約の
+      // 正式な採用記録であり、黙ってフェイルクローズしうる手書きの Set + 分岐の形を置き換えたもの。
+      // 各エントリについて、述語が受け入れるトグルと拒否するトグルを合成する。述語は決定的で、
+      // `AdvertiseFeatureToggles` のフィールドだけを読むこと（グローバル状態や Date.now() などは禁止）—
+      // 今後のエントリもこの契約を守る必要がある。逆も確認する: トグル {} では述語は false でなければならない。
+      // そうでないと、ベースラインのタグが自然に持つ「既定オフ」の性質を満たせない。
       for (const [feature, predicate] of CONDITIONAL_SERVE_FEATURES) {
         if (feature === 'session_message_deletion') {
           expect(predicate({ hostedHarness: true })).toBe(false);
@@ -4374,6 +4574,9 @@ describe('createServeApp', () => {
         if (feature === 'workspace_qualified_acp') {
           // Advertised only when BOTH multi-workspace sessions and the HTTP ACP
           // surface are enabled.
+          //
+          // 日本語
+          // マルチワークスペースセッションと HTTP ACP 機能の「両方」が有効なときだけ広告される。
           expect(
             predicate({
               multiWorkspaceSessionsEnabled: true,
@@ -4506,6 +4709,9 @@ describe('createServeApp', () => {
           expect(predicate({ voiceWsAvailable: false })).toBe(false);
           // requireAuth no longer suppresses voice (token rides the WS
           // subprotocol), so the predicate ignores it.
+          //
+          // 日本語
+          // requireAuth はもう音声を抑止しない（トークンは WS サブプロトコルで運ばれる）ので、述語はこれを無視する。
           expect(predicate({ requireAuth: true, voiceWsAvailable: true })).toBe(
             true,
           );
@@ -4561,6 +4767,7 @@ describe('createServeApp', () => {
             predicate({ acpHttpEnabled: false, realtimeVoiceWebEnabled: true }),
           ).toBe(false);
           // The native toggle alone must not advertise the browser endpoint.
+          // ネイティブ側のトグルだけではブラウザ用エンドポイントを広告してはならない。
           expect(
             predicate({ acpHttpEnabled: true, realtimeVoiceEnabled: true }),
           ).toBe(false);
@@ -4634,6 +4841,10 @@ describe('createServeApp', () => {
         // the toggle field that drives this predicate. Failing here is
         // intentional: it forces the new conditional tag to ship with a
         // matching test rather than relying on the Map shape alone.
+        //
+        // 日本語
+        // 将来の条件付きタグ用。作者は上に、この述語を駆動するトグルフィールドの分岐を追加しなければならない。
+        // ここでの失敗は意図的で、Map の形だけに頼らず、新しい条件付きタグに対応するテストを必ず一緒に出させるため。
         throw new Error(
           `CONDITIONAL_SERVE_FEATURES added "${feature}" without an ` +
             `assertion branch in this test — add one (synthesize toggles ` +
@@ -4659,6 +4870,11 @@ describe('createServeApp', () => {
       // not a separate `featureModes` field. The descriptor still
       // carries `modes` so future PRs that DO expose it on the wire
       // don't have to chase down every entry to backfill metadata.
+      //
+      // 日本語
+      // `modes` は現在レジストリ内だけのドキュメントで（まだワイヤー上の表現はない）、`enforce` の意味論を
+      // 機能検出したいクライアントは別の `featureModes` フィールドではなく `caps.features.includes('mcp_guardrails')` を読む。
+      // それでも記述子は `modes` を持つので、将来ワイヤーに出す PR が全エントリへメタデータを後埋めして回る必要がない。
       expect(SERVE_CAPABILITY_REGISTRY['mcp_guardrails']).toEqual({
         since: 'v1',
         modes: ['warn', 'enforce'],
@@ -4672,6 +4888,11 @@ describe('createServeApp', () => {
       // `caps.features.includes('mcp_guardrail_events')` before
       // narrowing `mcp_budget_warning` / `mcp_child_refused_batch`
       // frames through `KnownDaemonEvent`.
+      //
+      // 日本語
+      // PR 14b のプッシュイベントは広告された時点で無条件に有効で、運用者のトグルはない。よって `modes` も
+      // `CONDITIONAL_SERVE_FEATURES` のエントリもない。SDK 利用者は `mcp_budget_warning` / `mcp_child_refused_batch`
+      // フレームを `KnownDaemonEvent` で型絞り込みする前に `caps.features.includes('mcp_guardrail_events')` で機能検出する。
       expect(SERVE_CAPABILITY_REGISTRY['mcp_guardrail_events']).toEqual({
         since: 'v1',
       });
@@ -4681,6 +4902,10 @@ describe('createServeApp', () => {
       // Always-on tag. SDK clients pre-flight
       // `caps.features.includes('mcp_server_runtime_mutation')` before
       // calling `POST /workspace/mcp/servers` — older daemons silently 404.
+      //
+      // 日本語
+      // 常時有効タグ。SDK クライアントは `POST /workspace/mcp/servers` を呼ぶ前に
+      // `caps.features.includes('mcp_server_runtime_mutation')` で事前確認する — 古いデーモンは黙って 404 を返す。
       expect(SERVE_CAPABILITY_REGISTRY['mcp_server_runtime_mutation']).toEqual({
         since: 'v1',
       });
@@ -4701,6 +4926,8 @@ describe('createServeApp', () => {
     });
   });
 
+  // 【補足】ビルド済み Web Shell（ブラウザ UI）の静的配信と SPA フォールバック、およびそれらと認証（bearerAuth）・
+  // CORS・Host 検査とのミドルウェア順序を検証する。
   describe('Web Shell static serving', () => {
     let webShellDir: string;
     const INDEX_HTML =
@@ -4806,6 +5033,14 @@ describe('createServeApp', () => {
     // discriminate the change. Forcing `extended` is what makes this case bite:
     // `qs` folds `?daemon[]=X` into `{ daemon: ['X'] }`, which the old read
     // granted and the client never parsed.
+    //
+    // 日本語
+    // `createSendIndex` は生のクエリ文字列からクライアントと同じパーサーで `?daemon=` を読むため、ヘッダーは
+    // Express のクエリ解析設定に依存しない。これが観測できるのは `'extended'` のときだけ: 出荷時の既定は
+    // `'simple'`（Node の `querystring`、Express 5）で、このリポジトリでは誰も変更しておらず、`simple` では
+    // ブラケット付きキーが `req.query.daemon` に届かないため、旧来の `req.query` 読み取りと新しい読み取りは
+    // 同じ動作になり、既定パーサーのテストでは差を判別できない。`extended` を強制すると差が出る:
+    // `qs` は `?daemon[]=X` を `{ daemon: ['X'] }` にまとめ、旧実装はそれを許可していたがクライアントは解析しなかった。
     it('grants connect-src from the client parser whatever the Express query parser is', async () => {
       const app = createServeApp(baseOpts, undefined, { webShellDir });
       app.set('query parser', 'extended');
@@ -4839,6 +5074,11 @@ describe('createServeApp', () => {
       // widening: `qs` yields `['evil', 'daemon.example.com:4170']`, so the old
       // read granted the bracketed origin while the client connected to the
       // plain one and found its own target CSP-blocked.
+      //
+      // 日本語
+      // 機能的に壊れたのはこの混在形であり、単に許可範囲が広がっただけではない: `qs` は
+      // `['evil', 'daemon.example.com:4170']` を返すので、旧実装はブラケット側のオリジンを許可した一方、
+      // クライアントは素の方へ接続し、自分の接続先が CSP でブロックされていた。
       const mixed = await request(app)
         .get(
           '/?daemon%5B%5D=https%3A%2F%2Fevil.example&daemon=https%3A%2F%2Fdaemon.example.com%3A4170',
@@ -4858,6 +5098,10 @@ describe('createServeApp', () => {
       // pre-auth page surface sits behind the Origin wall, so a future
       // mount-order regression that exposes the shell to cross-origin
       // browsers fails here instead of silently shipping.
+      //
+      // 日本語
+      // 削除された `/demo` の CORS テストが担っていた契約を固定し直す: 認証前のページ群は Origin の壁の背後にあるので、
+      // 将来マウント順の退行でシェルがクロスオリジンのブラウザへ露出したら、黙って出荷されずにここで失敗する。
       const app = createServeApp(baseOpts, undefined, { webShellDir });
       const res = await request(app)
         .get('/')
@@ -4875,6 +5119,10 @@ describe('createServeApp', () => {
       );
       // The exchange route is registered before `app.use(authenticate)`: an
       // invalid code gets the pairing-specific 401, not the bearer gate's.
+      //
+      // 日本語
+      // 交換（exchange）ルートは `app.use(authenticate)` より前に登録されている: 無効なコードにはベアラーゲートの 401 ではなく、
+      // ペアリング専用の 401 が返る。
       const exchange = await request(app)
         .post('/web-shell/pairing/exchange')
         .set('Authorization', 'Bearer not-a-real-code');
@@ -4895,6 +5143,10 @@ describe('createServeApp', () => {
     it('serves the shell for a // root request pre-auth (non-strict routing)', async () => {
       // Express non-strict routing matches a raw `//` against `app.get('/')`
       // too; the deferred gate's isPreAuthWebShellRequest mirrors this shape.
+      //
+      // 日本語
+      // Express の非 strict ルーティングでは生の `//` も `app.get('/')` にマッチする。遅延ゲートの
+      // isPreAuthWebShellRequest もこの形に合わせている。
       const app = createServeApp({ ...baseOpts, token: 'secret' }, undefined, {
         webShellDir,
       });
@@ -4931,6 +5183,10 @@ describe('createServeApp', () => {
     it('returns 404 (not the shell) for a missing asset', async () => {
       // fallthrough:false — a stale/renamed chunk must 404, not fall through to
       // the SPA fallback and get a 200 index.html, even on a browser nav.
+      //
+      // 日本語
+      // fallthrough:false — 古い/名前変更されたチャンクは、ブラウザのナビゲーションであっても SPA フォールバックに落ちて
+      // 200 の index.html を返すのではなく、404 にならなければならない。
       const app = createServeApp(baseOpts, undefined, { webShellDir });
       const res = await request(app)
         .get('/assets/missing-chunk.js')
@@ -5055,6 +5311,9 @@ describe('createServeApp', () => {
 
       // Express non-strict routing: a refresh URL with a trailing slash is a
       // real client shape and must load the shell too.
+      //
+      // 日本語
+      // Express の非 strict ルーティング: 末尾スラッシュ付きのリロード URL も実際のクライアントの形なので、シェルを読み込めなければならない。
       const trailingSlash = await request(app)
         .get('/session/abc123/')
         .set('Host', host)
@@ -5068,6 +5327,10 @@ describe('createServeApp', () => {
       // Accept prefix; the pre-auth route must honor the full
       // isDocumentNavigation signal or this exact flow falls through to
       // bearerAuth and 401s.
+      //
+      // 日本語
+      // リロード時のナビゲーションは `Sec-Fetch-Mode: navigate` を持ち、Accept の先頭に HTML がない。認証前ルートは
+      // isDocumentNavigation の判定をすべて尊重しなければならず、そうでないとこの流れは bearerAuth に落ちて 401 になる。
       const app = createServeApp({ ...baseOpts, token: 'secret' }, undefined, {
         webShellDir,
       });
@@ -5173,6 +5436,10 @@ describe('createServeApp', () => {
       // The pre-auth `/session/:id` route claims the session deep-link shapes
       // above, so these non-session navigations are the direct coverage of
       // mountWebShellSpaFallback's shell branch.
+      //
+      // 日本語
+      // 認証前の `/session/:id` ルートは上のセッションのディープリンク形を引き受けるので、これらセッション以外の
+      // ナビゲーションが mountWebShellSpaFallback のシェル分岐を直接カバーする。
       const app = createServeApp(baseOpts, undefined, { webShellDir });
       const res = await request(app)
         .get('/deep/link')
@@ -5188,6 +5455,11 @@ describe('createServeApp', () => {
       // browser navigation is indistinguishable from any other SPA deep link
       // and gets the shell. Reintroducing the old handler flips the first
       // assertion.
+      //
+      // 日本語
+      // `/demo` はかつて独立した認証前ルートだった。今は何もない: ナビゲーションでないリクエストは 404 になり
+      // （デバッグコンソールは決して返さない）、ブラウザのナビゲーションは他の SPA ディープリンクと区別できないので
+      // シェルを受け取る。古いハンドラーを再導入すると最初のアサーションが反転する。
       const app = createServeApp(baseOpts, undefined, { webShellDir });
 
       const api = await request(app)
@@ -5210,6 +5482,11 @@ describe('createServeApp', () => {
       // `/session/:id` an unauthenticated navigation to a leftover `/demo`
       // bookmark is refused rather than answered with the shell — the old
       // route's loopback pre-auth exposure is gone in every launch mode.
+      //
+      // 日本語
+      // SPA フォールバックは bearerAuth の「後」にマウントされるので、`/` や `/session/:id` と違い、残っていた `/demo`
+      // ブックマークへの未認証ナビゲーションはシェルで応答されず拒否される — 旧ルートの、ループバックでの
+      // 認証前露出はどの起動モードでもなくなった。
       for (const opts of [
         { ...baseOpts, token: 'secret' },
         { ...baseOpts, token: 'secret', requireAuth: true },
@@ -5230,6 +5507,12 @@ describe('createServeApp', () => {
       // after bearerAuth on non-loopback, so a future change re-gating
       // mountWebShellAssets on the bind address would 401 browser
       // navigations to a --hostname 0.0.0.0 deployment; this fails first.
+      //
+      // 日本語
+      // 削除された `/demo` スイートの「非ループバック」側を固定し直す: シェルはどの起動モードでも認証前に提供される。
+      // 旧 `/demo` は非ループバックでは bearerAuth の後に登録されていたので、将来 mountWebShellAssets を
+      // バインドアドレスでゲートし直す変更が入ると --hostname 0.0.0.0 のデプロイでブラウザナビゲーションが 401 になる。
+      // その前にここが失敗する。
       const app = createServeApp(
         { ...baseOpts, hostname: '0.0.0.0', token: 'secret' },
         undefined,
@@ -5248,6 +5531,11 @@ describe('createServeApp', () => {
       // app: moving installRemoteSelfOriginMiddleware below the CORS wall
       // (or dropping it) turns the authed case back into 403 and kills the
       // built-in remote Web Shell's mutations.
+      //
+      // 日本語
+      // リモートの同一オリジン（same-origin）ミドルウェアが実アプリ内で「マウントされる位置」を固定する:
+      // installRemoteSelfOriginMiddleware を CORS の壁より下に移す（または削除する）と、認証済みケースが再び 403 になり、
+      // 組み込みのリモート Web Shell の変更操作が壊れる。
       const app = createServeApp(
         { ...baseOpts, hostname: '0.0.0.0', token: 'secret' },
         undefined,
@@ -5264,6 +5552,10 @@ describe('createServeApp', () => {
         .send({});
       // Past the origin wall (not 403) AND past the bearer gate (not 401):
       // the route's own 404/400 for the unknown session is the success shape.
+      //
+      // 日本語
+      // Origin の壁を越え（403 でない）、かつベアラーゲートも越えた（401 でない）: 未知のセッションに対するルート自身の
+      // 404/400 が成功の形である。
       expect(authed.status).not.toBe(403);
       expect(authed.status).not.toBe(401);
       const unauthed = await request(app)
@@ -5288,6 +5580,11 @@ describe('createServeApp', () => {
       // navigation (Accept text/html) must fall THROUGH the SPA fallback to
       // bearerAuth (401), not receive the shell. Without the /health guard the
       // pre-auth fallback would return index.html instead.
+      //
+      // 日本語
+      // 非ループバック + requireAuth では /health が認証後に登録される。ブラウザのナビゲーション（Accept text/html）は
+      // SPA フォールバックを素通りして bearerAuth（401）に落ちるべきで、シェルを受け取ってはならない。/health の
+      // ガードがないと、認証前のフォールバックが代わりに index.html を返してしまう。
       const app = createServeApp(
         {
           ...baseOpts,
@@ -5317,6 +5614,10 @@ describe('createServeApp', () => {
       // returns 404 for any path containing a segment starting with '.'.
       // Users who installed qwen via nvm have the package under
       // ~/.nvm/.../web-shell/index.html.
+      //
+      // 日本語
+      // 回帰テスト: send ライブラリの既定は dotfiles:'ignore' で、'.' で始まるセグメントを含むパスには 404 を返す。
+      // nvm で qwen をインストールしたユーザーは ~/.nvm/.../web-shell/index.html の下にパッケージがある。
       const dotParent = await fsp.mkdtemp(path.join(os.tmpdir(), '.fake-nvm-'));
       const nestedShellDir = path.join(dotParent, 'web-shell');
       await fsp.mkdir(nestedShellDir, { recursive: true });
@@ -5361,6 +5662,10 @@ describe('createServeApp', () => {
       // so a browser navigation with no Authorization still loads it, while
       // API routes remain gated. If registerWebShell ever moves below
       // bearerAuth, the first assertion breaks.
+      //
+      // 日本語
+      // 中心的な契約を固定する: シェルは bearerAuth より「前」に登録されるので、Authorization のないブラウザナビゲーションでも
+      // 読み込めるが、API ルートはゲートされたまま。registerWebShell が bearerAuth より下に移ると最初のアサーションが壊れる。
       const app = createServeApp({ ...baseOpts, token: 'secret' }, undefined, {
         webShellDir,
       });
@@ -5373,6 +5678,10 @@ describe('createServeApp', () => {
       // Even with an attacker-controlled Accept: text/html, the authed route
       // wins (401): the SPA fallback runs only after the API routes, so it
       // can't coax the 200 shell out of a gated endpoint.
+      //
+      // 日本語
+      // 攻撃者が Accept: text/html を指定しても、認証付きルートが勝つ（401）: SPA フォールバックは API ルートの後にしか
+      // 動かないので、ゲートされたエンドポイントから 200 のシェルを引き出すことはできない。
       const api = await request(app)
         .get('/capabilities')
         .set('Host', host)
@@ -5450,6 +5759,7 @@ describe('createServeApp', () => {
     });
   });
 
+  // 【補足】liveness 用の /health。認証前に登録されることと、DNS リバインディング対策の対象であることを検証する。
   describe('GET /health', () => {
     it('returns 200 ok', async () => {
       const app = createServeApp(baseOpts);
@@ -5464,6 +5774,10 @@ describe('createServeApp', () => {
       // The DNS-rebinding defense must cover the pre-auth health route: a
       // rebinding page probing /health with its own Host must be rejected,
       // not answered 200 by the pre-auth handler.
+      //
+      // 日本語
+      // DNS リバインディング（DNS rebinding）対策は認証前の health ルートにも及ばなければならない: 自分の Host で
+      // /health を探るリバインディングページは拒否されるべきで、認証前ハンドラーが 200 で応答してはならない。
       const app = createServeApp(baseOpts);
       const res = await request(app).get('/health').set('Host', 'evil.example');
       expect(res.status).toBe(403);
@@ -5505,6 +5819,7 @@ describe('createServeApp', () => {
     });
   });
 
+  // 【補足】ブランド情報（製品名・ロゴ）を返す /brand。登録位置（認証後・SPA フォールバック前）と設定の秘匿を検証する。
   describe('GET /brand', () => {
     // `createServeApp` only mounts the SPA fallback when given a webShellDir,
     // and `bearerAuth` only enforces when a token is configured — a fixture
@@ -5514,6 +5829,13 @@ describe('createServeApp', () => {
     // the ambient machine's settings, and a maintainer dogfooding a
     // system-wide brand would otherwise watch this routing test fail on the
     // body they configured deliberately.
+    //
+    // 日本語
+    // `createServeApp` は webShellDir が与えられたときだけ SPA フォールバックをマウントし、`bearerAuth` はトークンが
+    // 設定されたときだけ強制する — 両方を持たないフィクスチャでは、公開されている順序
+    // （「bearerAuth とレートリミッターの後、SPA フォールバックの前」）のどちらの側も観測できない。
+    // System 設定レイヤーも空ファイルに固定する: ルートは実行マシンの設定を読むので、システム全体のブランドで
+    // ドッグフーディングしているメンテナーの環境では、意図的に設定した本文のせいでこのルーティングテストが失敗してしまう。
     let brandWebShellDir: string;
     let brandSystemSettingsDir: string;
     let previousSystemSettingsPath: string | undefined;
@@ -5577,6 +5899,10 @@ describe('createServeApp', () => {
       // discriminating: `{}` is also what the route's own catch produces, so
       // an empty-body expectation cannot tell a resolved brand from a total
       // resolution failure.
+      //
+      // 日本語
+      // 固定した System レイヤーにフィクスチャのブランドを置くことで本文アサーションが判別力を持つ: `{}` はルート自身の
+      // catch が返すものでもあるため、空本文の期待値では「ブランドを解決できた」と「解決が完全に失敗した」を区別できない。
       await fsp.writeFile(
         path.join(brandSystemSettingsDir, 'settings.json'),
         '{"ui":{"brand":{"name":"Fixture Brand"}}}',
@@ -5592,6 +5918,12 @@ describe('createServeApp', () => {
       // text/html leg can witness that ordering: the fallback claims a
       // request only for document-like Accepts, so under it a mis-ordered
       // route would answer the HTML shell instead.
+      //
+      // 日本語
+      // ルートは無条件に登録される: 設定は不要で、空のブランドも正当な応答。ブラウザ風の Accept でも JSON を返さなければならない
+      // — docs/developers/qwen-serve-protocol.md の順序の主張どおり、Web Shell の SPA フォールバックより前に登録されている。
+      // その順序を証明できるのは text/html の側だけ: フォールバックは文書風の Accept のときだけリクエストを引き受けるので、
+      // 順序が誤っていればルートの代わりに HTML シェルが応答してしまう。
       for (const accept of ['*/*', 'application/json', 'text/html']) {
         const response = await request(app)
           .get('/brand')
@@ -5621,6 +5953,10 @@ describe('createServeApp', () => {
       // Registered after bearerAuth: a pre-auth registration would leak the
       // operator's product name and up to 32 KiB of inlined logo bytes to any
       // unauthenticated caller on a --require-auth non-loopback bind.
+      //
+      // 日本語
+      // bearerAuth の後に登録される: 認証前に登録すると、--require-auth の非ループバックバインドで、未認証の任意の呼び出し元へ
+      // 運用者の製品名と最大 32 KiB のインライン化されたロゴのバイト列が漏れる。
       expect(unauthenticated.status).toBe(401);
       expect(authenticated.status).toBe(200);
       expect(authenticated.body).toEqual({});
@@ -5630,6 +5966,10 @@ describe('createServeApp', () => {
       // The published transport states include the optional rate limiter:
       // registered after it, the route shares the read-tier bucket, so a
       // reconnect storm can 429 the shell's one brand fetch.
+      //
+      // 日本語
+      // 公開されているトランスポート状態には任意のレートリミッターも含まれる: その後に登録されるのでルートは
+      // 読み取り系のバケットを共有し、再接続の嵐が起きるとシェルの 1 回きりのブランド取得が 429 になりうる。
       const app = createServeApp(
         {
           ...baseOpts,
@@ -5655,6 +5995,11 @@ describe('createServeApp', () => {
       // permissive while draining, so the handler keeps answering 200. A
       // pre-route drain gate would instead 503 the one brand fetch the shell
       // issues, and the provider treats 503 as retryable-never-settled.
+      //
+      // 日本語
+      // プロトコルリファレンスはこの保証を公開している: ドレイン（draining: 終了処理中）中はレートリミッターが寛容になり、
+      // ハンドラーは 200 を返し続ける。ルート前にドレインゲートがあるとシェルが発行する唯一のブランド取得が 503 になり、
+      // プロバイダーは 503 を「再試行可能だが決して確定しない」として扱ってしまう。
       const app = createServeApp(
         {
           ...baseOpts,
@@ -5670,6 +6015,10 @@ describe('createServeApp', () => {
 
       // read.max is 1: without the drain-permissive short-circuit the second
       // request would 429 (the case above), so three 200s witness the gate.
+      //
+      // 日本語
+      // read.max は 1: ドレイン時の寛容な短絡がなければ 2 回目のリクエストは 429 になる（上のケース）ので、
+      // 200 が 3 回続くことがゲートの証拠になる。
       for (let i = 0; i < 3; i++) {
         const response = await request(app).get('/brand').set('Host', host);
         expect(response.status).toBe(200);
@@ -5683,6 +6032,12 @@ describe('createServeApp', () => {
       // own tests hand-build the field. A placeholder that WOULD resolve
       // (BRAND_PROBE is set, as a workspace's .env would arrange) must still
       // not reach the response.
+      //
+      // 日本語
+      // プレースホルダーのガードは置換前のスナップショット（`originalSettings`）を読み、本物の loadSettings は置換前に
+      // それを複製する。それを証明できるのはこの境界だけ — リゾルバー自身のテストはこのフィールドを手で組み立てている。
+      // 解決「できてしまう」プレースホルダー（ワークスペースの .env がそうするように BRAND_PROBE が設定されている）でも、
+      // レスポンスに届いてはならない。
       await fsp.writeFile(
         path.join(brandSystemSettingsDir, 'settings.json'),
         '{"ui":{"brand":{"name":"${BRAND_PROBE}"}}}',
@@ -5705,6 +6060,7 @@ describe('createServeApp', () => {
     });
   });
 
+  // 【補足】/capabilities の応答（機能タグ一覧、ワークスペース情報、ポリシーなど）が起動オプションや配線に応じて正しく変わることを検証する。
   describe('GET /capabilities', () => {
     it('does not mount collaboration routes when the opt-in is off', async () => {
       const app = createServeApp(baseOpts, undefined, { bridge: fakeBridge() });
@@ -6108,6 +6464,13 @@ describe('createServeApp', () => {
       // shipped green. The registry assertions in 'serve capability registry'
       // prove the entries exist; this proves the daemon advertises them, in
       // the order a client reading the list positionally expects.
+      //
+      // 日本語
+      // この PR が追加する 3 つのタグは、実際の `/capabilities` 本文に対しては integration-tests/cli/qwen-serve-routes.test.ts
+      // でしか固定されておらず、そのテストはどのワークスペースのテストコマンドも収集せず、この PR の head では CI も
+      // スキップしていた — つまり封筒（envelope）に届かない記述子でも緑のまま出荷されえた。'serve capability registry' の
+      // レジストリアサーションはエントリの存在を証明し、こちらはデーモンがそれらを、一覧を位置で読むクライアントが
+      // 期待する順序で広告することを証明する。
       const res = await request(
         createServeApp(baseOpts, undefined, { bridge: fakeBridge() }),
       )
@@ -6125,6 +6488,10 @@ describe('createServeApp', () => {
       // Each scoped tag sits directly behind the unscoped tag it refines, so
       // a client that feature-detects `workspace_memory_remember` and then
       // reads forward finds the scope support without a second lookup.
+      //
+      // 日本語
+      // スコープ付きタグはそれぞれが詳細化する非スコープタグの直後に置かれるので、`workspace_memory_remember` を
+      // 機能検出したクライアントは前方を読むだけで、2 回目の検索なしにスコープ対応を見つけられる。
       const window = features.slice(
         features.indexOf('workspace_memory'),
         features.indexOf('workspace_memory_dream') + 1,
@@ -6162,6 +6529,9 @@ describe('createServeApp', () => {
 
       // A tightened startup check must not advertise a sub-default restore
       // budget — that is the #8678 regression.
+      //
+      // 日本語
+      // 起動時チェックを厳しくしても、既定値未満のリストア予算を広告してはならない — それが #8678 の退行である。
       const flooredResponse = await request(
         createServeApp(
           { ...baseOpts, initializeTimeoutMs: 10_000 },
@@ -6300,6 +6670,9 @@ describe('createServeApp', () => {
 
       // Every leg of the boot-time conjunction is present: the capabilities
       // route must advertise the stop surface from that production wiring.
+      //
+      // 日本語
+      // 起動時の論理積（conjunction）のすべての条件が揃っている: capabilities ルートはこの本番配線から停止機能を広告しなければならない。
       const wired = await request(
         createServeApp(baseOpts, undefined, wiredDeps),
       )
@@ -6309,6 +6682,9 @@ describe('createServeApp', () => {
 
       // Drop exactly one required leg and the same route must stop
       // advertising it, so a regression in any single leg is observable.
+      //
+      // 日本語
+      // 必須条件をちょうど 1 つ落とすと同じルートは広告をやめなければならない。どれか 1 条件の退行も観測できるようにするため。
       const { manageScheduledTaskSessions: _dropped, ...partialDeps } =
         wiredDeps;
       const missingLeg = await request(
@@ -6377,6 +6753,11 @@ describe('createServeApp', () => {
         // pool surface by default). Voice transcription is conditional on
         // a usable batch ASR model, so the isolated test settings do not
         // advertise it.
+        //
+        // 日本語
+        // F2 (#4175 commit 5): server.ts の呼び出し箇所は `opts.mcpPoolActive !== false` によって `mcpPoolActive` を既定 ON にする
+        // （キルスイッチなしで起動したデーモンは既定で F2 のプール機能を広告する）。音声文字起こしは使えるバッチ ASR モデルが
+        // あることが条件なので、隔離されたテスト設定では広告されない。
         expect(res.body.features).toEqual(
           getAdvertisedServeFeatures(undefined, {
             mcpPoolActive: true,
@@ -6388,6 +6769,9 @@ describe('createServeApp', () => {
             acpHttpEnabled: true,
             // Mirror the server.ts probe so the expectation matches on both
             // GUI and headless hosts.
+            //
+            // 日本語
+            // server.ts のプローブを真似て、GUI ありのホストでもヘッドレスホストでも期待値が一致するようにする。
             nativeDirectoryPickerAvailable: isNativeDirectoryPickerAvailable(),
             localPathOpenAvailable: isLocalPathOpenAvailable(),
             localTerminalOpenAvailable: isLocalTerminalAvailable(),
@@ -6409,6 +6793,10 @@ describe('createServeApp', () => {
       // as the product path, so on a headless host both sides say "tag
       // absent" even when server.ts stops wiring the flag. Inject the probe
       // result instead so the wiring is assertable on every host.
+      //
+      // 日本語
+      // M5 の証拠（#9406）: 上の封筒のミラーは本番経路と同じプローブを呼ぶので、ヘッドレスホストでは server.ts が
+      // フラグの配線をやめても双方が「タグなし」と言ってしまう。代わりにプローブ結果を注入し、どのホストでも配線を検証できるようにする。
       const enabled = await request(
         createServeApp(baseOpts, undefined, {
           nativeDirectoryPickerAvailable: true,
@@ -6544,6 +6932,10 @@ describe('createServeApp', () => {
       // gate for every workspace, but each runtime owns its own bridge. The
       // legacy route's push must reach the sibling runtimes too, not just
       // the primary.
+      //
+      // 日本語
+      // ユーザースコープへの書き込みはグローバルなユーザーファイルに永続化され、全ワークスペースのゲートを切り替えるが、
+      // ランタイムはそれぞれ自分のブリッジを持つ。レガシールートのプッシュはプライマリだけでなく兄弟ランタイムにも届かなければならない。
       const primaryInvoke = vi.fn().mockResolvedValue(undefined);
       const secondaryInvoke = vi.fn().mockResolvedValue(undefined);
       const primaryPublish = vi.fn();
@@ -7160,6 +7552,11 @@ describe('createServeApp', () => {
       // `QWEN_SERVE_NO_MCP_POOL=1`. Verify the capability envelope
       // tracks the toggle so SDK clients pre-flighting on the tags
       // observe accurate "pool is off" semantics.
+      //
+      // 日本語
+      // 環境変数によるキルスイッチの経路を模す: 親プロセスに `QWEN_SERVE_NO_MCP_POOL=1` があると `run-qwen-serve.ts` は
+      // `mcpPoolActive: false` と推論する。タグで事前確認する SDK クライアントが正確な「プールはオフ」の意味を観測できるよう、
+      // capability 封筒がトグルに追従することを確認する。
       const app = createServeApp({ ...baseOpts, mcpPoolActive: false });
       const res = await request(app)
         .get('/capabilities')
@@ -7168,6 +7565,7 @@ describe('createServeApp', () => {
       expect(res.body.features).not.toContain('mcp_workspace_pool');
       expect(res.body.features).not.toContain('mcp_pool_restart');
       // The legacy MCP surface tags still advertise.
+      // レガシーの MCP 関連タグは引き続き広告される。
       expect(res.body.features).toContain('workspace_mcp');
       expect(res.body.features).toContain('workspace_mcp_restart');
     });
@@ -7193,6 +7591,11 @@ describe('createServeApp', () => {
       // `/var/folders/...` whose canonical form is
       // `/private/var/folders/...`; a raw `process.cwd()` assertion
       // would diverge there. Use the same realpath the route does.
+      //
+      // 日本語
+      // `createServeApp` は `process.cwd()` に対して `canonicalizeWorkspace` を実行し、`realpathSync.native` でシンボリックリンクを
+      // 解決する。macOS の既定 tmpdir は `/var/folders/...` で、その正規形は `/private/var/folders/...` なので、生の
+      // `process.cwd()` でアサートするとずれる。ルートと同じ realpath を使う。
       expect(res.body.workspaceCwd).toBe(realpathSync.native(process.cwd()));
     });
 
@@ -7201,6 +7604,10 @@ describe('createServeApp', () => {
       // bit-for-bit pre-PR feature list. This is the backward-compat
       // anchor — adding the tag unconditionally would make every
       // daemon look like it required auth.
+      //
+      // 日本語
+      // 既定のループバック・トークンなしデーモン: 既存クライアントは PR 以前と寸分違わぬ機能一覧を見る。これが後方互換の
+      // アンカーであり、タグを無条件に追加するとすべてのデーモンが認証必須に見えてしまう。
       const app = createServeApp(baseOpts);
       const res = await request(app)
         .get('/capabilities')
@@ -7296,8 +7703,14 @@ describe('createServeApp', () => {
   // than that, and release run 33713579913 lost both of these cases with
   // --retry=2 already on. The wait is scaffolding for the state these cases
   // assert, never the thing under test, so it gets the room the host needs.
+  //
+  // 日本語
+  // `vi.waitFor` の既定の期限は 1000ms で、これは開発者マシン向けの数値: 共有プール上ではアーカイブのインストールと
+  // その落ち着きにもっと時間がかかり、リリース実行 33713579913 では --retry=2 を付けていてもこの 2 ケースを落とした。
+  // この待機はケースが検証する状態のための足場であって検証対象そのものではないので、ホストが必要とする余裕を与える。
   const ARCHIVE_WAIT = { timeout: 15_000 };
 
+  // 【補足】セッションやワークスペースの状態を返す読み取り系ルート群（context、tasks、mcp、skills、env など）の検証。
   describe('read-only status routes', () => {
     it('registers workspace permissions without settings persistence and requires a live session for writes', async () => {
       const wsRoot = await fsp.mkdtemp(
@@ -7388,6 +7801,11 @@ describe('createServeApp', () => {
       // `clientBudget`, `budgetMode`, `budgets[]`, per-server
       // `disabledReason`) must survive verbatim. Catches future
       // serialization regressions that drop unknown optional fields.
+      //
+      // 日本語
+      // Issue #4175 PR 14。ルートは薄い JSON 転送役なので、アサーションは構造的: 新フィールド（`clientCount`、
+      // `clientBudget`、`budgetMode`、`budgets[]`、サーバーごとの `disabledReason`）がそのまま残らなければならない。
+      // 未知の任意フィールドを落とす将来のシリアライズの退行を検出する。
       const payload: ServeWorkspaceMcpStatus = {
         v: 1,
         workspaceCwd: WS_BOUND,
@@ -12529,6 +12947,9 @@ describe('createServeApp', () => {
       expect(badActionRes.body.error).toContain('"run-script"');
       // The start input reaches the runtime only for the two start actions;
       // a control action's call carries none, as it did before it existed.
+      //
+      // 日本語
+      // 開始入力がランタイムに届くのは 2 つの開始アクションのときだけ。制御アクションの呼び出しには、導入前と同様に何も付かない。
       expect(bridge.controlSessionWorkflowTaskCalls).toEqual([
         {
           sessionId: 's-1',
@@ -12643,6 +13064,9 @@ describe('createServeApp', () => {
       expect(tasksRes.status).toBe(200);
       // The untrusted-workspace gate fail-closes the read path too: the
       // includeWorkflows opt-in must not reach the child.
+      //
+      // 日本語
+      // 未信頼ワークスペースのゲートは読み取り経路もフェイルクローズする: includeWorkflows のオプトインが子プロセスに届いてはならない。
       expect(bridge.sessionTasksOptions).toEqual([{ includeWorkflows: false }]);
       expect(bridge.controlSessionWorkflowTaskCalls).toEqual([]);
       expect(bridge.cancelSessionTaskCalls).toEqual([]);
@@ -13013,6 +13437,9 @@ describe('createServeApp', () => {
         interruption: 'interrupted_prompt',
         // Replay cursor + epoch token pass through untouched (DAEMON-001):
         // an accepted continuation is a cursor surface like the prompt 202.
+        //
+        // 日本語
+        // リプレイカーソルとエポックトークンはそのまま通過する（DAEMON-001）: 受理された継続はプロンプトの 202 と同じくカーソルを返す面である。
         lastEventId: 7,
         eventEpoch: 'epoch-1',
       });
@@ -13047,6 +13474,10 @@ describe('createServeApp', () => {
       expect(res.status).toBe(200);
       // The originator + a generated promptId must reach the bridge so the
       // continuation turn is attributed and correlated like POST /prompt.
+      //
+      // 日本語
+      // 発信者（originator）と生成された promptId がブリッジに届かなければならない。そうすることで継続ターンも POST /prompt と同様に
+      // 発信者が帰属され、相関付けられる。
       expect(bridge.continueSessionContexts).toHaveLength(1);
       expect(bridge.continueSessionContexts[0]).toMatchObject({
         clientId: 'client-xyz',
@@ -13124,6 +13555,7 @@ describe('createServeApp', () => {
     });
   });
 
+  // 【補足】セッションへの添付ファイル（チャンクアップロード等）のルートを検証する。
   describe('session attachments', () => {
     it('uploads chunked attachments through owner-bound routes and completes idempotently', async () => {
       const store = new SessionAttachmentStore();
@@ -13635,6 +14067,7 @@ describe('createServeApp', () => {
     });
   });
 
+  // 【補足】ターン実行中に追加メッセージを差し込む mid-turn-message 系ルートの検証。
   describe('POST /session/:id/mid-turn-message', () => {
     const midTurnPost = (
       app: ReturnType<typeof createServeApp>,
@@ -13671,6 +14104,9 @@ describe('createServeApp', () => {
       });
       // Trimmed before enqueue, and the client id is forwarded for the bridge's
       // ownership check + originator stamping.
+      //
+      // 日本語
+      // エンキュー前にトリムされ、クライアント ID はブリッジの所有権チェックと発信者スタンプのために転送される。
       expect(bridge.enqueueMidTurnCalls).toEqual([
         {
           sessionId: 's-1',
@@ -13685,6 +14121,10 @@ describe('createServeApp', () => {
     it('forwards an id-less push with messageId undefined', async () => {
       // The web-shell legacy branch posts without a messageId; the route must
       // forward `undefined` (not the raw body value) so the bridge mints an id.
+      //
+      // 日本語
+      // web-shell のレガシー分岐は messageId なしで POST する。ブリッジが ID を発行できるよう、ルートは（本文の生の値ではなく）
+      // `undefined` を転送しなければならない。
       const bridge = fakeBridge();
       const res = await midTurnPost(
         midTurnApp(bridge),
@@ -13874,6 +14314,9 @@ describe('createServeApp', () => {
       async (_label, mimeType) => {
         // SVG files are ordinary resources, but an inline image block must
         // reject spelling variants that could bypass an exact-string match.
+        //
+        // 日本語
+        // SVG ファイルは普通のリソースだが、インライン画像ブロックとしては、完全一致の文字列比較をすり抜けうる表記揺れを拒否しなければならない。
         const bridge = fakeBridge();
         const res = await midTurnPost(midTurnApp(bridge), 's-1', {
           message: 'hi',
@@ -13942,6 +14385,10 @@ describe('createServeApp', () => {
     it('400 when `content` carries more than 256 media blocks', async () => {
       // Media blocks are resolved into inline bytes at dispatch; an unbounded
       // array amplifies one small request into gigabytes of heap.
+      //
+      // 日本語
+      // メディアブロックはディスパッチ時にインラインのバイト列へ解決される。配列を無制限にすると、小さな 1 リクエストが
+      // ギガバイト単位のヒープに増幅されてしまう。
       const bridge = fakeBridge();
       const res = await midTurnPost(midTurnApp(bridge), 's-1', {
         message: 'hi',
@@ -13983,6 +14430,10 @@ describe('createServeApp', () => {
     it('maps a bridge InvalidClientIdError to 400 invalid_client_id', async () => {
       // Well-formed but unbound client id: the bridge's ownership check throws,
       // and `sendBridgeError` maps it like the sibling routes.
+      //
+      // 日本語
+      // 形式は正しいがバインドされていないクライアント ID: ブリッジの所有権チェックが例外を投げ、`sendBridgeError` が
+      // 兄弟ルートと同様にそれを変換する。
       const bridge = fakeBridge({
         enqueueMidTurnImpl: (sid) => {
           throw new InvalidClientIdError(sid, 'rogue');
@@ -14161,6 +14612,11 @@ describe('createServeApp', () => {
       // throws, and `sendBridgeError` maps it like the sibling routes, so a
       // token-holding client bound to another session never reads this
       // session's queue texts or terminal-id rings.
+      //
+      // 日本語
+      // 形式は正しいがバインドされていないクライアント ID: ブリッジの所有権チェックが例外を投げ、`sendBridgeError` が
+      // 兄弟ルートと同様に変換する。これにより、別セッションにバインドされたトークン保持クライアントがこのセッションの
+      // キューのテキストや terminal-id リングを読むことは決してない。
       const bridge = fakeBridge({
         getMidTurnMessagesImpl: (sessionId) => {
           throw new InvalidClientIdError(sessionId, 'rogue');
@@ -14314,6 +14770,7 @@ describe('createServeApp', () => {
     });
   });
 
+  // 【補足】セッションのターン一覧を返すルートの検証。
   describe('GET /session/:id/turns', () => {
     const turnsApp = (bridge: FakeBridge) =>
       createServeApp(
@@ -14414,6 +14871,7 @@ describe('createServeApp', () => {
     });
   });
 
+  // 【補足】ループバックにバインドしたとき、Host ヘッダーが許可リスト外のリクエストを拒否すること（DNS リバインディング対策）を検証する。
   describe('host allowlist (loopback bind)', () => {
     it('rejects requests with an unrelated Host header', async () => {
       const app = createServeApp(baseOpts);
@@ -14464,12 +14922,17 @@ describe('createServeApp', () => {
     );
   });
 
+  // 【補足】認証ミドルウェアがボディパーサーより先に動くこと（未認証で巨大ボディを解析させない）を検証する。
   describe('middleware order — auth runs before body parser', () => {
     it('rejects unauthorized POST without parsing the (possibly huge) body', async () => {
       // If auth ran AFTER body-parsing, an unauthenticated client could
       // force the daemon to JSON.parse a 10MB payload before the 401.
       // This test verifies the 401 fires regardless of body content
       // (no 413 / no parse error / no validation error).
+      //
+      // 日本語
+      // 認証がボディ解析の「後」に走ると、未認証クライアントが 401 の前にデーモンへ 10MB のペイロードを JSON.parse させられる。
+      // このテストはボディの内容に関係なく 401 が返ること（413 / 解析エラー / 検証エラーにならないこと）を確認する。
       const bridge = fakeBridge();
       const tokenedOpts: ServeOptions = {
         ...baseOpts,
@@ -14484,10 +14947,12 @@ describe('createServeApp', () => {
         .send(fakeBigBody);
       expect(res.status).toBe(401);
       // Bridge must NOT have been touched — auth short-circuited.
+      // ブリッジには一切触れていないはず — 認証で短絡したため。
       expect(bridge.calls).toHaveLength(0);
     });
   });
 
+  // 【補足】ブラウザからのクロスオリジンリクエスト（Origin ヘッダー付き）を既定で拒否することを検証する。
   describe('CORS / browser origin denial', () => {
     it('returns a deterministic 403 JSON when an Origin header is present', async () => {
       const app = createServeApp(baseOpts);
@@ -14518,10 +14983,12 @@ describe('createServeApp', () => {
         .send({ cwd: '/work/a' });
       expect(res.status).toBe(403);
       // Bridge must NOT have been touched.
+      // ブリッジには一切触れていないはず。
       expect(bridge.calls).toHaveLength(0);
     });
   });
 
+  // 【補足】セッション作成ルート。cwd の検証、worktree/ブランチ作成、ID 指定、スコープ指定、エラー変換などを広く検証する。
   describe('POST /session', () => {
     it('returns a typed safe-retry error when channel initialization times out', async () => {
       const bridge = fakeBridge({
@@ -14555,6 +15022,11 @@ describe('createServeApp', () => {
       // initialize handshake, and the rollback on failure is best-effort.
       // The init-timeout response must not tell a contract-trusting client
       // that no side effect is possible.
+      //
+      // 日本語
+      // 安全な再試行の契約は素の作成に限定される: `branch` 付きのボディはチャネルの initialize ハンドシェイクの「前」に
+      // createBranch（共有の HEAD を動かす）を実行し、失敗時のロールバックはベストエフォートである。
+      // init タイムアウトの応答は、契約を信頼するクライアントに「副作用は起こりえない」と伝えてはならない。
       const bridge = fakeBridge({
         spawnImpl: async () => {
           throw new BridgeTimeoutError('initialize', 10_000);
@@ -14600,6 +15072,11 @@ describe('createServeApp', () => {
       // ambiguous, but the daemon still classifies it as `init_timeout`
       // with a budget-derived Retry-After so fail-closed clients can back
       // off without treating it as an unrecoverable server error.
+      //
+      // 日本語
+      // `newSession` は initialize 成功後に続くディスパッチのラベル: そこでのタイムアウトはセッション作成の結果を曖昧にするが、
+      // デーモンは予算から算出した Retry-After 付きの `init_timeout` に分類し、フェイルクローズなクライアントが回復不能な
+      // サーバーエラーとみなさずに待機（バックオフ）できるようにする。
       const bridge = fakeBridge({
         spawnImpl: async () => {
           throw new BridgeTimeoutError('newSession', 10_000);
@@ -14625,6 +15102,9 @@ describe('createServeApp', () => {
     it('200 when cwd is omitted (falls back to bound workspace, #3803 §02)', async () => {
       // Legacy primary compatibility: clients may omit `cwd`, in which case
       // the route falls back to `opts.workspace ?? process.cwd()`.
+      //
+      // 日本語
+      // レガシーのプライマリ互換: クライアントは `cwd` を省略でき、その場合ルートは `opts.workspace ?? process.cwd()` にフォールバックする。
       const bridge = fakeBridge();
       const app = createServeApp(
         { ...baseOpts, workspace: WS_BOUND },
@@ -14788,6 +15268,10 @@ describe('createServeApp', () => {
           // Relocation never ran, so nothing can own the checkout: the
           // worktree is removed even though the session cleanup outcome was
           // inconclusive (live summary / probe error).
+          //
+          // 日本語
+          // 移設（relocation）は実行されていないので誰もチェックアウトを所有できない: セッションの後始末結果が決着しなかった
+          // （ライブのサマリー / プローブエラー）場合でも worktree は削除される。
           expect(removed).toEqual(['my-task']);
         } finally {
           mockWt.impl = undefined;
@@ -14914,6 +15398,7 @@ describe('createServeApp', () => {
     });
 
     // Only the daemon's dispatcher creates these, in-process.
+    // これを作るのはデーモンのディスパッチャーだけ（プロセス内）。
     it.each(['agent-host', 'agent'])(
       'rejects the reserved %s source',
       async (sourceType) => {
@@ -14994,6 +15479,9 @@ describe('createServeApp', () => {
       expect(res.body.code).toBe('session_id_not_honored');
       // The orphaned spawn (the id the agent returned instead of the
       // requested one) must be reaped via killSession with requireZeroAttaches.
+      //
+      // 日本語
+      // 孤立した spawn（要求した ID ではなくエージェントが返した ID）は requireZeroAttaches 付きの killSession で回収されなければならない。
       expect(bridge.killCalls).toEqual([
         {
           sessionId: 'a-different-id-than-requested',
@@ -15058,6 +15546,9 @@ describe('createServeApp', () => {
       const writeRecording = async () => {
         // The spawn's model leg persists its transcript record before the
         // selection is rejected and the bridge closes the live session.
+        //
+        // 日本語
+        // spawn のモデル指定の段階では、選択が拒否されてブリッジがライブセッションを閉じる前にトランスクリプトのレコードが永続化される。
         const chatsDir = path.join(
           new Storage(WS_BOUND).getProjectDir(),
           'chats',
@@ -15127,6 +15618,9 @@ describe('createServeApp', () => {
       // The caller sent no sessionId, so only the rejection's own
       // `sessionId` can name the recording the spawn persisted before the
       // selection was rejected.
+      //
+      // 日本語
+      // 呼び出し元は sessionId を送っていないので、選択が拒否される前に spawn が永続化した記録を指せるのは、拒否エラー自身の `sessionId` だけである。
       const spawnedId = '550e8400-e29b-41d4-a716-446655440099';
       const bridge = fakeBridge({
         spawnImpl: async () => {
@@ -15258,6 +15752,9 @@ describe('createServeApp', () => {
 
       // A failed rollback must not downgrade the definite rejection to the
       // uncertain 500 path; the id may stay occupied, so warn instead.
+      //
+      // 日本語
+      // ロールバックが失敗しても、確定した拒否を不確定な 500 経路へ格下げしてはならない。ID は使用中のまま残りうるので、代わりに警告する。
       expect(res.status).toBe(422);
       expect(res.body.code).toBe('startup_config_rejected');
       expect(daemonLog.warn).toHaveBeenCalledWith(
@@ -15296,6 +15793,9 @@ describe('createServeApp', () => {
         },
         // The orphan kill is refused (the session stays live), so the
         // helper removes nothing and reports the refusal by returning false.
+        //
+        // 日本語
+        // 孤立セッションの kill は拒否される（セッションは生きたまま）ので、ヘルパーは何も削除せず、false を返して拒否を報告する。
         killImpl: async () => false,
         summaryImpl: (id) => {
           if (!spawned) throw new SessionNotFoundError(id);
@@ -15403,6 +15903,9 @@ describe('createServeApp', () => {
           if (spawnCallCount === 1) {
             // First call hangs until released; resolve after a short delay
             // so the overall test does not deadlock.
+            //
+            // 日本語
+            // 最初の呼び出しは解放されるまでハングする。テスト全体がデッドロックしないよう、少し遅らせて解決する。
             setTimeout(
               () =>
                 resolveFirstSpawn({
@@ -15436,6 +15939,9 @@ describe('createServeApp', () => {
           .send({ sessionId: sid });
       // Fire both concurrently; the 20 ms gap ensures the first holds the
       // daemon-wide requested-id claim before the second reaches admission.
+      //
+      // 日本語
+      // 両方を並行に発行する。20 ms の差により、2 つ目が受付処理に達する前に、1 つ目がデーモン全体の要求 ID の確保を保持する。
       const [firstRes, secondRes] = await Promise.all([
         makeReq(),
         new Promise((r) => setTimeout(r, 20)).then(() => makeReq()),
@@ -15445,6 +15951,7 @@ describe('createServeApp', () => {
       const conflict = firstRes.status === 409 ? firstRes : secondRes;
       expect(conflict.body.code).toBe('session_id_conflict');
       // Only the first request should have reached spawnOrAttach.
+      // spawnOrAttach に到達したのは最初のリクエストだけのはず。
       expect(spawnCallCount).toBe(1);
     });
 
@@ -15592,6 +16099,11 @@ describe('createServeApp', () => {
       // a created-but-never-prompted session is invisible to the disk check.
       // Without the bridge liveness check the request falls through to the
       // agent's own guard and surfaces as an opaque 500 / -32603.
+      //
+      // 日本語
+      // セッションのトランスクリプト JSONL は最初のメッセージ時にしか書かれないので、作成済みだが一度もプロンプトされていない
+      // セッションはディスク上のチェックでは見えない。ブリッジのライブ状態チェックがないと、リクエストはエージェント自身の
+      // ガードに落ち、中身の分からない 500 / -32603 として表面化する。
       const bridge = fakeBridge({
         summaryImpl: (sessionId) => ({
           sessionId,
@@ -15608,6 +16120,9 @@ describe('createServeApp', () => {
       );
       // Disk lookup explicitly reports "absent" so the 409 can only come from
       // the liveness check.
+      //
+      // 日本語
+      // ディスク検索は明示的に「存在しない」と返すので、409 はライブ状態チェックからしか来ない。
       const locationSpy = vi
         .spyOn(SessionService.prototype, 'getSessionLocation')
         .mockResolvedValue(undefined);
@@ -15629,6 +16144,10 @@ describe('createServeApp', () => {
       // The HTTP gate must stay a strict subset of config.ts's
       // isValidSessionId — an id the daemon accepts but the CLI rejects
       // yields a session `/resume <id>` can never address.
+      //
+      // 日本語
+      // HTTP ゲートは config.ts の isValidSessionId の真部分集合でなければならない — デーモンは受け入れるが CLI が拒否する ID は、
+      // `/resume <id>` で決して指定できないセッションを生む。
       const bridge = fakeBridge();
       const app = createServeApp(
         { ...baseOpts, workspace: WS_BOUND },
@@ -15636,9 +16155,9 @@ describe('createServeApp', () => {
         { bridge },
       );
       const bad = [
-        '01930000-0000-7000-a000-000000000001', // UUIDv7 (version nibble 7)
-        '00000000-0000-0000-0000-000000000000', // nil UUID (version nibble 0)
-        '550e8400-e29b-41d4-c716-446655440000', // variant nibble c
+        '01930000-0000-7000-a000-000000000001', // UUIDv7 (version nibble 7) （UUIDv7（バージョンニブル 7））
+        '00000000-0000-0000-0000-000000000000', // nil UUID (version nibble 0) （nil UUID（バージョンニブル 0））
+        '550e8400-e29b-41d4-c716-446655440000', // variant nibble c （バリアントニブル c）
       ];
       for (const sessionId of bad) {
         expect(isValidSessionId(sessionId)).toBe(false);
@@ -15702,6 +16221,12 @@ describe('createServeApp', () => {
       // error message). Empty string still falls through to the
       // `path.isAbsolute` check (and 400s there with the
       // "absolute path when provided" message).
+      //
+      // 日本語
+      // バグのあるクライアント/オーケストレーターが `cwd` フィールドにシリアライズしうる文字列以外の 3 形態: `null`、数値、オブジェクト。
+      // 修正前のルートはこの 3 つを「省略」と同じに扱って `boundWorkspace` にフォールバックし、クライアントのバグを黙って隠していた。
+      // 現在のルートは「無い」（正当な §02 のフォールバック）と「あるが不正」（クライアント側のバグ → 400 + 対処可能なエラーメッセージ）を区別する。
+      // 空文字列は引き続き `path.isAbsolute` のチェックまで進み、そこで「指定するなら絶対パス」のメッセージで 400 になる。
       const malformed: unknown[] = [null, 123, { foo: 'bar' }, []];
       for (const cwd of malformed) {
         const bridge = fakeBridge();
@@ -15718,6 +16243,9 @@ describe('createServeApp', () => {
         expect(res.body.error).toMatch(/must be a string absolute path/);
         // Bridge must NOT be touched — silent fallback regressions
         // would otherwise let the malformed input hit `spawnOrAttach`.
+        //
+        // 日本語
+        // ブリッジには触れてはならない — 黙ったフォールバックの退行があると不正な入力が `spawnOrAttach` に届いてしまう。
         expect(bridge.calls).toHaveLength(0);
       }
     });
@@ -15730,6 +16258,12 @@ describe('createServeApp', () => {
       // string is NOT treated as omitted (which would fall back to
       // boundWorkspace) — empty-string is the strongest "client
       // explicitly passed nothing useful" signal we have.
+      //
+      // 日本語
+      // 空文字列も技術的には文字列なので上の型チェックは通る。`path.isAbsolute('')` は false なので
+      // 「指定するなら絶対パスでなければならない」分岐が捕まえる。
+      // 重要: `'cwd' in body` による存在判定のため、空文字列は省略扱い（boundWorkspace へのフォールバック）にはならない —
+      // 空文字列は「クライアントが明示的に役に立たない値を渡した」ことを示す最も強いシグナルである。
       const bridge = fakeBridge();
       const app = createServeApp(
         { ...baseOpts, workspace: WS_BOUND },
@@ -15753,6 +16287,12 @@ describe('createServeApp', () => {
       // (right under express.json's 10 MB cap) would amplify to
       // ~60 MB/request × maxConnections. The route caps the input
       // before any of those echoes.
+      //
+      // 日本語
+      // 実在のファイルシステムパスは PATH_MAX（Linux で 4096）に十分収まる。数 MB の `cwd` は不正なクライアントか
+      // メモリ増幅攻撃のどちらか — `WorkspaceMismatchError` は `.message` に `requested` を 2 回埋め込み、`sendBridgeError` は
+      // それを stderr に書き、`res.json` もまた返すので、約 10 MB のボディ（express.json の 10 MB 上限ぎりぎり）は
+      // 1 リクエストあたり約 60 MB × maxConnections に増幅されうる。ルートはこれらの出力より前に入力長を制限する。
       const bridge = fakeBridge();
       const app = createServeApp(
         { ...baseOpts, workspace: WS_BOUND },
@@ -15762,6 +16302,10 @@ describe('createServeApp', () => {
       // Build an absolute path of MAX+1 chars. `path.isAbsolute`
       // sees the leading `/` and the length cap fires before the
       // isAbsolute branch — verifying both invariants in one go.
+      //
+      // 日本語
+      // MAX+1 文字の絶対パスを作る。`path.isAbsolute` は先頭の `/` を見て真になるが、長さ制限が isAbsolute 分岐より
+      // 先に発火する — 2 つの不変条件を一度に確認できる。
       const longCwd = `/${'a'.repeat(4096)}`;
       const res = await request(app)
         .post('/session')
@@ -15771,6 +16315,9 @@ describe('createServeApp', () => {
       expect(res.body.error).toMatch(/exceeds the 4096-character limit/);
       // Bridge must NOT be touched — silent fallback or pass-through
       // would defeat the cap.
+      //
+      // 日本語
+      // ブリッジには触れてはならない — 黙ったフォールバックや素通しがあると上限が無意味になる。
       expect(bridge.calls).toHaveLength(0);
     });
 
@@ -15779,6 +16326,11 @@ describe('createServeApp', () => {
       // when the route forwards a non-bound cwd. Route translates
       // to 400 with code `workspace_mismatch` + both paths in the
       // body so orchestrator-aware clients can route correctly.
+      //
+      // 日本語
+      // 単一ワークスペースモード: ルートがバインド外の cwd を転送するとブリッジは WorkspaceMismatchError を投げる。
+      // ルートはそれを code `workspace_mismatch` の 400 に変換し、両方のパスを本文に入れて、オーケストレーターを意識した
+      // クライアントが正しく振り分けられるようにする。
       const bridge = fakeBridge({
         spawnImpl: async (req) => {
           throw new WorkspaceMismatchError(WS_BOUND, req.workspaceCwd);
@@ -15860,6 +16412,10 @@ describe('createServeApp', () => {
       // `'single'`, the route forwards an explicit `'thread'` scope so
       // the bridge can isolate this caller's session. Symmetric for
       // `'single'` against a `'thread'` daemon.
+      //
+      // 日本語
+      // リクエスト単位の上書き: デーモン全体の既定が `'single'` でも、ルートは明示された `'thread'` スコープを転送し、
+      // ブリッジがこの呼び出し元のセッションを隔離できるようにする。`'thread'` のデーモンに対する `'single'` も対称。
       for (const scope of ['single', 'thread'] as const) {
         const bridge = fakeBridge();
         const app = createServeApp(baseOpts, undefined, { bridge });
@@ -15934,6 +16490,11 @@ describe('createServeApp', () => {
       // failure shape rather than parsing the message. Bridge must NOT
       // be invoked — surfacing the invalid value as a clear 400 beats
       // throwing inside the bridge later.
+      //
+      // 日本語
+      // 列挙値以外（`'user'`、`null`、数値、オブジェクト）は型付き `code` 付きの 4xx にならなければならない。HTTP クライアントが
+      // メッセージを解析せず失敗の形で分岐できるようにするため。ブリッジは呼ばれてはならない — 不正値を後でブリッジ内で
+      // 例外にするより、明確な 400 として返す方がよい。
       const malformed: unknown[] = ['user', '', 'SINGLE', null, 123, {}];
       for (const sessionScope of malformed) {
         const bridge = fakeBridge();
@@ -15953,6 +16514,10 @@ describe('createServeApp', () => {
       // upgrade) sees identical behavior. The bridge sees no
       // `sessionScope` key, so its `defaultSessionScope` (the
       // daemon-wide `--sessionScope` value) is used unchanged.
+      //
+      // 日本語
+      // 後方互換の不変条件: #4175-PR-5 以前のクライアント（SDK 未更新）は同一の動作を見る。ブリッジには `sessionScope` キーが
+      // 渡らないので、ブリッジの `defaultSessionScope`（デーモン全体の `--sessionScope` 値）がそのまま使われる。
       const bridge = fakeBridge();
       const app = createServeApp(baseOpts, undefined, { bridge });
       const res = await request(app)
@@ -15965,6 +16530,11 @@ describe('createServeApp', () => {
       ]);
       // toEqual ignores undefined-valued keys, so assert the `sessionScope` key
       // is truly absent — that absence is the invariant this test guards.
+      //
+      // 日本語
+      // toEqual は値が undefined のキーを無視するので、`sessionScope` キーが本当に存在しないことを別途アサートする —
+      // その不在こそがこのテストが守る不変条件である。
+      // 【補足】Java の equals と違い、vitest の toEqual は `{a: undefined}` と `{}` を等しいとみなす。
       expect(bridge.calls[0]).not.toHaveProperty('sessionScope');
     });
 
@@ -15989,11 +16559,21 @@ describe('createServeApp', () => {
       // route spreads it into the bridge call. Even if a client
       // sends those keys, neither the bridge request nor
       // `Object.prototype` ends up touched.
+      //
+      // 日本語
+      // `safeBody()` は `__proto__` / `constructor` / `prototype` を取り除き、どのルートもブリッジ呼び出しに展開する前に
+      // `Object.create(null)` の器へコピーする。クライアントがそれらのキーを送っても、ブリッジへのリクエストも
+      // `Object.prototype` も汚染されない。
+      // 【補足】プロトタイプ汚染（prototype pollution）対策のテスト。JS ではオブジェクトの __proto__ を書き換えると全オブジェクトに影響しうる。
       const bridge = fakeBridge();
       const app = createServeApp(baseOpts, undefined, { bridge });
       // Build the body as a raw string so the server-side
       // `express.json` parser is the only path that could land the
       // dangerous key on the request object.
+      //
+      // 日本語
+      // ボディを生の文字列として組み立て、危険なキーをリクエストオブジェクトに載せうる経路がサーバー側の
+      // `express.json` パーサーだけになるようにする。
       const res = await request(app)
         .post('/session')
         .set('Host', `127.0.0.1:${baseOpts.port}`)
@@ -16006,10 +16586,15 @@ describe('createServeApp', () => {
       // No prototype pollution: Object.prototype.polluted is
       // undefined. (This is the core security property — if the
       // dangerous key landed via spread, this check would fail.)
+      //
+      // 日本語
+      // プロトタイプ汚染なし: Object.prototype.polluted は undefined。（これがセキュリティ上の核心となる性質 —
+      // 危険なキーがスプレッド経由で入り込んでいたら、このチェックは失敗する。）
       expect(({} as Record<string, unknown>)['polluted']).toBeUndefined();
     });
 
     // ── Worktree isolation ──────────────────────────────────────────
+    // ── Worktree による隔離 ──
 
     it('creates a worktree session and relocates via changeSessionCwd', async () => {
       const bridge = fakeBridge();
@@ -16023,6 +16608,9 @@ describe('createServeApp', () => {
       );
       // Mirror the real detached contract: createUserWorktree returns
       // branch:'' when detached, never the slug-derived name.
+      //
+      // 日本語
+      // 本物の detached（デタッチ）契約を模す: createUserWorktree はデタッチ時に branch:'' を返し、スラッグ由来の名前は決して返さない。
       const mockCreate = vi.fn().mockResolvedValue({
         success: true,
         worktree: {
@@ -16071,6 +16659,11 @@ describe('createServeApp', () => {
         // handoff back to local promotes a branch only when HEAD moved
         // past originalHeadCommit, so an empty base would silently skip
         // the promotion and leave the agent's commits in the worktree.
+        //
+        // 日本語
+        // サイドカー（sidecar: 付随メタデータファイル）は worktree の起点となるベースを記録しなければならない: ローカルへの
+        // 引き戻し（handoff）は HEAD が originalHeadCommit より進んでいるときだけブランチを昇格させるので、ベースが空だと
+        // 昇格が黙ってスキップされ、エージェントのコミットが worktree に取り残される。
         expect(writeSidecar).toHaveBeenCalledWith(
           expect.stringMatching(/fake-0\.worktree\.json$/),
           {
@@ -16098,6 +16691,11 @@ describe('createServeApp', () => {
       // start commit. It must reach both the live summary (worktree.baseCommit)
       // and the durable sidecar (originalHeadCommit) so a daemon restart still
       // scopes the commit fallback to <baseCommit>..HEAD instead of suppressing.
+      //
+      // 日本語
+      // worktree を作る起点のベース先端は、セッションの不変な開始コミットである。これはライブのサマリー（worktree.baseCommit）と
+      // 永続サイドカー（originalHeadCommit）の両方に届かなければならない。そうすればデーモン再起動後も、コミットの
+      // フォールバックが抑止されずに <baseCommit>..HEAD の範囲に限定される。
       mockBranchOps.getHeadCommit = () => Promise.resolve('wtbase123');
       const bridge = fakeBridge();
       const createMarker = vi.fn().mockResolvedValue(undefined);
@@ -16179,6 +16777,10 @@ describe('createServeApp', () => {
     it('409 when the workspace has an in-progress merge (R12-1)', async () => {
       // An unmerged index makes the dirty carry refuse with a typed code;
       // the route must surface a readable 409, not a 500 daemon fault.
+      //
+      // 日本語
+      // 未マージのインデックスがあると、汚れた変更の持ち越し（dirty carry）は型付きコードで拒否する。ルートは 500 のデーモン障害ではなく、
+      // 読める 409 として返さなければならない。
       const bridge = fakeBridge();
       const app = createServeApp(
         { ...baseOpts, workspace: WS_BOUND },
@@ -16273,6 +16875,9 @@ describe('createServeApp', () => {
     it('500 when worktree creation fails without a typed code (R12-1)', async () => {
       // A genuine environment fault carries no code and stays a 500: the
       // merge-state 409 must not swallow real daemon failures.
+      //
+      // 日本語
+      // 本物の環境障害はコードを持たず 500 のままになる: マージ状態の 409 が本当のデーモン障害を飲み込んではならない。
       const bridge = fakeBridge();
       const app = createServeApp(
         { ...baseOpts, workspace: WS_BOUND },
@@ -16976,6 +17581,11 @@ describe('createServeApp', () => {
     // These exercise the paths that actually mutate git state
     // (exists, dirty, checkout -b, rollback) by mocking
     // ../server/git-branch-ops.js via mockBranchOps.
+    //
+    // 日本語
+    // ── ブランチの git 変更経路のテスト ──
+    // git の状態を実際に変更する経路（存在済み、汚れている、checkout -b、ロールバック）を、mockBranchOps で
+    // ../server/git-branch-ops.js をモックして検証する。
 
     it('409 when branch already exists', async () => {
       const bridge = fakeBridge();
@@ -17069,6 +17679,11 @@ describe('createServeApp', () => {
       // moved HEAD (e.g. a failing post-checkout hook). The route must roll
       // back: restore the base ref and delete the partially-created branch,
       // rather than leaving the shared workspace on the new branch.
+      //
+      // 日本語
+      // `git checkout -b` は、git がすでにブランチを作り HEAD を動かした「後」に失敗しうる（例: post-checkout フックの失敗）。
+      // ルートはロールバックしなければならない: 共有ワークスペースを新ブランチ上に放置せず、ベース参照を戻し、
+      // 途中まで作られたブランチを削除する。
       const rollbackCalls: string[] = [];
       const bridge = fakeBridge();
       const app = createServeApp(
@@ -17102,6 +17717,9 @@ describe('createServeApp', () => {
         expect(res.body.code).toBe('branch_checkout_failed');
         // The raw git error (which can embed the workspace path) is not
         // surfaced to the caller.
+        //
+        // 日本語
+        // 生の git エラー（ワークスペースのパスを含みうる）は呼び出し元に表出しない。
         expect(res.body.error).toBe('Failed to create branch');
         expect(rollbackCalls).toContain('checkout');
         expect(rollbackCalls).toContain('delete');
@@ -17118,6 +17736,9 @@ describe('createServeApp', () => {
     it('409 when a live non-worktree session already runs in the workspace', async () => {
       // A concurrent current-branch session shares the working tree; creating
       // a branch would move the shared HEAD out from under it.
+      //
+      // 日本語
+      // 同時に存在する current-branch セッションは作業ツリーを共有している。ブランチを作ると共有の HEAD がその足元から動いてしまう。
       const bridge = fakeBridge({
         listImpl: () => [
           {
@@ -17159,6 +17780,9 @@ describe('createServeApp', () => {
     it('allows branch creation when only a worktree session shares the workspace', async () => {
       // Worktree sessions run in their own checkout, so moving the main HEAD
       // does not affect them.
+      //
+      // 日本語
+      // worktree セッションは独自のチェックアウトで動くので、メインの HEAD を動かしても影響しない。
       const bridge = fakeBridge({
         listImpl: () => [
           {
@@ -17237,6 +17861,9 @@ describe('createServeApp', () => {
     it('allows branch creation when only a resident mesh agent shares the workspace', async () => {
       // A mesh agent body session is daemon-driven and holds no user edits;
       // it must not block branch creation any more than the hidden host does.
+      //
+      // 日本語
+      // メッシュエージェントのボディセッションはデーモン駆動でユーザーの編集を持たないので、隠れたホストと同様にブランチ作成を妨げてはならない。
       const bridge = fakeBridge({
         listImpl: () => [
           {
@@ -17277,6 +17904,9 @@ describe('createServeApp', () => {
     it('allows branch creation when the sharing session has no attached client', async () => {
       // A detached session (e.g. left behind by a "new chat") is not actively
       // running, so it must not block a fresh branch session.
+      //
+      // 日本語
+      // デタッチされたセッション（例: 「新しいチャット」で取り残されたもの）は能動的に動いていないので、新しいブランチセッションを妨げてはならない。
       const bridge = fakeBridge({
         listImpl: () => [
           {
@@ -17322,12 +17952,17 @@ describe('createServeApp', () => {
       );
 
       const names = [
-        'a'.repeat(201), // single component over the 200-byte cap
-        `feat/${'a'.repeat(201)}`, // a nested component over the cap
+        'a'.repeat(201), // single component over the 200-byte cap （1 コンポーネントが 200 バイト上限を超える）
+        `feat/${'a'.repeat(201)}`, // a nested component over the cap （入れ子のコンポーネントが上限を超える）
         'a'.repeat(1001), // total over the 1000-byte cap
         // ~86 CJK chars in one component exceed 255 UTF-8 bytes (3 bytes
         // each) — the realistic pasted-name trigger now that Unicode is
         // allowed, which previously surfaced a path-leaking 500.
+        //
+        // 日本語
+        // 合計が 1000 バイト上限を超える（上の行末コメント）
+        // 1 コンポーネントに約 86 文字の CJK 文字があると UTF-8 で 255 バイト（1 文字 3 バイト）を超える — Unicode が許可された今、
+        // 現実的に起こる貼り付け名のトリガーで、以前はパスを漏らす 500 になっていた。
         '功'.repeat(86),
       ];
       for (const name of names) {
@@ -17339,6 +17974,7 @@ describe('createServeApp', () => {
         expect(res.body.code).toBe('branch_invalid_name');
       }
       // Validation rejects before any spawn.
+      // 検証はどの spawn よりも前に拒否する。
       expect(bridge.calls).toHaveLength(0);
     });
 
@@ -17351,6 +17987,9 @@ describe('createServeApp', () => {
       );
       // A 200-byte component is exactly at the cap; it must pass name
       // validation and only fail the later git-repo check.
+      //
+      // 日本語
+      // 200 バイトのコンポーネントは上限ちょうど。名前検証は通過し、後段の git リポジトリチェックでのみ失敗しなければならない。
       mockWt.impl = () => ({
         isGitRepository: () => Promise.resolve(false),
         getCurrentBranch: () => Promise.resolve('main'),
@@ -17567,6 +18206,10 @@ describe('createServeApp', () => {
         // The workspace is still on the new branch, so deleting it is
         // skipped; an orphaned branch is preferred over relying on git's
         // checked-out-branch protection.
+        //
+        // 日本語
+        // ワークスペースはまだ新ブランチ上にあるので削除はスキップされる。git のチェックアウト中ブランチ保護に頼るより、
+        // 孤立したブランチが残る方を選ぶ。
         expect(rollbackCalls).not.toContain('delete');
       } finally {
         mockWt.impl = undefined;
@@ -17587,12 +18230,16 @@ describe('createServeApp', () => {
       // The server-side whitelist only permits Unicode letters/numbers and
       // `._/-`; everything git forbids (whitespace, control chars, DEL, and
       // `~^:?*[`) is rejected before any git operation runs.
+      //
+      // 日本語
+      // サーバー側のホワイトリストは Unicode の文字/数字と `._/-` だけを許可する。git が禁止するもの（空白、制御文字、DEL、
+      // `~^:?*[`）はすべて、git 操作が実行される前に拒否される。
       const names = [
         'foo bar',
         `foo${String.fromCharCode(9)}bar`, // tab
-        `foo${String.fromCharCode(10)}bar`, // newline
+        `foo${String.fromCharCode(10)}bar`, // newline （改行コード）
         `foo${String.fromCharCode(0)}bar`, // NUL
-        `foo${String.fromCharCode(31)}bar`, // control
+        `foo${String.fromCharCode(31)}bar`, // control （制御文字（コントロールコード））
         `foo${String.fromCharCode(127)}bar`, // DEL
         'foo~bar',
         'foo^bar',
@@ -17611,6 +18258,9 @@ describe('createServeApp', () => {
       }
       // Validation rejects before any spawn, so the raw git error (which can
       // include workspace paths) never reaches the caller as a 500.
+      //
+      // 日本語
+      // 検証はどの spawn よりも前に拒否するので、生の git エラー（ワークスペースのパスを含みうる）が 500 として呼び出し元に届くことはない。
       expect(bridge.calls).toHaveLength(0);
     });
 
@@ -17650,10 +18300,17 @@ describe('createServeApp', () => {
         // Simulate the branch session being reaped without an explicit
         // DELETE (channel exited -> the bridge drops it from its map), so
         // getSessionSummary now throws for it.
+        //
+        // 日本語
+        // 明示的な DELETE なしにブランチセッションが回収された状況を模す（チャネルが終了 → ブリッジがマップから外す）。
+        // そのため getSessionSummary はこのセッションに対して例外を投げるようになる。
         reaped.add(first.body.sessionId);
 
         // The next branch POST must transparently clean the stale entry and
         // proceed, not surface a spurious 409 that needs a client retry.
+        //
+        // 日本語
+        // 次のブランチ POST は古いエントリを透過的に掃除して先へ進むべきで、クライアントの再試行が必要な偽の 409 を返してはならない。
         const second = await request(app)
           .post('/session')
           .set('Host', `127.0.0.1:${baseOpts.port}`)
@@ -17689,6 +18346,7 @@ describe('createServeApp', () => {
 
       try {
         // First request succeeds and registers the branch session.
+        // 最初のリクエストは成功し、ブランチセッションを登録する。
         const first = await request(app)
           .post('/session')
           .set('Host', `127.0.0.1:${baseOpts.port}`)
@@ -17696,6 +18354,7 @@ describe('createServeApp', () => {
         expect(first.status).toBe(200);
 
         // Second request for the same workspace should conflict.
+        // 同じワークスペースへの 2 つ目のリクエストは競合（409）になるはず。
         const second = await request(app)
           .post('/session')
           .set('Host', `127.0.0.1:${baseOpts.port}`)
@@ -17731,6 +18390,11 @@ describe('createServeApp', () => {
       // A blocks in createBranch; B blocks in getHeadCommit (after
       // passing the early guard). A completes and registers; B
       // resumes and the reserve re-check rejects it.
+      //
+      // 日本語
+      // A は createBranch で、B は（早期ガードを通過した後）getHeadCommit でブロックする。A が完了して登録し、
+      // B が再開すると予約の再チェックで拒否される。
+      // 【補足】並行リクエスト間の競合状態（race condition）を、意図的に解放タイミングを制御して再現するテスト。
       let releaseCreate!: () => void;
       let signalCreate!: () => void;
       const createEntered = new Promise<void>((r) => {
@@ -17768,6 +18432,9 @@ describe('createServeApp', () => {
       try {
         // supertest lazily sends the request on .then()/.end(), so
         // wrap in a real promise that starts the request immediately.
+        //
+        // 日本語
+        // supertest は .then()/.end() で遅延的にリクエストを送るので、本物の Promise で包んで即座にリクエストを開始させる。
         const firstPromise = new Promise<request.Response>(
           (resolve, reject) => {
             request(app)
@@ -17806,10 +18473,14 @@ describe('createServeApp', () => {
     });
   });
 
+  // 【補足】既存セッションの読み込み（load）と再開（resume）。トランスクリプトの再生、worktree の復元、ワークスペース解決などを検証する。
   describe('POST /session/:id/load and /resume', () => {
     it('gzip-compresses large load responses when the client negotiates it (#6181)', async () => {
       // Transcript-shaped replay: highly repetitive JSON past the 1 KiB
       // compression threshold, like a real multi-megabyte session load.
+      //
+      // 日本語
+      // トランスクリプト風のリプレイ: 1 KiB の圧縮閾値を超える非常に反復的な JSON。実際の数 MB のセッションロードに似せている。
       const compactedReplay = Array.from({ length: 200 }, (_, i) => ({
         id: i + 1,
         v: 1,
@@ -17848,6 +18519,10 @@ describe('createServeApp', () => {
       // default `Accept-Encoding: gzip, deflate` when the header is absent,
       // which would negotiate compression on the "uncompressed" control
       // request.
+      //
+      // 日本語
+      // `Accept-Encoding: identity` を明示する: ヘッダーがないと superagent が既定の `Accept-Encoding: gzip, deflate` を
+      // 付けるため、「非圧縮」の対照リクエストでも圧縮がネゴシエートされてしまう。
       const identityRes = await request(app)
         .post('/session/gzip-large/load')
         .set('Host', `127.0.0.1:${baseOpts.port}`)
@@ -17876,6 +18551,10 @@ describe('createServeApp', () => {
       // superagent transparently inflates the gzip layer before the parse
       // callback runs, so res.body is the decoded JSON bytes; the wire size
       // is carried by the rewritten Content-Length header.
+      //
+      // 日本語
+      // superagent はパースのコールバック実行前に gzip 層を透過的に展開するので、res.body はデコード済みの JSON になる。
+      // ワイヤー上のサイズは書き換えられた Content-Length ヘッダーで分かる。
       expect(gzipRes.body.byteLength).toBe(identityBytes);
       expect(Number(gzipRes.headers['content-length'])).toBeLessThan(
         identityBytes / 2,
@@ -18055,6 +18734,10 @@ describe('createServeApp', () => {
       // Resume restores the full journal, so the load-only field is neither
       // validated nor forwarded — the OpenAPI resume schema does not declare
       // it (#12146).
+      //
+      // 日本語
+      // Resume は完全なジャーナルを復元するので、load 専用のフィールドは検証も転送もされない — OpenAPI の resume スキーマも
+      // それを宣言していない（#12146）。
       expect(res.status).toBe(200);
       expect(bridge.resumeCalls).toEqual([
         {
@@ -18080,6 +18763,9 @@ describe('createServeApp', () => {
       expect(res.status).toBe(200);
       // Resume always restores with the full journal; the load-only field
       // is ignored and never forwarded to the bridge.
+      //
+      // 日本語
+      // Resume は常に完全なジャーナルで復元する。load 専用フィールドは無視され、ブリッジに転送されることはない。
       expect(bridge.resumeCalls).toEqual([
         {
           sessionId: 'persisted-summary-resume',
@@ -18171,6 +18857,10 @@ describe('createServeApp', () => {
           // transcripts, so one found on an ordinary store predates the
           // gate and stays loadable; only the internal Conversations
           // runtime hides it.
+          //
+          // 日本語
+          // 作成側の受付（admission）は新規の予約ソースのトランスクリプトを既にブロックしているので、通常のストアで見つかるものは
+          // ゲート導入前のものであり、引き続きロード可能。それを隠すのは内部の Conversations ランタイムだけである。
           expect(res.status).toBe(200);
           const calls =
             action === 'load' ? bridge.loadCalls : bridge.resumeCalls;
@@ -18404,6 +19094,10 @@ describe('createServeApp', () => {
           // The coordinator canonicalizes lock keys, so holding the
           // request spelling alone contends with the raw-spelled
           // exclusive batch locks (pinned in session-archive.test.ts).
+          //
+          // 日本語
+          // コーディネーターはロックキーを正規化するので、リクエストの表記のロックを保持するだけで、生の表記で取られる
+          // 排他的なバッチロックと競合する（session-archive.test.ts で固定済み）。
           expect(runSharedMany).toHaveBeenCalledWith(
             [sessionId],
             expect.any(Function),
@@ -18624,6 +19318,9 @@ describe('createServeApp', () => {
       } satisfies BridgeEvent;
       // The in-flight journal can hold a fresher snapshot than the compacted
       // turns (mid-turn load); it must be redacted too.
+      //
+      // 日本語
+      // 進行中のジャーナルは圧縮済みターンより新しいスナップショットを持ちうる（ターン途中のロード）。それも秘匿（redact）されなければならない。
       const journalCommandsEvent = {
         id: 3,
         v: 1,
@@ -18684,6 +19381,9 @@ describe('createServeApp', () => {
       }>;
       // Pin the full envelope (id/v/type/data.sessionId) so envelope-level
       // regressions in the reshape cannot ship green (review R3-2).
+      //
+      // 日本語
+      // 封筒全体（id/v/type/data.sessionId）を固定し、整形し直しによる封筒レベルの退行が緑のまま出荷されないようにする（レビュー R3-2）。
       expect(replay[0]).toEqual({
         ...commandsEvent,
         data: {
@@ -18712,6 +19412,9 @@ describe('createServeApp', () => {
       expect(JSON.stringify(res.body)).not.toContain('y'.repeat(64));
       // Bus events are shared with other subscribers (e.g. the /acp pump);
       // the redaction must reshape immutably, never mutate the source.
+      //
+      // 日本語
+      // バスのイベントは他の購読者（例: /acp ポンプ）と共有されている。秘匿処理は不変に（immutable）作り直すべきで、元を書き換えてはならない。
       expect(
         (commandsEvent.data.update._meta as Record<string, unknown>)[
           'availableSkillDetails'
@@ -18722,6 +19425,9 @@ describe('createServeApp', () => {
     it('redacts flat persisted-transcript frames in replay arrays (#9234)', async () => {
       // Persisted-transcript frames carry the ACP update flat under `data`
       // (no `update` wrapper); the redactor must handle both shapes.
+      //
+      // 日本語
+      // 永続化されたトランスクリプトのフレームは ACP の更新を `data` 直下にフラットに持つ（`update` ラッパーなし）。秘匿処理は両方の形に対応しなければならない。
       const flatCommandsEvent = {
         id: 7,
         v: 1,
@@ -18880,6 +19586,10 @@ describe('createServeApp', () => {
         // (404 workspace_not_found), distinct from the reversible
         // non-active states (400 workspace_mismatch). The channel wake path
         // keys its Gone classification on this 404.
+        //
+        // 日本語
+        // レジストリにエントリのない明示的な cwd は「恒久的な不在」（404 workspace_not_found）であり、可逆的な非アクティブ状態
+        // （400 workspace_mismatch）とは区別される。チャネルの起床経路はこの 404 をもとに Gone（消滅）と分類する。
         expect(res.status).toBe(404);
         expect(res.body.code).toBe('workspace_not_found');
         expect(res.body.boundWorkspace).toBe(process.cwd());
@@ -18898,6 +19608,11 @@ describe('createServeApp', () => {
         // transitioning / blocked still have an entry and answer 400
         // workspace_mismatch, so the channel wake path must not classify
         // them as Gone.
+        //
+        // 日本語
+        // G14: 存在するが可逆的に非アクティブなエントリは、恒久的不在（404 workspace_not_found）の分岐に入ってはならない。
+        // 消滅したワークスペースはレジストリにエントリが「ない」cwd だけ。draining / transitioning / blocked はエントリを持ち
+        // 400 workspace_mismatch を返すので、チャネルの起床経路はそれらを Gone と分類してはならない。
         for (const action of ['load', 'resume'] as const) {
           const primaryBridge = fakeBridge();
           const secondaryBridge = fakeBridge();
@@ -18952,6 +19667,10 @@ describe('createServeApp', () => {
       // client/orchestrator serialization bug (`cwd: null`,
       // `cwd: 123`, `cwd: {}`) must surface as a typed 400 instead of
       // silently falling back to the bound workspace.
+      //
+      // 日本語
+      // `POST /session` の不正な `cwd` 形のテストを模す: クライアント/オーケストレーターのシリアライズのバグ（`cwd: null`、
+      // `cwd: 123`、`cwd: {}`）は、黙ってバインド済みワークスペースへフォールバックせず、型付きの 400 として表面化しなければならない。
       for (const action of ['load', 'resume'] as const) {
         for (const cwd of [null, 123, {}, []]) {
           const bridge = fakeBridge();
@@ -18972,6 +19691,9 @@ describe('createServeApp', () => {
       // Same length cap as `POST /session` (matches Linux PATH_MAX
       // 4096) — defends downstream interpolations from
       // amplification on the loopback-default-no-token path.
+      //
+      // 日本語
+      // `POST /session` と同じ長さ上限（Linux の PATH_MAX 4096 に一致）— ループバック既定・トークンなしの経路で、後段の文字列埋め込みを増幅攻撃から守る。
       const longCwd = `/${'a'.repeat(MAX_WORKSPACE_PATH_LENGTH)}`;
       for (const action of ['load', 'resume'] as const) {
         const bridge = fakeBridge();
@@ -19049,6 +19771,9 @@ describe('createServeApp', () => {
       expect(res.status).toBe(504);
       // The fence this 504 creates outlives a full budget, so the hint has to
       // be derived from it rather than the ordinary 5s.
+      //
+      // 日本語
+      // この 504 が作るフェンスは予算 1 回分より長く残るので、ヒントは通常の 5 秒ではなくそこから導出されなければならない。
       expect(res.headers['retry-after']).toBe('60');
       expect(res.body).toMatchObject({
         code: 'session_restore_timeout',
@@ -19063,6 +19788,10 @@ describe('createServeApp', () => {
     it('carries the fence reason and backoff on a same-id retry', async () => {
       // The bridge-side hint has to survive the wire: without this, restoring
       // the old hardcoded 5s or dropping reason/retryable ships green.
+      //
+      // 日本語
+      // ブリッジ側のヒントはワイヤーを越えて残らなければならない: これがないと、古いハードコードの 5 秒に戻したり、
+      // reason/retryable を落としたりしても緑のまま出荷されてしまう。
       const bridge = fakeBridge({
         loadImpl: async () => {
           throw new RestoreInProgressError('persisted-fenced', 'load', 'load', {
@@ -19109,6 +19838,9 @@ describe('createServeApp', () => {
         expect(res.status).toBe(503);
         // Fresh-id callers never see the same-id 409, so the 503 must carry the
         // operation-budget-scale retry hint itself.
+        //
+        // 日本語
+        // 新しい ID の呼び出し元は同一 ID の 409 を見ることがないので、503 自体が操作予算規模の再試行ヒントを持たなければならない。
         expect(res.headers['retry-after']).toBe('90');
         expect(res.body).toMatchObject({
           code: 'acp_channel_unavailable',
@@ -19125,6 +19857,10 @@ describe('createServeApp', () => {
       // so an explicit cwd naming it is a PERMANENT absence (404
       // workspace_not_found), not the reversible workspace_mismatch (400).
       // The resolver must reject before the bridge is ever consulted.
+      //
+      // 日本語
+      // 単一ワークスペースのデーモンには WS_DIFFERENT のレジストリエントリがないので、それを指す明示的な cwd は恒久的不在
+      // （404 workspace_not_found）であり、可逆的な workspace_mismatch（400）ではない。リゾルバーはブリッジに問い合わせる前に拒否しなければならない。
       const bridge = fakeBridge({
         loadImpl: async () => {
           throw new WorkspaceMismatchError(WS_BOUND, WS_DIFFERENT);
@@ -19523,6 +20259,9 @@ describe('createServeApp', () => {
 
     // A restore that adopted the body's source would relabel the session so
     // the dispatcher sends a real agent run into it.
+    //
+    // 日本語
+    // ボディのソースを採用するリストアはセッションのラベルを付け替えてしまい、ディスパッチャーが本物のエージェント実行をそこへ送り込んでしまう。
     it.each(['load', 'resume'] as const)(
       'rejects the reserved agent source on %s',
       async (action) => {
@@ -19602,6 +20341,13 @@ describe('createServeApp', () => {
     // predicate, and `server/session-restore.test.ts` drives that predicate
     // directly — no HTTP disconnect needed — so both arms, the telemetry
     // sink and the reservation release are pinned there.
+    //
+    // 日本語
+    // リストアの切断時クリーンアップ（未アタッチなら kill、アタッチ済みなら detach）は `POST /session` の対応する分岐と一字一句同じ。
+    // supertest と Node http の close イベントのタイミングのせいで CI ではアサーションが不安定になるため、クリーンアップ導入時に
+    // ルーティング側の切断テストは追加されなかった。同じ制約がここにも当てはまる。ワークスペースセッション側の分岐は今は
+    // `restoreSessionCore` の `isCancelled` 述語の背後にあり、`server/session-restore.test.ts` がその述語を直接駆動する
+    // （HTTP 切断は不要）ので、両分岐・テレメトリのシンク・予約の解放はそちらで固定されている。
 
     it('restores worktree isolation on load when sidecar exists', async () => {
       const bridge = fakeBridge();
@@ -19611,6 +20357,7 @@ describe('createServeApp', () => {
         { bridge },
       );
       // Identity realpath so the containment check passes in the test env.
+      // テスト環境で包含チェックが通るよう、恒等な realpath にする。
       mockWt.realpath = (p) => p;
       mockWt.readMarker = () =>
         Promise.resolve({ state: 'valid', sessionId: 'wt-session' });
@@ -19659,6 +20406,10 @@ describe('createServeApp', () => {
       // originalHeadCommit is the source checkout's HEAD, which differs when
       // the worktree was created from a sibling managed worktree. The start
       // commit must prefer worktreeBase.
+      //
+      // 日本語
+      // worktreeBase は worktree 自体が作られた時点のコミット。originalHeadCommit は元チェックアウトの HEAD で、兄弟の管理対象
+      // worktree から作られた場合は異なる。開始コミットは worktreeBase を優先しなければならない。
       const bridge = fakeBridge();
       const app = createServeApp(
         { ...baseOpts, workspace: WS_BOUND },
@@ -19706,6 +20457,12 @@ describe('createServeApp', () => {
       // sidecar omits worktreeBase, so the restore must fall back to
       // originalHeadCommit or a pre-upgrade session reverts to the mutable
       // <baseBranch>..HEAD window.
+      //
+      // 日本語
+      // リリース済みデーモンのサイドカーは originalHeadCommit（必須）を持ち、worktreeBase（任意）は持たない。上の兄弟テストは両方を
+      // 設定するので、`|| sidecar.originalHeadCommit` のフォールバックを落としても緑のままになる。このサイドカーは worktreeBase を
+      // 省くので、リストアは originalHeadCommit にフォールバックしなければならず、そうでないとアップグレード前のセッションが
+      // 可変な <baseBranch>..HEAD の範囲に戻ってしまう。
       const bridge = fakeBridge();
       const app = createServeApp(
         { ...baseOpts, workspace: WS_BOUND },
@@ -20026,6 +20783,10 @@ describe('createServeApp', () => {
         // An active restored prompt whose cwd the bridge never reported is
         // unlocated: the restore must fail closed rather than assigning the
         // worktree without relocation or attestation.
+        //
+        // 日本語
+        // ブリッジが cwd を一度も報告していないアクティブな復元プロンプトは位置不明: リストアは、移設も証明もなしに
+        // worktree を割り当てるのではなく、フェイルクローズしなければならない。
         expect(res.status).toBe(500);
         expect(res.body.error).toBe('Active session is outside its worktree');
         expect(bridge.changeSessionCwdCalls).toHaveLength(0);
@@ -20062,6 +20823,10 @@ describe('createServeApp', () => {
       // `restoreAskUserQuestion` enabled the bridge then FIRES the re-hung
       // question during the cold restore, and that response reports an
       // active prompt while carrying no `currentCwd` at all.
+      //
+      // 日本語
+      // 遅延受付がなければルートは古い動作のまま。`restoreAskUserQuestion` を有効にすると、ブリッジはコールドリストア中に
+      // 再掲された質問を「発火」し、その応答はアクティブなプロンプトを報告しつつ `currentCwd` をまったく持たない。
       const readCreationMetadata = vi
         .spyOn(SessionService.prototype, 'readCreationMetadata')
         .mockResolvedValue({});
@@ -20094,6 +20859,10 @@ describe('createServeApp', () => {
         // the child restore its own worktree context — and relocating it is
         // impossible while its prompt is live. It keeps the worktree metadata
         // without the attestation the route cannot earn, and survives.
+        //
+        // 日本語
+        // セッションは自分のチェックアウト内にある — 抑止されないリストアでは子プロセスが自分の worktree コンテキストを復元する —
+        // そしてプロンプトが生きている間は移設できない。ルートが得られない証明なしに worktree メタデータを保持し、生き残る。
         expect(res.status).toBe(200);
         expect(res.body.worktree).toEqual({
           slug: 'my-task',
@@ -20371,6 +21140,9 @@ describe('createServeApp', () => {
           });
           // Non-Channel restores keep the child's worktree restore (marker
           // heal + resumed notice); only Channel restores suppress it.
+          //
+          // 日本語
+          // Channel 以外のリストアは子プロセスの worktree 復元（マーカーの修復 + 再開通知）を保つ。抑止するのは Channel のリストアだけ。
           expect(bridge.loadCalls[0].suppressWorktreeContextRestore).toBe(
             channel ? true : undefined,
           );
@@ -20951,6 +21723,10 @@ describe('createServeApp', () => {
       // key, so the generation must close on the post-load integrity read:
       // the bridge has registered the cold session by then, which is what
       // this cleanup path is about.
+      //
+      // 日本語
+      // リストアは worktree 所有ロックのキーを選ぶためにサイドカーを先読みするので、世代（generation）はロード後の整合性読み取りで
+      // 閉じなければならない: その時点でブリッジはコールドセッションを登録済みであり、このクリーンアップ経路はまさにそのためのもの。
       let sidecarReads = 0;
       mockWt.readSidecarStrict = async () => {
         sidecarReads++;
@@ -21331,6 +22107,7 @@ describe('createServeApp', () => {
     );
   });
 
+  // 【補足】プロンプト送信ルート。202 での受付、冪等性キー、チャネルからのプロンプトの認可、メディアブロック検証などを検証する。
   describe('POST /session/:id/prompt', () => {
     it('202 with promptId on success; route :id wins over body sessionId', async () => {
       const bridge = fakeBridge({
@@ -21349,6 +22126,7 @@ describe('createServeApp', () => {
       expect(typeof res.body.promptId).toBe('string');
       expect(typeof res.body.lastEventId).toBe('number');
       // Allow the async bridge call to settle.
+      // 非同期のブリッジ呼び出しが落ち着くのを待つ。
       await new Promise((r) => setTimeout(r, 20));
       expect(bridge.promptCalls).toHaveLength(1);
       expect(bridge.promptCalls[0]?.sessionId).toBe('session-A');
@@ -21370,6 +22148,7 @@ describe('createServeApp', () => {
         .send({ prompt: [{ type: 'text', text: '/review 42 --comment' }] });
       expect(res.status).toBe(202);
       // Allow the fire-and-forget bind hand-off to run.
+      // 投げっぱなし（fire-and-forget）のバインド引き渡しを実行させる。
       await new Promise((r) => setTimeout(r, 20));
       expect(bindSessionPrsFromPromptCommandMock).toHaveBeenCalledWith(
         expect.objectContaining({ workspaceCwd: expect.any(String) }),
@@ -21384,6 +22163,9 @@ describe('createServeApp', () => {
     it('warns when a live bind was declined by the repository qualifier', async () => {
       // A policy decline leaves no visible side effect on the session, so the
       // hook's warning is the only place an operator can see it happen.
+      //
+      // 日本語
+      // ポリシーによる辞退はセッションに目に見える副作用を残さないので、運用者がそれを確認できる唯一の場所がフックの警告である。
       bindSessionPrsFromPromptCommandMock.mockClear();
       bindSessionPrsFromPromptCommandMock.mockResolvedValueOnce({
         workspaceCwd: '/workspace',
@@ -21421,6 +22203,9 @@ describe('createServeApp', () => {
     it('does not hand a /review line from a later text block to the binder', async () => {
       // @-imported file content and other later blocks can quote `/review N`
       // without requesting one; only the first text block is the user prompt.
+      //
+      // 日本語
+      // @-import されたファイル内容などの後続ブロックは、レビューを要求せずに `/review N` を引用しうる。ユーザーのプロンプトは最初のテキストブロックだけ。
       bindSessionPrsFromPromptCommandMock.mockClear();
       const bridge = fakeBridge({
         promptImpl: async () => ({ stopReason: 'end_turn' }),
@@ -21457,6 +22242,9 @@ describe('createServeApp', () => {
     it('does not hand a /review prompt to the binder in an untrusted workspace', async () => {
       // Direct app tests default to an untrusted primary workspace; the
       // route's own gate must keep the bind out even before the helper runs.
+      //
+      // 日本語
+      // 直接作成したアプリのテストでは、プライマリワークスペースは既定で未信頼。ヘルパーが動く前でも、ルート自身のゲートがバインドを締め出さなければならない。
       bindSessionPrsFromPromptCommandMock.mockClear();
       const bridge = fakeBridge({
         promptImpl: async () => ({ stopReason: 'end_turn' }),
@@ -21537,6 +22325,9 @@ describe('createServeApp', () => {
     it('400 when the prompt carries more than 256 media blocks', async () => {
       // Same amplification guard as the mid-turn route: repeated media
       // references resolve into per-occurrence inline bytes at dispatch.
+      //
+      // 日本語
+      // mid-turn ルートと同じ増幅ガード: 繰り返されたメディア参照はディスパッチ時に出現ごとのインラインバイト列へ解決される。
       const bridge = fakeBridge({
         promptImpl: async () => ({ stopReason: 'end_turn' }),
       });
@@ -21562,6 +22353,10 @@ describe('createServeApp', () => {
       // Without per-block validation the block is admitted and only fails
       // the ACP child's schema parse later, surfacing an async turn error
       // instead of a synchronous 400.
+      //
+      // 日本語
+      // ブロック単位の検証がないとブロックは受け付けられ、後で ACP 子プロセスのスキーマ解析で初めて失敗し、
+      // 同期的な 400 ではなく非同期のターンエラーとして表面化してしまう。
       const bridge = fakeBridge({
         promptImpl: async () => ({ stopReason: 'end_turn' }),
       });
@@ -21587,6 +22382,7 @@ describe('createServeApp', () => {
       '400 when a prompt media block is SVG: %s (raster-only policy)',
       async (_label, mimeType) => {
         // Same normalizing gate as the mid-turn route and the upload route.
+        // mid-turn ルートやアップロードルートと同じ正規化ゲート。
         const bridge = fakeBridge({
           promptImpl: async () => ({ stopReason: 'end_turn' }),
         });
@@ -21609,6 +22405,9 @@ describe('createServeApp', () => {
     it('202 still admits legacy inline audio blocks (child-side validation)', async () => {
       // The per-block validation is scoped to image blocks; legacy audio
       // prompts keep their pre-existing behavior (the ACP child validates).
+      //
+      // 日本語
+      // ブロック単位の検証は画像ブロックに限定される。レガシーの音声プロンプトは従来の動作を保つ（ACP 子プロセスが検証する）。
       const bridge = fakeBridge({
         promptImpl: async () => ({ stopReason: 'end_turn' }),
       });
@@ -21678,6 +22477,10 @@ describe('createServeApp', () => {
       // A client seeding its SSE resume cursor from this 202 must also
       // learn the bus epoch, or a daemon restart between the 202 and the
       // subscription would go undetected.
+      //
+      // 日本語
+      // この 202 から SSE の再開カーソルを初期化するクライアントは、バスのエポック（epoch）も知る必要がある。そうでないと
+      // 202 と購読の間にデーモンが再起動しても検出できない。
       const bridge = fakeBridge({
         getSessionLastEventIdImpl: () => 7,
         getSessionEventEpochImpl: () => 'epoch-abc',
@@ -21697,6 +22500,11 @@ describe('createServeApp', () => {
       // write failure in that gap (or a lost response) makes it retry with
       // the same key. The retry must return the original admission without
       // enqueueing a second turn.
+      //
+      // 日本語
+      // チャネルのリレーは 202 の「後」に受理を永続的に記録する。その隙間でのクラッシュや書き込み失敗（または応答の消失）が
+      // あると、同じキーで再試行する。再試行は 2 つ目のターンをエンキューせず、元の受付結果を返さなければならない。
+      // 【補足】冪等性キー（idempotency key）による重複排除のテスト。
       const bridge = fakeBridge();
       const app = createServeApp(baseOpts, undefined, { bridge });
       const first = await request(app)
@@ -21721,6 +22529,7 @@ describe('createServeApp', () => {
       expect(bridge.promptCalls).toHaveLength(1);
 
       // A different event admits normally.
+      // 別のイベントは通常どおり受け付けられる。
       const other = await request(app)
         .post('/session/session-A/prompt')
         .set('Host', `127.0.0.1:${baseOpts.port}`)
@@ -21733,6 +22542,7 @@ describe('createServeApp', () => {
       expect(other.body.deduplicated).toBeUndefined();
       expect(bridge.promptCalls).toHaveLength(2);
       // The key is route-level admission metadata, never prompt content.
+      // キーはルートレベルの受付メタデータであり、プロンプトの内容になることはない。
       expect(bridge.promptCalls[0]?.req).not.toHaveProperty('idempotencyKey');
     });
 
@@ -22064,6 +22874,10 @@ describe('createServeApp', () => {
       // The ring keeps the newest 128 keys per session. Evicting a live
       // key is the documented trade-off for bounding daemon-lifetime
       // growth: the evicted event re-admits instead of deduping forever.
+      //
+      // 日本語
+      // リングはセッションごとに最新 128 個のキーを保持する。生きているキーの追い出しは、デーモン寿命中の増加を抑えるための
+      // 文書化されたトレードオフ: 追い出されたイベントは永遠に重複排除されるのではなく、再受付される。
       const bridge = fakeBridge();
       const app = createServeApp(baseOpts, undefined, { bridge });
       const post = (key: string) =>
@@ -22082,11 +22896,13 @@ describe('createServeApp', () => {
         admitted.push(res.body.promptId);
       }
       // The first key fell out of the 128-key window: it re-admits fresh.
+      // 最初のキーは 128 キーの窓から外れた: 新規として再受付される。
       const evicted = await post('ring-key-0');
       expect(evicted.status).toBe(202);
       expect(evicted.body.deduplicated).toBeUndefined();
       expect(evicted.body.promptId).not.toBe(admitted[0]);
       // The newest keys still dedupe into their original admissions.
+      // 最新のキーは引き続き元の受付結果に重複排除される。
       for (const i of [127, 128]) {
         const retry = await post(`ring-key-${i}`);
         expect(retry.status).toBe(202);
@@ -22094,20 +22910,29 @@ describe('createServeApp', () => {
         expect(retry.body.promptId).toBe(admitted[i]);
       }
       // Re-admitting ring-key-0 pushed ring-key-1 out: FIFO, not LRU.
+      // ring-key-0 を再受付したことで ring-key-1 が押し出された: LRU ではなく FIFO。
       const nextEvicted = await post('ring-key-1');
       expect(nextEvicted.status).toBe(202);
       expect(nextEvicted.body.deduplicated).toBeUndefined();
       expect(nextEvicted.body.promptId).not.toBe(admitted[1]);
       // 129 admissions + 2 re-admissions; deduped retries never reach the
       // bridge.
+      //
+      // 日本語
+      // 129 回の受付 + 2 回の再受付。重複排除された再試行はブリッジに届かない。
       expect(bridge.promptCalls).toHaveLength(131);
     });
 
     // 1027 sequential HTTP round-trips: above the I/O-bound default.
+    // 1027 回の逐次 HTTP 往復: I/O 律速の既定タイムアウトを超えるため延長する。
     it('evicts the oldest session past the idempotency session bound (R2-4)', async () => {
       // The ring spans at most 1024 sessions; admitting a new session
       // evicts the oldest one's keys (the documented trade-off), so its
       // retry re-admits instead of deduping into an evicted admission.
+      //
+      // 日本語
+      // リングは最大 1024 セッションにまたがる。新しいセッションを受け付けると最古のセッションのキーが追い出される
+      // （文書化されたトレードオフ）ので、その再試行は追い出された受付結果へ重複排除されず再受付される。
       const bridge = fakeBridge();
       const app = createServeApp(baseOpts, undefined, { bridge });
       const post = (sessionId: string) =>
@@ -22129,11 +22954,13 @@ describe('createServeApp', () => {
         if (i === 1024) newestPromptId = res.body.promptId;
       }
       // The oldest session was evicted: its key re-admits fresh.
+      // 最古のセッションは追い出された: そのキーは新規として再受付される。
       const evicted = await post('ring-session-0');
       expect(evicted.status).toBe(202);
       expect(evicted.body.deduplicated).toBeUndefined();
       expect(evicted.body.promptId).not.toBe(first.body.promptId);
       // The newest session still dedupes into its original admission.
+      // 最新のセッションは引き続き元の受付結果に重複排除される。
       const newest = await post('ring-session-1024');
       expect(newest.status).toBe(202);
       expect(newest.body.deduplicated).toBe(true);
@@ -22162,6 +22989,11 @@ describe('createServeApp', () => {
       // shape) never enqueued the prompt. The remembered key must be
       // removed, or a retry would dedupe into a phantom admission and the
       // event would be silently lost instead of waking the session.
+      //
+      // 日本語
+      // 戻り値を返した「後」に拒否するブリッジ（レガシーの閉じかけセッションの形）はプロンプトをエンキューしていない。
+      // 記憶したキーは削除しなければならない。そうしないと再試行が幻の受付へ重複排除され、イベントはセッションを
+      // 起こさずに黙って失われる。
       const bridge = fakeBridge({
         promptImpl: () =>
           Promise.reject(
@@ -22187,12 +23019,17 @@ describe('createServeApp', () => {
       // sleep flakes under load. Deduped retries never reach the bridge, so
       // promptCalls still ends at 2; a broken forget exhausts the loop and
       // fails the assertion below.
+      //
+      // 日本語
+      // 遅延された拒否ハンドラーがキーを忘れるまで再試行する: 固定の sleep は負荷時に不安定になる。重複排除された再試行は
+      // ブリッジに届かないので promptCalls は 2 で終わる。忘却処理が壊れているとループを使い切り、下のアサーションが失敗する。
       let retry = await post();
       for (let i = 0; i < 100 && retry.body.deduplicated === true; i++) {
         await new Promise((r) => setTimeout(r, 10));
         retry = await post();
       }
       // The retry must reach admission again, not dedupe into the phantom.
+      // 再試行は幻の受付に重複排除されず、再び受付処理に到達しなければならない。
       expect(retry.status).toBe(202);
       expect(retry.body.deduplicated).toBeUndefined();
       expect(bridge.promptCalls).toHaveLength(2);
@@ -22218,6 +23055,9 @@ describe('createServeApp', () => {
         });
       // Synchronous admission failure: 404 BEFORE any 202, so the relay
       // wakes the session and retries instead of marking a phantom delivery.
+      //
+      // 日本語
+      // 同期的な受付失敗: 202 より「前」に 404 になるので、リレーは幻の配送を記録せず、セッションを起こして再試行する。
       expect(first.status).toBe(404);
       const retry = await request(app)
         .post('/session/session-A/prompt')
@@ -22236,6 +23076,11 @@ describe('createServeApp', () => {
       // working_directory_missing BEFORE any 202, so the channel relay
       // defers instead of consuming a phantom acceptance, and no
       // idempotency key is remembered.
+      //
+      // 日本語
+      // ブリッジの予約済みスタンドアロン作業ディレクトリのチェックは同期的に例外を投げる（受付の契約）: ルートは 202 より
+      // 「前」に 409 working_directory_missing を返さなければならない。そうすればチャネルのリレーは幻の受理を消費せず延期し、
+      // 冪等性キーも記憶されない。
       const bridge = fakeBridge({
         promptImpl: () => {
           throw new RequestError(
@@ -22274,6 +23119,11 @@ describe('createServeApp', () => {
       // throws synchronously). The forget must key off the admission
       // signal, not the error type, or the phantom key survives and a
       // retry dedupes into a non-admission.
+      //
+      // 日本語
+      // 多層防御: カスタムブリッジは今でも素の Error で遅延拒否しうる（組み込みのスタンドアロン作業ディレクトリチェックは
+      // 今は同期的に投げる）。忘却はエラーの型ではなく受付シグナルをキーにしなければならない。そうしないと幻のキーが残り、
+      // 再試行が非受付へ重複排除される。
       const bridge = fakeBridge({
         promptImpl: () =>
           Promise.reject(
@@ -22293,6 +23143,9 @@ describe('createServeApp', () => {
       expect(first.status).toBe(202);
       // Retry until the deferred rejection handler forgets the key (a fixed
       // sleep flakes under load); a broken forget exhausts the loop.
+      //
+      // 日本語
+      // 遅延された拒否ハンドラーがキーを忘れるまで再試行する（固定の sleep は負荷時に不安定）。忘却処理が壊れているとループを使い切る。
       let retry = await post();
       for (let i = 0; i < 100 && retry.body.deduplicated === true; i++) {
         await new Promise((r) => setTimeout(r, 10));
@@ -22307,6 +23160,10 @@ describe('createServeApp', () => {
       // The admission signal fired: the prompt WAS enqueued and the turn
       // then failed. Forgetting the key here would let a retry re-inject
       // the same event as a second turn.
+      //
+      // 日本語
+      // 受付シグナルは発火した: プロンプトはエンキュー「された」後にターンが失敗した。ここでキーを忘れると、再試行が同じイベントを
+      // 2 つ目のターンとして再注入できてしまう。
       const bridge = fakeBridge({
         promptImpl: (_sessionId, _req, _signal, context) => {
           context?.onPromptAdmitted?.();
@@ -22461,6 +23318,10 @@ describe('createServeApp', () => {
       // a forged key from an unauthorized caller must be dropped at the
       // route (and again at the bridge admission strip), never reaching
       // the trusted prompt context.
+      //
+      // 日本語
+      // `qwen.channel.prompt` はターンをループ検出による拒否の対象外にする。権限のない呼び出し元が偽造したキーはルートで
+      // （さらにブリッジの受付時の除去でも）落とされ、信頼されたプロンプトコンテキストに届いてはならない。
       const bridge = fakeBridge();
       const app = createServeApp(baseOpts, undefined, { bridge });
       const workspace = realpathSync(process.cwd());
@@ -22519,6 +23380,12 @@ describe('createServeApp', () => {
       // classification additionally requires the bound-relay marker, so a
       // PLAIN prompt carrying a foreign worker token stays an ordinary
       // interactive prompt. A forged token must not classify either way.
+      //
+      // 日本語
+      // G3: バインドされた配送はワークスペースをまたぐので、プロンプトルートはプロセスレベルのリレーチェック（どれかの
+      // ワークスペースに登録されたトークン）を、ターゲットのランタイムの信頼でゲートして使う — 旧来の home===target の等価判定ではない。
+      // R1-14: 拡大はその理由の範囲に限定される — ワークスペース横断の分類には追加でバウンドリレーのマーカーが必要なので、
+      // 他ワーカーのトークンを持つ「素の」プロンプトは普通の対話プロンプトのまま。偽造トークンはどちらにも分類されてはならない。
       const bridge = fakeBridge();
       const app = createServeApp(baseOpts, undefined, { bridge });
       const token = 'channel-worker-cross-workspace-token';
@@ -22563,6 +23430,9 @@ describe('createServeApp', () => {
         expect(bridge.promptCalls[0]?.context?.channelPrompt).toBeUndefined();
         // The plain foreign prompt gets no channel classification and no
         // caller-supplied display projection.
+        //
+        // 日本語
+        // 素の外部プロンプトはチャネル分類も、呼び出し元が指定した表示用の射影も得ない。
         expect(bridge.promptCalls[1]?.context?.channelPrompt).toBeUndefined();
         expect(
           bridge.promptCalls[1]?.context?.promptDisplayText,
@@ -22583,6 +23453,11 @@ describe('createServeApp', () => {
       // bound session lives in a secondary trusted workspace. The relay
       // credential must survive the cross-workspace hop and classify the
       // turn on the owning (secondary) bridge, not the home bridge.
+      //
+      // 日本語
+      // G3 のエンドツーエンド: ワーカーのホームはプライマリワークスペースだが、バインドされたセッションは信頼済みのセカンダリ
+      // ワークスペースにある。リレーの資格情報はワークスペース横断のホップを越えて残り、ホームのブリッジではなく
+      // 所有する（セカンダリの）ブリッジでターンを分類しなければならない。
       const primaryBridge = fakeBridge();
       const secondaryBridge = fakeBridge({
         summaryImpl: (sessionId) => ({
@@ -22645,6 +23520,11 @@ describe('createServeApp', () => {
       // trust conjunct is unreachable defense at this layer and cannot be
       // pinned by a route-level test. The relay-marker negative is pinned
       // by 'admits a foreign worker token only for an explicit bound relay'.
+      //
+      // 日本語
+      // 既存のルーティング信頼ゲート（PR の分類ゲートではない）の退行ガード: 未信頼の非プライマリ所有者は分類が走る前に拒否されるので、
+      // 分類自身の信頼条件はこの層では到達不能な防御であり、ルートレベルのテストでは固定できない。リレーマーカーの否定側は
+      // 'admits a foreign worker token only for an explicit bound relay' で固定されている。
       const primaryBridge = fakeBridge();
       const secondaryBridge = fakeBridge({
         summaryImpl: (sessionId) => ({
@@ -22962,11 +23842,13 @@ describe('createServeApp', () => {
       expect(res.status).toBe(202);
       expect(bridge.promptCalls).toHaveLength(1);
       // Resolve the async prompt to clean up.
+      // 後始末のため非同期プロンプトを解決する。
       promptResolve!();
       await new Promise((r) => setTimeout(r, 10));
     });
   });
 
+  // 【補足】ワークスペースのセッション一覧。ライブ/永続化セッションのマージ、PR バインドのマージ、カーソル方式のページネーションを検証する。
   describe('GET /workspace/:id/sessions', () => {
     let previousRuntimeDir: string | undefined;
     let runtimeDir: string;
@@ -23038,6 +23920,10 @@ describe('createServeApp', () => {
         // Mirror ChatRecordingService.recordParentSession: a single
         // `parent_session` system record near the head of the transcript that
         // SessionService rehydrates into the summary's parentSessionId.
+        //
+        // 日本語
+        // ChatRecordingService.recordParentSession を模す: トランスクリプトの先頭付近にある単一の `parent_session` システムレコードで、
+        // SessionService がそれをサマリーの parentSessionId に復元する。
         const parentRecord = {
           uuid: `${input.sessionId}-parent-1`,
           parentUuid: `${input.sessionId}-user-1`,
@@ -23096,6 +23982,11 @@ describe('createServeApp', () => {
       // orchestrators don't mistake "no sessions here" for
       // "workspace is idle"). Bind the daemon to the same workspace
       // we'll query so the happy path runs.
+      //
+      // 日本語
+      // #3803 §02（commit 0c6e963cd）: ルートはワークスペース横断のクエリを 400 workspace_mismatch で拒否するようになった
+      // （オーケストレーターが「ここにセッションがない」を「ワークスペースはアイドル」と誤解しないように）。正常系を通すため、
+      // クエリするのと同じワークスペースにデーモンをバインドする。
       const bridge = fakeBridge({
         listImpl: () => [
           {
@@ -23689,6 +24580,11 @@ describe('createServeApp', () => {
       // and the later `sessionService.sessionExists()` check used to avoid
       // cross-page duplicates. That race used to silently drop the session
       // from the response instead of merging it in.
+      //
+      // 日本語
+      // 回帰テスト: ライブセッションの最初の永続書き込み（例: sessionTitle 拡張メソッドによる `displayName` 更新）は、
+      // `sessionService.listSessions()`（永続化分の走査）と、ページ間の重複を避けるために後で行う `sessionService.sessionExists()`
+      // チェックの間にディスクへ着地しうる。以前はこの競合でセッションが応答にマージされず黙って落ちていた。
       const sessionExistsSpy = vi
         .spyOn(SessionService.prototype, 'sessionExists')
         .mockResolvedValue(true);
@@ -23720,6 +24616,10 @@ describe('createServeApp', () => {
       // The bridge watermark and the transcript mtime are different
       // authorities. Preferring the live value blindly would move the row
       // backward whenever an asynchronous transcript write lands afterwards.
+      //
+      // 日本語
+      // ブリッジのウォーターマークとトランスクリプトの mtime は異なる権威（情報源）である。ライブ値を盲目的に優先すると、
+      // 非同期のトランスクリプト書き込みが後から着地するたびに行が過去へ戻ってしまう。
       const id = '550e8400-e29b-41d4-a716-446655441001';
       await writeStoredSession({
         sessionId: id,
@@ -23745,14 +24645,17 @@ describe('createServeApp', () => {
       };
 
       // Live terminal newer than the mtime: the live value wins.
+      // ライブの終端時刻が mtime より新しい: ライブ値が勝つ。
       expect(await activityOf('2026-05-17T12:00:09.000Z')).toBe(
         '2026-05-17T12:00:09.000Z',
       );
       // Persisted write newer than the terminal: no regression.
+      // 永続書き込みが終端時刻より新しい: 後退しない。
       expect(await activityOf('2026-05-17T12:00:01.000Z')).toBe(
         '2026-05-17T12:00:05.000Z',
       );
       // An absent or unparseable live value never displaces a valid one.
+      // 存在しない/解析できないライブ値が正しい値を置き換えることはない。
       expect(await activityOf(undefined)).toBe('2026-05-17T12:00:05.000Z');
       expect(await activityOf('not-a-timestamp')).toBe(
         '2026-05-17T12:00:05.000Z',
@@ -23808,6 +24711,10 @@ describe('createServeApp', () => {
       // sidecar holds the full history. Binding A pre-restart, restarting
       // (live entry resets), then binding B must still list [A, B] — the
       // stacked-PR-across-restart case.
+      //
+      // 日本語
+      // ライブエントリはこのデーモン寿命中のバインドしか知らず、サイドカーは全履歴を持つ。再起動前に A をバインドし、
+      // 再起動（ライブエントリがリセット）、その後 B をバインドしても [A, B] と列挙されなければならない — 再起動をまたいだ積み重ね PR のケース。
       const id = '550e8400-e29b-41d4-a716-446655440003';
       await writeStoredSession({
         sessionId: id,
@@ -23850,6 +24757,12 @@ describe('createServeApp', () => {
       // list must keep the sidecar's binding-time order [9500, 9517]
       // (last = latest); positional concatenation (persisted-only first)
       // would flip it to [9517, 9500] and render the OLDER PR as latest.
+      //
+      // 日本語
+      // 混在した書き手の順序: GitDialog が #9500 をバインドし（ライブエントリとサイドカーの両方に入る）、次にシェルフックが #9517 をバインドする —
+      // フックはサイドカーに直接書くがライブエントリは更新しないので、ライブは [9500]、サイドカーは [9500, 9517] になる。
+      // マージ結果はサイドカーのバインド時順序 [9500, 9517]（最後 = 最新）を保たなければならない。位置による連結（永続のみを先に）だと
+      // [9517, 9500] に反転し、古い PR を最新として描画してしまう。
       const id = '550e8400-e29b-41d4-a716-446655440006';
       await writeStoredSession({
         sessionId: id,
@@ -23879,6 +24792,9 @@ describe('createServeApp', () => {
             hasActivePrompt: false,
             // Live entry only saw the GitDialog binding; the shell-hook
             // binding (9517) is persisted-only.
+            //
+            // 日本語
+            // ライブエントリは GitDialog のバインドしか見ていない。シェルフックのバインド（9517）は永続側にしかない。
             prs: [{ number: 9500, url: 'https://github.com/o/r/pull/9500' }],
           },
         ],
@@ -23894,6 +24810,10 @@ describe('createServeApp', () => {
       // Sidecar-only writers (shell hook) evict the oldest binding once the
       // cap overflows while the live entry still holds it; the merge must
       // not re-append that evicted binding as the session's latest.
+      //
+      // 日本語
+      // サイドカーのみの書き手（シェルフック）は上限を超えると最古のバインドを追い出すが、ライブエントリはまだそれを保持している。
+      // マージはその追い出されたバインドをセッションの最新として再追加してはならない。
       const id = '550e8400-e29b-41d4-a716-446655440007';
       await writeStoredSession({
         sessionId: id,
@@ -23945,6 +24865,11 @@ describe('createServeApp', () => {
       // urls are equal — a query is a cache-buster), so the live spelling
       // is kept; only a canonically different url is another PR and hands
       // the row to the sidecar (see the re-bind test below).
+      //
+      // 日本語
+      // 重複は本番でよくあるケース（ルートのバインドは永続化され、かつライブエントリにも入る）。番号をキーにしたフィルタがないと
+      // マージ結果で番号が重複し、PR 1 件のセッションでバッジが `#9517 +1` と描画される。2 つの表記は同じ PR を指す（正規化した URL が
+      // 等しい — クエリはキャッシュバスター）ので、ライブ側の表記を残す。正規化後も異なる URL だけが別の PR であり、行をサイドカーに委ねる（下の再バインドのテスト参照）。
       const id = '550e8400-e29b-41d4-a716-446655440004';
       await writeStoredSession({
         sessionId: id,
@@ -23987,6 +24912,10 @@ describe('createServeApp', () => {
       // The refresh timer rewrites `state` in the sidecar while the live
       // entry keeps the bind-time snapshot — otherwise a live session's PR
       // would never show as merged until daemon restart.
+      //
+      // 日本語
+      // リフレッシュタイマーはサイドカーの `state` を書き換えるが、ライブエントリはバインド時のスナップショットのまま —
+      // そうしないとライブセッションの PR はデーモン再起動までマージ済みと表示されない。
       const id = '550e8400-e29b-41d4-a716-44665544a005';
       await writeStoredSession({
         sessionId: id,
@@ -24004,6 +24933,7 @@ describe('createServeApp', () => {
         state: 'merged',
       });
       // The issue snapshot is likewise sweep-written and sidecar-only.
+      // issue のスナップショットも同様にスイープで書かれ、サイドカーにしかない。
       const issues = [
         {
           number: 7,
@@ -24017,6 +24947,9 @@ describe('createServeApp', () => {
       );
       // The TTL cache would otherwise keep serving a scan taken before this
       // test's sidecar write.
+      //
+      // 日本語
+      // そうしないと TTL キャッシュが、このテストのサイドカー書き込みより前に取った走査結果を返し続けてしまう。
       invalidateWorkspaceSessionListCache({
         runtimeBaseDir: new Storage(WS_BOUND).getRuntimeBaseDir(),
         workspaceCwd: WS_BOUND,
@@ -24065,6 +24998,13 @@ describe('createServeApp', () => {
       // the live entry first, but reconcile it to the persisted list in the
       // same request (setSessionPrs), so that window is sub-second and
       // self-heals.
+      //
+      // 日本語
+      // 同じ番号でも正規化 URL が「異なる」エントリは別の PR。サイドカーの行が丸ごと勝ち、自身のスナップショットを持ち込む —
+      // repo-a の issue が repo-b の PR に乗ることは決してない、というのがここでの不変条件。
+      // サイドカーが永続的な権威である: サイドカーのみの書き手（セッション子プロセスからのシェルフックのバインド、backfill）は
+      // ライブエントリに触れずに再バインドするので、ライブ優先のマージだと古いバインドを無期限に返し続ける。ルートのバインド経路は
+      // まずライブエントリを変更するが、同じリクエスト内で永続リストに整合させる（setSessionPrs）ので、その窓は 1 秒未満で自己修復する。
       const id = '550e8400-e29b-41d4-a716-44665544a006';
       await writeStoredSession({
         sessionId: id,
@@ -24129,6 +25069,9 @@ describe('createServeApp', () => {
     it('inherits the sidecar snapshot across a canonical-equal url spelling', async () => {
       // The live entry may spell the same PR with a query or trailing
       // slash; the gate compares canonical urls, not bytes.
+      //
+      // 日本語
+      // ライブエントリは同じ PR をクエリや末尾スラッシュ付きで表記しうる。ゲートはバイト列ではなく正規化 URL を比較する。
       const id = '550e8400-e29b-41d4-a716-44665544a008';
       await writeStoredSession({
         sessionId: id,
@@ -24190,6 +25133,10 @@ describe('createServeApp', () => {
       // A hand-edited sidecar can hold two entries with one number (the
       // reader validates shape, not uniqueness); the live binding must find
       // its own entry by url, not whichever one comes last.
+      //
+      // 日本語
+      // 手で編集されたサイドカーは同じ番号のエントリを 2 つ持ちうる（リーダーは形は検証するが一意性は検証しない）。
+      // ライブのバインドは、最後のものではなく URL で自分のエントリを見つけなければならない。
       const id = '550e8400-e29b-41d4-a716-44665544a007';
       await writeStoredSession({
         sessionId: id,
@@ -24257,6 +25204,13 @@ describe('createServeApp', () => {
       // listing because the route invalidates the session-list cache after
       // its sidecar write; serving the live url instead would keep a stale
       // live entry's repo visible after a sidecar-only re-bind landed.
+      //
+      // 日本語
+      // 別リポジトリの同じ番号は別の PR。サイドカーはバインド時の追記専用の記録なので、衝突した番号はサイドカーから返す:
+      // 永続化された URL と、その URL について解決された状態。ライブエントリがより新しくなりうるのはメタデータのバインドルートの
+      // ライブ書き込み/サイドカー書き込みの窓の中だけで、ルートはサイドカー書き込み後にセッション一覧キャッシュを無効化するので
+      // その競合は 1 回の一覧取得に限られる。代わりにライブ URL を返すと、サイドカーのみの再バインドが着地した後も古いライブエントリの
+      // リポジトリが見え続けてしまう。
       const id = '550e8400-e29b-41d4-a716-446655440008';
       await writeStoredSession({
         sessionId: id,
@@ -24310,6 +25264,11 @@ describe('createServeApp', () => {
       // the newest bindings once the total fills up, and the badge's
       // last-is-latest render shows the wrong PR until the next fresh
       // listing. The final slice evicts the oldest persisted entry instead.
+      //
+      // 日本語
+      // ライブのみの追加ゲートは「永続化された」件数をキーにしなければならない: 上限未満ならライブのみのエントリは本当に最新のバインド
+      // （追い出しは上限時にしか起きない）。マージ途中の長さでゲートすると、合計が埋まった時点で最新のバインドが落ち、バッジの
+      // 「最後が最新」の描画が次の新規一覧取得まで誤った PR を表示する。最後の slice で代わりに最古の永続エントリを追い出す。
       const id = '550e8400-e29b-41d4-a716-446655440009';
       await writeStoredSession({
         sessionId: id,
@@ -24357,6 +25316,10 @@ describe('createServeApp', () => {
       // The shell hook / backfill re-bind a number by rewriting the sidecar
       // alone; the live entry keeps the stale url until daemon restart. The
       // merge must serve the persisted (re-bound) url, not the live one.
+      //
+      // 日本語
+      // シェルフック / backfill は番号の再バインドをサイドカーの書き換えだけで行う。ライブエントリはデーモン再起動まで古い URL を持つ。
+      // マージはライブではなく永続化された（再バインドされた）URL を返さなければならない。
       const id = '550e8400-e29b-41d4-a716-44665544a010';
       await writeStoredSession({
         sessionId: id,
@@ -24406,6 +25369,9 @@ describe('createServeApp', () => {
       const merged = result.sessions.find((s) => s.sessionId === id);
       // The re-bind's url wins; the live state belonged to the OLD url and
       // must not carry over to another repo's PR.
+      //
+      // 日本語
+      // 再バインドの URL が勝つ。ライブの状態は「古い」URL のものなので、別リポジトリの PR へ持ち越してはならない。
       expect(merged?.prs?.map((p) => p.url)).toEqual([
         'https://github.com/o/r/pull/1',
         'https://github.com/repo-b/r/pull/5',
@@ -24416,6 +25382,10 @@ describe('createServeApp', () => {
       // The bind route persists the sidecar before the session's first
       // flush. Until then the row is live-only, and its bind-time state
       // must not shadow the sidecar's refreshed state.
+      //
+      // 日本語
+      // バインドルートはセッションの最初のフラッシュより前にサイドカーを永続化する。それまで行はライブのみであり、
+      // そのバインド時の状態がサイドカーのリフレッシュ済み状態を覆い隠してはならない。
       const id = '550e8400-e29b-41d4-a716-44665544b001';
       const service = new SessionService(WS_BOUND);
       const sidecarPath = service.getPrSessionPathForArchiveState(id, 'active');
@@ -24565,6 +25535,10 @@ describe('createServeApp', () => {
       // Secondary workspaces without persisted transcripts take the
       // live-only fast path; it must render the sidecar's refreshed state
       // exactly like the persisted paths.
+      //
+      // 日本語
+      // 永続トランスクリプトのないセカンダリワークスペースはライブのみの高速経路を通る。それでも永続経路とまったく同じように
+      // サイドカーのリフレッシュ済み状態を描画しなければならない。
       const id = '550e8400-e29b-41d4-a716-44665544b004';
       const service = new SessionService(WS_BOUND);
       const sidecarPath = service.getPrSessionPathForArchiveState(id, 'active');
@@ -24614,6 +25588,11 @@ describe('createServeApp', () => {
       // them. The live-only fast path must still read the persisted sidecar
       // for such rows — like the sibling live-only paths — or the badge
       // vanishes on an unflushed workspace until a re-bind.
+      //
+      // 日本語
+      // ブリッジのエントリはデーモン再起動・close/reload・アーカイブ/リストアで `prs` なしに作り直され、メタデータ更新でしか再設定されない。
+      // ライブのみの高速経路もそうした行では、兄弟のライブのみ経路と同様に永続サイドカーを読まなければならない。そうしないと、
+      // フラッシュされていないワークスペースでは再バインドまでバッジが消えてしまう。
       const id = '550e8400-e29b-41d4-a716-44665544b008';
       const service = new SessionService(WS_BOUND);
       const sidecarPath = service.getPrSessionPathForArchiveState(id, 'active');
@@ -24654,6 +25633,10 @@ describe('createServeApp', () => {
       // readSessionPrs rethrows non-ENOENT I/O errors (EISDIR here); the
       // live-only enrichment must swallow them and render the bridge's
       // bind-time prs instead of failing the whole listing request.
+      //
+      // 日本語
+      // readSessionPrs は ENOENT 以外の I/O エラー（ここでは EISDIR）を再送出する。ライブのみの補強処理はそれを飲み込み、
+      // 一覧取得リクエスト全体を失敗させる代わりに、ブリッジのバインド時の prs を描画しなければならない。
       const id = '550e8400-e29b-41d4-a716-44665544b009';
       const service = new SessionService(WS_BOUND);
       const sidecarPath = service.getPrSessionPathForArchiveState(id, 'active');
@@ -24701,6 +25684,10 @@ describe('createServeApp', () => {
       // The route passes `{ runtimeBaseDir: runtime.sessionRuntimeBaseDir }`;
       // for a managed runtime with a distinct pinned base dir the read must
       // honor it instead of the ambient default.
+      //
+      // 日本語
+      // ルートは `{ runtimeBaseDir: runtime.sessionRuntimeBaseDir }` を渡す。固定された独自のベースディレクトリを持つ管理ランタイムでは、
+      // 読み取りは周囲の既定値ではなくそれを尊重しなければならない。
       const id = '550e8400-e29b-41d4-a716-44665544b007';
       const altBaseDir = await fsp.mkdtemp(
         path.join(os.tmpdir(), 'qwen-serve-alt-runtime-'),
@@ -25038,6 +26025,7 @@ describe('createServeApp', () => {
         ]);
         expect(listSessionsSpy).toHaveBeenCalledTimes(1);
         // Metadata stays cached; each later view revalidates the sidecar.
+        // メタデータはキャッシュされたまま。以後の表示ごとにサイドカーを再検証する。
         expect(readSidecar).toHaveBeenCalledTimes(2);
       } finally {
         listSessionsSpy.mockRestore();
@@ -25093,6 +26081,9 @@ describe('createServeApp', () => {
         expect(result.sessions[0]).not.toHaveProperty('worktree');
         // A historical missing checkout needs an ownership reread before
         // considering its snapshot, but must not be enriched for this owner.
+        //
+        // 日本語
+        // 過去の失われたチェックアウトは、スナップショットを検討する前に所有権を読み直す必要があるが、この所有者向けに補強してはならない。
         expect(mockWt.readSidecar).toHaveBeenCalledTimes(2);
         expect(mockWt.readMarkerLenient).toHaveBeenCalledOnce();
       } finally {
@@ -26131,6 +27122,7 @@ describe('createServeApp', () => {
       ]);
 
       // Picking "Ungrouped" (or a named group) clears the color tag.
+      // 「Ungrouped」（または名前付きグループ）を選ぶと色タグが解除される。
       const clearRes = await host(
         request(app).patch(`/session/${sessionId}/organization`),
       ).send({ color: null });
@@ -26143,6 +27135,11 @@ describe('createServeApp', () => {
       // that keyed the same row by persisted mtime alone would place the row
       // behind the cursor boundary and return it a second time, displacing a
       // genuinely new row.
+      //
+      // 日本語
+      // 1 ページ目のカーソルはマージ後のアクティビティキーからエンコードされる。後続ページが同じ行を永続化された mtime だけで
+      // キー付けすると、その行はカーソル境界の後ろに置かれて 2 回目に返され、本当に新しい行を押しのけてしまう。
+      // 【補足】ここから先はカーソル方式のページネーション（pagination）で、行の重複・欠落が起きないことを検証するテスト群。
       const liveId = '550e8400-e29b-41d4-a716-446655450000';
       await writeStoredSession({
         sessionId: liveId,
@@ -26161,6 +27158,7 @@ describe('createServeApp', () => {
         });
       }
       // The transcript flush is still queued, so the watermark leads the mtime.
+      // トランスクリプトのフラッシュはまだキューにあるので、ウォーターマークが mtime より先行する。
       const bridge = fakeBridge({
         listImpl: () => [
           {
@@ -26189,6 +27187,9 @@ describe('createServeApp', () => {
       expect(page1.status).toBe(200);
       // The watermark sorts the live row to the top even though its mtime is
       // the oldest of the three.
+      //
+      // 日本語
+      // mtime は 3 つの中で最も古いが、ウォーターマークによってライブ行が先頭に並ぶ。
       expect(
         page1.body.sessions.map((s: { sessionId: string }) => s.sessionId),
       ).toEqual([liveId, '550e8400-e29b-41d4-a716-446655450002']);
@@ -26219,6 +27220,10 @@ describe('createServeApp', () => {
       // mtime when the live entry disappears between page fetches. The cursor
       // carries the identities already emitted at a live-derived key, so the
       // regressed row must not be re-admitted by the strictly-older filter.
+      //
+      // 日本語
+      // ページ取得の間にライブエントリが消えると、マージ後のアクティビティキーはウォーターマークから永続 mtime へ後退する。
+      // カーソルはライブ由来のキーで既に出力した ID を運ぶので、後退した行が「厳密により古い」フィルタで再受付されてはならない。
       const liveId = '550e8400-e29b-41d4-a716-446655460000';
       await writeStoredSession({
         sessionId: liveId,
@@ -26288,6 +27293,10 @@ describe('createServeApp', () => {
       // back to its mtime, which sorts behind the page-1 cursor boundary.
       // Three pages, so the identity must survive an intermediate cursor:
       // page 2 re-encodes a non-empty carried set instead of minting one.
+      //
+      // 日本語
+      // 次の取得前にライブエントリが引退し、行のキーは mtime に戻って 1 ページ目のカーソル境界の後ろに並ぶ。
+      // 3 ページあるので、ID は中間カーソルを越えて残らなければならない: 2 ページ目は新規に作るのではなく、空でない持ち越し集合を再エンコードする。
       liveEntries = [];
       const page2 = await host(
         request(app).get(
@@ -26314,6 +27323,9 @@ describe('createServeApp', () => {
       // The retired row's persisted floor still re-enters under the page-2
       // boundary; dropping it from the re-encoded cursor would let page 3
       // re-admit it.
+      //
+      // 日本語
+      // 引退した行の永続下限は 2 ページ目の境界の下に再び入る。再エンコードしたカーソルからそれを落とすと 3 ページ目で再受付されてしまう。
       expect(page2Cursor.emitted).toContain(liveId);
 
       const page3 = await host(
@@ -26343,6 +27355,10 @@ describe('createServeApp', () => {
       // its first flush lands with an mtime that still sorts after the page-1
       // boundary, the persisted scan would re-emit it without the carried
       // exclusion.
+      //
+      // 日本語
+      // ライブのみの行はウォーターマークをキーとして出力される。それが閉じ、最初のフラッシュの mtime がまだ 1 ページ目の境界より後に
+      // 並ぶ場合、持ち越しの除外がなければ永続走査がそれを再出力してしまう。
       const liveOnlyId = '550e8400-e29b-41d4-a716-446655470000';
       await writeStoredSession({
         sessionId: '550e8400-e29b-41d4-a716-446655470001',
@@ -26397,6 +27413,9 @@ describe('createServeApp', () => {
       });
       // The TTL cache would otherwise keep serving the pre-flush scan for the
       // rest of this test; production reaches the same state once it expires.
+      //
+      // 日本語
+      // そうしないと TTL キャッシュがこのテストの残りでフラッシュ前の走査を返し続ける。本番でも期限切れ後に同じ状態に到達する。
       invalidateWorkspaceSessionListCache({
         runtimeBaseDir: new Storage(WS_BOUND).getRuntimeBaseDir(),
         workspaceCwd: WS_BOUND,
@@ -26405,6 +27424,10 @@ describe('createServeApp', () => {
       // Prove the flushed row reached the persisted scan page 2 will read:
       // were the invalidation to silently no-op, page 2 would be served the
       // pre-flush snapshot and pass without exercising the carried exclusion.
+      //
+      // 日本語
+      // フラッシュされた行が、2 ページ目が読む永続走査に届いたことを証明する: 無効化が黙って何もしなかったら、2 ページ目は
+      // フラッシュ前のスナップショットを返され、持ち越し除外を通らずに合格してしまう。
       const probe = await host(
         request(app).get(
           `/workspace/${encodeURIComponent(WS_BOUND)}/sessions?view=organized&size=3`,
@@ -26436,6 +27459,11 @@ describe('createServeApp', () => {
       // TTL-cached snapshot, so the row is absent from the collection while
       // not live. The identity must survive that transient absence, or the
       // fresh page-3 scan would re-admit the row at its flushed mtime.
+      //
+      // 日本語
+      // 1 ページ目はライブのみの行をウォーターマークで出力する。その後行は引退して最初のフラッシュがディスクに着地するが、
+      // 2 ページ目には TTL キャッシュされたフラッシュ前のスナップショットが返されるので、その行は集合になく、かつライブでもない。
+      // ID はその一時的な不在を越えて残らなければならず、そうでないと 3 ページ目の新しい走査がフラッシュ後の mtime でその行を再受付する。
       const liveOnlyId = '550e8400-e29b-41d4-a716-4466554a0000';
       const persistedRows = [
         ['550e8400-e29b-41d4-a716-4466554a0001', '2026-05-17T12:04:00.000Z'],
@@ -26475,6 +27503,9 @@ describe('createServeApp', () => {
 
       // Retire and flush WITHOUT invalidating: page 2 must read the stale
       // pre-flush snapshot, where the carried row is absent and not live.
+      //
+      // 日本語
+      // 無効化「せずに」引退とフラッシュを行う: 2 ページ目は古いフラッシュ前のスナップショットを読み、そこでは持ち越し行が不在かつ非ライブになる。
       liveEntries = [];
       await writeStoredSession({
         sessionId: liveOnlyId,
@@ -26500,6 +27531,9 @@ describe('createServeApp', () => {
 
       // Page 3 reads a fresh scan that contains the flushed row behind the
       // pass boundary; the carried identity must keep it excluded.
+      //
+      // 日本語
+      // 3 ページ目はパス境界の後ろにフラッシュ済みの行を含む新しい走査を読む。持ち越した ID によって除外され続けなければならない。
       invalidateWorkspaceSessionListCache({
         runtimeBaseDir: new Storage(WS_BOUND).getRuntimeBaseDir(),
         workspaceCwd: WS_BOUND,
@@ -26526,6 +27560,10 @@ describe('createServeApp', () => {
       // for the rest of the pass while the row's first flush lands behind the
       // boundary. Liveness of the absent carried row cannot be ruled out, so
       // the identity is retained and the failed merge is surfaced.
+      //
+      // 日本語
+      // 1 ページ目はライブのみの行を出力する。その後このパスの残りの間ライブ一覧が利用不能になり、その間に行の最初のフラッシュが
+      // 境界の後ろに着地する。不在の持ち越し行がライブかどうかを否定できないので、ID は保持され、マージの失敗が表面化される。
       const liveOnlyId = '550e8400-e29b-41d4-a716-4466554c0000';
       const persistedRows = [
         ['550e8400-e29b-41d4-a716-4466554c0001', '2026-05-17T12:04:00.000Z'],
@@ -26614,6 +27652,11 @@ describe('createServeApp', () => {
       // pin states: an unpin between fetches re-keys the row into the
       // unpinned block behind the boundary, where the strictly-older filter
       // would re-admit it.
+      //
+      // 日本語
+      // 1 ページ目はピン留めされたライブ行を出力するが、その永続下限はピン留めなしの境界よりずっと後ろにある。`reenters` は両方の
+      // ピン状態で ID を保持しなければならない: 取得の間にピン解除されると、行は境界の後ろのピンなしブロックへキーが付け直され、
+      // 「厳密により古い」フィルタで再受付されてしまう。
       const pinnedId = '550e8400-e29b-41d4-a716-4466554d0000';
       await writeStoredSession({
         sessionId: pinnedId,
@@ -26671,6 +27714,9 @@ describe('createServeApp', () => {
 
       // The row retires and the user unpins it between fetches, re-keying it
       // behind the unpinned page-1 boundary.
+      //
+      // 日本語
+      // 取得の間に行が引退し、ユーザーがピンを外すことで、1 ページ目のピンなし境界の後ろへキーが付け直される。
       liveEntries = [];
       const unpin = await host(
         request(app).patch(`/session/${pinnedId}/organization`),
@@ -26740,6 +27786,9 @@ describe('createServeApp', () => {
       // 70 rows were emitted at watermark keys; the cursor keeps the 64 with
       // the lowest persisted floors and drops the 6 that leave the
       // re-admission window soonest.
+      //
+      // 日本語
+      // 70 行がウォーターマークのキーで出力された。カーソルは永続下限の低い 64 個を保持し、再受付の窓から最も早く外れる 6 個を落とす。
       expect(decoded.emitted).toHaveLength(64);
       expect(decoded.emitted).toContain(rowId(0));
       expect(decoded.emitted).not.toContain(rowId(69));
@@ -26747,6 +27796,10 @@ describe('createServeApp', () => {
       // Every watermark retires before page 2: the 64 carried identities stay
       // excluded, the 6 dropped ones degrade to an at-most-once duplicate,
       // and the anchor row still surfaces.
+      //
+      // 日本語
+      // 2 ページ目の前にすべてのウォーターマークが引退する: 持ち越した 64 個の ID は除外され続け、落とした 6 個は最大 1 回の重複に劣化し、
+      // アンカー行は引き続き表面化する。
       liveEntries = [];
       const page2 = await listWorkspaceSessionsForResponse(bridge, WS_BOUND, {
         view: 'organized',
@@ -26920,6 +27973,9 @@ describe('createServeApp', () => {
         });
       // 50,001 rows would otherwise trigger 50,001 real readWorktreeSession
       // sidecar reads; this test only exercises the truncation contract.
+      //
+      // 日本語
+      // そうしないと 50,001 行が 50,001 回の本物の readWorktreeSession サイドカー読み取りを引き起こす。このテストは切り詰め（truncation）の契約だけを検証する。
       mockWt.readSidecar = () => Promise.resolve(null);
 
       try {
@@ -27241,6 +28297,11 @@ describe('createServeApp', () => {
       // body — so an orchestrator-aware client can route to / spawn
       // the right daemon. The bridge MUST NOT be touched (a silent
       // fallback would defeat the whole purpose of §02).
+      //
+      // 日本語
+      // §02 のワークスペース横断拒否を固定する: バインド済みワークスペースに正規化されないパスへのクエリは
+      // `code: 'workspace_mismatch'` と両方のパスを本文に含む 400 になる — オーケストレーターを意識したクライアントが正しいデーモンへ
+      // 振り分けたり起動したりできるように。ブリッジには触れてはならない（黙ったフォールバックは §02 の目的そのものを損なう）。
       const bridge = fakeBridge();
       const app = createServeApp(
         { ...baseOpts, workspace: WS_BOUND },
@@ -27388,6 +28449,10 @@ describe('createServeApp', () => {
         // id spelling while its PR sidecar is stored under the canonical
         // id; the live-only metadata row must be keyed canonically AND
         // read the sidecar under the canonical id.
+        //
+        // 日本語
+        // スタンドアロンセッションは正規化されていない ID 表記でブリッジに入りうる一方、PR サイドカーは正規化 ID で保存されている。
+        // ライブのみのメタデータ行は正規化した ID をキーにし、かつ正規化 ID でサイドカーを読まなければならない。
         const canonicalId = standaloneId(12);
         const service = new SessionService(WS_BOUND);
         const sidecarPath = service.getPrSessionPathForArchiveState(
@@ -27429,11 +28494,13 @@ describe('createServeApp', () => {
       const PARENT = '00000000-0000-4000-8000-0000000000aa';
       const OTHER_PARENT = '00000000-0000-4000-8000-0000000000bb';
       // Distinct session ids sharing the writeStoredSessions UUID shape.
+      // writeStoredSessions の UUID 形を共有する、互いに異なるセッション ID。
       const childId = (n: number) =>
         `550e8400-e29b-41d4-a716-44665544${String(n).padStart(4, '0')}`;
 
       it('returns only the sessions spawned by the given parent', async () => {
         // Two children of PARENT, one child of OTHER_PARENT, one orphan.
+        // PARENT の子が 2 つ、OTHER_PARENT の子が 1 つ、孤児が 1 つ。
         await writeStoredSession({
           sessionId: childId(1),
           cwd: WS_BOUND,
@@ -27526,6 +28593,7 @@ describe('createServeApp', () => {
           });
         }
         // A non-matching session that must never appear on either page.
+        // どちらのページにも決して現れてはならない、条件に合わないセッション。
         await writeStoredSession({
           sessionId: childId(9),
           cwd: WS_BOUND,
@@ -27577,6 +28645,10 @@ describe('createServeApp', () => {
         // live entry retires between fetches, the merged key regresses to the
         // mtime and the strictly-older cursor filter would re-admit the row
         // without the carried emitted-identity exclusion.
+        //
+        // 日本語
+        // 子のブリッジのウォーターマークはトランスクリプトの mtime より先行する。取得の間にライブエントリが引退すると、マージ後の
+        // キーは mtime へ後退し、持ち越しの出力済み ID 除外がなければ「厳密により古い」カーソルフィルタが行を再受付してしまう。
         const watermarked = childId(21);
         const older = childId(22);
         await writeStoredSession({
@@ -27630,6 +28702,10 @@ describe('createServeApp', () => {
         // The metadata path inserts live-only rows on every page, so once the
         // row closes and flushes, the persisted scan re-emits it keyed by an
         // mtime that can still sort after the page-1 boundary.
+        //
+        // 日本語
+        // メタデータ経路は毎ページでライブのみの行を挿入するので、行が閉じてフラッシュされると、永続走査は 1 ページ目の境界より
+        // 後にまだ並びうる mtime をキーにしてそれを再出力する。
         const persistedChild = childId(31);
         const liveOnlyChild = childId(32);
         await writeStoredSession({
@@ -27674,6 +28750,9 @@ describe('createServeApp', () => {
         // The TTL cache would otherwise keep serving the pre-flush scan for
         // the rest of this test; production reaches the same state once it
         // expires.
+        //
+        // 日本語
+        // そうしないと TTL キャッシュがこのテストの残りでフラッシュ前の走査を返し続ける。本番でも期限切れ後に同じ状態に到達する。
         invalidateWorkspaceSessionListCache({
           runtimeBaseDir: new Storage(WS_BOUND).getRuntimeBaseDir(),
           workspaceCwd: WS_BOUND,
@@ -27682,6 +28761,10 @@ describe('createServeApp', () => {
         // Prove the flushed row reached the persisted scan page 2 will read;
         // a silently no-op invalidation would otherwise pass this test
         // without exercising the carried exclusion.
+        //
+        // 日本語
+        // フラッシュされた行が 2 ページ目の読む永続走査に届いたことを証明する。黙って何もしない無効化だと、
+        // 持ち越し除外を通らずにこのテストが合格してしまう。
         const probe = await listWorkspaceSessionsForResponse(bridge, WS_BOUND, {
           parentSessionId: PARENT,
           size: 5,
@@ -27702,6 +28785,9 @@ describe('createServeApp', () => {
 
       // Seeds `count` children of `parent` and returns parent's first-page
       // nextCursor (page size 2, so >2 children guarantees a next page).
+      //
+      // 日本語
+      // `parent` の子を `count` 個作り、parent の 1 ページ目の nextCursor を返す（ページサイズ 2 なので、子が 3 つ以上なら次ページが必ずある）。
       async function firstPageCursorFor(
         parent: string,
         count = 3,
@@ -27732,6 +28818,9 @@ describe('createServeApp', () => {
         const cursor = await firstPageCursorFor(PARENT);
         // The cursor is bound to parent A; replaying it against parent B would
         // otherwise silently skip every B session newer than A's key.
+        //
+        // 日本語
+        // カーソルは親 A に束縛されている。それを親 B に対して再利用すると、A のキーより新しい B のセッションをすべて黙ってスキップしてしまう。
         await expect(
           listWorkspaceSessionsForResponse(fakeBridge(), WS_BOUND, {
             parentSessionId: OTHER_PARENT,
@@ -27746,6 +28835,10 @@ describe('createServeApp', () => {
         // Same parent, but the cursor was minted for the active set — the
         // archiveState is bound into it, so reusing it on the archived set is
         // rejected rather than skipping archived matches by an unrelated key.
+        //
+        // 日本語
+        // 同じ親だが、カーソルはアクティブ集合向けに発行された — archiveState がカーソルに束縛されているので、アーカイブ集合での再利用は、
+        // 無関係なキーでアーカイブ済みの一致をスキップするのではなく拒否される。
         await expect(
           listWorkspaceSessionsForResponse(fakeBridge(), WS_BOUND, {
             parentSessionId: PARENT,
@@ -28155,6 +29248,7 @@ describe('createServeApp', () => {
     });
   });
 
+  // 【補足】ワークスペース単位のセッション情報ルートの検証。
   describe('GET /workspace/:id/session-info', () => {
     let previousRuntimeDir: string | undefined;
     let runtimeDir: string;
@@ -28440,6 +29534,7 @@ describe('createServeApp', () => {
     });
   });
 
+  // 【補足】セッションの状態（サマリー）ルート。PR バインドのサイドカーからの補充などを検証する。
   describe('GET /session/:id/status', () => {
     it('enriches the live owner summary with its recorded user time', async () => {
       const summary: BridgeSessionSummary = {
@@ -28549,6 +29644,12 @@ describe('createServeApp', () => {
       // bridge: seed applies to the returned summary and no-ops when bindings
       // already exist, so moving the seed below the summary read turns this
       // red — a recorder-only fake could not detect that ordering.
+      //
+      // 日本語
+      // ブリッジのエントリは再起動/リロード時に prs なしで作り直される。status ルートはサマリーを読む「前」にサイドカーから補充
+      // （hydrate）しなければならず、そうすることでセッションのバインド済み PR が報告される（さもないと変更概要が PR に含まれるコミットを
+      // ばらばらのものとして再列挙する）。フェイクは本物のブリッジを模す: シードは返却されるサマリーに適用され、バインドが既にあれば
+      // 何もしない。よってシードをサマリー読み取りより下に移すとこれが赤になる — 記録するだけのフェイクではその順序を検出できない。
       const sessionId = 's-pr-hydrate';
       const service = new SessionService(WS_BOUND);
       const sidecarPath = service.getPrSessionPathForArchiveState(
@@ -28602,6 +29703,10 @@ describe('createServeApp', () => {
       // A live entry that already carries bindings must keep them: the real
       // bridge's seed is a no-op then, so the sidecar (which may lag the live
       // membership) must not overwrite what the response reports.
+      //
+      // 日本語
+      // 既にバインドを持つライブエントリはそれを保持しなければならない: 本物のブリッジのシードはその場合何もしないので、
+      // （ライブのメンバーシップより遅れうる）サイドカーが応答内容を上書きしてはならない。
       const sessionId = 's-pr-hydrate-live';
       const service = new SessionService(WS_BOUND);
       const sidecarPath = service.getPrSessionPathForArchiveState(
@@ -28653,6 +29758,10 @@ describe('createServeApp', () => {
       // readSessionPrs rethrows non-ENOENT I/O errors (a directory at the
       // sidecar path is EISDIR); the status route's hydration catch must omit
       // the bindings, not fail the summary read.
+      //
+      // 日本語
+      // readSessionPrs は ENOENT 以外の I/O エラー（サイドカーのパスにディレクトリがあると EISDIR）を再送出する。status ルートの
+      // 補充の catch はバインドを省略すべきで、サマリーの読み取りを失敗させてはならない。
       const sessionId = 's-pr-hydrate-unreadable';
       const service = new SessionService(WS_BOUND);
       const sidecarPath = service.getPrSessionPathForArchiveState(
@@ -28715,6 +29824,10 @@ describe('createServeApp', () => {
       // The route returns the bridge summary as-is. A response projection or
       // field whitelist added later would drop the documented watermark from
       // this surface with every other status test still green.
+      //
+      // 日本語
+      // ルートはブリッジのサマリーをそのまま返す。後からレスポンスの射影やフィールドのホワイトリストが追加されると、
+      // 他の status テストはすべて緑のまま、文書化されたウォーターマークがこの面から落ちてしまう。
       const summary: BridgeSessionSummary = {
         sessionId: 's-updated',
         workspaceCwd: WS_BOUND,
@@ -28777,6 +29890,7 @@ describe('createServeApp', () => {
 
     it('404 when the session id is unknown to the daemon', async () => {
       // fakeBridge's default getSessionSummary throws SessionNotFoundError.
+      // fakeBridge の既定の getSessionSummary は SessionNotFoundError を投げる。
       const bridge = fakeBridge();
       const app = createServeApp(
         { ...baseOpts, workspace: WS_BOUND },
@@ -29277,6 +30391,7 @@ describe('createServeApp', () => {
     });
   });
 
+  // 【補足】以下、セッション単位の各種操作ルート（モデル変更、設定オプション、要約、生成、BTW、シェル、承認モード、ブランチ、フォーク等）の検証が続く。
   describe('POST /session/:id/model', () => {
     it('200 with the agent response on success', async () => {
       const bridge = fakeBridge({
@@ -29803,6 +30918,10 @@ describe('createServeApp', () => {
       // `null` when history is too short or the side-query fails. That
       // must surface as a normal 200 — a 5xx here would force daemon
       // clients to special-case "we have no recap yet" as an error.
+      //
+      // 日本語
+      // コアのヘルパー `generateSessionRecap` は、履歴が短すぎるかサイドクエリが失敗したとき `null` を返すと文書化されている。
+      // それは通常の 200 として返らなければならない — ここで 5xx になると、デーモンのクライアントは「まだ要約がない」をエラーとして特別扱いさせられる。
       const bridge = fakeBridge({
         generateSessionRecapImpl: async (sessionId) => ({
           sessionId,
@@ -29865,6 +30984,11 @@ describe('createServeApp', () => {
       // configure a token. This pins the contract so a future cleanup
       // that mass-flips session-scoped routes to strict catches the
       // regression.
+      //
+      // 日本語
+      // 姿勢は /session/:id/prompt と同じ — このルートはトークン（LLM の課金トークン）を消費するが状態は変更しないので、運用者に
+      // 認証トークンの設定を要求すべきではない。セッションスコープのルートを一括で strict に切り替える将来の整理が退行を起こしたら
+      // 検出できるよう、この契約を固定する。
       const bridge = fakeBridge();
       const app = createServeApp(baseOpts, undefined, { bridge });
       const res = await request(app)
@@ -30009,6 +31133,7 @@ describe('createServeApp', () => {
     });
   });
 
+  // 【補足】BTW（脇道の質問）をストリーミングで返すルート。受付スロットの飽和時の拒否や再開を検証する。
   describe('streaming BTW routes', () => {
     function streamingBridge() {
       const bridge = fakeBridge();
@@ -30265,6 +31390,9 @@ describe('createServeApp', () => {
 
         // The parked stream holds the only admission slot; a second BTW
         // stream must get the shared explicit refusal, not a silent stall.
+        //
+        // 日本語
+        // 待機中のストリームが唯一の受付スロットを占有している。2 つ目の BTW ストリームは黙って止まるのではなく、共通の明示的な拒否を受け取らなければならない。
         const second = await submit('request-cap-2');
         expect(second.status).toBe(503);
         expect(second.headers.get('retry-after')).toBe('5');
@@ -30282,6 +31410,10 @@ describe('createServeApp', () => {
         // requestId with a different question is a permanent 409, and an
         // unknown resume a permanent 410 — neither may degrade into the
         // retryable 503 that would loop the client forever.
+        //
+        // 日本語
+        // 終端の結果は飽和状態でも保たれる（レビュー R1-5）: 異なる質問を持つ重複した requestId は恒久的な 409、未知の再開は恒久的な 410 —
+        // どちらもクライアントを永遠にループさせる再試行可能な 503 に劣化してはならない。
         const conflict = await submit('request-cap', 'Different?');
         expect(conflict.status).toBe(409);
         expect(((await conflict.json()) as { code: string }).code).toBe(
@@ -30295,6 +31427,10 @@ describe('createServeApp', () => {
         // Cheap-refusal invariant: none of the refused attempts started the
         // bridge side request (which holds generation alive independently
         // of HTTP) — only the first, admitted stream did.
+        //
+        // 日本語
+        // 安価な拒否の不変条件: 拒否された試行はどれもブリッジ側のリクエスト（HTTP とは独立に生成処理を生かし続ける）を開始していない —
+        // 開始したのは最初の受け付けられたストリームだけ。
         expect(bridge.generateSessionBtwStream).toHaveBeenCalledTimes(1);
       } finally {
         finish();
@@ -30756,6 +31892,10 @@ describe('createServeApp', () => {
     // Non-strict route: works on no-token loopback defaults (matches
     // POST /session/:id/model). Token-configured tests still forward
     // `Authorization: Bearer …`.
+    //
+    // 日本語
+    // 非 strict ルート: トークンなしのループバック既定でも動作する（POST /session/:id/model と同じ）。トークン設定ありのテストは
+    // 引き続き `Authorization: Bearer …` を転送する。
     const tokenOpts: ServeOptions = { ...baseOpts, token: 'secret' };
     const auth = (req: request.Test): request.Test =>
       req
@@ -30926,6 +32066,7 @@ describe('createServeApp', () => {
     });
   });
 
+  // 【補足】セッションを新しい git ブランチ（任意で worktree）に分岐させるルートの検証。
   describe('POST /session/:id/branch', () => {
     it('publishes and activates a branch inside a new managed worktree', async () => {
       const repo = await fsp.mkdtemp(
@@ -30974,6 +32115,9 @@ describe('createServeApp', () => {
           getUserWorktreePath: () => worktreePath,
           // Mirror the real detached contract: createUserWorktree returns
           // branch:'' when detached, never the slug-derived name.
+          //
+          // 日本語
+          // 本物のデタッチ契約を模す: createUserWorktree はデタッチ時に branch:'' を返し、スラッグ由来の名前は決して返さない。
           createUserWorktree: async (...args: unknown[]) => {
             createWorktreeCalls.push(args);
             await fsp.mkdir(path.dirname(worktreePath), { recursive: true });
@@ -31074,6 +32218,9 @@ describe('createServeApp', () => {
           currentCwd: worktreePath,
           // baseBranch must ride the live meta too, so the base-branch
           // exclusion matches what the sidecar restores after restart (R9-1).
+          //
+          // 日本語
+          // baseBranch もライブのメタ情報に載せなければならない。そうすることで、再起動後にサイドカーが復元するものとベースブランチの除外が一致する（R9-1）。
           worktree: {
             slug,
             path: worktreePath,
@@ -31086,6 +32233,11 @@ describe('createServeApp', () => {
         // the main checkout's edits for a session living elsewhere. The
         // route realpaths the field, so mirror that here (macOS tmpdir is
         // symlinked: /var → /private/var).
+        //
+        // 日本語
+        // 汚れた状態の取得はプレースメントのルートではなくセッション自身のチェックアウトを対象にしなければならない。dirtyStateSource を
+        // 落とすと、別の場所にあるセッションに対してメインチェックアウトの編集を黙って取得してしまう。ルートはこのフィールドを realpath
+        // するので、ここでも同じにする（macOS の tmpdir はシンボリックリンク: /var → /private/var）。
         expect(createWorktreeCalls[0]).toEqual([
           slug,
           baseCommit,
@@ -31095,6 +32247,9 @@ describe('createServeApp', () => {
             dirtyStateSource: realpathSync(repo),
             // The branch route persists carriedPaths in the journal, so it
             // bounds the carry (CARRIED_PATHS_MAX_BYTES = 32 KiB).
+            //
+            // 日本語
+            // ブランチルートは carriedPaths をジャーナルに永続化するので、持ち越し量を制限する（CARRIED_PATHS_MAX_BYTES = 32 KiB）。
             maxCarriedPathsBytes: 32 * 1024,
           }),
         ]);
@@ -31129,6 +32284,10 @@ describe('createServeApp', () => {
         // slug-derived branch — a named record would surface much later as
         // a permanent 409 worktree_branch_mismatch on handoff. worktreeBase
         // records the creation base (here equal to the repo top's HEAD).
+        //
+        // 日本語
+        // デタッチの慣例: サイドカーはスラッグ由来のブランチ名ではなく '' を記録しなければならない — 名前付きの記録は、ずっと後で
+        // handoff 時に恒久的な 409 worktree_branch_mismatch として表面化する。worktreeBase は作成時のベース（ここではリポジトリ最上位の HEAD と同じ）を記録する。
         expect(
           JSON.parse(await fsp.readFile(sidecarPath, 'utf8')),
         ).toMatchObject({
@@ -31382,6 +32541,10 @@ describe('createServeApp', () => {
           // loadSession; the body must expose the branched id so the
           // caller can rehydrate the same child once load subsides
           // (retrying the slug would otherwise hit worktree_exists).
+          //
+          // 日本語
+          // ブランチと worktree は、拒否する loadSession より前にコミットされている。本文はブランチ化された ID を公開しなければならず、
+          // そうすることで呼び出し元は負荷が収まった後に同じ子を再ロードできる（スラッグで再試行すると worktree_exists に当たってしまう）。
           sessionId: expect.any(String),
         });
         expect(res.body.sessionId).not.toBe('source-session');
@@ -31397,6 +32560,10 @@ describe('createServeApp', () => {
       // Canonicalize: on macOS the default TMPDIR is a symlinked path
       // (/var -> /private/var) and the route records the realpath, so the
       // raw mkdtemp path would not match sidecar.originalCwd (R5-4).
+      //
+      // 日本語
+      // 正規化する: macOS の既定 TMPDIR はシンボリックリンクのパス（/var -> /private/var）で、ルートは realpath を記録するので、
+      // 生の mkdtemp パスは sidecar.originalCwd と一致しない（R5-4）。
       const repo = await fsp.realpath(
         await fsp.mkdtemp(path.join(os.tmpdir(), 'qwen-branch-diverge-repo-')),
       );
@@ -31439,6 +32606,10 @@ describe('createServeApp', () => {
         // committed ahead of the repo top. The branch worktree is created
         // at the SIBLING's HEAD, while originalHeadCommit must keep
         // describing the repo top for the handoff's local_head_moved gate.
+        //
+        // 日本語
+        // 元セッションは、リポジトリ最上位より先にコミットした兄弟の管理対象 worktree に存在する。ブランチの worktree はその兄弟の HEAD で
+        // 作られる一方、originalHeadCommit は handoff の local_head_moved ゲートのためにリポジトリ最上位を表し続けなければならない。
         await execFileAsync(
           'git',
           ['worktree', 'add', '--detach', siblingPath, rootHead],
@@ -31490,6 +32661,7 @@ describe('createServeApp', () => {
           'utf8',
         );
         // The repo-top HEAD read (the handoff gate base) stays the root's.
+        // リポジトリ最上位の HEAD の読み取り（handoff ゲートのベース）はルートのもののまま。
         mockBranchOps.getHeadCommit = async () => rootHead;
         mockWt.readSidecar = async (filePath: unknown) => {
           try {
@@ -31525,6 +32697,10 @@ describe('createServeApp', () => {
           // paths on both sides — macOS's default TMPDIR is a /var ->
           // /private/var symlink, so the raw mkdtemp siblingPath would
           // never equal the realpath'd cwd there.
+          //
+          // 日本語
+          // モックは 2 つのチェックアウトを区別しなければならない: まとめてしまうと検証対象の乖離そのものが隠れる。両側で正規化パスを比較する —
+          // macOS の既定 TMPDIR は /var -> /private/var のシンボリックリンクなので、生の mkdtemp の siblingPath は realpath 済みの cwd と決して一致しない。
           getRepoTopLevel: async () =>
             cwd !== undefined && realpathSync(cwd) === realpathSync(siblingPath)
               ? siblingPath
@@ -31599,6 +32775,7 @@ describe('createServeApp', () => {
 
         expect(res.status).toBe(201);
         // The worktree was created at the source checkout's HEAD.
+        // worktree は元チェックアウトの HEAD で作られた。
         expect(createWorktreeCalls[0]?.[1]).toBe(siblingHead);
         const { stdout: wtHead } = await execFileAsync(
           'git',
@@ -31615,6 +32792,10 @@ describe('createServeApp', () => {
         // originalHeadCommit keeps describing originalCwd's checkout (the
         // repo top); worktreeBase records the creation base. Swapping the
         // two re-breaks the return handoff, exit_worktree and the reaper.
+        //
+        // 日本語
+        // originalHeadCommit は originalCwd のチェックアウト（リポジトリ最上位）を表し続け、worktreeBase は作成時のベースを記録する。
+        // 2 つを入れ替えると、戻りの handoff、exit_worktree、リーパー（reaper）が再び壊れる。
         expect(sidecar.originalHeadCommit).toBe(rootHead);
         expect(sidecar.worktreeBase).toBe(siblingHead);
         expect(sidecar.originalCwd).toBe(repo);
@@ -31661,6 +32842,10 @@ describe('createServeApp', () => {
         // The source checkout is dirty; the overlay the creation reports
         // must reach the rollback through the journal, or the rollback
         // refuses its own carried files and strands the worktree.
+        //
+        // 日本語
+        // 元チェックアウトは汚れている。作成処理が報告するオーバーレイはジャーナル経由でロールバックに届かなければならない。
+        // そうしないとロールバックが自分で持ち越したファイルを拒否し、worktree を取り残してしまう。
         await fsp.writeFile(path.join(repo, 'dirty.txt'), 'dirty\n', 'utf8');
         const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
           cwd: repo,
@@ -31689,6 +32874,7 @@ describe('createServeApp', () => {
           removePreparedUserWorktree: async (...args: unknown[]) => {
             removeCalls.push(args);
             // Honor the journal-advance callback, then reap the checkout.
+            // ジャーナル前進のコールバックを尊重し、その後チェックアウトを回収する。
             await (args[3] as () => Promise<void>)();
             await fsp.rm(worktreePath, { recursive: true, force: true });
             return { success: true };
@@ -31715,6 +32901,10 @@ describe('createServeApp', () => {
         // A settled pre-commit refusal: after mutation dispatch, only
         // settled failures run the prepared-worktree cleanup (a generic
         // error could mean the branch exists on the bridge).
+        //
+        // 日本語
+        // 確定したコミット前の拒否: 変更のディスパッチ後は、確定した失敗だけが準備済み worktree のクリーンアップを実行する
+        // （汎用エラーはブリッジ上にブランチが存在することを意味しうる）。
         bridge.branchSession = vi
           .fn()
           .mockRejectedValue(new SessionBusyError('source-session'));
@@ -31742,6 +32932,9 @@ describe('createServeApp', () => {
         // (slug, owner, base, onRemoved, branchOwned, carriedPaths): the
         // overlay must be forwarded, and the detached preparation owns no
         // branch.
+        //
+        // 日本語
+        // (slug, owner, base, onRemoved, branchOwned, carriedPaths): オーバーレイは転送されなければならず、デタッチの準備はブランチを所有しない。
         expect(removeCalls[0][0]).toBe(slug);
         expect(removeCalls[0][2]).toBe(baseCommit);
         expect(removeCalls[0][4]).toBe(false);
@@ -31896,6 +33089,9 @@ describe('createServeApp', () => {
         mockBranchOps.getHeadCommit = async () => baseCommit;
         // An uncoded environment fault: the route must forward the service's
         // refusal text, not a generic message (M5 pins the forwarding).
+        //
+        // 日本語
+        // コードを持たない環境障害: ルートは汎用メッセージではなくサービスの拒否テキストを転送しなければならない（M5 が転送を固定している）。
         const serviceError = 'disk full: cannot write object store';
         mockWt.impl = () => ({
           isGitRepository: async () => true,
@@ -32233,6 +33429,10 @@ describe('createServeApp', () => {
       // from; the route must capture the workspace HEAD at creation and record
       // it on the new live entry, or the change overview's commit fallback is
       // suppressed permanently.
+      //
+      // 日本語
+      // worktree なしのブランチセッションには開始コミットを復元するサイドカーがない。ルートは作成時にワークスペースの HEAD を取得し、
+      // 新しいライブエントリに記録しなければならず、そうしないと変更概要のコミットフォールバックが恒久的に抑止される。
       const bridge = fakeBridge();
       bridge.branchSession = vi.fn(async () => ({
         sessionId: 'branch-session',
@@ -32265,6 +33465,11 @@ describe('createServeApp', () => {
       // at branch time, so the route cannot setSessionBaseCommit there. The
       // branch point must ride a sidecar and be re-applied when the session is
       // restored, or its commit fallback is suppressed for life.
+      //
+      // 日本語
+      // チェックポイントブランチ（atRecordId）は永続化のみ: ブランチ時点ではライブエントリが存在しないので、ルートはそこで
+      // setSessionBaseCommit できない。分岐点はサイドカーに載せ、セッション復元時に再適用しなければならず、そうしないとコミット
+      // フォールバックがずっと抑止される。
       const workspace = await fsp.mkdtemp(path.join(os.tmpdir(), 'r82-ws-'));
       const runtimeDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'r82-rt-'));
       const bridge = fakeBridge();
@@ -32277,6 +33482,9 @@ describe('createServeApp', () => {
       bridge.setSessionBaseCommit = setSessionBaseCommit;
       // Distinct SHAs: the branch point is 'c…', any later HEAD read is 'd…'.
       // The restore must re-apply the sidecar's 'c…', not a fresh capture.
+      //
+      // 日本語
+      // 異なる SHA: 分岐点は 'c…'、後の HEAD 読み取りは 'd…'。リストアは新たな取得ではなくサイドカーの 'c…' を再適用しなければならない。
       let headReads = 0;
       mockBranchOps.getHeadCommit = () =>
         Promise.resolve((headReads++ === 0 ? 'c' : 'd').repeat(40));
@@ -32298,6 +33506,7 @@ describe('createServeApp', () => {
           .send({ atRecordId: '11111111-1111-4111-8111-111111111111' });
         expect(branched.status).toBe(201);
         // Persist-only: no live entry, so nothing is set at branch time.
+        // 永続化のみ: ライブエントリがないので、ブランチ時点では何も設定されない。
         expect(setSessionBaseCommit).not.toHaveBeenCalled();
 
         const loaded = await request(app)
@@ -32558,6 +33767,9 @@ describe('createServeApp', () => {
       bridge.createSideTaskSession = vi.fn(async () => {
         // The runtime generation closes between create and the post-create
         // assertion — the route must roll the fresh side task back.
+        //
+        // 日本語
+        // ランタイムの世代が作成と作成後アサーションの間で閉じる — ルートは作ったばかりのサイドタスクをロールバックしなければならない。
         generationGuard.close();
         return {
           sessionId: 'side-task-rollback',
@@ -32602,6 +33814,9 @@ describe('createServeApp', () => {
         expect(removeSpy).toHaveBeenCalledWith('side-task-rollback');
         // Rolling the fresh side task out of the catalog must advance the
         // catalog clock for version-watching clients.
+        //
+        // 日本語
+        // 作ったばかりのサイドタスクをカタログからロールバックしたら、バージョンを監視するクライアントのためにカタログの時計を進めなければならない。
         expect(bridge.getSessionCatalogVersion().revision).toBe(
           revisionBefore + 1,
         );
@@ -33107,6 +34322,7 @@ describe('createServeApp', () => {
     });
   });
 
+  // 【補足】以下、ワークスペース単位の変更系ルート（init、reload、channel、trust、MCP、tools/skills の有効化）の検証が続く。
   describe('POST /workspace/init (#4175 Wave 4 PR 17)', () => {
     const auth = (req: request.Test, port: number): request.Test =>
       req
@@ -33127,6 +34343,9 @@ describe('createServeApp', () => {
     it('executes workspace init on trusted loopback without a token', async () => {
       // Use a real temp directory so the workspace service can perform
       // filesystem operations.
+      //
+      // 日本語
+      // ワークスペースサービスがファイルシステム操作を行えるよう、本物の一時ディレクトリを使う。
       const wsRoot = await fsp.mkdtemp(
         path.join(os.tmpdir(), 'qwen-init-test-'),
       );
@@ -33152,6 +34371,9 @@ describe('createServeApp', () => {
     it('forwards force:true to the bridge', async () => {
       // Create a workspace with an existing non-empty QWEN.md to trigger
       // the conflict → force:true overwrite path.
+      //
+      // 日本語
+      // 既存の空でない QWEN.md を持つワークスペースを作り、競合 → force:true による上書きの経路を発生させる。
       const wsRoot = await fsp.mkdtemp(
         path.join(os.tmpdir(), 'qwen-init-force-'),
       );
@@ -33180,6 +34402,10 @@ describe('createServeApp', () => {
       // validates `X-Qwen-Client-Id` against `bridge.knownClientIds()`.
       // Register `client-1` so the validation succeeds and the request
       // goes through without a 400.
+      //
+      // 日本語
+      // #4282 取り込み 1（gpt-5.5 C2）: ワークスペース変更ルートは `X-Qwen-Client-Id` を `bridge.knownClientIds()` と照合する。
+      // `client-1` を登録して検証を成功させ、400 にならずにリクエストを通す。
       const wsRoot = await fsp.mkdtemp(
         path.join(os.tmpdir(), 'qwen-init-client-'),
       );
@@ -33196,6 +34422,9 @@ describe('createServeApp', () => {
           .send({});
         // Verify the request succeeds — the workspace service receives
         // the originator through the request context.
+        //
+        // 日本語
+        // リクエストが成功することを確認する — ワークスペースサービスはリクエストコンテキストを通じて発信者を受け取る。
         expect(res.status).toBe(200);
       } finally {
         await fsp.rm(wsRoot, { recursive: true, force: true });
@@ -33206,6 +34435,9 @@ describe('createServeApp', () => {
       // #4282 fold-in 1 (gpt-5.5 C2): the validator rejects forged
       // headers with a structured 400 instead of stamping the
       // originator on the SSE event.
+      //
+      // 日本語
+      // #4282 取り込み 1（gpt-5.5 C2）: 検証器は偽造ヘッダーを、SSE イベントに発信者を刻むのではなく構造化された 400 で拒否する。
       const bridge = fakeBridge();
       const opts: ServeOptions = { ...baseOpts, token: 'secret' };
       const app = createServeApp(opts, undefined, { bridge });
@@ -33234,6 +34466,9 @@ describe('createServeApp', () => {
     it('409 with structured payload when bridge throws WorkspaceInitConflictError', async () => {
       // Create a workspace with existing non-empty content and do NOT
       // pass force:true — the workspace service raises 409.
+      //
+      // 日本語
+      // 既存の空でない内容を持つワークスペースを作り、force:true を渡さない — ワークスペースサービスは 409 を発生させる。
       const wsRoot = await fsp.mkdtemp(
         path.join(os.tmpdir(), 'qwen-init-conflict-'),
       );
@@ -33266,6 +34501,9 @@ describe('createServeApp', () => {
     it('400 + code:workspace_init_path_escape on WorkspaceInitPathEscapeError (#4297 fold-in 1, addresses #3260501161)', async () => {
       // The workspace service raises path-escape when the configured
       // contextFilename resolves outside the workspace.
+      //
+      // 日本語
+      // 設定された contextFilename がワークスペースの外に解決されると、ワークスペースサービスはパス脱出（path-escape）エラーを発生させる。
       const wsRoot = await fsp.mkdtemp(
         path.join(os.tmpdir(), 'qwen-init-escape-'),
       );
@@ -33296,6 +34534,7 @@ describe('createServeApp', () => {
 
     it('400 + code:workspace_init_symlink on WorkspaceInitSymlinkError (#4297 fold-in 1)', async () => {
       // Create a workspace where the target context file is a symlink.
+      // 対象のコンテキストファイルがシンボリックリンクであるワークスペースを作る。
       const wsRoot = await fsp.mkdtemp(
         path.join(os.tmpdir(), 'qwen-init-symlink-'),
       );
@@ -34236,6 +35475,10 @@ describe('createServeApp', () => {
       // getChannelWorkerSnapshot and reloadChannelWorker, so the capability
       // must not appear when only one is wired (else it would advertise while
       // the route 404s).
+      //
+      // 日本語
+      // 片方だけの依存では広告してはならない: ルートは getChannelWorkerSnapshot と reloadChannelWorker の両方を必要とするので、
+      // 片方しか配線されていないときに capability が現れてはならない（さもないとルートが 404 なのに広告してしまう）。
       const onlyReload = createServeApp(tokenOpts, undefined, {
         bridge: fakeBridge(),
         boundWorkspace: WS_BOUND,
@@ -34258,6 +35501,7 @@ describe('createServeApp', () => {
     });
   });
 
+  // 【補足】ワークスペースの信頼（trust）状態を扱うルートの検証。未信頼ワークスペースでは書き込み系が拒否される。
   describe('workspace trust routes', () => {
     const tokenOpts: ServeOptions = { ...baseOpts, token: 'secret' };
     const auth = (req: request.Test): request.Test =>
@@ -34781,6 +36025,10 @@ describe('createServeApp', () => {
       // #4282 fold-in 1 (gpt-5.5 C2): see /workspace/init test above.
       // The workspace service receives the originator via the request
       // context; verify the request succeeds when the client-id is valid.
+      //
+      // 日本語
+      // #4282 取り込み 1（gpt-5.5 C2）: 上の /workspace/init のテスト参照。ワークスペースサービスはリクエストコンテキスト経由で
+      // 発信者を受け取る。クライアント ID が有効ならリクエストが成功することを確認する。
       const bridge = fakeBridge({ knownClientIds: ['client-1'] });
       const app = createServeApp(tokenOpts, undefined, { bridge });
       const res = await auth(request(app).post('/workspace/mcp/docs/restart'))
@@ -34808,6 +36056,7 @@ describe('createServeApp', () => {
       const bridge = fakeBridge();
       const app = createServeApp(tokenOpts, undefined, { bridge });
       // Server name with hyphen + dot is a legitimate stdio MCP config key.
+      // ハイフン + ドットを含むサーバー名は stdio MCP 設定のキーとして正当。
       const res = await auth(
         request(app).post(
           `/workspace/mcp/${encodeURIComponent('foo-bar.io')}/restart`,
@@ -34834,6 +36083,10 @@ describe('createServeApp', () => {
       // Mirror the existing tool-name length cap so an unbounded path
       // parameter can't bloat SSE event bodies, ACP messages, or error
       // responses with arbitrarily long server names.
+      //
+      // 日本語
+      // 既存のツール名の長さ上限に合わせ、無制限のパスパラメータで任意に長いサーバー名が SSE イベント本文・ACP メッセージ・
+      // エラー応答を膨らませられないようにする。
       const bridge = fakeBridge();
       const app = createServeApp(tokenOpts, undefined, { bridge });
       const overlong = 'a'.repeat(257);
@@ -34850,6 +36103,10 @@ describe('createServeApp', () => {
       // a future change to the `instanceof McpServerNotFoundError`
       // branch (e.g. cross-package bundling that breaks the prototype
       // chain) fails CI rather than silently degrading to 500.
+      //
+      // 日本語
+      // `sendBridgeError` の変換をルート層のテストで固定し、`instanceof McpServerNotFoundError` の分岐への将来の変更
+      // （例: プロトタイプチェーンを壊すパッケージ横断のバンドル）が黙って 500 に劣化するのではなく CI で失敗するようにする。
       const bridge = fakeBridge({
         restartMcpServerImpl: async () => {
           throw new McpServerNotFoundError('ghost');
@@ -35384,6 +36641,10 @@ describe('createServeApp', () => {
       // #4282 fold-in 1 (gpt-5.5 C2): see /workspace/init test above.
       // The workspace service receives the originator via the request
       // context; verify the request succeeds when the client-id is valid.
+      //
+      // 日本語
+      // #4282 取り込み 1（gpt-5.5 C2）: 上の /workspace/init のテスト参照。ワークスペースサービスはリクエストコンテキスト経由で
+      // 発信者を受け取る。クライアント ID が有効ならリクエストが成功することを確認する。
       const bridge = fakeBridge({ knownClientIds: ['client-1'] });
       const app = createServeApp(tokenOpts, undefined, {
         bridge,
@@ -35434,6 +36695,10 @@ describe('createServeApp', () => {
       // The SDK helper `encodeURIComponent`s the tool name; the route
       // path must round-trip the underscored MCP-qualified form
       // (`mcp__github__create_issue`) without mangling it.
+      //
+      // 日本語
+      // SDK のヘルパーはツール名を `encodeURIComponent` する。ルートのパスはアンダースコア区切りの MCP 修飾形
+      // （`mcp__github__create_issue`）を崩さずに往復できなければならない。
       const res = await auth(
         request(app).post('/workspace/tools/mcp__github__create_issue/enable'),
       ).send({ enabled: false });
@@ -35460,6 +36725,9 @@ describe('createServeApp', () => {
       // `%20%20` is two spaces — survives the path-segment guard but
       // collapses to '' after trim. Surface the same 400 the
       // routing layer would return for an empty segment.
+      //
+      // 日本語
+      // `%20%20` は空白 2 つ — パスセグメントのガードは通過するが trim 後は '' になる。ルーティング層が空セグメントに返すのと同じ 400 を返す。
       const res = await auth(
         request(app).post('/workspace/tools/%20%20/enable'),
       ).send({ enabled: false });
@@ -35751,6 +37019,7 @@ describe('createServeApp', () => {
     });
   });
 
+  // 【補足】ツール実行の権限要求に対する投票（permission vote）ルートの検証。
   describe('POST /session/:id/permission/:requestId', () => {
     it('200 when bridge accepts the scoped vote', async () => {
       const bridge = fakeBridge();
@@ -35764,6 +37033,10 @@ describe('createServeApp', () => {
       // `detectFromLoopback(req)`. The supertest fixture connects
       // from `127.0.0.1`, so the captured context carries
       // `fromLoopback: true` even though no client-id header is set.
+      //
+      // 日本語
+      // F3 Commit 2 — 投票（vote）ルートは `detectFromLoopback(req)` から `fromLoopback` を付与する。supertest のフィクスチャは
+      // `127.0.0.1` から接続するので、クライアント ID ヘッダーがなくても取得したコンテキストは `fromLoopback: true` を持つ。
       expect(bridge.sessionPermissionVotes).toEqual([
         {
           sessionId: 'session-A',
@@ -35787,6 +37060,10 @@ describe('createServeApp', () => {
       // peer IP (`127.0.0.1` in tests), independent of the client-id
       // header. Both fields end up on the context the route forwards
       // to the bridge.
+      //
+      // 日本語
+      // F3 Commit 2 — `fromLoopback` はカーネルが付与する接続元 IP（テストでは `127.0.0.1`）から導出され、クライアント ID ヘッダーとは独立。
+      // どちらのフィールドも、ルートがブリッジへ転送するコンテキストに載る。
       expect(bridge.sessionPermissionVotes[0]?.context).toEqual({
         clientId: 'client-1',
         fromLoopback: true,
@@ -35891,6 +37168,9 @@ describe('createServeApp', () => {
       expect(res.status).toBe(200);
       // F3 Commit 2 — see the scoped-vote case: `fromLoopback: true`
       // is attached because the supertest peer is `127.0.0.1`.
+      //
+      // 日本語
+      // F3 Commit 2 — スコープ付き投票のケース参照: supertest の接続元が `127.0.0.1` なので `fromLoopback: true` が付与される。
       expect(bridge.permissionVotes).toEqual([
         {
           requestId: 'req-1',
@@ -35966,7 +37246,7 @@ describe('createServeApp', () => {
       const res = await request(app)
         .post('/permission/req-1')
         .set('Host', `127.0.0.1:${baseOpts.port}`)
-        .send({ outcome: { outcome: 'selected' } }); // missing optionId
+        .send({ outcome: { outcome: 'selected' } }); // missing optionId （optionId が欠けている）
       expect(res.status).toBe(400);
       expect(bridge.permissionVotes).toHaveLength(0);
     });
@@ -35986,6 +37266,10 @@ describe('createServeApp', () => {
       // An empty string passes `typeof === 'string'` but isn't a meaningful
       // selection — would push a malformed vote to the agent which would
       // reject with an opaque "unknown option" error.
+      //
+      // 日本語
+      // 空文字列は `typeof === 'string'` を通るが意味のある選択ではない — 不正な投票がエージェントへ送られ、エージェントは
+      // 分かりにくい「unknown option」エラーで拒否してしまう。
       const bridge = fakeBridge();
       const app = createServeApp(baseOpts, undefined, { bridge });
       const res = await request(app)
@@ -36002,6 +37286,10 @@ describe('createServeApp', () => {
       // `hideAlwaysAllow` policy hid them). Route maps that
       // distinct error to 400 with code `invalid_option_id`
       // (vs 404 for "unknown requestId").
+      //
+      // 日本語
+      // ブリッジの optionId 検証経路（BkwQI）は偽造された結果（例: プロンプトの `hideAlwaysAllow` ポリシーで隠された `ProceedAlways*`）を
+      // 表面化する。ルートはその固有エラーを code `invalid_option_id` の 400 に変換する（「未知の requestId」は 404）。
       const bridge = fakeBridge({
         respondImpl: () => {
           throw new InvalidPermissionOptionError(
@@ -36161,6 +37449,7 @@ describe('createServeApp', () => {
 
       try {
         // Create a branch session.
+        // ブランチセッションを作る。
         const first = await request(app)
           .post('/session')
           .set('Host', `127.0.0.1:${baseOpts.port}`)
@@ -36169,6 +37458,7 @@ describe('createServeApp', () => {
         const sessionId = first.body.sessionId as string;
 
         // Delete the session — should clear the branch session entry.
+        // セッションを削除する — ブランチセッションのエントリが消えるはず。
         const del = await request(app)
           .delete(`/session/${sessionId}`)
           .set('Host', `127.0.0.1:${baseOpts.port}`)
@@ -36176,6 +37466,7 @@ describe('createServeApp', () => {
         expect(del.status).toBe(204);
 
         // Creating another branch session for the same workspace succeeds.
+        // 同じワークスペースに別のブランチセッションを作ると成功する。
         const second = await request(app)
           .post('/session')
           .set('Host', `127.0.0.1:${baseOpts.port}`)
@@ -36188,6 +37479,7 @@ describe('createServeApp', () => {
     });
   });
 
+  // 【補足】セッションのエクスポートとトランスクリプト取得ルート。デーモンローカルでの読み取りや秘匿処理を検証する。
   describe('GET /session/:id/export', () => {
     let previousRuntimeDir: string | undefined;
     let runtimeDir: string;
@@ -36290,6 +37582,10 @@ describe('createServeApp', () => {
       // The export label is resolved from the launch environment frozen at
       // createServeApp entry, so the marker-free ambient must be pinned
       // BEFORE the app is built, not after.
+      //
+      // 日本語
+      // エクスポートのラベルは createServeApp 進入時に凍結された起動環境から解決されるので、マーカーなしの周囲環境は
+      // アプリを作った後ではなく「前」に固定しなければならない。
       const attributionKeys = [
         'QWEN_CODE_MANAGED_RUNTIME',
         'QWEN_CODE_DESKTOP',
@@ -36346,6 +37642,10 @@ describe('createServeApp', () => {
           // launcher marker → desktop, else daemon); the hosted-harness
           // label is pinned by the resolveDaemonExportChannel unit cases
           // because its public API is gated by the private managed contract.
+          //
+          // 日本語
+          // エクスポートのラベルはデーモンごとに起動時に 1 回解決される（デスクトップランチャーのマーカー → desktop、それ以外は daemon）。
+          // ホスト型ハーネスのラベルは、その公開 API が非公開の管理契約でゲートされているため、resolveDaemonExportChannel の単体テストで固定している。
           const app = createExportApp();
           const res = await request(app)
             .get(`/session/${sid}/export?format=json`)
@@ -36545,6 +37845,10 @@ describe('createServeApp', () => {
       // The default route reads daemon-local (no ACP child), so the page is
       // replayed from the persisted file and the bridge page method is never
       // called for a non-live session.
+      //
+      // 日本語
+      // 既定のルートはデーモンローカルで読む（ACP 子プロセスなし）ので、ページは永続化ファイルから再生され、ライブでないセッションに対して
+      // ブリッジのページメソッドは呼ばれない。
       const bridge = fakeBridge();
       await writeTranscriptSession(sid);
       const app = createServeApp({ ...baseOpts, workspace: wsDir }, undefined, {
@@ -36585,6 +37889,10 @@ describe('createServeApp', () => {
         // No session is registered with the bridge: the ACP child is absent
         // (as after a session switch, idle TTL, or daemon restart). The
         // default route must still serve from the daemon-side index cache.
+        //
+        // 日本語
+        // ブリッジにセッションは登録されていない: ACP 子プロセスは存在しない（セッション切替・アイドル TTL・デーモン再起動の後のように）。
+        // 既定のルートはそれでもデーモン側のインデックスキャッシュから返さなければならない。
         const bridge = fakeBridge();
         await writeTranscriptSession(sid);
         const app = createServeApp(
@@ -36604,6 +37912,10 @@ describe('createServeApp', () => {
         expect(second.status).toBe(200);
         // One daemon-side index build, reused on the second read; the bridge
         // page method is never called, so the read survives child exit.
+        //
+        // 日本語
+        // デーモン側のインデックス構築は 1 回で、2 回目の読み取りで再利用される。ブリッジのページメソッドは呼ばれないので、
+        // 読み取りは子プロセスの終了後も成立する。
         expect(builds).toBe(1);
         expect(getSessionTranscriptIndexCacheStatsForTest().entries).toBe(1);
         expect(bridge.sessionTranscriptCalls).toEqual([]);
@@ -36932,6 +38244,9 @@ describe('createServeApp', () => {
       expect(res.headers['cache-control']).toBe('no-store');
       // Daemon-local read mints a real persisted-key snapshot and forwards
       // limit (3 turns on disk, 2 returned).
+      //
+      // 日本語
+      // デーモンローカルの読み取りは本物の永続キーのスナップショットを発行し、limit を転送する（ディスク上に 3 ターン、返却は 2）。
       expect(typeof res.body.snapshot).toBe('string');
       expect(res.body.totalTurns).toBe(3);
       expect(res.body.turns).toHaveLength(2);
@@ -36977,6 +38292,9 @@ describe('createServeApp', () => {
         expect(bridge.sessionTurnIndexCalls).toEqual([]);
         // Cold session (getSessionSummary throws SessionNotFoundError): the
         // live-flush barrier stays gated behind liveness and never calls flush.
+        //
+        // 日本語
+        // コールドセッション（getSessionSummary が SessionNotFoundError を投げる）: ライブフラッシュの障壁はライブ状態の背後でゲートされたままで、flush は呼ばれない。
         expect(bridge.flushSessionTranscriptCalls).toEqual([]);
       } finally {
         setSessionTranscriptIndexBuildCompleteHookForTest(undefined);
@@ -37032,6 +38350,7 @@ describe('createServeApp', () => {
       expect(typeof page1.body.nextCursor).toBe('string');
 
       // Cursor round-trip: the next page continues from the frozen cursor.
+      // カーソルの往復: 次のページは凍結されたカーソルから続く。
       const page2 = await request(app)
         .get(
           `/session/${sid}/transcript?limit=1&cursor=${encodeURIComponent(page1.body.nextCursor)}`,
@@ -37043,6 +38362,9 @@ describe('createServeApp', () => {
 
       // Cross-route snapshot-key contract: the turn-index ROUTE mints a
       // snapshot the transcript ROUTE consumes for an anchored read.
+      //
+      // 日本語
+      // ルート間のスナップショットキー契約: ターンインデックスのルートが発行したスナップショットを、トランスクリプトのルートがアンカー付き読み取りで消費する。
       const ti = await request(app)
         .get(`/session/${sid}/turn-index`)
         .set('Host', `127.0.0.1:${baseOpts.port}`);
@@ -37055,6 +38377,7 @@ describe('createServeApp', () => {
       expect(anchored.status).toBe(200);
       expect(anchored.body.targetRecordId).toBe(`${sid}-user-2`);
       // hasOlder propagates on the anchored read (user-1 precedes user-2).
+      // アンカー付き読み取りでも hasOlder が伝播する（user-1 は user-2 より前）。
       expect(anchored.body.hasOlder).toBe(true);
       expect(bridge.sessionTurnIndexCalls).toEqual([]);
     });
@@ -37068,6 +38391,9 @@ describe('createServeApp', () => {
       );
       // A live session whose recorder drains a just-accepted turn on flush:
       // the snapshot-less turn-index page must include it (R11-1 barrier).
+      //
+      // 日本語
+      // レコーダーがフラッシュ時に受理直後のターンを吐き出すライブセッション: スナップショットなしのターンインデックスのページはそれを含まなければならない（R11-1 の障壁）。
       const bridge = fakeBridge({
         summaryImpl: (sessionId) => ({
           sessionId,
@@ -37195,6 +38521,10 @@ describe('createServeApp', () => {
       // back to the persisted name, kind 'other', empty locations. This is
       // the accepted trade documented in the design doc (the workspace route
       // has always fallen back the same way).
+      //
+      // 日本語
+      // デーモンローカルの再生は Config を渡さないので、resolveToolMetadata は永続化された名前・kind 'other'・空の locations にフォールバックする。
+      // これは設計文書に記載された受容済みのトレードオフ（ワークスペースのルートも昔から同じようにフォールバックしてきた）。
       expect(update['title']).toBe('read_file');
       expect(update['kind']).toBe('other');
       expect(update['locations']).toEqual([]);
@@ -37204,6 +38534,10 @@ describe('createServeApp', () => {
       // The default route's 413 arises daemon-side when the serialized replay
       // page exceeds the response budget (no bridge involved). Pin that throw
       // with a small budget override; error-response maps the class to 413.
+      //
+      // 日本語
+      // 既定ルートの 413 は、シリアライズした再生ページが応答予算を超えたときにデーモン側で発生する（ブリッジは関与しない）。
+      // 小さな予算の上書きでその throw を固定する。error-response がそのクラスを 413 に変換する。
       const { serializeWorkspaceTranscriptResponseForTesting } = await import(
         './routes/session.js'
       );
@@ -37227,6 +38561,9 @@ describe('createServeApp', () => {
       await writeTranscriptSession(sid);
       // A real turn-index snapshot signed with the persisted per-workspace
       // key the daemon-local reader also uses.
+      //
+      // 日本語
+      // デーモンローカルのリーダーも使う、ワークスペースごとの永続キーで署名された本物のターンインデックスのスナップショット。
       const snapshot = (
         await new qwenCore.SessionTranscriptReader(wsDir).readTurnIndexPage(sid)
       ).snapshot;
@@ -37270,6 +38607,9 @@ describe('createServeApp', () => {
       await writeTranscriptSession(sid, 'archived');
       // Give the archived copy distinct text so the response body proves the
       // active copy was read rather than the archived one.
+      //
+      // 日本語
+      // アーカイブ側のコピーに異なるテキストを与え、応答本文によってアーカイブではなくアクティブ側のコピーが読まれたことを証明する。
       const archivedFile = path.join(
         new Storage(wsDir).getProjectDir(),
         'chats',
@@ -37302,6 +38642,7 @@ describe('createServeApp', () => {
       expect(exported.status).toBe(200);
       expect(exported.text).toContain(sid);
       // Daemon-local read: the active copy is served without the bridge page.
+      // デーモンローカルの読み取り: ブリッジのページなしでアクティブなコピーが返される。
       expect(bridge.sessionTranscriptCalls).toEqual([]);
     });
 
@@ -37332,6 +38673,10 @@ describe('createServeApp', () => {
       // redaction as the workspace route; persisted replay never carries the
       // live available_commands_update skill bodies, so the redaction itself
       // is pinned at the shared helper the route wires in.
+      //
+      // 日本語
+      // 既定ルートはデーモンローカルで読み、ワークスペースのルートと同じ SDK 面の秘匿処理を適用する。永続化された再生には
+      // ライブの available_commands_update のスキル本文が含まれないので、秘匿処理自体はルートが配線する共有ヘルパーで固定している。
       const { omitSkillDetailsForSdkSurface } = await import(
         './skill-details-redaction.js'
       );
@@ -37399,6 +38744,9 @@ describe('createServeApp', () => {
       expect(res.status).toBe(200);
       // Untrusted-workflow redaction is wired through the same shared helper
       // as the workspace route; pin the redaction at that helper.
+      //
+      // 日本語
+      // 未信頼ワークフローの秘匿処理はワークスペースのルートと同じ共有ヘルパー経由で配線される。秘匿処理はそのヘルパーで固定する。
       const { redactWorkflowsFromAvailableCommandsEvent } = await import(
         './workflow-session-gate.js'
       );
@@ -37427,6 +38775,7 @@ describe('createServeApp', () => {
 
       expect(res.status).toBe(200);
       // The boundary is exclusive: nothing precedes the first record.
+      // 境界は排他的: 最初のレコードより前には何もない。
       expect(res.body.events).toEqual([]);
       expect(res.body.hasMore).toBe(false);
       expect(bridge.sessionTranscriptCalls).toEqual([]);
@@ -37465,6 +38814,9 @@ describe('createServeApp', () => {
       expect(res.status).toBe(200);
       // Resolved to the owning secondary runtime and read daemon-local there;
       // neither bridge's page method is called.
+      //
+      // 日本語
+      // 所有するセカンダリランタイムに解決され、そこでデーモンローカルに読まれる。どちらのブリッジのページメソッドも呼ばれない。
       expect(primaryBridge.sessionTranscriptCalls).toEqual([]);
       expect(secondaryBridge.sessionTranscriptCalls).toEqual([]);
     });
@@ -37515,6 +38867,9 @@ describe('createServeApp', () => {
       expect(primaryBridge.sessionTurnIndexCalls).toEqual([]);
       // Transcript and turn index both read daemon-local from the owning
       // internal runtime; neither bridge method is called.
+      //
+      // 日本語
+      // トランスクリプトもターンインデックスも、所有する内部ランタイムからデーモンローカルに読まれる。どちらのブリッジメソッドも呼ばれない。
       expect(internalBridge.sessionTranscriptCalls).toEqual([]);
       expect(internalBridge.sessionTurnIndexCalls).toEqual([]);
     });
@@ -38147,6 +39502,7 @@ describe('createServeApp', () => {
       expect(internalOnlyExport.status).toBe(409);
       expect(internalOnlyExport.body.code).toBe('session_conflict');
       // The active ordinary copy is read daemon-local; no bridge page call.
+      // アクティブな通常コピーはデーモンローカルに読まれる。ブリッジのページ呼び出しはない。
       expect(primaryBridge.sessionTranscriptCalls).toEqual([]);
       expect(internalBridge.sessionTranscriptCalls).toEqual([]);
     });
@@ -38403,6 +39759,7 @@ describe('createServeApp', () => {
       expect(res.status).toBe(400);
       expect(res.body.code).toBe('invalid_transcript_cursor');
       // The daemon-local reader rejects the malformed cursor itself.
+      // デーモンローカルのリーダー自身が不正なカーソルを拒否する。
       expect(bridge.sessionTranscriptCalls).toEqual([]);
     });
 
@@ -38433,6 +39790,9 @@ describe('createServeApp', () => {
 
       // Equal-size rewrite at an advanced mtime: the frozen snapshot's mtime
       // guard fails the anchored read closed with 409.
+      //
+      // 日本語
+      // 同サイズで mtime が進んだ書き換え: 凍結されたスナップショットの mtime ガードにより、アンカー付き読み取りは 409 でフェイルクローズする。
       const raw = await fsp.readFile(filePath, 'utf8');
       const rewritten = raw.replace('hello transcript', 'HELLO transcript');
       expect(Buffer.byteLength(rewritten)).toBe(Buffer.byteLength(raw));
@@ -38458,6 +39818,9 @@ describe('createServeApp', () => {
       const sid = '55555555-bbbb-cccc-dddd-ffffffffffff';
       // A live backward page first flushes through the bridge; a too-large
       // snapshot error from that flush is mapped by the route unchanged.
+      //
+      // 日本語
+      // ライブの後方ページはまずブリッジ経由でフラッシュする。そのフラッシュからのスナップショット過大エラーはルートがそのまま変換する。
       const bridge = fakeBridge({
         summaryImpl: (sessionId) => ({
           sessionId,
@@ -38541,6 +39904,7 @@ describe('createServeApp', () => {
     });
   });
 
+  // 【補足】セッションの一括削除・アーカイブ・アーカイブ解除ルートの検証。
   describe('POST /sessions/delete', () => {
     let previousRuntimeDir: string | undefined;
     let runtimeDir: string;
@@ -39571,6 +40935,9 @@ describe('createServeApp', () => {
           .send({ cwd: wsDir });
         // Loads read the active copy (CLI resume parity): a session left in
         // both states by a crashed archive stays loadable.
+        //
+        // 日本語
+        // ロードはアクティブなコピーを読む（CLI の resume と同等）: アーカイブ処理のクラッシュで両方の状態に残ったセッションもロード可能なまま。
         expect(response.status).toBe(200);
         expect(
           action === 'load' ? bridge.loadCalls : bridge.resumeCalls,
@@ -39886,6 +41253,7 @@ describe('createServeApp', () => {
     });
   });
 
+  // 【補足】セッションのメタデータ（表示名、PR バインド等）を更新する PATCH ルートの検証。
   describe('PATCH /session/:id/metadata', () => {
     const tokenOpts: ServeOptions = { ...baseOpts, token: 'secret' };
     const auth = (req: request.Test): request.Test =>
@@ -40061,6 +41429,7 @@ describe('createServeApp', () => {
         pr,
       });
       // The echoed list reflects the sidecar actually written to disk.
+      // 返されるリストは実際にディスクへ書かれたサイドカーを反映する。
       expect(
         (await readSessionPrs(sidecarPath))?.map(({ number, url }) => ({
           number,
@@ -40097,6 +41466,9 @@ describe('createServeApp', () => {
 
         // An omitted role preserves the known one (a state refresh or
         // rename must not silently untype the binding).
+        //
+        // 日本語
+        // role を省略すると既知のものが保持される（状態更新や名前変更でバインドの種別が黙って消えてはならない）。
         const preserve = await auth(
           request(app).patch(
             '/session/550e8400-e29b-41d4-a716-446655440321/metadata',
@@ -40109,6 +41481,9 @@ describe('createServeApp', () => {
 
         // null is the explicit clear; the bridge never sees the null (the
         // sidecar owns the clear, the live list reconciles from disk).
+        //
+        // 日本語
+        // null は明示的なクリア。ブリッジが null を見ることはない（クリアはサイドカーが担い、ライブのリストはディスクから整合する）。
         const clear = await auth(
           request(app).patch(
             '/session/550e8400-e29b-41d4-a716-446655440321/metadata',
@@ -40156,6 +41531,10 @@ describe('createServeApp', () => {
       // Without the persisted-readback overwrite the primary route would
       // echo the bridge's live list; without the sidecar hydration before
       // the bridge call the published event would drop persisted history.
+      //
+      // 日本語
+      // 永続化した読み戻しによる上書きがないとプライマリルートはブリッジのライブリストを返してしまい、ブリッジ呼び出し前の
+      // サイドカー補充がないと発行されるイベントが永続履歴を落としてしまう。
       const bridge = fakeBridge({
         updateMetadataImpl: (_sid, m) => ({
           displayName: m.displayName,
@@ -40205,6 +41584,10 @@ describe('createServeApp', () => {
         // After the upsert the route reconciles the live entry to the
         // authoritative persisted list, or the bridge's positional cap
         // diverges from the sidecar's authority cap past the list limit.
+        //
+        // 日本語
+        // upsert の後、ルートはライブエントリを権威ある永続リストに整合させる。そうしないと、リスト上限を超えたところでブリッジの
+        // 位置による上限とサイドカーの権威ある上限が食い違う。
         expect(
           bridge.setSessionPrsCalls.map((call) =>
             call.prs.map((p) => p.number),
@@ -40315,6 +41698,7 @@ describe('createServeApp', () => {
       expect(res.status).toBe(400);
       expect(res.body.code).toBe('invalid_metadata');
       // A rejected request must not leave a durable binding behind.
+      // 拒否されたリクエストは永続的なバインドを残してはならない。
       expect(await readSessionPrs(sidecarPath)).toBeNull();
     });
 
@@ -40369,6 +41753,10 @@ describe('createServeApp', () => {
       // when the registry has two entries (runtime resolution would
       // otherwise 404 the unknown id first, making the error contract
       // configuration-dependent).
+      //
+      // 日本語
+      // ゲートはランタイム解決より前にあるので、レジストリにエントリが 2 つあっても答えは 400 になる（さもないとランタイム解決が
+      // 未知の ID を先に 404 にし、エラー契約が構成に依存してしまう）。
       const secondaryBridge = fakeBridge();
       const { app } = createWorkspaceMetadataApp(secondaryBridge);
       const res = await auth(
@@ -40446,6 +41834,9 @@ describe('createServeApp', () => {
       ).send({ pr: { number: 9602, url: 'https://github.com/o/r/pull/9602' } });
       // The sidecar persists the full history, so the response echoes every
       // binding in binding order.
+      //
+      // 日本語
+      // サイドカーは全履歴を永続化するので、応答はすべてのバインドをバインド順に返す。
       expect(last.body.prs.map((p: { number: number }) => p.number)).toEqual([
         9600, 9601, 9602,
       ]);
@@ -40486,12 +41877,19 @@ describe('createServeApp', () => {
       expect(res.status).toBe(200);
       // The bridge (this-daemon memory) only knows 9001; the sidecar is the
       // complete history and wins the echo.
+      //
+      // 日本語
+      // ブリッジ（このデーモンのメモリ）は 9001 しか知らない。サイドカーが完全な履歴であり、返却内容で勝つ。
       expect(res.body.prs.map((p: { number: number }) => p.number)).toEqual([
         9000, 9002,
       ]);
       // The route re-hydrates the bridge entry from the sidecar BEFORE the
       // mutation, so the session_metadata_updated event the bridge publishes
       // carries the full history too, not just this daemon lifetime's share.
+      //
+      // 日本語
+      // ルートは変更の「前」にサイドカーからブリッジのエントリを補充し直すので、ブリッジが発行する session_metadata_updated イベントも
+      // このデーモン寿命の分だけでなく全履歴を持つ。
       expect(
         secondaryBridge.seedSessionPrsCalls.map((call) =>
           call.prs.map((p) => p.number),
@@ -40499,6 +41897,9 @@ describe('createServeApp', () => {
       ).toEqual([[9000]]);
       // …and reconciles the live entry to the persisted list AFTER the
       // upsert (see the primary metadata route).
+      //
+      // 日本語
+      // …そして upsert の「後」にライブエントリを永続リストに整合させる（プライマリのメタデータルート参照）。
       expect(
         secondaryBridge.setSessionPrsCalls.map((call) =>
           call.prs.map((p) => p.number),
@@ -40539,6 +41940,10 @@ describe('createServeApp', () => {
         // The binding lands at the located (archived) state only — no
         // orphan in the active chats dir that an unarchive would later
         // conflict with.
+        //
+        // 日本語
+        // バインドは特定された（アーカイブ済みの）状態にだけ着地する — アクティブなチャットのディレクトリに孤児を残さないので、
+        // 後でアーカイブ解除しても競合しない。
         const archived = await readSessionPrs(archivedSidecar);
         expect(archived?.map((p) => p.number)).toEqual([9517]);
         expect(await readSessionPrs(activeSidecar)).toBeNull();
@@ -40833,6 +42238,9 @@ describe('createServeApp', () => {
           );
           // A persisted rename changes what the catalog serves, so it must
           // advance the same revision the live rename path marks.
+          //
+          // 日本語
+          // 永続化された名前変更はカタログが返す内容を変えるので、ライブの名前変更経路が付けるのと同じリビジョンを進めなければならない。
           expect(
             secondaryBridge.getSessionCatalogVersion().revision,
           ).toBeGreaterThan(versionBefore.revision);
@@ -40848,6 +42256,11 @@ describe('createServeApp', () => {
       // BOTH succeed. The sidecar write must run first: when it fails, the
       // client receives a total-failure response, and nothing durable may
       // be left behind unannounced.
+      //
+      // 日本語
+      // ライブでないセッションへの displayName+pr の複合 PATCH は 2 つの書き込みを順に永続化し、両方が成功してからカタログの
+      // リビジョンを進める。サイドカーの書き込みを先に行わなければならない: それが失敗するとクライアントは全体失敗の応答を受け取り、
+      // 告知されない永続的な変更が残ってはならない。
       const runtimeBaseDir = await fsp.mkdtemp(
         path.join(os.tmpdir(), 'qwen-workspace-metadata-prfail-'),
       );
@@ -40888,6 +42301,9 @@ describe('createServeApp', () => {
       );
       // Force the sidecar write to fail: a directory squatting the file
       // path makes both the read and the write fail with EISDIR.
+      //
+      // 日本語
+      // サイドカーの書き込みを強制的に失敗させる: ファイルパスに居座るディレクトリにより、読み取りも書き込みも EISDIR で失敗する。
       await fsp.mkdir(sidecarPath, { recursive: true });
 
       try {
@@ -40903,6 +42319,9 @@ describe('createServeApp', () => {
         expect(res.status).toBe(500);
         // The failed sidecar write must not strand a durable rename that
         // the 500 response never announces.
+        //
+        // 日本語
+        // 失敗したサイドカー書き込みが、500 応答では告知されない永続的な名前変更を取り残してはならない。
         expect(await fsp.readFile(filePath, 'utf8')).not.toContain(
           'Doomed rename',
         );
@@ -40912,6 +42331,9 @@ describe('createServeApp', () => {
 
         // CONTROL: once the sidecar path is writable, the same combined
         // request applies both mutations and advances the catalog revision.
+        //
+        // 日本語
+        // 対照: サイドカーのパスが書き込み可能になれば、同じ複合リクエストは両方の変更を適用し、カタログのリビジョンを進める。
         await fsp.rm(sidecarPath, { recursive: true, force: true });
         const retry = await auth(
           request(app).patch(
@@ -40993,6 +42415,9 @@ describe('createServeApp', () => {
         });
         // Neither the 404 nor the 409 path renames anything, so neither may
         // advance the catalog revision.
+        //
+        // 日本語
+        // 404 経路も 409 経路も何も名前変更しないので、どちらもカタログのリビジョンを進めてはならない。
         expect(secondaryBridge.getSessionCatalogVersion().revision).toBe(
           versionBefore.revision,
         );
@@ -41163,6 +42588,7 @@ describe('createServeApp', () => {
     });
   });
 
+  // 【補足】ベアラートークン認証（Authorization: Bearer）の検証。
   describe('bearer auth', () => {
     it('is open by default (loopback developer convenience)', async () => {
       const app = createServeApp(baseOpts);
@@ -41178,6 +42604,11 @@ describe('createServeApp', () => {
     // middleware so liveness probes work without credentials.
     // `/capabilities` is the cheapest endpoint that still goes through
     // the auth chain.
+    //
+    // 日本語
+    // これら認証拒否テストのプローブ先を `/health` から `/capabilities` に切り替えた。#3889 のレビュー A8dZT により、
+    // liveness プローブが資格情報なしで動くよう `/health` は意図的にベアラーミドルウェアより「前」に登録されているため。
+    // `/capabilities` は認証チェーンを通る最も安価なエンドポイントである。
     it('rejects missing Authorization header when token is set', async () => {
       const app = createServeApp({ ...baseOpts, token: 'secret' });
       const res = await request(app)
@@ -41237,6 +42668,11 @@ describe('createServeApp', () => {
       // apply to `/health` (registered before /health), so this is
       // not a way to bypass DNS rebinding or browser-origin
       // protection.
+      //
+      // 日本語
+      // #3889 のレビュー A8dZT による — `createServeApp` の登録順で `/health` は `bearerAuth` より前にあるので、デーモンがトークン付きで
+      // 起動されていても、資格情報なしのプローブは 200 を得る。CORS 拒否と Host の許可リストは `/health` にも適用される（/health より前に登録）ので、
+      // これは DNS リバインディングやブラウザオリジン保護を回避する手段にはならない。
       const app = createServeApp({ ...baseOpts, token: 'secret' });
       const res = await request(app)
         .get('/health')
@@ -41273,6 +42709,10 @@ describe('createServeApp', () => {
       // would defeat that on shared dev hosts. Boot-time check in
       // `runQwenServe` guarantees a token whenever the flag is on,
       // so this 401 is reachable only under operator opt-in.
+      //
+      // 日本語
+      // `--require-auth` の目的はループバック既定を堅牢化することであり、未認証の `/health` の例外は共有開発ホストでそれを損なう。
+      // `runQwenServe` の起動時チェックがフラグ有効時には必ずトークンを保証するので、この 401 は運用者がオプトインした場合にのみ到達しうる。
       const app = createServeApp({
         ...baseOpts,
         token: 'secret',
@@ -41291,6 +42731,7 @@ describe('createServeApp', () => {
     });
   });
 
+  // 【補足】組み立てられたミドルウェア列の境界（アクセスログ、Host 検査、CORS の順序とログ出力）の検証。
   describe('assembled middleware boundaries', () => {
     it('mounts rate limiting after auth and exposes the limiter on app locals', async () => {
       const app = createServeApp({
@@ -41350,6 +42791,10 @@ describe('createServeApp', () => {
       // their 403 short-circuits are recorded like every other reject; a
       // mount below either gate would silently drop the audit trail for
       // rebinding and cross-origin attempts.
+      //
+      // 日本語
+      // アクセスログは hostAllowlist と CORS の壁より前にマウントされるので、それらの 403 の短絡も他の拒否と同様に記録される。
+      // どちらかのゲートより下にマウントすると、リバインディングやクロスオリジンの試行の監査証跡が黙って失われる。
       const daemonLog = fakeDaemonLog();
       const app = createServeApp(
         { ...baseOpts, token: 'secret', hostname: '0.0.0.0' },
@@ -41375,6 +42820,10 @@ describe('createServeApp', () => {
       // The primary Host gate is live on loopback binds (non-loopback binds
       // pass it through by design and rely on the bearer gate), so the
       // rebinding reject is pinned there.
+      //
+      // 日本語
+      // プライマリの Host ゲートはループバックバインドで有効（非ループバックバインドは設計上素通しし、ベアラーゲートに頼る）なので、
+      // リバインディングの拒否はそちらで固定する。
       vi.mocked(daemonLog.warn).mockClear();
       const loopbackApp = createServeApp(
         { ...baseOpts, token: 'secret' },
@@ -41398,6 +42847,10 @@ describe('createServeApp', () => {
       // Wall rejects draw from a separate small budget, so a credential-less
       // host sustaining a reject flood can no longer starve the operator's
       // own lines behind the aggregate warning.
+      //
+      // 日本語
+      // 壁による拒否は別の小さな予算から引かれるので、資格情報のないホストが拒否の洪水を続けても、運用者自身のログ行が
+      // 集約警告の後ろで枯渇することはもうない。
       const daemonLog = fakeDaemonLog();
       const app = createServeApp(
         { ...baseOpts, token: 'secret', hostname: '0.0.0.0' },
@@ -41423,6 +42876,7 @@ describe('createServeApp', () => {
         expect.objectContaining({ route: 'GET /capabilities', status: 200 }),
       );
       // Wall rejects are still individually logged — from their own budget.
+      // 壁による拒否も引き続き個別にログされる — 専用の予算から。
       expect(
         vi
           .mocked(daemonLog.warn)
@@ -41438,6 +42892,9 @@ describe('createServeApp', () => {
       // Same flood shape through the `Origin: null` arm — sandboxed iframes
       // and cross-origin redirects send exactly this, so the marker must
       // cover it too.
+      //
+      // 日本語
+      // `Origin: null` 側を通る同じ形の洪水 — サンドボックス化された iframe やクロスオリジンのリダイレクトはまさにこれを送るので、マーカーはこれもカバーしなければならない。
       const daemonLog = fakeDaemonLog();
       const app = createServeApp(
         { ...baseOpts, token: 'secret', hostname: '0.0.0.0' },
@@ -41480,9 +42937,14 @@ describe('createServeApp', () => {
       // when the body exceeds the configured limit. The Express
       // error middleware special-cases this to a structured 413
       // response instead of falling through to a misleading 500.
+      //
+      // 日本語
+      // body-parser はボディが設定上限を超えると `{status: 413, type: 'entity.too.large'}` を発生させる。Express のエラー
+      // ミドルウェアはこれを特別扱いし、誤解を招く 500 に落とすのではなく構造化された 413 応答にする。
       const bridge = fakeBridge();
       const app = createServeApp(baseOpts, undefined, { bridge });
       // 11 MB of `x` characters > 10 MB body-parser limit
+      // `x` 文字 11 MB > body-parser の上限 10 MB
       const oversize = 'x'.repeat(11 * 1024 * 1024);
       const res = await request(app)
         .post('/session')
@@ -41492,10 +42954,12 @@ describe('createServeApp', () => {
       expect(res.status).toBe(413);
       expect(res.body).toEqual({ error: 'Request body too large (max 10 MB)' });
       // Body parser short-circuits before the route handler runs.
+      // body-parser はルートハンドラーが動く前に短絡する。
       expect(bridge.calls).toHaveLength(0);
     });
   });
 
+  // 【補足】深いヘルスチェック（/health?deep=1）と、その activeWork などの集計の意味論の検証。
   describe('GET /health?deep=1 (chiga0 Risk 3)', () => {
     it('default /health stays cheap (no bridge touch)', async () => {
       const bridge = fakeBridge();
@@ -41570,6 +43034,10 @@ describe('createServeApp', () => {
         // No covered session, so the boolean rests on nothing stale. Null here
         // would read as infinitely stale to a controller with a freshness floor
         // and make an idle daemon permanently un-restartable.
+        //
+        // 日本語
+        // 対象となるセッションがないので、この真偽値は古い情報に依存していない。ここで null を返すと、鮮度の下限を持つ
+        // コントローラーには無限に古いと読まれ、アイドルなデーモンが永遠に再起動不能になってしまう。
         activeWorkStaleMs: 0,
         connectedClients: 0,
         channelAlive: false,
@@ -41635,6 +43103,9 @@ describe('createServeApp', () => {
         activeWork: { get: () => true },
         // Sessions this runtime cannot vouch for drag the daemon-wide grade
         // down, because `activeWork` is an OR across all of them.
+        //
+        // 日本語
+        // このランタイムが保証できないセッションはデーモン全体の評価を下げる。`activeWork` はそれら全体の OR だからである。
         activeWorkCoverage: {
           get: () => ({
             total: 3,
@@ -41692,6 +43163,10 @@ describe('createServeApp', () => {
       // Nothing to report, so this runtime vouches for everything it has —
       // vacuously. Grading per runtime and combining the grades would let that
       // count as evidence about the *other* runtime's sessions.
+      //
+      // 日本語
+      // 報告するものがないので、このランタイムは自分の持つすべてを（空虚に）保証する。ランタイムごとに評価して組み合わせると、
+      // それが「別の」ランタイムのセッションに関する証拠として数えられてしまう。
       const emptyBridge = fakeBridge();
       const unsupportedBridge = fakeBridge();
       Object.defineProperties(unsupportedBridge, {
@@ -41699,6 +43174,10 @@ describe('createServeApp', () => {
         activeWork: { get: () => false },
         // Two live sessions, neither on a channel that negotiated reporting:
         // `activeWork: false` here means "nobody told me", not "nothing runs".
+        //
+        // 日本語
+        // ライブセッションが 2 つあるが、どちらも報告をネゴシエートしたチャネル上にない: ここでの `activeWork: false` は
+        // 「何も動いていない」ではなく「誰も教えてくれなかった」を意味する。
         activeWorkCoverage: {
           get: () => ({
             total: 2,
@@ -41736,6 +43215,9 @@ describe('createServeApp', () => {
           activeWork: false,
           // `none`, not `partial`: no session anywhere is covered, which is the
           // one case where a controller must not act on `activeWork` at all.
+          //
+          // 日本語
+          // `partial` ではなく `none`: どこのセッションも対象になっていない。これはコントローラーが `activeWork` に一切基づいて行動してはならない唯一のケース。
           activeWorkReporting: 'none',
           activeWorkStaleMs: 0,
         });
@@ -41839,6 +43321,7 @@ describe('createServeApp', () => {
 
     it('deep=1 returns 503 when bridge state access throws', async () => {
       // Simulate a wedged bridge by replacing the getter to throw.
+      // getter を例外を投げるものに置き換えて、固まった（wedged）ブリッジを模す。
       const bridge = fakeBridge();
       Object.defineProperty(bridge, 'sessionCount', {
         get() {
@@ -41905,6 +43388,10 @@ describe('createServeApp', () => {
       // Voice is advertised even with a token configured: browsers authenticate
       // the WS via the `qwen-bearer.*` subprotocol, so the token no longer
       // suppresses the capability.
+      //
+      // 日本語
+      // トークンが設定されていても音声は広告される: ブラウザは `qwen-bearer.*` サブプロトコルで WS を認証するので、
+      // トークンはもう capability を抑止しない。
       expect(withAuth.body.capabilities.features).toContain('voice_transcribe');
     });
 
@@ -42107,6 +43594,7 @@ describe('createServeApp', () => {
     });
   });
 
+  // 【補足】外部チャネル（Slack 等）からの Webhook 受信ルートの検証。
   describe('POST /channels/:channelName/webhooks/:source', () => {
     it('isolates webhook configs across workspace sources', async () => {
       const previousQwenHome = process.env['QWEN_HOME'];
@@ -42724,6 +44212,7 @@ describe('createServeApp', () => {
     });
   });
 
+  // 【補足】--max-sessions によるセッション数上限の検証。
   describe('session limit (chiga0 Rec 3 — --max-sessions)', () => {
     it('503 + Retry-After + structured error when bridge throws SessionLimitExceededError', async () => {
       const bridge = fakeBridge({
@@ -42820,6 +44309,7 @@ describe('createServeApp', () => {
   });
 });
 
+// 【補足】SSE のキープアライブ間隔の算出関数の単体テスト。
 describe('computeKeepaliveIntervalMs', () => {
   it('keeps the first heartbeat inside small custom idle windows', () => {
     expect(computeKeepaliveIntervalMs(10_000)).toBe(5_000);
@@ -42834,9 +44324,14 @@ describe('computeKeepaliveIntervalMs', () => {
   });
 });
 
+// 【補足】ここからは runQwenServe()（実際に HTTP サーバーを listen して起動する入口）のテスト。起動時のオプション検証
+// （ホスト名・トークン・上限値など）、環境変数の扱い、終了処理（close / シグナル）を本物のソケットで確認する。
 describe('runQwenServe', () => {
   // Some CI containers disable IPv6 entirely; binding ::1 then fails with
   // EADDRNOTAVAIL.
+  //
+  // 日本語
+  // 一部の CI コンテナは IPv6 を完全に無効化しており、その場合 ::1 へのバインドは EADDRNOTAVAIL で失敗する。
   const hasIpv6Loopback = Object.values(os.networkInterfaces()).some(
     (addresses) =>
       addresses?.some(
@@ -42853,6 +44348,10 @@ describe('runQwenServe', () => {
     );
     // Keep real scheduled task state out of startup/shutdown tests; otherwise a
     // developer's ~/.qwen/scheduled_tasks.json could rehydrate sessions here.
+    //
+    // 日本語
+    // 本物のスケジュール済みタスクの状態を起動/終了テストから締め出す。そうしないと開発者の ~/.qwen/scheduled_tasks.json が
+    // ここでセッションを復元しうる。
     Storage.setRuntimeBaseDir(runtimeDir);
   });
 
@@ -42868,6 +44367,9 @@ describe('runQwenServe', () => {
     }
     // Scrub any env vars individual tests may have set so leftover
     // state can't leak into the next test in this worker.
+    //
+    // 日本語
+    // 個々のテストが設定した環境変数を消し、残った状態がこのワーカー内の次のテストへ漏れないようにする。
     delete process.env['QWEN_SERVER_TOKEN'];
     delete process.env['QWEN_SERVE_PROMPT_DEADLINE_MS'];
     delete process.env['QWEN_SERVE_WRITER_IDLE_TIMEOUT_MS'];
@@ -42878,6 +44380,11 @@ describe('runQwenServe', () => {
     // longer refuses; it generates a per-process bearer and gates every API
     // route with it. The fail-closed half moved to the explicitly-empty case
     // below — generation must never revive an operator's deliberate ''.
+    //
+    // 日本語
+    // 契約の変更（リモートのクイックスタート）: トークンなしの非ループバックバインドはもう拒否しない。プロセスごとのベアラーを生成し、
+    // すべての API ルートをそれでゲートする。フェイルクローズ側は下の「明示的に空」のケースへ移った — 生成によって運用者が
+    // 意図的に指定した '' を復活させてはならない。
     delete process.env['QWEN_SERVER_TOKEN'];
     handle = await runQwenServe({
       hostname: '0.0.0.0',
@@ -42949,6 +44456,9 @@ describe('runQwenServe', () => {
   it('refuses to start with --require-auth on loopback when no token configured (#4175 PR 15)', async () => {
     // Boot-loud check: silently dropping the flag would leave the
     // operator believing loopback is hardened when it isn't.
+    //
+    // 日本語
+    // 起動時に大きく失敗させるチェック: フラグを黙って落とすと、運用者はループバックが堅牢化されていないのにされていると思い込む。
     await expect(
       runQwenServe({
         hostname: '127.0.0.1',
@@ -43140,6 +44650,11 @@ describe('runQwenServe', () => {
   // yargs CLI handler. Embedded callers (other tools wrapping the
   // daemon, deps.bridge test injection) silently produced an uncapped
   // child pre-fix despite requesting enforce.
+  //
+  // 日本語
+  // PR 14 の修正（レビュー #4247）: runQwenServe は文書化された埋め込み用エントリポイントなので、予算の検証は yargs の
+  // CLI ハンドラーだけでなくここにもなければならない。修正前は、埋め込み呼び出し元（デーモンを包む他ツール、deps.bridge による
+  // テスト注入）が enforce を要求しても、黙って上限なしの子プロセスを生成していた。
   it('rejects non-positive mcpClientBudget (#4175 PR 14)', async () => {
     await expect(
       runQwenServe({
@@ -43173,6 +44688,10 @@ describe('runQwenServe', () => {
   // Issue #4514 T2.9: same boot-validation contract as mcpClientBudget
   // — embedded callers must hit the same fail-loud TypeError as the
   // CLI handler, not a silent uncapped daemon.
+  //
+  // 日本語
+  // Issue #4514 T2.9: mcpClientBudget と同じ起動時検証の契約 — 埋め込み呼び出し元も CLI ハンドラーと同じく大きく失敗する
+  // TypeError に当たるべきで、黙って上限なしのデーモンになってはならない。
   it.each([
     ['zero', 0],
     ['negative', -5],
@@ -43235,12 +44754,17 @@ describe('runQwenServe', () => {
     // expecting "effectively no cap" would otherwise see every prompt
     // 504 instantly. Boot-loud rejection with a clear error pointing
     // at the cap prevents the footwound.
+    //
+    // 日本語
+    // Node は 2^31-1 ms を超える setTimeout の遅延を TimeoutOverflowWarning 付きで黙って 1ms に縮める — 「実質上限なし」を
+    // 期待して 30 日を設定した運用者は、すべてのプロンプトが即座に 504 になるのを見ることになる。上限を指す明確なエラーで
+    // 起動時に大きく拒否し、この自滅を防ぐ。
     await expect(
       runQwenServe({
         hostname: '127.0.0.1',
         port: 0,
         mode: 'http-bridge',
-        promptDeadlineMs: 2_147_483_648, // one over 2^31 - 1
+        promptDeadlineMs: 2_147_483_648, // one over 2^31 - 1 （2^31 - 1 より 1 大きい）
       }),
     ).rejects.toThrow(/Exceeds maximum JS timer delay/);
   });
@@ -43260,6 +44784,9 @@ describe('runQwenServe', () => {
 
   // Env-var scrub for these tests is handled by `afterEach` above —
   // no `try/finally` per test needed.
+  //
+  // 日本語
+  // これらのテストの環境変数の掃除は上の `afterEach` が担うので、テストごとの `try/finally` は不要。
   it.each([
     ['empty string', ''],
     ['whitespace only', '   '],
@@ -43296,6 +44823,10 @@ describe('runQwenServe', () => {
     // Pin the env-fallback shape end-to-end: env var → ServeOptions
     // field → /capabilities advertises the conditional tag. Closes
     // the "no tests at all" gap wenshao flagged on `parseDeadlineEnv`.
+    //
+    // 日本語
+    // 環境変数フォールバックの形をエンドツーエンドで固定する: 環境変数 → ServeOptions のフィールド → /capabilities が条件付きタグを
+    // 広告する。wenshao が `parseDeadlineEnv` に指摘した「テストが一切ない」穴を塞ぐ。
     process.env['QWEN_SERVE_PROMPT_DEADLINE_MS'] = '30000';
     handle = await runQwenServe({
       hostname: '127.0.0.1',
@@ -43314,6 +44845,11 @@ describe('runQwenServe', () => {
   // `runQwenServe` would have passed all existing tests. Mirror the
   // prompt-deadline env-var plumbing while preserving writer-idle's
   // larger arithmetic-only budget range.
+  //
+  // 日本語
+  // wenshao のレビュー #4530 インライン #5: 兄弟の環境変数 `QWEN_SERVE_WRITER_IDLE_TIMEOUT_MS` には専用のカバレッジがまったくなかった —
+  // `runQwenServe` で誤った環境変数名を読むコピペミスがあっても既存テストはすべて通っていた。プロンプト期限の環境変数の配管を
+  // 真似つつ、writer-idle のより大きな算術上の予算範囲は保つ。
   it('rejects invalid QWEN_SERVE_WRITER_IDLE_TIMEOUT_MS env var at boot (#4514 T2.9)', async () => {
     process.env['QWEN_SERVE_WRITER_IDLE_TIMEOUT_MS'] = 'abc';
     await expect(
@@ -43360,8 +44896,16 @@ describe('runQwenServe', () => {
   // (b) a pre-existing process.env value survives runQwenServe
   // calls unrelated to MCP overrides (proving runQwenServe is no
   // longer the source of env mutation).
+  //
+  // 日本語
+  // Round 6（wenshao R5 line 216）: R3 の `process.env` 変更テストを置き換えた。`runQwenServe` は今、グローバルな `process.env` を
+  // 書き換えるのではなく、`BridgeOptions.childEnvOverrides` 経由でハンドルごとの環境変数上書きを渡す — そうすることで同時に動く
+  // 埋め込みデーモン同士が互いの MCP 予算の環境変数を汚染しない。下の 2 テストは (a) runQwenServe が process.env に触れないこと、
+  // (b) MCP 上書きと無関係な runQwenServe 呼び出しで既存の process.env の値が残ること（runQwenServe がもはや環境変数変更の
+  // 発生源ではないことの証明）をアサートする。
   it('does not mutate process.env when caller provides mcp budget options (#4247 R6 line 216)', async () => {
     // Sanity-check: no MCP env vars set before.
+    // 健全性チェック: 事前に MCP の環境変数は設定されていない。
     delete process.env['QWEN_SERVE_MCP_CLIENT_BUDGET'];
     delete process.env['QWEN_SERVE_MCP_BUDGET_MODE'];
     handle = await runQwenServe({
@@ -43374,6 +44918,10 @@ describe('runQwenServe', () => {
     // Pre-R6 this leaked into global process.env. Post-R6 the values
     // travel via `BridgeOptions.childEnvOverrides` closure → only
     // the spawned ACP child sees them.
+    //
+    // 日本語
+    // R6 以前はこれがグローバルな process.env に漏れていた。R6 以降、値は `BridgeOptions.childEnvOverrides` のクロージャ経由で運ばれ、
+    // 起動された ACP 子プロセスだけがそれを見る。
     expect(process.env['QWEN_SERVE_MCP_CLIENT_BUDGET']).toBeUndefined();
     expect(process.env['QWEN_SERVE_MCP_BUDGET_MODE']).toBeUndefined();
   });
@@ -43387,6 +44935,12 @@ describe('runQwenServe', () => {
     // shell BEFORE starting the daemon, it stays in their process
     // env (and gets ignored by this daemon's child, which receives
     // `undefined` via overrides to scrub it on spawn).
+    //
+    // 日本語
+    // R6 以前は「省略時に消す」コード経路がこれらを process.env から delete していた。R6 以降 runQwenServe は process.env に一切触れず、
+    // 上書き機構がブリッジの spawn ファクトリ内でハンドル単位に「消去」を処理する。よって運用者がデーモン起動前にシェルで
+    // QWEN_SERVE_MCP_CLIENT_BUDGET を export していた場合、それは運用者のプロセス環境に残る（そしてこのデーモンの子プロセスでは
+    // 無視される。子は上書きで `undefined` を受け取り、spawn 時に消去されるため）。
     process.env['QWEN_SERVE_MCP_CLIENT_BUDGET'] = '99';
     try {
       handle = await runQwenServe({
@@ -43394,6 +44948,7 @@ describe('runQwenServe', () => {
         port: 0,
         mode: 'http-bridge',
         // No mcpClientBudget — override will scrub the var on spawn.
+        // mcpClientBudget なし — 上書きが spawn 時にこの変数を消去する。
       });
       expect(process.env['QWEN_SERVE_MCP_CLIENT_BUDGET']).toBe('99');
     } finally {
@@ -43411,6 +44966,7 @@ describe('runQwenServe', () => {
     });
     const port = (handle.server.address() as { port: number }).port;
     // Token-required everywhere, including /health.
+    // /health を含め、どこでもトークン必須。
     const noAuth = await fetch(`http://127.0.0.1:${port}/health`);
     expect(noAuth.status).toBe(401);
     const withAuth = await fetch(`http://127.0.0.1:${port}/health`, {
@@ -43431,6 +44987,10 @@ describe('runQwenServe', () => {
     // over generation, and must be the credential the API authenticates
     // against (a regression that dropped the env read would silently swap
     // in a generated token and 401 every configured client).
+    //
+    // 日本語
+    // 環境変数という出所をエンドツーエンドで固定する: 運用者が与えたトークンは生成より優先され、API が認証に使う資格情報で
+    // なければならない（環境変数の読み取りを落とす退行があると、生成トークンに黙ってすり替わり、設定済みのすべてのクライアントが 401 になる）。
     expect(handle.resolvedToken).toBe('env-secret');
     const port = (handle.server.address() as { port: number }).port;
     const noAuth = await fetch(`http://127.0.0.1:${port}/capabilities`);
@@ -43464,6 +45024,12 @@ describe('runQwenServe', () => {
     // bricked every request. Fix treats 0 / Infinity / non-finite as
     // "leave the property unset" so Node's default (no cap) actually
     // applies.
+    //
+    // 日本語
+    // 修正前のバグ: ドキュメントは「0 で無効化」と書き、コードは `server.maxConnections = opts.maxConnections ?? 256` だったが、
+    // Node 22 では `server.maxConnections = 0` にするとリスナーが「すべての」接続を拒否する。文書どおり無効化した運用者は、
+    // きれいに起動するのにすべてのリクエストを黙って受け付けないデーモンを得ていた。修正では 0 / Infinity / 非有限値を
+    // 「プロパティを設定しない」と扱い、Node の既定（上限なし）が実際に適用されるようにした。
     handle = await runQwenServe({
       hostname: '127.0.0.1',
       port: 0,
@@ -43476,6 +45042,9 @@ describe('runQwenServe', () => {
     expect(await res.json()).toEqual({ status: 'ok' });
     // And `server.maxConnections` should be the Node default
     // (undefined / unset), NOT 0.
+    //
+    // 日本語
+    // そして `server.maxConnections` は 0 ではなく Node の既定（undefined / 未設定）であるべき。
     expect(handle.server.maxConnections).not.toBe(0);
   });
 
@@ -43506,6 +45075,9 @@ describe('runQwenServe', () => {
   it('--max-connections NaN/negative throws at boot (BUF9-)', async () => {
     // Silent fail-OPEN on a CLI typo would weaken the DoS guard.
     // Boot-loud is the right behavior for an unparseable cap.
+    //
+    // 日本語
+    // CLI の打ち間違いで黙ってフェイルオープンすると DoS 対策が弱まる。解析できない上限値には起動時に大きく失敗するのが正しい。
     await expect(
       runQwenServe({
         hostname: '127.0.0.1',
@@ -43528,6 +45100,10 @@ describe('runQwenServe', () => {
     // The previous Set lookup was case-sensitive, so `Localhost` was
     // treated as non-loopback and refused to boot without a token.
     // Fix lowercases the operator-supplied hostname before lookup.
+    //
+    // 日本語
+    // 以前の Set による検索は大文字小文字を区別したので、`Localhost` は非ループバック扱いになり、トークンなしでは起動を拒否していた。
+    // 修正では運用者が指定したホスト名を検索前に小文字化する。
     handle = await runQwenServe({
       hostname: 'Localhost',
       port: 0,
@@ -43542,6 +45118,10 @@ describe('runQwenServe', () => {
       // Node's app.listen wants the unbracketed IPv6 literal — `[::1]`
       // would fail with ENOTFOUND. The fixup is in runQwenServe's
       // bind-time normalization.
+      //
+      // 日本語
+      // Node の app.listen はブラケットなしの IPv6 リテラルを要求する — `[::1]` だと ENOTFOUND で失敗する。修正は runQwenServe の
+      // バインド時の正規化にある。
       handle = await runQwenServe({
         hostname: '[::1]',
         port: 0,
@@ -43552,6 +45132,9 @@ describe('runQwenServe', () => {
       if (typeof addr === 'object' && addr) {
         // Successfully bound — the string the OS reports is `::1` (no
         // brackets).
+        //
+        // 日本語
+        // バインド成功 — OS が報告する文字列は `::1`（ブラケットなし）。
         expect(
           addr.address === '::1' || addr.address === '::ffff:127.0.0.1',
         ).toBe(true);
@@ -43564,6 +45147,10 @@ describe('runQwenServe', () => {
     // URL form with the bind args. The previous bracket-strip would have
     // mangled to `2001:db8::1]:8080` and let Node ENOTFOUND. Catch it
     // upstream with a clear error pointing at the right separation.
+    //
+    // 日本語
+    // `--hostname [2001:db8::1]:8080` と入力する運用者は URL の形とバインド引数を混同している。以前のブラケット除去では
+    // `2001:db8::1]:8080` に崩れ、Node が ENOTFOUND になっていた。正しい分け方を示す明確なエラーで上流で捕まえる。
     await expect(
       runQwenServe({
         hostname: '[2001:db8::1]:8080',
@@ -43579,6 +45166,10 @@ describe('runQwenServe', () => {
     // `formatHostForUrl` (treated as IPv6 because of the `:`) and
     // produce a misleading `[localhost:4170]:port` URL, then fail
     // at `app.listen()` with ENOTFOUND. Catch upstream.
+    //
+    // 日本語
+    // 事前チェックがないと、`localhost:4170` は `formatHostForUrl` に流れ（`:` のせいで IPv6 扱い）、誤解を招く `[localhost:4170]:port` の
+    // URL を作った後、`app.listen()` で ENOTFOUND になる。上流で捕まえる。
     await expect(
       runQwenServe({
         hostname: 'localhost:4170',
@@ -43597,6 +45188,7 @@ describe('runQwenServe', () => {
     ).rejects.toThrow(/Invalid --hostname "127\.0\.0\.1:4170"/);
     if (hasIpv6Loopback) {
       // But raw IPv6 (multiple colons) still works.
+      // ただし生の IPv6（コロンが複数）は引き続き動く。
       handle = await runQwenServe({
         hostname: '::1',
         port: 0,
@@ -43610,6 +45202,10 @@ describe('runQwenServe', () => {
     // Node's `listen('')` is interpreted as "all interfaces". An operator
     // typing `[]` clearly meant something specific, not wildcard — fail
     // loudly instead of silently exposing the daemon on every interface.
+    //
+    // 日本語
+    // Node の `listen('')` は「全インターフェース」と解釈される。`[]` と入力した運用者はワイルドカードではなく何か特定のものを
+    // 意図していたはずなので、すべてのインターフェースにデーモンを黙って公開するのではなく、大きく失敗させる。
     await expect(
       runQwenServe({
         hostname: '[]',
@@ -43628,6 +45224,11 @@ describe('runQwenServe', () => {
     // verify the route layer's canonicalization (not the bridge's),
     // making this a true E2E that doesn't require a real `qwen --acp`
     // child.
+    //
+    // 日本語
+    // 起動時の存在チェックが通るよう process.cwd() を使う — 実在する絶対ディレクトリなら何でもよい。ブリッジは起動時に一度これを
+    // 正規化し、`/capabilities.workspaceCwd` は生の入力ではなく正規形を返す。テストではここに偽のブリッジを注入するので、
+    // （ブリッジではなく）ルート層の正規化を検証することになり、本物の `qwen --acp` 子プロセスを必要としない真の E2E になる。
     const bridge = fakeBridge();
     handle = await runQwenServe(
       {
@@ -43644,6 +45245,9 @@ describe('runQwenServe', () => {
     ).json();
     // Canonical form per `canonicalizeWorkspace` — realpath of cwd
     // (handles symlinks like `/var` → `/private/var` on macOS).
+    //
+    // 日本語
+    // `canonicalizeWorkspace` による正規形 — cwd の realpath（macOS の `/var` → `/private/var` のようなシンボリックリンクを処理）。
     const expected = await import('node:fs').then((m) =>
       m.realpathSync.native(process.cwd()),
     );
@@ -43656,6 +45260,11 @@ describe('runQwenServe', () => {
     // pointed at a non-existent directory; every `POST /session`
     // would then spawn a `qwen --acp` child with that cwd and the
     // agent would fail with an opaque ENOENT.
+    //
+    // 日本語
+    // 起動時の stat チェックがないと、`canonicalizeWorkspace` の ENOENT 時の `path.resolve` へのフォールバックにより、存在しない
+    // ディレクトリを指したままデーモンが起動してしまう。その後すべての `POST /session` がその cwd で `qwen --acp` 子プロセスを起動し、
+    // エージェントは分かりにくい ENOENT で失敗する。
     await expect(
       runQwenServe({
         hostname: '127.0.0.1',
@@ -43676,6 +45285,12 @@ describe('runQwenServe', () => {
     // `statSync` resolves as path-from-current-drive-root and the
     // test would then see ENOENT instead of the expected
     // "not a directory" branch.
+    //
+    // 日本語
+    // デーモンを（ディレクトリではなく）ファイルに向けるのは運用者のミス — エージェントは子プロセス起動時に ENOTDIR で失敗する。
+    // より明確なエラーメッセージのため起動時に捕まえる。
+    // （`new URL(...).pathname` ではなく）`fileURLToPath` を使う — Windows では後者が先頭スラッシュ付きの `/C:/path/...` を返し、
+    // `statSync` はそれを現在のドライブのルートからのパスとして解決するので、テストは期待する「ディレクトリではない」分岐ではなく ENOENT を見てしまう。
     await expect(
       runQwenServe({
         hostname: '127.0.0.1',
@@ -43716,6 +45331,11 @@ describe('runQwenServe', () => {
     // PR 19 read routes. A regression that drops the `fsFactory`
     // injection (or that swaps in a different emit channel) shows
     // up here as either a 500 response or a missing audit event.
+    //
+    // 日本語
+    // `runQwenServe` がワークスペースのファイルシステム境界を構築し、その emit フックを `createServeApp` まで通し、その境界が
+    // 実際に PR 19 の新しい読み取りルートを駆動する、という契約を固定する。`fsFactory` の注入を落とす（あるいは別の emit チャネルに
+    // すり替える）退行は、500 応答か監査イベントの欠落としてここに現れる。
     const captured: BridgeEvent[] = [];
     const bridge = fakeBridge();
     const wsRoot = await fsp.mkdtemp(
@@ -43761,6 +45381,10 @@ describe('runQwenServe', () => {
     // The bridge can use an injected multi-root factory, but REST routes
     // still serialize primary-relative paths. Pin that REST gets the
     // primary-only factory built by runQwenServe instead of the injected one.
+    //
+    // 日本語
+    // ブリッジは注入されたマルチルートのファクトリを使えるが、REST ルートは引き続きプライマリ相対のパスをシリアライズする。
+    // REST が注入されたものではなく runQwenServe が作るプライマリ専用のファクトリを得ることを固定する。
     const sentinelMessage = 'sentinel-from-fake-factory';
     const fsFactory: WorkspaceFileSystemFactory = {
       assertCanWrite: () => {},
@@ -43834,6 +45458,10 @@ describe('runQwenServe', () => {
     // default here so a future contributor flipping it has to
     // rewrite this test, surfacing the security-relevant change
     // for review.
+    //
+    // 日本語
+    // 信頼の既定値は PR 20 の書き込みルートの動作を左右する（PR 19 は読み取りの意図しか使わないが）。将来誰かがそれを反転させたら
+    // このテストを書き直す必要があるよう既定値をここで固定し、セキュリティに関わる変更をレビューで目立たせる。
     const bridge = fakeBridge();
     const wsRoot = await fsp.mkdtemp(
       path.join(os.tmpdir(), 'qwen-runqwen-trust-'),
@@ -43853,6 +45481,10 @@ describe('runQwenServe', () => {
       // gate fires. Read intents pass under both trusted and
       // untrusted; the test signal is the absence of any
       // `untrusted_workspace` denial event in the captured stream.
+      //
+      // 日本語
+      // ファクトリの `assertTrustedForIntent` ゲートが発火するよう読み取りを実行する。読み取りの意図は信頼・未信頼どちらでも通る。
+      // テストのシグナルは、取得したストリームに `untrusted_workspace` の拒否イベントが一つもないこと。
       await fsp.writeFile(path.join(wsRoot, 'b.txt'), 'b');
       const port = (handle.server.address() as { port: number }).port;
       const res = await fetch(`http://127.0.0.1:${port}/file?path=b.txt`);
@@ -43878,6 +45510,12 @@ describe('runQwenServe', () => {
     // `deps.trustedWorkspace = false`, the factory's
     // `assertTrustedForIntent` rejects writes with
     // `untrusted_workspace` — exactly what PR 20 will rely on.
+    //
+    // 日本語
+    // PR 19 には書き込みルートがないので、変更を伴う意図に対する信頼ゲートの効果は HTTP では観測できない。代わりに runQwenServe が
+    // 作るのと同じファクトリを、runQwenServe が渡すのと同じ `trusted` 値で構築し、ゲートが作動することをアサートする。
+    // 契約: `deps.trustedWorkspace = false` のとき、ファクトリの `assertTrustedForIntent` は書き込みを `untrusted_workspace` で拒否する —
+    // まさに PR 20 が依存するもの。
     const wsRoot = await fsp.mkdtemp(
       path.join(os.tmpdir(), 'qwen-runqwen-untrust-'),
     );
@@ -43886,6 +45524,10 @@ describe('runQwenServe', () => {
       // changes the call shape (different deps order, different
       // fields), this test will start failing to type-check —
       // which is the point: the failure is the audit trail.
+      //
+      // 日本語
+      // runQwenServe の構築方法を真似る。`runQwenServe` が呼び出し形（依存の順序やフィールド）を変えると、このテストは型チェックで
+      // 失敗し始める — それが狙いで、その失敗が監査証跡になる。
       const { createWorkspaceFileSystemFactory } = await import(
         './fs/index.js'
       );
@@ -43896,11 +45538,13 @@ describe('runQwenServe', () => {
       });
       const fsApi = factory.forRequest({ route: 'TEST /op' });
       // Read still passes — read intents are always trusted.
+      // 読み取りは引き続き通る — 読み取りの意図は常に信頼される。
       await fsp.writeFile(path.join(wsRoot, 'a.txt'), 'a');
       const r = await fsApi.resolve('a.txt', 'read');
       const out = await fsApi.readText(r);
       expect(out.content).toBe('a');
       // Write throws untrusted_workspace.
+      // 書き込みは untrusted_workspace を投げる。
       const w = await fsApi.resolve('out.txt', 'write');
       await expect(fsApi.writeText(w, 'x')).rejects.toMatchObject({
         kind: 'untrusted_workspace',
@@ -43918,12 +45562,19 @@ describe('runQwenServe', () => {
     );
     // Three overlapping callers — without the cached promise each would
     // arm its own force-close timer and call bridge.shutdown again.
+    //
+    // 日本語
+    // 重なり合う 3 つの呼び出し元 — キャッシュされた Promise がないと、それぞれが自分の強制クローズタイマーを仕掛け、bridge.shutdown を再度呼んでしまう。
+    // 【補足】close() は同じ Promise を返す冪等な実装であることを検証している。
     const a = handle.close();
     const b = handle.close();
     const c = handle.close();
     await Promise.all([a, b, c]);
     // Subsequent call after settle should also resolve immediately and
     // not re-trigger shutdown.
+    //
+    // 日本語
+    // 確定後の呼び出しも即座に解決し、shutdown を再実行してはならない。
     await handle.close();
     handle = undefined;
     expect(bridge.shutdownCalls).toBe(1);
@@ -43939,11 +45590,18 @@ describe('runQwenServe', () => {
 
     // Open a long-lived SSE-like connection; without force-close the
     // listener's `server.close` would hang on this socket forever.
+    //
+    // 日本語
+    // 長寿命の SSE 風の接続を開く。強制クローズがないと、リスナーの `server.close` はこのソケットで永遠にハングする。
     const sseFetch = fetch(`http://127.0.0.1:${port}/session/dangle/events`);
 
     // close() is expected to resolve in well under the 5s force-close
     // window — but well above 0ms because the timer arms after bridge
     // shutdown. Just assert it resolves at all and observe roughly when.
+    //
+    // 日本語
+    // close() は 5 秒の強制クローズ窓より十分短く解決するはず — ただしタイマーはブリッジの shutdown 後に仕掛けられるので 0ms よりは十分長い。
+    // 解決すること自体をアサートし、おおよそいつ解決したかを観測する。
     const start = Date.now();
     await handle.close();
     handle = undefined;
@@ -43956,13 +45614,20 @@ describe('runQwenServe', () => {
     // The bound must stay under the pool's 60s testTimeout or vitest — not
     // the assertion — decides a hung close; 10x covers a force-close window
     // stretched by host contention while a real stall still fails the timeout.
+    //
+    // 日本語
+    // fakeBridge の subscribe ストリームは空なので SSE 応答はすぐに終わる。このアサーションは主に、close がライブ接続でハングしなかったことを
+    // 証明する。接続が開いたままでも 5 秒の強制クローズタイマーが解放してくれる。
+    // 上限はプールの 60 秒の testTimeout より短くなければならず、そうでないとハングした close を判定するのはアサーションではなく vitest になる。
+    // 10 倍あればホストの混雑で伸びた強制クローズ窓を吸収でき、本当に止まった場合はタイムアウトで失敗する。
     expectWithinLatencyBudget(elapsed, 5_500, { poolMultiplier: 10 });
     // Drain the fetch promise so vitest doesn't complain about open handles.
+    // vitest が開いたハンドルについて文句を言わないよう、fetch の Promise を最後まで消化する。
     try {
       const res = await sseFetch;
       await res.body?.cancel();
     } catch {
-      /* socket may be torn down by force-close */
+      /* socket may be torn down by force-close （強制クローズでソケットが破棄されることがある） */
     }
   });
 
@@ -43977,6 +45642,7 @@ describe('runQwenServe', () => {
     );
 
     // runQwenServe attaches one of each.
+    // runQwenServe はそれぞれ 1 つずつ取り付ける。
     expect(process.listenerCount('SIGINT')).toBe(sigintBefore + 1);
     expect(process.listenerCount('SIGTERM')).toBe(sigtermBefore + 1);
 
@@ -43988,6 +45654,11 @@ describe('runQwenServe', () => {
     // hitting Node's default termination behavior; this design detaches at
     // the end of `finish` so the `if (shuttingDown) return` guard is the
     // sole no-op path during the drain window.)
+    //
+    // 日本語
+    // ドレイン完了後、runQwenServe が追加したリスナーは消えている。（ドレイン中に外すと、終了中に来た 2 回目のシグナルが
+    // Node の既定の終了動作に当たってしまう。この設計では `finish` の最後で外すので、ドレインの窓の間は `if (shuttingDown) return`
+    // ガードが唯一の no-op 経路になる。）
     expect(process.listenerCount('SIGINT')).toBe(sigintBefore);
     expect(process.listenerCount('SIGTERM')).toBe(sigtermBefore);
   });
@@ -44002,6 +45673,14 @@ describe('runQwenServe', () => {
 // spy (clears via a delayed 'drain' emit), the stall-then-passthrough spy
 // (passes EVERY post-stall frame, unlike the helper's swallow model), and
 // the eviction-payload frame parser in the drain-stall test.
+//
+// 日本語
+// ── 共有の SSE リーパー（reaper）フィクスチャ（issue #17554、フォローアップ 4）──
+// リーパーのスイートはかつてほぼ同一の書き込みスパイ・期限付き読み取りループ・スロット解放のポーリングを貼り付けていた。
+// これらのヘルパーは、強制停止の書き込みモデル（停止後の書き込みを飲み込み、退去フレームは通すか例外を投げる）と期限付き
+// 読み取りループの唯一のコピーである。意図的にインラインのままにしている例外（ヘルパーのコピーではない）: 一回きりの
+// バックプレッシャー用スパイ（遅延した 'drain' の emit で解除）、停止後に素通しするスパイ（ヘルパーの飲み込みモデルと違い、
+// 停止後のフレームを「すべて」通す）、ドレイン停止テスト内の退去ペイロードのフレームパーサー。
 
 type SseWriteCallback = (error?: Error | null) => void;
 type SseWriteFn = (
@@ -44020,6 +45699,12 @@ const originalSseWrite = ServerResponse.prototype
  * terminal eviction frame keeps returning false. The eviction frame either
  * passes through to the real write ('pass', so a reading client sees it) or
  * throws EPIPE ('throw', driving the immediate-RST branch).
+ *
+ * 日本語
+ * 強制停止の書き込みスパイ: `stallMarker` を含む最初の書き込みはバックプレッシャー（backpressure）を報告して飲み込まれる
+ * （カーネルバッファは空のままなので、自然な drain で停止の印が消えることはない）。以後、終端の退去フレーム以外の書き込みは
+ * false を返し続ける。退去フレームは本物の write へ素通しする（'pass'、読み手のクライアントがそれを見る）か、EPIPE を投げる
+ * （'throw'、即時 RST の分岐を駆動する）。
  */
 function spyOnForcedSseStall(opts: {
   stallMarker: string;
@@ -44058,6 +45743,11 @@ function spyOnForcedSseStall(opts: {
  * pending read across wake ticks — a timed-out race reuses the same read
  * next iteration instead of abandoning it, so no frame is swallowed by a
  * dangling read promise.
+ *
+ * 日本語
+ * 期限で保護された SSE リーダー: 蓄積テキストにすべてのマーカーが現れるか、ストリームが終わるか、期限が過ぎるまで読む。
+ * 起床ティックをまたいで「1 つ」の保留中 read を保持する — タイムアウトした競争は次の反復で同じ read を再利用し、放棄しないので、
+ * 宙ぶらりんの read の Promise にフレームが飲み込まれることはない。
  */
 async function readSseUntilMarker(
   body: ReadableStream<Uint8Array>,
@@ -44098,6 +45788,10 @@ async function readSseUntilMarker(
  * Poll until the shared SSE slot count returns to baseline and, when a
  * server is given, all its connections are gone. A leaked slot never
  * converges; the final expectations fail with the actual counts.
+ *
+ * 日本語
+ * 共有の SSE スロット数がベースラインに戻り、サーバーが与えられていればその接続がすべてなくなるまでポーリングする。
+ * 漏れたスロットは決して収束せず、最後の期待値が実際の数とともに失敗する。
  */
 async function expectSseSlotReleased(
   beforeActive: number,
@@ -44123,6 +45817,8 @@ async function expectSseSlotReleased(
   expect(await connectionCount()).toBe(0);
 }
 
+// 【補足】SSE（Server-Sent Events）によるセッションイベント配信ルートの検証。フレーム形式、再開カーソル、秘匿、
+// エラーフレーム、遅いクライアントの退去（リーパー）などを扱う。
 describe('GET /session/:id/events (SSE)', () => {
   let handle: RunHandle | undefined;
 
@@ -44175,6 +45871,7 @@ describe('GET /session/:id/events (SSE)', () => {
         };
         yield { id: 2, v: 1, type: 'session_update', data: { foo: 'baz' } };
         // No more events; the stream stays open until the caller aborts.
+        // これ以上のイベントはない。呼び出し元が中断するまでストリームは開いたまま。
         await new Promise(() => {});
       },
     });
@@ -44196,6 +45893,10 @@ describe('GET /session/:id/events (SSE)', () => {
     // `toMatchObject` rather than `toEqual` because the SSE write
     // boundary stamps `_meta.serverTimestamp` (#4175 F4 prereq);
     // a dedicated test below pins that field's shape.
+    //
+    // 日本語
+    // `toEqual` ではなく `toMatchObject` を使う。SSE の書き込み境界が `_meta.serverTimestamp` を刻むため（#4175 F4 の前提）。
+    // そのフィールドの形は下の専用テストで固定している。
     expect(JSON.parse(frames[0]!.data!)).toMatchObject({
       id: 1,
       v: 1,
@@ -44211,6 +45912,10 @@ describe('GET /session/:id/events (SSE)', () => {
     // The daemon-side snapshot embeds every skill's full SKILL.md body for
     // ACP clients; the SSE surface must strip it while keeping the command
     // entries and the skill name list.
+    //
+    // 日本語
+    // デーモン側のスナップショットは ACP クライアント向けにすべてのスキルの SKILL.md 本文を丸ごと埋め込む。SSE の面では
+    // コマンドのエントリとスキル名の一覧は残しつつ、それを取り除かなければならない。
     const sharedUpdate = {
       sessionUpdate: 'available_commands_update',
       availableCommands: [
@@ -44289,6 +45994,7 @@ describe('GET /session/:id/events (SSE)', () => {
           .split('\n')
           .find((line) => line.startsWith('data: '));
         // Skip non-frame prelude lines such as `retry: 3000`.
+        // `retry: 3000` のようなフレームでない前置きの行は飛ばす。
         if (!dataLine) return undefined;
         return JSON.parse(dataLine.slice('data: '.length)) as {
           id?: number;
@@ -44306,6 +46012,9 @@ describe('GET /session/:id/events (SSE)', () => {
     expect(payloads).toHaveLength(2);
     // Pin the envelope the reshape must preserve (SSE id line, schema
     // version, session attribution) — review R3-2 mutant M1.
+    //
+    // 日本語
+    // 整形し直しで保たなければならない封筒（SSE の id 行、スキーマバージョン、セッションの帰属）を固定する — レビュー R3-2 のミュータント M1。
     expect(payloads[0]).toMatchObject({
       id: 1,
       v: 1,
@@ -44328,6 +46037,9 @@ describe('GET /session/:id/events (SSE)', () => {
     expect(res.text).not.toContain('x'.repeat(64));
     // Bus events are shared with other subscribers (e.g. the /acp pump);
     // the strip must reshape immutably, never mutate the source event.
+    //
+    // 日本語
+    // バスのイベントは他の購読者（例: /acp ポンプ）と共有されている。除去処理は不変に作り直すべきで、元のイベントを書き換えてはならない。
     expect(sharedUpdate._meta).toHaveProperty('availableSkillDetails');
   });
 
@@ -44693,6 +46405,10 @@ describe('GET /session/:id/events (SSE)', () => {
     // `res.destroy()` tears the client socket down before the server-side
     // 'close' listener runs, so the active-stream counter settles a tick
     // after the request promise rejects.
+    //
+    // 日本語
+    // `res.destroy()` はサーバー側の 'close' リスナーが動く前にクライアントソケットを破棄するので、アクティブストリームの
+    // カウンターはリクエストの Promise が reject された 1 ティック後に落ち着く。
     await vi.waitFor(() => {
       expect(getActiveSseCount()).toBe(beforeActive);
     });
@@ -44972,6 +46688,9 @@ describe('GET /session/:id/events (SSE)', () => {
       ).toBeGreaterThan(0);
       // The eviction must also free the shared occupancy slot
       // (issue #17554 follow-up 4).
+      //
+      // 日本語
+      // 退去は共有の占有スロットも解放しなければならない（issue #17554 フォローアップ 4）。
       await expectSseSlotReleased(beforeActive);
     } finally {
       writeSpy.mockRestore();
@@ -45042,6 +46761,11 @@ describe('GET /session/:id/events (SSE)', () => {
     // getSessionEventEpoch lookup throws SessionNotFoundError. The route
     // must skip the epoch lookup for the virtual path entirely; letting it
     // throw aborts the subscription and breaks the subagent event stream.
+    //
+    // 日本語
+    // 仮想サブエージェントのセッションは独自のバスに乗り、その複合 ID（parent::agent）はブリッジの byId マップにないので、
+    // 直接の getSessionEventEpoch 検索は SessionNotFoundError を投げる。ルートは仮想経路ではエポック検索を完全に飛ばさなければならない。
+    // 投げさせると購読が中断され、サブエージェントのイベントストリームが壊れる。
     const epochLookups: string[] = [];
     const bridge = fakeBridge({
       summaryImpl: (sessionId) => ({
@@ -45088,6 +46812,9 @@ describe('GET /session/:id/events (SSE)', () => {
       });
       // The epoch lookup must be skipped for the virtual path — before the
       // fix this throw aborted the subscription into an error response.
+      //
+      // 日本語
+      // 仮想経路ではエポック検索を飛ばさなければならない — 修正前はこの throw が購読を中断させ、エラー応答にしていた。
       expect(epochLookups).not.toContain(sessionId);
     } finally {
       subscribeSpy.mockRestore();
@@ -45103,6 +46830,12 @@ describe('GET /session/:id/events (SSE)', () => {
     // serverTimestamp` / `event.data._meta.serverTimestamp`); we
     // pick `_meta.serverTimestamp` (Anthropic convention) so the
     // top-level event type stays unpolluted.
+    //
+    // 日本語
+    // デーモンは `_meta.serverTimestamp` を刻むので、複数クライアントの UI はトランスクリプトの並び順や「X 分前」に各クライアントの
+    // ずれたローカル時計ではなくサーバー時計を使える。chiga0 の SDK PR #4353 は 3 か所のプローブ（`event.serverTimestamp` /
+    // `event._meta.serverTimestamp` / `event.data._meta.serverTimestamp`）でこれを読む。トップレベルのイベント型を汚さないよう、
+    // `_meta.serverTimestamp`（Anthropic の慣例）を選んでいる。
     const before = Date.now();
     const bridge = fakeBridge({
       async *subscribeImpl(_sessionId, _opts) {
@@ -45130,6 +46863,9 @@ describe('GET /session/:id/events (SSE)', () => {
     expect(typeof parsed._meta.serverTimestamp).toBe('number');
     // Server clock at stamp time must fall within the test's
     // before/after wall-clock window.
+    //
+    // 日本語
+    // 刻まれた時点のサーバー時計は、テストの前後の実時間の窓に収まらなければならない。
     expect(parsed._meta.serverTimestamp).toBeGreaterThanOrEqual(before);
     expect(parsed._meta.serverTimestamp).toBeLessThanOrEqual(after);
   });
@@ -45139,6 +46875,10 @@ describe('GET /session/:id/events (SSE)', () => {
     // The SSE boundary stamp must MERGE (not overwrite) so downstream
     // consumers keep both fields. `BridgeEvent` doesn't type `_meta`
     // explicitly (it's a wire-only escape hatch) so we cast the yield.
+    //
+    // 日本語
+    // ToolCallEmitter（など）は `_meta.toolName` などを付与する。SSE 境界での刻印は（上書きではなく）マージしなければならず、
+    // 後段の利用者は両方のフィールドを保持できる。`BridgeEvent` は `_meta` を明示的に型付けしていない（ワイヤー専用の逃げ道）ので、yield する値をキャストする。
     const bridge = fakeBridge({
       async *subscribeImpl(_sessionId, _opts) {
         yield {
@@ -45147,6 +46887,7 @@ describe('GET /session/:id/events (SSE)', () => {
           type: 'session_update',
           data: { sessionUpdate: 'tool_call', toolCallId: 't1' },
           // Pre-existing _meta on the event (mimics ToolCallEmitter).
+          // イベントに既存の _meta がある（ToolCallEmitter を模す）。
           _meta: { toolName: 'Read', timestamp: 1234567890 },
         } as unknown as { id: 1; v: 1; type: 'session_update'; data: unknown };
         await new Promise(() => {});
@@ -45163,6 +46904,7 @@ describe('GET /session/:id/events (SSE)', () => {
 
     const parsed = JSON.parse(frames[0]!.data!);
     // Both the pre-existing _meta keys AND serverTimestamp must survive.
+    // 既存の _meta キーと serverTimestamp の両方が残らなければならない。
     expect(parsed._meta.toolName).toBe('Read');
     expect(parsed._meta.timestamp).toBe(1234567890);
     expect(typeof parsed._meta.serverTimestamp).toBe('number');
@@ -45246,6 +46988,9 @@ describe('GET /session/:id/events (SSE)', () => {
   it('degrades an invalid X-Qwen-Event-Epoch header to "not provided"', async () => {
     // Invalid tokens must NOT abort the subscription — the bus just falls
     // back to the numeric stale-cursor heuristic.
+    //
+    // 日本語
+    // 不正なトークンで購読を中断してはならない — バスは数値による古いカーソルのヒューリスティックにフォールバックするだけ。
     const seen: Array<string | undefined> = [];
     const bridge = fakeBridge({
       async *subscribeImpl(_sessionId, opts) {
@@ -45330,6 +47075,9 @@ describe('GET /session/:id/events (SSE)', () => {
     await readSseFrames(res.body!, 1);
     // Empty param ≡ missing — bridge sees `undefined` so the bus
     // applies its default cap (256).
+    //
+    // 日本語
+    // 空のパラメータ ≡ 未指定 — ブリッジは `undefined` を受け取るので、バスは既定の上限（256）を適用する。
     expect(seen).toEqual([undefined]);
   });
 
@@ -45337,6 +47085,10 @@ describe('GET /session/:id/events (SSE)', () => {
     // `?maxQueued=` (typed explicitly without a value) is malformed
     // and must fail-CLOSED, not silently fall back to the default
     // queue cap. Symmetric to non-decimal / out-of-range rejection.
+    //
+    // 日本語
+    // `?maxQueued=`（値なしで明示的に書かれたもの）は不正で、既定のキュー上限へ黙ってフォールバックするのではなくフェイルクローズしなければならない。
+    // 10 進数以外や範囲外の拒否と対称。
     const bridge = fakeBridge({
       subscribeImpl: () => {
         throw new Error('bridge must not be touched');
@@ -45450,6 +47202,10 @@ describe('GET /session/:id/events (SSE)', () => {
       // readSseFrames calls reader.cancel() once the requested frame count is
       // reached, which severs the underlying connection — the daemon's
       // `req.on('close')` handler then aborts the bridge subscription.
+      //
+      // 日本語
+      // readSseFrames は要求したフレーム数に達すると reader.cancel() を呼び、下層の接続を切断する — するとデーモンの
+      // `req.on('close')` ハンドラーがブリッジの購読を中断する。
       await vi.waitFor(() => {
         expect(aborted.value).toBe(true);
         expect(daemonLog.info).toHaveBeenCalledWith(
@@ -45485,11 +47241,18 @@ describe('GET /session/:id/events (SSE)', () => {
     // The terminal `stream_error` frame deliberately has no `id:` line so
     // it doesn't pollute the per-session monotonic sequence used for
     // Last-Event-ID resume.
+    //
+    // 日本語
+    // 終端の `stream_error` フレームには意図的に `id:` 行がない。Last-Event-ID による再開で使うセッションごとの単調増加シーケンスを汚さないため。
     expect(frames[1]?.id).toBeUndefined();
     // `Error('agent died')` isn't classified by `mapDomainErrorToErrorKind`
     // (no Bridge*Error class, no errno code, no special name), so no
     // `errorKind` is stamped — only `error`. The next test covers the
     // classified-error path.
+    //
+    // 日本語
+    // `Error('agent died')` は `mapDomainErrorToErrorKind` で分類されない（Bridge*Error クラスでも errno コードでも特別な名前でもない）ので、
+    // `errorKind` は刻まれず `error` だけになる。分類されるエラーの経路は次のテストでカバーする。
     expect(JSON.parse(frames[1]!.data!).data).toEqual({ error: 'agent died' });
   });
 
@@ -45498,6 +47261,10 @@ describe('GET /session/:id/events (SSE)', () => {
     // UI consumers can render "retry" on init_timeout vs "show stack
     // trace" on unknown errors, without regex-matching the message
     // string.
+    //
+    // 日本語
+    // mapDomainErrorToErrorKind により BridgeTimeoutError → `init_timeout`。UI 利用者はメッセージ文字列を正規表現で照合せずに、
+    // init_timeout なら「再試行」、未知のエラーなら「スタックトレース表示」を描画できる。
     const { BridgeTimeoutError } = await import('@qwen-code/acp-bridge');
     const bridge = fakeBridge({
       async *subscribeImpl(_sessionId, _opts) {
@@ -45506,6 +47273,10 @@ describe('GET /session/:id/events (SSE)', () => {
         // (wenshao #4360 review). The resulting message is
         // `"AcpSessionBridge initialize timed out after 5000ms"` which
         // satisfies the `.toContain('timed out')` assertion below.
+        //
+        // 日本語
+        // `BridgeTimeoutError(label, timeoutMs)` — 位置引数 2 つ（wenshao #4360 のレビュー）。結果のメッセージは
+        // `"AcpSessionBridge initialize timed out after 5000ms"` となり、下の `.toContain('timed out')` アサーションを満たす。
         throw new BridgeTimeoutError('initialize', 5000);
       },
     });
@@ -45530,6 +47301,14 @@ describe('GET /session/:id/events (SSE)', () => {
     //   - the `gap` arithmetic (earliestAvailableId - lastDeliveredId - 1)
     //   - all four data fields (lastEventId / earliestInRing / gap / reason)
     //   - the sessionId is included
+    //
+    // 日本語
+    // SSE の書き込みループは `state_resync_required` フレームを検出し、運用者がリングからの追い出しイベントをデーモンログで grep できるよう
+    // stderr に痕跡を出す。テストがカバーするもの:
+    // - `writeStderrLine` が実際に発火すること
+    // - `gap` の計算（earliestAvailableId - lastDeliveredId - 1）
+    // - 4 つのデータフィールドすべて（lastEventId / earliestInRing / gap / reason）
+    // - sessionId が含まれること
     const stderrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     try {
       const bridge = fakeBridge({
@@ -45563,6 +47342,7 @@ describe('GET /session/:id/events (SSE)', () => {
       expect(line).toContain('lastEventId=5');
       expect(line).toContain('earliestInRing=12');
       // gap = 12 - 5 - 1 = 6 events
+      // gap = 12 - 5 - 1 = 6 イベント
       expect(line).toContain('gap=6');
       expect(line).toContain('reason=ring_evicted');
       expect(line).toContain('loadSession');
@@ -45574,6 +47354,9 @@ describe('GET /session/:id/events (SSE)', () => {
   it('logs a bounded unknown reason when state_resync_required data is partial', async () => {
     // Defensive: malformed future/partial data must not crash the diagnostic
     // path or inject undefined numeric values into the structured daemon log.
+    //
+    // 日本語
+    // 防御的: 不正な将来形/部分的なデータで診断経路がクラッシュしたり、構造化デーモンログに undefined の数値が入り込んだりしてはならない。
     const stderrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     try {
       const bridge = fakeBridge({
@@ -45583,6 +47366,9 @@ describe('GET /session/:id/events (SSE)', () => {
             type: 'state_resync_required',
             // Intentionally missing all numeric fields + reason —
             // exercises every `?? '?'` branch.
+            //
+            // 日本語
+            // 数値フィールドと reason をすべて意図的に欠落させ、`?? '?'` の分岐をすべて通す。
             data: {} as unknown as {
               reason: string;
               lastDeliveredId: number;
@@ -45625,6 +47411,13 @@ describe('GET /session/:id/events (SSE)', () => {
     //   - the log fires with the error message
     //   - the sessionId is included
     //   - NO `[errorKind]` suffix for unclassified errors (plain Error)
+    //
+    // 日本語
+    // SSE ハンドラーのブリッジイテレーター catch ブロックは今、`stream_error` の SSE フレームを送る「前」に `writeStderrLine` を出すので、
+    // 運用者は `grep "bridge iterator error"` で「サブプロセスが OOM で kill された」と「プロトコルのバグ」を区別できる。テストがカバーするもの:
+    // - エラーメッセージ付きでログが出ること
+    // - sessionId が含まれること
+    // - 未分類のエラー（素の Error）では `[errorKind]` の接尾辞が付かないこと
     const stderrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     try {
       const bridge = fakeBridge({
@@ -45651,6 +47444,9 @@ describe('GET /session/:id/events (SSE)', () => {
       expect(line).toContain('agent died');
       // Plain Error → mapDomainErrorToErrorKind returns undefined →
       // suffix branch must NOT add `[...]`.
+      //
+      // 日本語
+      // 素の Error → mapDomainErrorToErrorKind は undefined を返す → 接尾辞の分岐は `[...]` を付けてはならない。
       expect(line).not.toMatch(/\[.*?\]/);
     } finally {
       stderrSpy.mockRestore();
@@ -45661,6 +47457,10 @@ describe('GET /session/:id/events (SSE)', () => {
     // BridgeTimeoutError → classified as `init_timeout`. The log line
     // must include `[init_timeout]` so operators can `grep '\[init_'`
     // for that specific failure class.
+    //
+    // 日本語
+    // BridgeTimeoutError → `init_timeout` に分類される。ログ行は `[init_timeout]` を含まなければならず、運用者はその失敗クラスを
+    // `grep '\[init_'` で探せる。
     const { BridgeTimeoutError } = await import('@qwen-code/acp-bridge');
     const stderrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     try {
@@ -45698,8 +47498,9 @@ describe('GET /session/:id/events (SSE)', () => {
       subscribeImpl: (_sessionId, opts) => {
         seen = opts?.lastEventId;
         // Empty stream — close immediately so the test doesn't hang.
+        // 空のストリーム — テストがハングしないよう即座に閉じる。
         return (async function* () {
-          /* no events */
+          /* no events （イベントなし） */
         })();
       },
     });
@@ -45712,6 +47513,7 @@ describe('GET /session/:id/events (SSE)', () => {
       headers: { 'Last-Event-ID': '17' },
     });
     // Drain the empty response so the connection closes.
+    // 接続が閉じるよう、空の応答を最後まで消化する。
     await res.body?.cancel();
     expect(seen).toBe(17);
   });
@@ -45722,7 +47524,7 @@ describe('GET /session/:id/events (SSE)', () => {
       subscribeImpl: (_sessionId, opts) => {
         seen.push(opts?.lastEventId);
         return (async function* () {
-          /* no events */
+          /* no events （イベントなし） */
         })();
       },
     });
@@ -45739,21 +47541,25 @@ describe('GET /session/:id/events (SSE)', () => {
       await res.body?.cancel();
     }
     // None of these should pass through as a parsed lastEventId.
+    // どれも解析済みの lastEventId として通ってはならない。
     expect(seen).toEqual([undefined, undefined, undefined]);
   });
 });
 
+// 【補足】同一オリジンからのリクエストで Origin ヘッダーを取り除くミドルウェアの検証。
 describe('same-origin Origin-stripping middleware', () => {
   it('strips loopback Origin header matching daemon port', async () => {
     const app = createServeApp(baseOpts, () => 4170, {
       bridge: fakeBridge(),
     });
     // A request with matching same-origin should pass CORS check
+    // 同一オリジンに一致するリクエストは CORS チェックを通るべき。
     const res = await request(app)
       .get('/health')
       .set('Host', `127.0.0.1:${baseOpts.port}`)
       .set('Origin', 'http://127.0.0.1:4170');
     // Should NOT be rejected by denyBrowserOriginCors (status != 403)
+    // denyBrowserOriginCors に拒否されてはならない（status != 403）。
     expect(res.status).not.toBe(403);
   });
 
@@ -45869,11 +47675,16 @@ describe('same-origin Origin-stripping middleware', () => {
   );
 });
 
+// 【補足】--allow-origin で指定したオリジンだけ CORS を許可する許可リストの検証。
 describe('--allow-origin CORS allowlist (T2.4 #4514)', () => {
   // When `--allow-origin` is unset, today's denyBrowserOriginCors wall
   // stays installed and matched-Origin requests get 403. The existing
   // tests above already cover that path; this block exercises the
   // allowlist-installed path.
+  //
+  // 日本語
+  // `--allow-origin` 未設定時は、現行の denyBrowserOriginCors の壁が設置されたままで、Origin が一致するリクエストは 403 になる。
+  // その経路は上の既存テストがカバー済みで、このブロックは許可リストが設置された経路を検証する。
   const allowedOpts = {
     ...baseOpts,
     allowOrigins: ['http://localhost:3000', 'http://localhost:5173'],
@@ -45954,6 +47765,9 @@ describe('--allow-origin CORS allowlist (T2.4 #4514)', () => {
     // Reject path must not leak CORS headers — browsers would ignore
     // them anyway, but emitting them advertises the allowlist size
     // indirectly via header presence.
+    //
+    // 日本語
+    // 拒否経路で CORS ヘッダーを漏らしてはならない — ブラウザはどうせ無視するが、出すとヘッダーの有無で許可リストの規模を間接的に知らせてしまう。
     expect(res.headers['access-control-allow-origin']).toBeUndefined();
     expect(res.headers['vary']).toBe('Origin');
   });
@@ -46090,6 +47904,11 @@ describe('--allow-origin CORS allowlist (T2.4 #4514)', () => {
     // browsers hitting the daemon's own port from the same port would
     // need to be explicitly added to `--allow-origin` despite being a
     // same-origin hit.
+    //
+    // 日本語
+    // 回帰のアンカー: 一致するアドレスの Origin ヘッダーを取り除くループバック自己オリジンの補正（shim）は、新しい許可リストの
+    // ミドルウェアが設置されても動き続けなければならない。これがないと、同じポートからデーモン自身のポートへアクセスするブラウザは、
+    // 同一オリジンなのに `--allow-origin` へ明示的に追加する必要が出てしまう。
     const app = createServeApp(allowedOpts, () => 4170, {
       bridge: fakeBridge(),
     });
@@ -46100,6 +47919,9 @@ describe('--allow-origin CORS allowlist (T2.4 #4514)', () => {
     expect(res.status).toBe(200);
     // Origin was stripped by the shim before reaching CORS, so no
     // CORS response headers are set.
+    //
+    // 日本語
+    // Origin は CORS に届く前に shim で取り除かれたので、CORS の応答ヘッダーは設定されない。
     expect(res.headers['access-control-allow-origin']).toBeUndefined();
   });
 
@@ -46108,6 +47930,10 @@ describe('--allow-origin CORS allowlist (T2.4 #4514)', () => {
     // gate. An empty array must NOT install the allowlist middleware —
     // otherwise an embedded caller that passes `allowOrigins: []` would
     // silently leave the daemon with no Origin protection.
+    //
+    // 日本語
+    // `opts.allowOrigins && opts.allowOrigins.length > 0` ゲートの回帰アンカー。空配列で許可リストのミドルウェアを設置してはならない —
+    // そうしないと `allowOrigins: []` を渡した埋め込み呼び出し元が、Origin 保護のないデーモンを黙って残してしまう。
     const emptyOpts = { ...baseOpts, allowOrigins: [] };
     const app = createServeApp(emptyOpts, () => 4170, {
       bridge: fakeBridge(),
@@ -46124,16 +47950,22 @@ describe('--allow-origin CORS allowlist (T2.4 #4514)', () => {
   });
 });
 
+// 【補足】runQwenServe が SIGINT ハンドラーを登録することの簡易確認。
 describe('runQwenServe SIGINT handler', () => {
   it('does not register signal handlers until the listener is up', () => {
     // Sanity: we register `once` so we don't leak across test runs.
     // No assertion beyond "module loads without throwing"; full lifecycle
     // is covered indirectly by the loopback boot test above.
+    //
+    // 日本語
+    // 健全性: テスト実行間で漏れないよう `once` で登録している。「モジュールが例外なく読み込まれる」以上のアサーションはない。
+    // ライフサイクル全体は上のループバック起動テストで間接的にカバーされる。
     expect(typeof runQwenServe).toBe('function');
-    void vi.fn(); // silence unused-import lint if vitest tree-shakes
+    void vi.fn(); // silence unused-import lint if vitest tree-shakes （vitest がツリーシェイクした場合の未使用 import の lint を黙らせる）
   });
 });
 
+// 【補足】ワークスペースのファイルシステム境界（fsFactory）の配線と、信頼状態による書き込み拒否の検証。
 describe('createServeApp ServeAppDeps.fsFactory wiring (#4175 PR 18)', () => {
   it.each([true, false, undefined])(
     'authorizes default bridge workflow mode writes from its live owner (trusted=%s)',
@@ -46281,6 +48113,7 @@ describe('createServeApp ServeAppDeps.fsFactory wiring (#4175 PR 18)', () => {
     expect(fsFactory).toBeDefined();
     expect(typeof fsFactory!.forRequest).toBe('function');
     // The factory is functional — it can build a per-request boundary.
+    // ファクトリは機能している — リクエストごとの境界を構築できる。
     const fs = fsFactory!.forRequest({ route: 'TEST /op' });
     expect(fs).toBeDefined();
   });
@@ -46679,6 +48512,10 @@ describe('createServeApp ServeAppDeps.fsFactory wiring (#4175 PR 18)', () => {
       // succeeds but writeText must throw `untrusted_workspace` —
       // that's the safe-default behavior the strict-default factory
       // exists to enforce.
+      //
+      // 日本語
+      // ワークスペース内の書き込み先を解決する。解決は成功するが writeText は `untrusted_workspace` を投げなければならない —
+      // それこそが strict 既定のファクトリが強制するために存在する安全側の既定動作。
       const resolved = await fs.resolve('child.txt', 'write');
       const err = await fs.writeText(resolved, 'x').catch((e: unknown) => e);
       expect(isFsError(err)).toBe(true);
@@ -46692,11 +48529,18 @@ describe('createServeApp ServeAppDeps.fsFactory wiring (#4175 PR 18)', () => {
 });
 
 // -- Issue #4175 PR 21 — auth device-flow integration tests ----------------
+// -- Issue #4175 PR 21 — 認証デバイスフローの統合テスト --
 
+// 【補足】OAuth のデバイスフロー（device authorization flow）による認証ルートの検証。開始・状態確認・引き継ぎ・取消と、
+// 検証コード（userCode）を開始者以外に見せない秘匿ロジックを扱う。
 describe('auth device-flow routes', () => {
   // Build a fake provider whose `start` returns deterministic values and
   // whose `poll` is scripted per-test. Lives at the top of the suite so
   // every `it()` can compose it with the registry.
+  //
+  // 日本語
+  // `start` が決定的な値を返し、`poll` がテストごとに台本化された偽のプロバイダーを作る。スイートの先頭に置くので、
+  // どの `it()` もレジストリと組み合わせられる。
   function makeFakeProvider(): {
     provider: DeviceFlowProvider;
     startCount: () => number;
@@ -46711,6 +48555,9 @@ describe('auth device-flow routes', () => {
             deviceCode:
               // Use the brandSecret helper so the secret follows the same
               // redaction shape the production provider produces.
+              //
+              // 日本語
+              // brandSecret ヘルパーを使い、シークレットが本番プロバイダーと同じ秘匿の形に従うようにする。
               brandSecret(`device-${starts}`),
             pkceVerifier: brandSecret(`pkce-${starts}`),
             userCode: `USER-${starts}`,
@@ -46722,6 +48569,9 @@ describe('auth device-flow routes', () => {
         async poll(_state: unknown, _opts: { signal: AbortSignal }) {
           // Stays pending forever — tests don't need the upstream to
           // succeed for the route-layer assertions to be meaningful.
+          //
+          // 日本語
+          // 永遠に保留のまま — ルート層のアサーションが意味を持つために上流が成功する必要はない。
           return { kind: 'pending' as const };
         },
       },
@@ -46754,6 +48604,7 @@ describe('auth device-flow routes', () => {
     expect(res.body.attached).toBe(false);
     expect(typeof res.body.deviceFlowId).toBe('string');
     // Critical: response body never contains device_code / pkce_verifier.
+    // 重要: 応答本文に device_code / pkce_verifier が含まれることは決してない。
     const json = JSON.stringify(res.body);
     expect(json).not.toContain('device-1');
     expect(json).not.toContain('pkce-1');
@@ -46883,6 +48734,9 @@ describe('auth device-flow routes', () => {
     expect(second.body.deviceFlowId).toBe(first.body.deviceFlowId);
     // Critical: provider.start is NOT called twice — the take-over is
     // a daemon-internal operation, not a re-auth round trip.
+    //
+    // 日本語
+    // 重要: provider.start は 2 回呼ばれない — 引き継ぎ（take-over）はデーモン内部の操作であり、再認証の往復ではない。
     expect(fakeProvider.startCount()).toBe(1);
   });
 
@@ -46895,8 +48749,15 @@ describe('auth device-flow routes', () => {
     // material. Now the same caller-clientId gate applies. Fresh
     // starts naturally pass (caller IS initiator); take-overs by
     // a different clientId see only the public envelope.
+    //
+    // 日本語
+    // PR #4291 フォローアップレビュー（gpt-5.5, #3）: ポリシーの一貫性。閉じられた GET の秘匿（開始者以外の呼び出し元に userCode を
+    // 返さない）は POST の引き継ぎで回避できた — ベアラートークンを持つ誰でも同じ `providerId` を POST すれば `attached: true` と
+    // 元の開始者の検証情報を得られた。今は同じ呼び出し元 clientId のゲートが適用される。新規開始は当然通る（呼び出し元が開始者）。
+    // 別の clientId による引き継ぎは公開の封筒しか見えない。
     const { app } = buildApp({ token: 'tkn' });
     // Starter identifies as sdk-A.
+    // 開始者は sdk-A として名乗る。
     const first = await request(app)
       .post('/workspace/auth/device-flow')
       .set('Authorization', 'Bearer tkn')
@@ -46906,11 +48767,15 @@ describe('auth device-flow routes', () => {
     expect(first.status).toBe(201);
     // Fresh starter MUST see the verification material — they ARE
     // the initiator.
+    //
+    // 日本語
+    // 新規の開始者は検証情報を見なければならない — 彼らこそが開始者だから。
     expect(first.body.userCode).toBe('USER-1');
     expect(first.body.verificationUri).toBe('https://idp.example/verify');
     expect(first.body.initiatorClientId).toBe('sdk-A');
 
     // Different SDK take-over — must NOT see verification fields.
+    // 別の SDK による引き継ぎ — 検証フィールドを見てはならない。
     const takeoverDifferent = await request(app)
       .post('/workspace/auth/device-flow')
       .set('Authorization', 'Bearer tkn')
@@ -46929,6 +48794,9 @@ describe('auth device-flow routes', () => {
 
     // Anonymous take-over against an identified-start — must NOT see
     // verification fields either (mismatched: identified vs anonymous).
+    //
+    // 日本語
+    // 名乗った開始に対する匿名の引き継ぎ — これも検証フィールドを見てはならない（名乗りあり vs 匿名で不一致）。
     const takeoverAnon = await request(app)
       .post('/workspace/auth/device-flow')
       .set('Authorization', 'Bearer tkn')
@@ -46939,6 +48807,7 @@ describe('auth device-flow routes', () => {
     expect(takeoverAnon.body).not.toHaveProperty('userCode');
 
     // Same-id take-over (sdk-A again) — DOES see the material.
+    // 同じ ID による引き継ぎ（再び sdk-A）— 検証情報を見られる。
     const takeoverSame = await request(app)
       .post('/workspace/auth/device-flow')
       .set('Authorization', 'Bearer tkn')
@@ -46957,6 +48826,11 @@ describe('auth device-flow routes', () => {
     // start, anonymous re-attach (e.g., process restart, no
     // persisted clientId)" use case working. Without this, every
     // anonymous re-attach would silently lose the userCode.
+    //
+    // 日本語
+    // PR #4291 フォローアップレビュー（gpt-5.5, #3）: `callerIsInitiator` の両方 undefined の分岐により、「匿名で開始、匿名で再アタッチ
+    // （例: プロセス再起動で clientId が永続化されていない）」という正当なユースケースが動き続ける。これがないと匿名の再アタッチは
+    // 毎回黙って userCode を失う。
     const { app } = buildApp({ token: 'tkn' });
     const first = await request(app)
       .post('/workspace/auth/device-flow')
@@ -46976,9 +48850,13 @@ describe('auth device-flow routes', () => {
     expect(reattach.body.deviceFlowId).toBe(first.body.deviceFlowId);
     // Both-undefined: anonymous initiator, anonymous re-attach → same
     // caller. Verification fields ARE returned.
+    //
+    // 日本語
+    // 両方 undefined: 匿名の開始者、匿名の再アタッチ → 同じ呼び出し元。検証フィールドは返される。
     expect(reattach.body.userCode).toBe('USER-1');
     expect(reattach.body.verificationUri).toBe('https://idp.example/verify');
     // No initiatorClientId echoed (none was set originally).
+    // initiatorClientId は返されない（元々設定されていない）。
     expect(reattach.body).not.toHaveProperty('initiatorClientId');
   });
 
@@ -47024,6 +48902,7 @@ describe('auth device-flow routes', () => {
       .set('Authorization', 'Bearer tkn')
       .set('Host', `127.0.0.1:${baseOpts.port}`);
     // Idempotent: terminal entries return 204 no-op.
+    // 冪等: 終端状態のエントリは 204 の no-op を返す。
     expect(second.status).toBe(204);
     const missing = await request(app)
       .delete('/workspace/auth/device-flow/nonexistent-id')
@@ -47050,6 +48929,7 @@ describe('auth device-flow routes', () => {
     expect(status.body.pendingDeviceFlows).toHaveLength(1);
     expect(status.body.pendingDeviceFlows[0].deviceFlowId).toBe(id);
     // Status payload MUST NOT echo userCode/verificationUri.
+    // 状態のペイロードは userCode/verificationUri を返してはならない。
     const json = JSON.stringify(status.body);
     expect(json).not.toContain('USER-1');
     expect(json).not.toContain('idp.example');
@@ -47897,6 +49777,10 @@ describe('auth device-flow routes', () => {
     // must surface as 502 with code:'upstream_error' instead of falling
     // through `sendBridgeError`'s generic 500 path. Build a fake
     // provider whose start always throws.
+    //
+    // 日本語
+    // PR 21 取り込み 0 P1-14: UpstreamDeviceFlowError を投げるプロバイダーは、`sendBridgeError` の汎用 500 経路に落ちるのではなく
+    // code:'upstream_error' の 502 として表面化しなければならない。start が常に例外を投げる偽のプロバイダーを作る。
     const failingProvider: DeviceFlowProvider = {
       providerId: 'qwen-oauth',
       async start() {
@@ -47924,6 +49808,9 @@ describe('auth device-flow routes', () => {
   it('sweeper-driven auto-expiry transitions a stale entry to status:error and surfaces over GET', async () => {
     // PR 21 fold-in 0 P1-13: cover the time-based expiry path via an
     // injected registry with a controlled clock + manual sweeper trigger.
+    //
+    // 日本語
+    // PR 21 取り込み 0 P1-13: 時計を制御し手動でスイーパーを起動できるレジストリを注入して、時間ベースの期限切れ経路をカバーする。
     const fakeProvider: DeviceFlowProvider = {
       providerId: 'qwen-oauth',
       async start() {
@@ -47932,11 +49819,12 @@ describe('auth device-flow routes', () => {
           pkceVerifier: brandSecret('pkce-1'),
           userCode: 'USER-1',
           verificationUri: 'https://idp.example/verify',
-          expiresIn: 60, // 60 seconds
+          expiresIn: 60, // 60 seconds （60 秒で期限切れ）
         };
       },
       async poll() {
         // Stays pending; the sweeper drives terminal state via expiresAt.
+        // 保留のまま。スイーパーが expiresAt に基づいて終端状態へ進める。
         return { kind: 'pending' as const };
       },
     };
@@ -47948,6 +49836,7 @@ describe('auth device-flow routes', () => {
       resolveProvider: (id) => (id === 'qwen-oauth' ? fakeProvider : undefined),
       now: () => now,
       // Run polls forever-deferred; sweeper interval is what we drive.
+      // ポーリングは永遠に保留のまま。駆動するのはスイーパーの間隔の方。
       schedule: (_ms, _cb) => ({ cancelled: false }) as never,
       clearScheduled: () => {},
       scheduleInterval: (_ms, cb) => {
@@ -47973,6 +49862,7 @@ describe('auth device-flow routes', () => {
     const id = startRes.body.deviceFlowId as string;
 
     // Drive the clock past expiresAt and trigger the sweeper.
+    // 時計を expiresAt より先へ進め、スイーパーを起動する。
     now += 61_000;
     for (const interval of intervalsRegistered) interval.cb();
 
@@ -47982,6 +49872,7 @@ describe('auth device-flow routes', () => {
       .set('Host', `127.0.0.1:${baseOpts.port}`);
     expect(stateRes.status).toBe(200);
     // Time-based expiry transitions to status='expired' with errorKind='expired_token'.
+    // 時間ベースの期限切れは errorKind='expired_token' 付きで status='expired' に遷移する。
     expect(stateRes.body.status).toBe('expired');
     expect(stateRes.body.errorKind).toBe('expired_token');
     registry.dispose();
@@ -47994,18 +49885,27 @@ describe('auth device-flow routes', () => {
   // consumers depend on for retry / surface routing. Each case
   // here is a supertest one-liner asserting status code + `code:`
   // discriminator.
+  //
+  // 日本語
+  // PR #4255 取り込み 10 #4 — HTTP ルートの契約カバレッジ。Round-8 の wenshao のスレッド `Cvx93` が、既存の 4 つの it() は正常系を
+  // カバーしているが、SDK 利用者が再試行や表示の振り分けに頼る不正入力・リソース上限・strict ベアラーのエラー封筒が抜けていると
+  // 指摘した。ここの各ケースは、ステータスコードと `code:` の識別子をアサートする supertest の 1 行テスト。
 
   it('POST with missing providerId returns 400 invalid_request', async () => {
     // PR 21 fold-in W2 split the 400 envelope into `invalid_request`
     // (caller-shape error: missing/non-string body field) vs
     // `unsupported_provider` (well-shaped but the providerId isn't
     // in the supported tuple). This pins that split.
+    //
+    // 日本語
+    // PR 21 取り込み W2 で 400 の封筒を `invalid_request`（呼び出し元の形のエラー: ボディのフィールドが欠落/文字列でない）と
+    // `unsupported_provider`（形は正しいが providerId がサポート対象の組にない）に分けた。その分割を固定する。
     const { app } = buildApp({ token: 'tkn' });
     const res = await request(app)
       .post('/workspace/auth/device-flow')
       .set('Authorization', 'Bearer tkn')
       .set('Host', `127.0.0.1:${baseOpts.port}`)
-      .send({}); // no providerId at all
+      .send({}); // no providerId at all （providerId がまったくない）
     expect(res.status).toBe(400);
     expect(res.body.code).toBe('invalid_request');
     expect(res.body.error).toContain('providerId');
@@ -48024,6 +49924,7 @@ describe('auth device-flow routes', () => {
 
   it('POST returns 409 too_many_active_flows when registry cap is reached', async () => {
     // Inject a fake registry whose `start` always throws the cap error.
+    // `start` が常に上限エラーを投げる偽のレジストリを注入する。
     const fakeRegistry = {
       start: async () => {
         throw new TooManyActiveDeviceFlowsError();
@@ -48068,6 +49969,14 @@ describe('auth device-flow routes', () => {
     // - `GET /workspace/auth/status` intentionally redacts userCode
     //   (lists only deviceFlowId/providerId/expiresAt), so its non-strict gate
     //   preserves compatibility even for a non-trusted token-less embed.
+    //
+    // 日本語
+    // 2 つの GET は設計上、認証の姿勢が「非対称」である:
+    // - `GET /workspace/auth/device-flow/:id` は保留中のエントリについて `userCode` を返す（呼び出し元の clientId が開始者と一致する
+    // ときのみ — 下のフォローアップレビューのスレッドのテスト参照）。取り込み（round-4 #1）で `mutate({strict:true})` を追加し、
+    // strict な POST/DELETE との情報漏洩の非対称を塞いだ。
+    // - `GET /workspace/auth/status` は意図的に userCode を秘匿する（deviceFlowId/providerId/expiresAt だけを列挙）ので、
+    // その非 strict なゲートは、信頼されていないトークンなしの埋め込みでも互換性を保つ。
     const { app } = buildApp({ token: undefined, hostname: '0.0.0.0' });
     const flowGet = await request(app)
       .get('/workspace/auth/device-flow/no-such-id')
@@ -48075,6 +49984,7 @@ describe('auth device-flow routes', () => {
     expect(flowGet.status).toBe(401);
     expect(flowGet.body.code).toBe('token_required');
     // Status, by contrast, stays reachable because its gate is non-strict.
+    // 対照的に、status はゲートが非 strict なので到達可能なまま。
     const status = await request(app)
       .get('/workspace/auth/status')
       .set('Host', `0.0.0.0:${baseOpts.port}`);
@@ -48087,6 +49997,11 @@ describe('auth device-flow routes', () => {
     // An anonymous caller, or a caller identifying as a different
     // client, only sees the public envelope (status/timestamps/error
     // fields) — never the verification code or the initiator id.
+    //
+    // 日本語
+    // PR #4255 フォローアップレビューのスレッド（deepseek-v4-pro）: GET の応答形を POST の引き継ぎ応答と対称にした。
+    // 匿名の呼び出し元や別クライアントを名乗る呼び出し元は公開の封筒（状態/タイムスタンプ/エラーのフィールド）しか見られず、
+    // 検証コードや開始者 ID は決して見えない。
     const { app } = buildApp({ token: 'tkn' });
     const post = await request(app)
       .post('/workspace/auth/device-flow')
@@ -48142,6 +50057,12 @@ describe('auth device-flow routes', () => {
     // `parseClientIdHeader` call would silently revert the contract
     // change. Pin: a malformed header (>128 chars or invalid chars)
     // returns 400 `invalid_client_id` from THIS specific GET route.
+    //
+    // 日本語
+    // PR #4291 フォローアップレビュー（qwen-latest, N3）: GET ハンドラーの strict な clientId 動作（`callerIsInitiator` ゲートを駆動するため
+    // この PR で追加）は JSDoc には書かれていたが CI で固定されていなかった。`parseClientIdHeader` の呼び出しを削除したり順序を
+    // 変えたりする将来のリファクタは、契約の変更を黙って元に戻してしまう。固定: 不正なヘッダー（128 文字超または不正文字）は
+    // この GET ルート自身から 400 `invalid_client_id` を返す。
     const { app } = buildApp({ token: 'tkn' });
     const post = await request(app)
       .post('/workspace/auth/device-flow')
@@ -48151,6 +50072,7 @@ describe('auth device-flow routes', () => {
     const id = post.body.deviceFlowId as string;
 
     // Over-length: 129 chars.
+    // 長すぎる: 129 文字。
     const tooLong = 'a'.repeat(129);
     const tooLongRes = await request(app)
       .get(`/workspace/auth/device-flow/${id}`)
@@ -48162,6 +50084,9 @@ describe('auth device-flow routes', () => {
 
     // Invalid characters (spaces / quotes — anything outside the
     // allowed token charset).
+    //
+    // 日本語
+    // 不正な文字（空白 / 引用符 — 許可されたトークン文字集合の外のもの）。
     const badChars = await request(app)
       .get(`/workspace/auth/device-flow/${id}`)
       .set('Authorization', 'Bearer tkn')
@@ -48182,8 +50107,16 @@ describe('auth device-flow routes', () => {
     // also accept `both undefined` as the same caller. The gate's
     // purpose is to prevent CROSS-client reads, not to lock
     // anonymous flows out of themselves.
+    //
+    // 日本語
+    // PR #4291 フォローアップレビュー（qwen-latest, #3）: 元のゲートは `initiatorClientId` と `callerClientId` の両方が定義済みで
+    // 等しいことを要求していた — これにより匿名で開始したフローが自分自身のデータから黙って締め出されていた（POST で
+    // `X-Qwen-Client-Id` を渡さない SDK は GET でも渡さないが、応答本文はエラーなしの HTTP 200 のまま「有用」から
+    // 「秘匿された公開封筒」に切り替わっていた）。修正: 「両方 undefined」も同じ呼び出し元として受け入れる。ゲートの目的は
+    // 「クライアント間」の読み取りを防ぐことであり、匿名フローを自分自身から締め出すことではない。
     const { app } = buildApp({ token: 'tkn' });
     // Start anonymously (no X-Qwen-Client-Id header).
+    // 匿名で開始する（X-Qwen-Client-Id ヘッダーなし）。
     const post = await request(app)
       .post('/workspace/auth/device-flow')
       .set('Authorization', 'Bearer tkn')
@@ -48192,6 +50125,7 @@ describe('auth device-flow routes', () => {
     const id = post.body.deviceFlowId as string;
     expect(typeof id).toBe('string');
     // Anonymous GET — must still see the verification fields.
+    // 匿名の GET — それでも検証フィールドを見られなければならない。
     const anonGet = await request(app)
       .get(`/workspace/auth/device-flow/${id}`)
       .set('Authorization', 'Bearer tkn')
@@ -48201,9 +50135,13 @@ describe('auth device-flow routes', () => {
     expect(anonGet.body.userCode).toBe('USER-1');
     expect(anonGet.body.verificationUri).toBe('https://idp.example/verify');
     // No initiatorClientId — there wasn't one (anonymous start).
+    // initiatorClientId なし — そもそも存在しなかった（匿名開始）。
     expect(anonGet.body).not.toHaveProperty('initiatorClientId');
     // An IDENTIFIED caller, however, is NOT the same caller —
     // they don't get the verification fields.
+    //
+    // 日本語
+    // しかし名乗った呼び出し元は同じ呼び出し元「ではない」— 検証フィールドは得られない。
     const identified = await request(app)
       .get(`/workspace/auth/device-flow/${id}`)
       .set('Authorization', 'Bearer tkn')
@@ -48215,6 +50153,7 @@ describe('auth device-flow routes', () => {
   });
 });
 
+// 【補足】以下、MCP サーバーのツール/リソース一覧、再起動の入力検証、権限投票エラー変換、/capabilities の policy.permission の小さなテスト群。
 describe('GET /workspace/mcp/:server/tools', () => {
   it('returns tools for a valid server name', async () => {
     const bridge = fakeBridge();
@@ -48402,7 +50341,11 @@ describe('GET /capabilities — policy.permission', () => {
 // ===========================================================================
 // Issue #4514 T2.9: prompt absolute deadline + SSE writer idle timeout
 // ===========================================================================
+//
+// 日本語
+// Issue #4514 T2.9: プロンプトの絶対期限（absolute deadline）+ SSE ライターのアイドルタイムアウト
 
+// 【補足】プロンプトの絶対期限（deadline）の解決ロジックと、ルートがそれをブリッジへ渡す方法の検証。
 describe('T2.9 prompt absolute deadline (issue #4514)', () => {
   describe('resolvePromptDeadlineMs', () => {
     it('returns undefined when the server flag is unset', () => {
@@ -48411,6 +50354,10 @@ describe('T2.9 prompt absolute deadline (issue #4514)', () => {
       // `deadlineMs` is ignored without the server opting in (we don't
       // want a client to be able to force a deadline on an operator
       // who hasn't asked for one).
+      //
+      // 日本語
+      // 既定はオフ — 「クライアントの切断だけが自動キャンセル」というレガシー動作を寸分違わず保つ。サーバーがオプトインしない限り
+      // リクエストボディの `deadlineMs` は無視される（期限を求めていない運用者にクライアントが期限を強制できてはならない）。
       expect(resolvePromptDeadlineMs(undefined, undefined)).toBeUndefined();
       expect(resolvePromptDeadlineMs(undefined, 1_000)).toBeUndefined();
       expect(resolvePromptDeadlineMs(0, 1_000)).toBeUndefined();
@@ -48423,6 +50370,9 @@ describe('T2.9 prompt absolute deadline (issue #4514)', () => {
     it('caps the request override at the server flag (request can shorten)', () => {
       // Operator is the upper bound: request can lower the deadline
       // but never raise it.
+      //
+      // 日本語
+      // 運用者が上限: リクエストは期限を下げられるが、上げることはできない。
       expect(resolvePromptDeadlineMs(5_000, 1_000)).toBe(1_000);
     });
 
@@ -48430,6 +50380,9 @@ describe('T2.9 prompt absolute deadline (issue #4514)', () => {
       // The cap is `Math.min`, so an over-bound request never widens
       // the effective deadline. This is the test that locks down the
       // "cannot extend" contract called out in the issue.
+      //
+      // 日本語
+      // 上限は `Math.min` なので、上限超えのリクエストが実効期限を広げることはない。issue で挙げられた「延長できない」契約を固定するテスト。
       expect(resolvePromptDeadlineMs(5_000, 10_000)).toBe(5_000);
     });
 
@@ -48437,6 +50390,9 @@ describe('T2.9 prompt absolute deadline (issue #4514)', () => {
       // Malformed request override should be caught at the route layer
       // (returns 400), but defense-in-depth: the resolver still falls
       // back to the server value rather than silently disabling.
+      //
+      // 日本語
+      // 不正なリクエストの上書きはルート層で捕まえる（400 を返す）べきだが、多層防御として、リゾルバーも黙って無効化するのではなくサーバー値へフォールバックする。
       expect(resolvePromptDeadlineMs(5_000, 0)).toBe(5_000);
       expect(resolvePromptDeadlineMs(5_000, -100)).toBe(5_000);
       expect(resolvePromptDeadlineMs(5_000, Number.NaN)).toBe(5_000);
@@ -48457,12 +50413,20 @@ describe('T2.9 prompt absolute deadline (issue #4514)', () => {
       // as "absent" (same as `undefined`). The remaining cases exercise
       // every reachable branch of the typeof / isFinite / isInteger /
       // positive validator.
+      //
+      // 日本語
+      // 注: `NaN` / `Infinity` はここには到達しない — JSON.stringify は両方を `null` に変換し、検証器はそれを正しく「なし」
+      // （`undefined` と同じ）として扱う。残りのケースは typeof / isFinite / isInteger / 正の数 の検証器の到達可能な分岐をすべて通す。
       'rejects an invalid `deadlineMs` body field (%s) with 400',
       async (_label, value) => {
         // Symmetric with the `prompt` validator: malformed inputs fail
         // loudly so the client doesn't silently lose their deadline
         // request. Each branch of the validator (typeof / isFinite /
         // isInteger / positive) gets covered.
+        //
+        // 日本語
+        // `prompt` の検証器と対称: 不正な入力は大きく失敗させ、クライアントが期限の要求を黙って失わないようにする。
+        // 検証器の各分岐（typeof / isFinite / isInteger / 正の数）をカバーする。
         const bridge = fakeBridge({
           promptImpl: () => {
             throw new Error('bridge must not be touched');
@@ -48491,6 +50455,12 @@ describe('T2.9 prompt absolute deadline (issue #4514)', () => {
       // scenario stays as a regression guard: the route MUST handle the
       // disconnect without throwing — assertion is implicit: a thrown
       // uncaughtException would fail the test.
+      //
+      // 日本語
+      // #4530 での wenshao の CHANGES_REQUESTED による過去の退行: ルート側の期限による拒否は `res.writableEnded` と競合し、既に終了した
+      // 応答に 500 を書いて ERR_STREAM_WRITE_AFTER_END になっていた。期限タイマーはその後ブリッジに移った（DAEMON-003）が、
+      // 202 の後にソケットを破棄するシナリオは退行ガードとして残す: ルートは例外を投げずに切断を扱わなければならない —
+      // アサーションは暗黙的で、uncaughtException が投げられればテストが失敗する。
       let promptStarted: (() => void) | undefined;
       const promptStartedPromise = new Promise<void>((r) => {
         promptStarted = r;
@@ -48535,14 +50505,24 @@ describe('T2.9 prompt absolute deadline (issue #4514)', () => {
         await promptStartedPromise;
         // Destroy the client socket so `res.writableEnded` is true by
         // the time the 50ms deadline fires.
+        //
+        // 日本語
+        // 50ms の期限が発火する時点で `res.writableEnded` が true になるよう、クライアントソケットを破棄する。
         httpReq.destroy();
         // Give the deadline timer time to fire + the route's catch
         // block to handle the race.
+        //
+        // 日本語
+        // 期限タイマーが発火し、ルートの catch ブロックが競合を処理する時間を与える。
         await new Promise((r) => setTimeout(r, 200));
         expect(bridge.promptCalls).toHaveLength(1);
         // The deadline race now lives in the bridge: after admission the
         // route neither arms a timer nor aborts the signal, it only
         // forwards the effective deadline via `context.deadlineMs`.
+        //
+        // 日本語
+        // 期限の競合は今はブリッジにある: 受付後、ルートはタイマーを仕掛けることもシグナルを中断することもせず、
+        // `context.deadlineMs` で実効期限を転送するだけ。
         expect(bridge.promptCalls[0]?.signal?.aborted).toBe(false);
         expect(bridge.promptCalls[0]?.context?.deadlineMs).toBe(50);
       } finally {
@@ -48575,6 +50555,11 @@ describe('T2.9 prompt absolute deadline (issue #4514)', () => {
       // is always 202; the deadline outcome (`turn_error` with code
       // `prompt_deadline_exceeded`) is published by the bridge and is
       // covered by bridge.test.ts.
+      //
+      // 日本語
+      // 期限の競合はブリッジが所有する（DAEMON-003）: ルートは実効期限を解決して sendPrompt のコンテキストで渡すだけ。
+      // ノンブロッキングのプロンプトでは HTTP 応答は常に 202。期限の結果（code `prompt_deadline_exceeded` の `turn_error`）は
+      // ブリッジが発行し、bridge.test.ts でカバーされる。
       const bridge = fakeBridge({
         promptImpl: () => new Promise(() => {}),
       });
@@ -48628,6 +50613,9 @@ describe('T2.9 prompt absolute deadline (issue #4514)', () => {
     it('caps a per-prompt `deadlineMs` override at the server flag', async () => {
       // Server flag 50ms, request asks for 5000ms — the effective
       // deadline forwarded to the bridge must be min(server, request).
+      //
+      // 日本語
+      // サーバーのフラグ 50ms、リクエストは 5000ms を要求 — ブリッジへ転送される実効期限は min(サーバー, リクエスト) でなければならない。
       const bridge = fakeBridge({
         promptImpl: () => new Promise(() => {}),
       });
@@ -48651,6 +50639,9 @@ describe('T2.9 prompt absolute deadline (issue #4514)', () => {
     it('uses the per-prompt override when shorter than the server flag', async () => {
       // Server flag 10s, request 30ms — request wins as the tighter
       // bound; the bridge receives the request value.
+      //
+      // 日本語
+      // サーバーのフラグ 10 秒、リクエスト 30ms — より厳しい上限としてリクエストが勝ち、ブリッジはリクエストの値を受け取る。
       const bridge = fakeBridge({
         promptImpl: () => new Promise(() => {}),
       });
@@ -48676,6 +50667,10 @@ describe('T2.9 prompt absolute deadline (issue #4514)', () => {
       // past the configured deadline the route must NOT abort the
       // signal — deadline enforcement (terminal publication, FIFO
       // release, best-effort agent cancel) is the bridge's job.
+      //
+      // 日本語
+      // DAEMON-003 のタイマー移行の退行ガード: 設定された期限をはるかに過ぎてもルートはシグナルを中断してはならない —
+      // 期限の強制（終端の発行、FIFO の解放、ベストエフォートのエージェントキャンセル）はブリッジの仕事。
       const bridge = fakeBridge({
         promptImpl: () => new Promise(() => {}),
       });
@@ -48714,6 +50709,9 @@ describe('T2.9 prompt absolute deadline (issue #4514)', () => {
       // 5s deadline + immediate resolve: the route passes the deadline
       // through unconditionally; the bridge clears its own timer when
       // the prompt settles (covered by bridge.test.ts).
+      //
+      // 日本語
+      // 5 秒の期限 + 即時解決: ルートは無条件に期限を素通しする。プロンプトが確定したらブリッジが自分のタイマーを解除する（bridge.test.ts でカバー）。
       const bridge = fakeBridge({
         promptImpl: async () => ({ stopReason: 'end_turn' }),
       });
@@ -48730,6 +50728,9 @@ describe('T2.9 prompt absolute deadline (issue #4514)', () => {
       expect(res.body).toHaveProperty('promptId');
       // Give enough time for a stray route-side timer to fire if one
       // still existed.
+      //
+      // 日本語
+      // もしルート側のタイマーがまだ残っていたら発火するのに十分な時間を与える。
       await new Promise((r) => setTimeout(r, 100));
       expect(bridge.promptCalls[0]?.signal?.aborted).toBe(false);
       expect(bridge.promptCalls[0]?.context?.deadlineMs).toBe(5_000);
@@ -48739,6 +50740,10 @@ describe('T2.9 prompt absolute deadline (issue #4514)', () => {
       // The class definition moved into acp-bridge (DAEMON-003); the
       // server module must keep exporting it so SDK consumers and
       // `instanceof` checks across the package boundary stay intact.
+      //
+      // 日本語
+      // クラス定義は acp-bridge に移った（DAEMON-003）。SDK 利用者やパッケージ境界をまたぐ `instanceof` チェックが壊れないよう、
+      // server モジュールは引き続きそれをエクスポートしなければならない。
       const err = new PromptDeadlineExceededError(75);
       expect(err).toBeInstanceOf(Error);
       expect(err.name).toBe('PromptDeadlineExceededError');
@@ -48788,6 +50793,7 @@ describe('T2.9 prompt absolute deadline (issue #4514)', () => {
   });
 });
 
+// 【補足】SSE ライターのアイドルタイムアウト（停止したクライアントを退去させるリーパー）の検証。
 describe('T2.9 SSE writer idle timeout (issue #4514)', () => {
   let handle: RunHandle | undefined;
   afterEach(async () => {
@@ -48803,6 +50809,11 @@ describe('T2.9 SSE writer idle timeout (issue #4514)', () => {
     // can ever fire. The unresolved-stall stamp set in the backpressure
     // branch must trip the reaper after the budget. Expected terminal
     // frame: `client_evicted` with `reason: 'writer_idle_timeout'`.
+    //
+    // 日本語
+    // 利用者が読むのをやめた: 最初のイベントフレームで `res.write` に false を返させ、チャンクを飲み込んで自然な `drain` が決して
+    // 発火しないようにする。バックプレッシャー分岐で設定された未解決の停止の印は、予算経過後にリーパーを作動させなければならない。
+    // 期待する終端フレーム: `reason: 'writer_idle_timeout'` の `client_evicted`。
     const http = await import('node:http');
     type WriteCallback = (error?: Error | null) => void;
     const originalWrite = http.ServerResponse.prototype.write as unknown as (
@@ -48824,6 +50835,10 @@ describe('T2.9 SSE writer idle timeout (issue #4514)', () => {
         // Swallow the frame AND report backpressure: the kernel buffer
         // stays empty, so the reader below cannot provoke a natural
         // `drain` — the stall is permanent, exactly like a frozen peer.
+        //
+        // 日本語
+        // フレームを飲み込み「かつ」バックプレッシャーを報告する: カーネルバッファは空のままなので、下のリーダーは自然な `drain` を
+        // 引き起こせない — 停止は凍った相手と同じく恒久的になる。
         forcedStall = true;
         return false;
       }
@@ -48855,6 +50870,10 @@ describe('T2.9 SSE writer idle timeout (issue #4514)', () => {
       // Read until we see the eviction frame OR the stream closes. The
       // 1500ms budget is well below the 15s heartbeat so a regression
       // that disables the idle timer would still fail loudly here.
+      //
+      // 日本語
+      // 退去フレームが見えるか、ストリームが閉じるまで読む。1500ms の予算は 15 秒のハートビートより十分短いので、アイドルタイマーを
+      // 無効にする退行があってもここで大きく失敗する。
       const reader = res.body!.getReader();
       const decoder = new TextDecoder();
       let buf = '';
@@ -48870,6 +50889,7 @@ describe('T2.9 SSE writer idle timeout (issue #4514)', () => {
           buf = buf.slice(idx + 2);
           if (!raw || raw.startsWith(':') || raw.startsWith('retry:')) continue;
           // Parse the frame; look for event: client_evicted.
+          // フレームを解析し、event: client_evicted を探す。
           let eventName = '';
           let dataLine = '';
           for (const line of raw.split('\n')) {
@@ -48887,6 +50907,9 @@ describe('T2.9 SSE writer idle timeout (issue #4514)', () => {
 
       // Pin the precondition: the eviction must come from a REAL
       // backpressure stall, not from the healthy-idle path.
+      //
+      // 日本語
+      // 前提条件を固定する: 退去は健全なアイドル経路ではなく、本物のバックプレッシャー停止から来なければならない。
       expect(forcedStall).toBe(true);
       expect(evictedData).toBeDefined();
       expect(evictedData).toMatchObject({
@@ -48910,11 +50933,20 @@ describe('T2.9 SSE writer idle timeout (issue #4514)', () => {
     // queue a FIN a stalled peer never ACKs (FIN-WAIT-1 linger). The
     // buffered-frame case (write returns false) is covered by the
     // paused-resume regression below.
+    //
+    // 日本語
+    // 終端フレームをまったくキューに入れられない（write が例外を投げる — 例: ソケットが既にエラー）場合、退去は resetAndDestroy() で
+    // ソケットを RST し、スロットを解放しなければならない。穏やかな end だと、停止した相手が決して ACK しない FIN をキューに入れてしまう
+    // （FIN-WAIT-1 で居残る）。バッファされたフレームのケース（write が false を返す）は下の一時停止→再開の退行テストでカバーする。
     const net = await import('node:net');
     // The shared fixture's 'throw' mode is this test's stall model: the
     // terminal frame's write throws EPIPE, driving the immediate-RST
     // branch. Keep evicted: 'throw' — the resetSpy pin below depends on
     // the throw, not the helper's default 'pass' (review R1-1).
+    //
+    // 日本語
+    // 共有フィクスチャの 'throw' モードがこのテストの停止モデル: 終端フレームの write が EPIPE を投げ、即時 RST の分岐を駆動する。
+    // evicted: 'throw' のままにすること — 下の resetSpy の固定はヘルパーの既定 'pass' ではなくこの throw に依存している（レビュー R1-1）。
     const { writeSpy, isStalled } = spyOnForcedSseStall({
       stallMarker: 'event: session_update',
       evicted: 'throw',
@@ -48943,6 +50975,7 @@ describe('T2.9 SSE writer idle timeout (issue #4514)', () => {
       expect(getActiveSseCount()).toBe(beforeActive + 1);
 
       // Past the 200ms budget + the 250ms polling floor.
+      // 200ms の予算 + 250ms のポーリング下限を過ぎた。
       await new Promise((r) => setTimeout(r, 800));
 
       expect(isStalled()).toBe(true);
@@ -48962,6 +50995,12 @@ describe('T2.9 SSE writer idle timeout (issue #4514)', () => {
     // survive a 200ms budget — the pre-fix "no successful write for n ms"
     // semantics evicted it here, which is exactly the footgun that made
     // operators leave the flag off and let stalled writers accumulate.
+    //
+    // 日本語
+    // 停止ベースの意味論を判別する固定: リーパーは最後に成功したフラッシュではなく、未解決の `drain` 停止をキーにする。
+    // 健全なアイドルストリーム（イベント配送済み、ハートビートがフラッシュ中）は 200ms の予算でも生き残らなければならない —
+    // 修正前の「n ms 書き込み成功なし」の意味論はここで退去させており、それこそが運用者にフラグをオフのままにさせ、
+    // 停止したライターを溜め込ませた落とし穴だった。
     const bridge = fakeBridge({
       async *subscribeImpl(_sessionId, _opts) {
         yield { id: 1, v: 1, type: 'session_update', data: { ok: true } };
@@ -48989,6 +51028,10 @@ describe('T2.9 SSE writer idle timeout (issue #4514)', () => {
     // A complete frame, not a substring: a writer that drops the \n\n
     // terminator (EventSource dispatches nothing) or hides the event name
     // in a comment/data payload must red this pin (review R1-2).
+    //
+    // 日本語
+    // 部分文字列ではなく完全なフレームで: \n\n の終端を落とすライター（EventSource は何もディスパッチしない）や、イベント名を
+    // コメント/データのペイロードに隠すライターはこの固定を赤にしなければならない（レビュー R1-2）。
     expect(text).toMatch(/event: session_update\ndata: [^\n]*\n\n/);
     expect(sawMarker).toBe(false);
   });
@@ -48997,6 +51040,10 @@ describe('T2.9 SSE writer idle timeout (issue #4514)', () => {
     // With the default-on reaper (60s stall budget), a healthy stream
     // must be unaffected: we open a stream, read a real event, then wait
     // ~600ms — no client_evicted frame may appear in that window.
+    //
+    // 日本語
+    // 既定オンのリーパー（60 秒の停止予算）では健全なストリームは影響を受けてはならない: ストリームを開き、本物のイベントを読み、
+    // 約 600ms 待つ — その窓の中で client_evicted フレームが現れてはならない。
     const bridge = fakeBridge({
       async *subscribeImpl(_sessionId, _opts) {
         yield { id: 1, v: 1, type: 'session_update', data: { ok: true } };
@@ -49018,6 +51065,9 @@ describe('T2.9 SSE writer idle timeout (issue #4514)', () => {
     );
     // Frame-aware pin, same contract as the explicit-budget case above
     // (review R1-2).
+    //
+    // 日本語
+    // フレームを意識した固定。上の明示的予算のケースと同じ契約（レビュー R1-2）。
     expect(text).toMatch(/event: session_update\ndata: [^\n]*\n\n/);
     expect(sawMarker).toBe(false);
   });
@@ -49029,11 +51079,19 @@ describe('T2.9 SSE writer idle timeout (issue #4514)', () => {
     // synchronously (no unresolved drain stall), so the reaper must
     // keep deferring — the connection stays alive even past several
     // budget cycles.
+    //
+    // 日本語
+    // wenshao は「停止時に発火する」+「未設定時に発火しない」テストがアクティブなストリームをカバーしていないと指摘した。
+    // 300ms の停止予算で 100ms ごとにイベントがあると、すべての write が同期的にフラッシュされる（未解決の drain 停止なし）ので、
+    // リーパーは先送りし続けなければならない — 予算の周期を何回か過ぎても接続は生きたまま。
     const bridge = fakeBridge({
       async *subscribeImpl(_sessionId, _opts) {
         // Yield 5 events at ~100ms intervals — well below the 300ms
         // idle budget — then park forever. We expect no eviction in
         // the read window.
+        //
+        // 日本語
+        // 約 100ms 間隔で 5 イベントを yield し（300ms のアイドル予算より十分短い）、その後永遠に待機する。読み取りの窓の中で退去は起きないはず。
         for (let i = 1; i <= 5; i++) {
           await new Promise<void>((r) => setTimeout(r, 100));
           yield {
@@ -49062,6 +51120,10 @@ describe('T2.9 SSE writer idle timeout (issue #4514)', () => {
     // Read for ~700ms — several 300ms budget cycles. Every per-100ms
     // event write flushes synchronously, so no unresolved drain stall
     // ever exists and the reaper must not fire.
+    //
+    // 日本語
+    // 約 700ms 読む — 300ms の予算周期の数回分。100ms ごとのイベント書き込みは同期的にフラッシュされるので、未解決の drain 停止は
+    // 一度も存在せず、リーパーは発火してはならない。
     const { sawMarker, text } = await readSseUntilMarker(
       res.body!,
       ['event: client_evicted'],
@@ -49137,6 +51199,10 @@ describe('T2.9 SSE writer idle timeout (issue #4514)', () => {
       // Frame-complete, like its two siblings: this is the only one of the
       // three written through a real socket under backpressure, so a
       // dropped terminator must red it too (PR #17663 review R2-2).
+      //
+      // 日本語
+      // 2 つの兄弟と同様にフレーム完全性で判定: 3 つのうちこれだけがバックプレッシャー下の本物のソケット経由で書かれるので、
+      // 終端を落とした場合はこれも赤にならなければならない（PR #17663 レビュー R2-2）。
       expect(text).toMatch(/event: session_update\ndata: [^\n]*\n\n/);
       expect(sawMarker).toBe(false);
     } finally {
@@ -49145,6 +51211,7 @@ describe('T2.9 SSE writer idle timeout (issue #4514)', () => {
   });
 });
 
+// 【補足】serve 側のエラー種別（errorKind）の分類の検証。
 describe('T2.9 serve-side errorKind taxonomy (issue #4514)', () => {
   it('publishes the new error kinds in SERVE_ERROR_KINDS', async () => {
     // Lock the serve-side taxonomy contains both T2.9 kinds. The
@@ -49153,12 +51220,18 @@ describe('T2.9 serve-side errorKind taxonomy (issue #4514)', () => {
     // (different package, no cross-package import). Together they
     // guarantee a PR adding a kind on one side without the other
     // fails CI.
+    //
+    // 日本語
+    // serve 側の分類（taxonomy）が T2.9 の両方の種類を含むことを固定する。対になる SDK 側のアサーションは
+    // `packages/sdk-typescript/test/unit/daemon-public-surface.test.ts` にある（別パッケージ、パッケージ横断の import なし）。
+    // 両方そろうことで、片側だけに種類を追加する PR が CI で失敗することを保証する。
     const { SERVE_ERROR_KINDS } = await import('@qwen-code/acp-bridge/status');
     expect(SERVE_ERROR_KINDS).toContain('prompt_deadline_exceeded');
     expect(SERVE_ERROR_KINDS).toContain('writer_idle_timeout');
   });
 });
 
+// 【補足】ブリッジエラーをデーモンログへ記録する経路の検証。
 describe('sendBridgeError daemonLog routing', () => {
   it('maps workspace drain admission failures to 503', async () => {
     const bridge = fakeBridge({
@@ -49206,6 +51279,7 @@ describe('sendBridgeError daemonLog routing', () => {
       expect(res.body.error).toBe('daemon-log-test-boom');
       await daemonLog.flush();
       // Verify the daemon log file contains the structured error
+      // デーモンのログファイルに構造化エラーが含まれることを確認する
       const logPath = daemonLog.getLogPath();
       const logContent = await fsp.readFile(logPath, 'utf8');
       expect(logContent).toContain('[ERROR]');
@@ -49213,6 +51287,7 @@ describe('sendBridgeError daemonLog routing', () => {
       expect(logContent).toContain('daemon-log-test-boom');
       expect(logContent).toContain('route=POST /session');
       // Verify stderr also received the line (tee behavior)
+      // stderr にも同じ行が出たことを確認する（tee 動作）
       expect(stderrLines.some((l) => l.includes('daemon-log-test-boom'))).toBe(
         true,
       );
@@ -49229,6 +51304,7 @@ describe('sendBridgeError daemonLog routing', () => {
       },
     });
     // No daemonLog in deps → legacy path
+    // deps に daemonLog なし → レガシー経路
     const app = createServeApp(baseOpts, undefined, { bridge });
     const res = await request(app)
       .post('/session')
@@ -49239,6 +51315,7 @@ describe('sendBridgeError daemonLog routing', () => {
   });
 });
 
+// 【補足】Live（リアルタイム音声/会話）機能のランタイムのライフサイクルの検証。
 describe('Live conversation runtime lifecycle', () => {
   async function enableLiveVoiceAtBoot() {
     const tmp = await fsp.mkdtemp(
@@ -49309,6 +51386,10 @@ describe('Live conversation runtime lifecycle', () => {
     // `path.resolve(selector) === selector`, which only holds in the host's
     // native path shape — build it the way the WS_BOUND fixtures above do,
     // so it round-trips through `path.resolve` on every platform.
+    //
+    // 日本語
+    // Live のカタログルートは `path.resolve(selector) === selector` で正確なルートであることを証明するが、これはホストのネイティブな
+    // パス形でしか成り立たない — 上の WS_BOUND フィクスチャと同じ方法で組み立て、どのプラットフォームでも `path.resolve` を往復できるようにする。
     const liveConversationsRoot = path.resolve(
       path.sep,
       'work',
@@ -49449,6 +51530,10 @@ describe('Live conversation runtime lifecycle', () => {
       // exportChannel from that construction, or hardcoding it to 'daemon',
       // must red this case, not just the service-level one (which builds its
       // own harness).
+      //
+      // 日本語
+      // createServeApp -> StandaloneSessionService の配線を固定する: その構築から exportChannel を落としたり 'daemon' にハードコードしたりすると、
+      // （独自のハーネスを組む）サービス単体のテストだけでなく、このケースも赤にならなければならない。
       const setup = setupLiveRuntime({}, {}, {}, daemonEnvOverrides);
       const sid = '22222222-2222-4222-8222-222222222222';
       vi.spyOn(
@@ -50918,6 +53003,7 @@ describe('Live conversation runtime lifecycle', () => {
         }),
       );
       // Storage-facing reads still follow the persisted spelling.
+      // ストレージ向けの読み取りは引き続き永続化された表記に従う。
       expect(readCreationMetadataIfReadable).toHaveBeenCalledWith(
         storageSessionId,
         'active',
@@ -51176,6 +53262,7 @@ describe('Live conversation runtime lifecycle', () => {
   });
 });
 
+// 【補足】Live Host の WebSocket 接続を模した偽ソケット。EventEmitter を継承し、送受信を記録する。
 class FakeLiveHostSocket extends EventEmitter {
   readyState: number = WebSocket.OPEN;
   bufferedAmount = 0;
@@ -51217,6 +53304,7 @@ class FakeLiveHostSocket extends EventEmitter {
   }
 }
 
+// 【補足】Live Appshot（画面キャプチャ）機能とサーバーの結合の検証。
 describe('Live Appshot server integration', () => {
   async function setupAppshotProbe(
     options: {
@@ -51630,6 +53718,9 @@ describe('Live Appshot server integration', () => {
         );
         // Listed on every platform; `/live/setup.nativeHost` tells the Web
         // Shell whether the install / launch / shortcut parts apply.
+        //
+        // 日本語
+        // どのプラットフォームでも列挙される。`/live/setup.nativeHost` が、インストール/起動/ショートカットの部分が当てはまるかを Web Shell に伝える。
         const settings = await request(app)
           .get('/workspace/settings')
           .set('Host', `127.0.0.1:${baseOpts.port}`);
@@ -51645,6 +53736,9 @@ describe('Live Appshot server integration', () => {
         if (!native) {
           // Nothing to install: no probe, and the routes refuse rather than
           // download or start the Host behind the Web Shell's back.
+          //
+          // 日本語
+          // インストールするものがない: プローブはなく、ルートは Web Shell の知らないところで Host をダウンロードしたり起動したりせず拒否する。
           expect(setup.body.install).toMatchObject({
             state: 'error',
             retryable: false,
@@ -52200,6 +54294,7 @@ it.each(['patch', 'delete', 'delete-workspace'] as const)(
   },
 );
 
+// 【補足】SSE 接続数の上限（リスナーの一部を SSE 用に割り当てる）と、飽和時の 503 の検証。
 describe('SSE listener-slot exhaustion guard (daemon stability)', () => {
   let handle: RunHandle | undefined;
   afterEach(async () => {
@@ -52215,6 +54310,9 @@ describe('SSE listener-slot exhaustion guard (daemon stability)', () => {
       async *subscribeImpl(_sessionId, _opts) {
         // Park forever: the stream stays open until the client cancels,
         // occupying one listener slot exactly like a production SSE client.
+        //
+        // 日本語
+        // 永遠に待機する: クライアントがキャンセルするまでストリームは開いたままで、本番の SSE クライアントとまったく同じくリスナースロットを 1 つ占有する。
         await new Promise(() => {});
       },
     });
@@ -52233,6 +54331,10 @@ describe('SSE listener-slot exhaustion guard (daemon stability)', () => {
     // streams saturate the SSE quota; the ninth must get an explicit 503
     // (not a silent accept-time socket close), and short requests must
     // still be served through the reserved listener headroom.
+    //
+    // 日本語
+    // リスナー上限 10 ⇒ 導出される SSE 上限は floor(10 × 0.8) = 8。待機中のストリーム 8 本で SSE の割り当てが飽和する。9 本目は
+    // （受付時に黙ってソケットを閉じるのではなく）明示的な 503 を受け取り、短いリクエストは予約されたリスナーの余裕で引き続き処理されなければならない。
     const beforeActive = getActiveSseCount();
     handle = await runQwenServe(
       {
@@ -52267,12 +54369,16 @@ describe('SSE listener-slot exhaustion guard (daemon stability)', () => {
 
     // The whole point of the cap: the diagnostic surface stays alive
     // while the SSE fleet is saturated.
+    //
+    // 日本語
+    // 上限の目的そのもの: SSE 群が飽和していても診断用の面は生き続ける。
     const health = await fetch(`http://127.0.0.1:${port}/health`);
     expect(health.status).toBe(200);
     const caps = await fetch(`http://127.0.0.1:${port}/capabilities`);
     expect(caps.status).toBe(200);
 
     // Freeing one slot readmits the next stream.
+    // スロットを 1 つ解放すると次のストリームが再び受け付けられる。
     await streams[0]!.body!.cancel();
     await new Promise((r) => setTimeout(r, 150));
     expect(getActiveSseCount()).toBe(beforeActive + 7);
@@ -52334,6 +54440,9 @@ describe('SSE listener-slot exhaustion guard (daemon stability)', () => {
 
     // Listener cap disabled ⇒ SSE cap disabled too (operator opted out of
     // connection bounding entirely).
+    //
+    // 日本語
+    // リスナー上限が無効 ⇒ SSE 上限も無効（運用者は接続数の制限そのものをオプトアウトした）。
     handle = await runQwenServe(
       {
         hostname: '127.0.0.1',
@@ -52409,6 +54518,7 @@ describe('SSE listener-slot exhaustion guard (daemon stability)', () => {
   });
 });
 
+// 【補足】HTTPS（TLS）上で SSE クライアントを退去させるときに、ソケットが確実に閉じることの退行テスト。
 describe('HTTPS SSE eviction force-close (TLS regression)', () => {
   // TLSSocket inherits net.Socket.resetAndDestroy, but its TLSWrap handle
   // rejects the call with ERR_INVALID_HANDLE_TYPE WITHOUT closing anything.
@@ -52416,6 +54526,11 @@ describe('HTTPS SSE eviction force-close (TLS regression)', () => {
   // the TLS connection (and its listener/SSE slot) on every eviction path.
   // These regressions drive REAL HTTPS servers with paused clients and
   // assert the socket closes and both connection counts return to baseline.
+  //
+  // 日本語
+  // TLSSocket は net.Socket.resetAndDestroy を継承するが、その TLSWrap ハンドルは何も閉じずに ERR_INVALID_HANDLE_TYPE で呼び出しを拒否する。
+  // よって resetAndDestroy() だけを試す強制クローズのヘルパーは、すべての退去経路で TLS 接続（とそのリスナー/SSE スロット）を漏らす。
+  // これらの退行テストは一時停止したクライアントで本物の HTTPS サーバーを駆動し、ソケットが閉じて両方の接続数がベースラインに戻ることをアサートする。
   let handle: RunHandle | undefined;
   let tlsDir: string | undefined;
   afterEach(async () => {
@@ -52462,6 +54577,11 @@ describe('HTTPS SSE eviction force-close (TLS regression)', () => {
     // stays paused for the whole call (it never resumes), so it holds a
     // zero receive window; callers that must outlast the 5s force-close
     // fallback pass a larger deadlineMs.
+    //
+    // 日本語
+    // クライアントが見た最初の close/abort/error シグナルで解決する。'timeout' はサーバーが接続を閉じなかったことを意味する。クライアントは
+    // 呼び出し中ずっと一時停止したまま（決して再開しない）なので受信ウィンドウは 0 のまま。5 秒の強制クローズのフォールバックより長く
+    // 待つ必要がある呼び出し元は、より大きな deadlineMs を渡す。
     return new Promise<string>((resolve) => {
       const req = https.request(
         {
@@ -52497,6 +54617,12 @@ describe('HTTPS SSE eviction force-close (TLS regression)', () => {
     // returning false) takes the graceful branch and is covered by the
     // paused-resume regression below.
     // Terminal frame write throws → immediate-RST branch on TLS.
+    //
+    // 日本語
+    // write が例外を投げる場合の模擬: 最初の停止した write の後、リーパーの終端フレームの write が例外を投げる（ソケットが既にエラー）ので、
+    // 退去は即時の強制クローズ分岐を通る — まさに TLSSocket で ERR_INVALID_HANDLE_TYPE を投げていた経路。バッファされたフレームのケース
+    // （write が false を返す）は穏やかな分岐を通り、下の一時停止→再開の退行テストでカバーする。
+    // 終端フレームの write が例外 → TLS での即時 RST 分岐。
     const { writeSpy, isStalled } = spyOnForcedSseStall({
       stallMarker: 'event: session_update',
       evicted: 'throw',
@@ -52527,6 +54653,10 @@ describe('HTTPS SSE eviction force-close (TLS regression)', () => {
     // Real EventBus, real queue overflow: a paused HTTPS client with
     // maxQueued=16 while 1MiB frames are published. The overflow
     // diagnostic drives the route's client_evicted + force-close path.
+    //
+    // 日本語
+    // 本物の EventBus、本物のキューあふれ: 1MiB のフレームが発行される間、maxQueued=16 の HTTPS クライアントが一時停止している。
+    // あふれの診断がルートの client_evicted + 強制クローズ経路を駆動する。
     const bus = new EventBus();
     const bridge = fakeBridge();
     (bridge as unknown as { subscribeEvents: unknown }).subscribeEvents = (
@@ -52541,6 +54671,7 @@ describe('HTTPS SSE eviction force-close (TLS regression)', () => {
         '/session/sess-A/events?maxQueued=16',
       );
       // Wait for the subscription to attach before publishing.
+      // 発行する前に購読がアタッチされるのを待つ。
       const attachDeadline = Date.now() + 2000;
       while (bus.subscriberCount === 0 && Date.now() < attachDeadline) {
         await new Promise((r) => setTimeout(r, 20));
@@ -52577,6 +54708,17 @@ describe('HTTPS SSE eviction force-close (TLS regression)', () => {
     // races the 5s fallback — if a loaded runner delays the reaper tick, the
     // resume drains the replay first and the graceful close cancels the
     // fallback, failing correct code. Polling observes the actual RST.
+    //
+    // 日本語
+    // TLS の _parent への RST フォールバックを特定して固定する（verify-pr F1 / M7）。本物のカーネルのバックプレッシャー（8MiB のリプレイ）+
+    // 一時停止したまま（決して再開しない）クライアントにより、退去は穏やかな分岐を通り、ウィンドウ 0 の相手を閉じられるのは 5 秒の
+    // forceCloseSseResponse フォールバックだけになる。TLS ではヘルパー自身の resetAndDestroy() が例外を投げる（ERR_INVALID_HANDLE_TYPE）ので、
+    // RST は下層の TCP ソケット（_parent.resetAndDestroy）に届かなければならない。_parent のフォールバックを削除する（M7）と
+    // TLSSocket.destroy() だけが残り、素の net.Socket はリセットされない — このアサーションは赤になる。（クライアント側のエラーコードでは
+    // 判別できない: TLSSocket.destroy() も ECONNRESET を表面化する。ここで固定する性質はサーバー側の親への RST である。）
+    // 相手は一時停止させたまま、固定タイマーで再開する代わりに親のリセットをスパイでポーリングする（レビュー R4-1）: 固定の再開は
+    // 5 秒のフォールバックと競合する — 負荷の高いランナーでリーパーのティックが遅れると、再開がリプレイを先に吐き出し、穏やかなクローズが
+    // フォールバックを取り消して、正しいコードを失敗させてしまう。ポーリングなら実際の RST を観測できる。
     const net = await import('node:net');
     const tls = await import('node:tls');
     const resetSpy = vi.spyOn(net.Socket.prototype, 'resetAndDestroy');
@@ -52594,6 +54736,11 @@ describe('HTTPS SSE eviction force-close (TLS regression)', () => {
       // the deadline sits comfortably past the 5s fallback even if the
       // reaper tick is delayed on a loaded runner. The client is kept paused
       // for the whole test (backpressure); afterEach handle.close() reaps it.
+      //
+      // 日本語
+      // 共有の一時停止クライアントのハンドシェイク（レビュー R4-2）。一時停止したままで、負荷の高いランナーでリーパーのティックが遅れても
+      // 期限は 5 秒のフォールバックを十分に超える。クライアントはテスト全体で一時停止したまま（バックプレッシャー）で、afterEach の
+      // handle.close() が回収する。
       const outcomePromise = openPausedHttpsStream(
         port,
         '/session/sess-A/events',
@@ -52611,9 +54758,15 @@ describe('HTTPS SSE eviction force-close (TLS regression)', () => {
       // spy is the authoritative signal — a truly paused zero-window client
       // does not process the RST until it resumes, so its close/error is not
       // asserted here.
+      //
+      // 日本語
+      // フォールバックは下層の TCP ソケットを RST したはず: 受け手が TLSSocket（自身の呼び出しは例外を投げる）ではなく素の net.Socket
+      // （_parent）である resetAndDestroy 呼び出しが少なくとも 1 回ある。このサーバー側のスパイが権威あるシグナル — 本当に一時停止した
+      // ウィンドウ 0 のクライアントは再開するまで RST を処理しないので、その close/error はここではアサートしない。
       expect(parentReset()).toBe(true);
       await expectSseSlotReleased(beforeActive, handle!.server);
       // Let the paused client settle so it does not leak into the next test.
+      // 一時停止したクライアントを落ち着かせ、次のテストへ漏れないようにする。
       await outcomePromise;
     } finally {
       resetSpy.mockRestore();
@@ -52621,6 +54774,7 @@ describe('HTTPS SSE eviction force-close (TLS regression)', () => {
   }, 25_000);
 });
 
+// 【補足】SSE リーパーの仕掛け（arming）と退去フレーム配送の検証。偽タイマーで時間を進めて検証する。
 describe('SSE reaper arming and eviction frame delivery (review R1-6/R1-7)', () => {
   let handle: RunHandle | undefined;
   afterEach(async () => {
@@ -52637,6 +54791,11 @@ describe('SSE reaper arming and eviction frame delivery (review R1-6/R1-7)', () 
     // buffered — the reaper must end gracefully (bounded RST fallback) so
     // a consumer that resumes reads event: client_evicted before EOF,
     // not ECONNRESET (review R1-7).
+    //
+    // 日本語
+    // 本物のカーネルのバックプレッシャー: クライアントが一時停止している間に 8MiB のイベントが送信バッファを埋める。res.write() が
+    // false を返すのはチャンクがバッファ「された」ことを意味する — リーパーは穏やかに終了（上限付きの RST フォールバック）しなければならず、
+    // 再開した利用者は ECONNRESET ではなく EOF の前に event: client_evicted を読める（レビュー R1-7）。
     const beforeActive = getActiveSseCount();
     const blob = 'x'.repeat(8 * 1024 * 1024);
     const bridge = fakeBridge({
@@ -52728,6 +54887,14 @@ describe('SSE reaper arming and eviction frame delivery (review R1-6/R1-7)', () 
     // 'close' -> finalize -> activeSseCount-- releases the listener slot.
     // Deleting the setTimeout(..., 5_000) fallback must turn this red (the
     // FIN-WAIT-1 leak this PR exists to fix would otherwise ship green).
+    //
+    // 日本語
+    // 穏やかな分岐（レビュー R2-1）を本物のカーネルのバックプレッシャーで駆動する: クライアントが一時停止して決して再開しない間に、
+    // 8MiB のリプレイが送信バッファを埋める。終端フレームの write は自然に false を返す（例外ではなくバッファされる）ので、ルートは
+    // 穏やかに終了して 5 秒の forceCloseSseResponse フォールバックを仕掛ける。ウィンドウ 0 の相手は未送信のリプレイの後ろに並んだ FIN を
+    // 決して ACK せず、'close' は自然には発火しないので、そのタイマーがソケットを RST する唯一の経路となり、
+    // 'close' -> finalize -> activeSseCount-- でリスナースロットが解放される。setTimeout(..., 5_000) のフォールバックを削除すると
+    // これが赤にならなければならない（この PR が修正するために存在する FIN-WAIT-1 の漏れが、さもなくば緑のまま出荷される）。
     const http = await import('node:http');
     type WriteCallback = (error?: Error | null) => void;
     const originalWrite = http.ServerResponse.prototype.write as unknown as (
@@ -52739,6 +54906,10 @@ describe('SSE reaper arming and eviction frame delivery (review R1-6/R1-7)', () 
     // Observing spy only (calls through to the real write): pins that the
     // terminal frame was BUFFERED (write returned false), i.e. the graceful
     // branch was taken — not the write-throw immediate-RST branch.
+    //
+    // 日本語
+    // 観測用のスパイのみ（本物の write へ委譲する）: 終端フレームがバッファされた（write が false を返した）こと、つまり write が例外を
+    // 投げる即時 RST の分岐ではなく穏やかな分岐が通ったことを固定する。
     const writeSpy = vi.spyOn(http.ServerResponse.prototype, 'write');
     let evictionFrameBuffered = false;
     writeSpy.mockImplementation(function (
@@ -52778,6 +54949,9 @@ describe('SSE reaper arming and eviction frame delivery (review R1-6/R1-7)', () 
       const port = (handle.server.address() as { port: number }).port;
       // Paused client that NEVER resumes; the fallback RST (~5s after the
       // ~250ms eviction) is what closes it. 8s ceiling > 5s fallback.
+      //
+      // 日本語
+      // 決して再開しない一時停止したクライアント。それを閉じるのはフォールバックの RST（約 250ms の退去から約 5 秒後）。上限 8 秒 > フォールバック 5 秒。
       const outcome = await new Promise<string>((resolve) => {
         const req = http.request(
           {
@@ -52808,6 +54982,11 @@ describe('SSE reaper arming and eviction frame delivery (review R1-6/R1-7)', () 
       // above outlasts the 5s fallback, which must have RST'd and freed the
       // slot. Removing the fallback leaves the socket in FIN-WAIT-1 and
       // these counts held (red).
+      //
+      // 日本語
+      // 一時停止したクライアントは決して再開しないので、再開するまで RST を処理しない（既知の測定上の副作用）— その結果は 'timeout' になりうる。
+      // サーバー側のカウンターが権威を持つ: 上の 8 秒の待機は 5 秒のフォールバックより長いので、フォールバックが RST してスロットを
+      // 解放しているはず。フォールバックを取り除くとソケットは FIN-WAIT-1 に残り、これらのカウントは保持されたまま（赤）になる。
       expect(outcome).not.toMatch(/^status:/);
       await expectSseSlotReleased(beforeActive, handle!.server);
     } finally {
@@ -52821,6 +55000,11 @@ describe('SSE reaper arming and eviction frame delivery (review R1-6/R1-7)', () 
     // (60000/4 = 5000ms), and ticking it under a permanent stall must
     // evict. Reverting the arm gate to explicit-flag-only ships green
     // without this test (review R1-6 revert 1).
+    //
+    // 日本語
+    // 既定オンの「仕掛け（arming）」を振る舞いで固定する: 明示的な予算なしでストリームを開くとリーパーのポーリング間隔
+    // （60000/4 = 5000ms）が登録されなければならず、恒久的な停止のもとでそれを進めると退去しなければならない。仕掛けのゲートを
+    // 明示フラグのみに戻しても、このテストがなければ緑のまま出荷される（レビュー R1-6 の revert 1）。
     const { isStalled } = spyOnForcedSseStall({
       stallMarker: 'event: session_update',
     });
@@ -52855,6 +55039,9 @@ describe('SSE reaper arming and eviction frame delivery (review R1-6/R1-7)', () 
       .filter((c) => c[1] === 5000);
     // The default 60s budget polls at 5000ms; arming must add exactly
     // one such interval for this stream.
+    //
+    // 日本語
+    // 既定の 60 秒予算は 5000ms ごとにポーリングする。仕掛けはこのストリーム用にちょうど 1 つの間隔を追加しなければならない。
     expect(new5k.length).toBe(1);
     expect(intervalSpy.mock.calls.filter((c) => c[1] === 5000).length).toBe(
       baseline5k + 1,
@@ -52862,6 +55049,9 @@ describe('SSE reaper arming and eviction frame delivery (review R1-6/R1-7)', () 
 
     // Advance the reaper's clock past the default budget and tick the
     // newly armed callback manually (no 60s real-time wait).
+    //
+    // 日本語
+    // リーパーの時計を既定の予算より先に進め、新たに仕掛けられたコールバックを手動で進める（60 秒の実時間待ちなし）。
     const nowSpy = vi
       .spyOn(performance, 'now')
       .mockReturnValue(performance.now() + 70_000);
@@ -52889,6 +55079,13 @@ describe('SSE reaper arming and eviction frame delivery (review R1-6/R1-7)', () 
     // not burn the real 15s wait (issue #17554 follow-up 4); the property
     // is unchanged — the heartbeat write itself must set the stall stamp
     // via the backpressure path, or no eviction follows and this is red.
+    //
+    // 日本語
+    // イベントを一切 yield しない幻のクライアントでは、停止を観測できる唯一の write は 15 秒のハートビートである。ハートビートを
+    // バックプレッシャーを迂回する素の write で送っても、このテストがなければ緑のまま出荷される（レビュー R1-6 の revert 2）。
+    // ハートビートの間隔コールバックを捕まえて手動で進めるので、テストは本物の 15 秒待ちを消費しない（issue #17554 フォローアップ 4）。
+    // 性質は変わらない — ハートビートの write 自体がバックプレッシャー経路で停止の印を設定しなければならず、そうでなければ退去が
+    // 起きずこれは赤になる。
     const { isStalled } = spyOnForcedSseStall({ stallMarker: ': heartbeat' });
     const intervalSpy = vi.spyOn(globalThis, 'setInterval');
     const beforeActive = getActiveSseCount();
@@ -52912,6 +55109,7 @@ describe('SSE reaper arming and eviction frame delivery (review R1-6/R1-7)', () 
     const res = await fetch(`http://127.0.0.1:${port}/session/sess-A/events`);
     expect(res.status).toBe(200);
     // Tick this stream's own 15s heartbeat callback once (no real wait).
+    // このストリーム自身の 15 秒ハートビートのコールバックを 1 回進める（実時間の待ちなし）。
     const heartbeat = intervalSpy.mock.calls
       .slice(idxBeforeOpen)
       .find((c) => c[1] === 15_000);
@@ -52923,6 +55121,7 @@ describe('SSE reaper arming and eviction frame delivery (review R1-6/R1-7)', () 
     }
     expect(isStalled()).toBe(true);
     // The 200ms budget polls at 250ms; eviction lands within a few ticks.
+    // 200ms の予算は 250ms ごとにポーリングする。退去は数ティック以内に起きる。
     const { sawMarker, ended } = await readSseUntilMarker(
       res.body!,
       ['event: client_evicted', 'writer_idle_timeout'],
@@ -52935,6 +55134,9 @@ describe('SSE reaper arming and eviction frame delivery (review R1-6/R1-7)', () 
   it('honors maxSseConnections: 0 as unlimited', async () => {
     // The documented opt-out must not start enforcing a cap of 1
     // (review R1-6 revert 3).
+    //
+    // 日本語
+    // 文書化されたオプトアウトが上限 1 を強制し始めてはならない（レビュー R1-6 の revert 3）。
     const beforeActive = getActiveSseCount();
     const bridge = fakeBridge({
       // eslint-disable-next-line require-yield
@@ -53055,7 +55257,7 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
     return ws;
   }
 
-  /** Raw upgrade probe: resolves the HTTP status the upgrade received. */
+  /** Raw upgrade probe: resolves the HTTP status the upgrade received. （生のアップグレードのプローブ: アップグレードが受け取った HTTP ステータスで解決する。） */
   function wsUpgradeProbe(
     port: number,
   ): Promise<{ status: number; retryAfter: string | undefined }> {
@@ -53154,9 +55356,11 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
     expect(occupancy.bySurface['acpWs']).toBe(before.bySurface.acpWs + 1);
     expect(occupancy.byListener['primary']).toBe(before.byListener.primary + 5);
     // restSseActive keeps its REST-only semantics.
+    // restSseActive は REST のみの意味論を保つ。
     expect(status.runtime.transport.restSseActive).toBe(beforeRest + 1);
     expect(getActiveSseCount()).toBe(beforeRest + 1);
     // Deep health pairs the aggregate occupancy with the aggregate cap.
+    // 深いヘルスチェックは集計の占有数と集計の上限を対にして返す。
     const deep = (await (
       await fetch(`http://127.0.0.1:${port}/health?deep=1`)
     ).json()) as { connectedClients: number; connectedClientsMax: number };
@@ -53244,17 +55448,20 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
     );
 
     // WS: refused BEFORE the upgrade — an HTTP 503, not a 101 then close.
+    // WS: アップグレード「前」に拒否される — 101 の後に close ではなく、HTTP 503。
     const wsRefusal = await wsUpgradeProbe(port);
     expect(wsRefusal.status).toBe(503);
     expect(wsRefusal.retryAfter).toBe('5');
 
     // The whole point of the cap: diagnostics stay alive at saturation.
+    // 上限の目的そのもの: 飽和時にも診断は生き続ける。
     expect((await fetch(`http://127.0.0.1:${port}/health`)).status).toBe(200);
     expect((await fetch(`http://127.0.0.1:${port}/capabilities`)).status).toBe(
       200,
     );
 
     // Freeing one slot readmits the next stream — on ANY surface.
+    // スロットを 1 つ解放すると次のストリームが再び受け付けられる — どの面でも。
     await streams[0]!.body!.cancel();
     await vi.waitFor(
       async () => {
@@ -53270,6 +55477,11 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
   // loopback so the pairing listener is deterministic on hosts without a
   // usable LAN interface, boot the daemon, enable pairing, and hand back
   // the LAN authority + credential plus a restore() for the finally block.
+  //
+  // 日本語
+  // 共有の Local Control フィクスチャ（レビュー R3-4）: LAN の選択をループバックに固定して、使える LAN インターフェースのない
+  // ホストでもペアリングのリスナーを決定的にし、デーモンを起動し、ペアリングを有効にして、LAN の権威 + 資格情報と finally ブロック
+  // 用の restore() を返す。
   async function enablePairingListener(
     opts: { maxConnections?: number; maxSseConnections?: number },
     deps?: { daemonLogBaseDir?: string },
@@ -53305,6 +55517,9 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
       restore: async () => {
         // Restore spies before awaiting disable: a wedged disable() must not
         // keep the module-level mocks installed for the rest of the file.
+        //
+        // 日本語
+        // disable を待つ前にスパイを元に戻す: 固まった disable() のせいでモジュールレベルのモックがファイルの残りでも設置されたままになってはならない。
         selectSpy.mockRestore();
         listSpy.mockRestore();
         sleepSpy.mockRestore();
@@ -53316,6 +55531,10 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
   // Remote-access twin of the pairing fixture (issue #17712): pin the
   // interface list to loopback, enable through the real management routes,
   // and reveal the remote bearer so the test drives the actual listener.
+  //
+  // 日本語
+  // ペアリングフィクスチャのリモートアクセス版（issue #17712）: インターフェース一覧をループバックに固定し、本物の管理ルートで有効化し、
+  // テストが実際のリスナーを駆動できるようリモートのベアラーを明かす。
   async function enableRemoteAccessListener(
     opts: { maxConnections?: number; maxSseConnections?: number },
     deps?: { daemonLogBaseDir?: string },
@@ -53369,6 +55588,9 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
     } catch (error) {
       // A failed boot/enable must not leak the interfaces spy into the
       // rest of the file.
+      //
+      // 日本語
+      // 起動/有効化に失敗しても、interfaces のスパイをファイルの残りへ漏らしてはならない。
       interfacesSpy.mockRestore();
       await daemonHandle?.close().catch(() => {});
       throw error;
@@ -53380,6 +55602,9 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
   ): Promise<void> {
     // runQwenServe always boots its own logger, so access-log attribution is
     // asserted against the real log file for both listener kinds.
+    //
+    // 日本語
+    // runQwenServe は常に自分のロガーを起動するので、アクセスログの帰属は両方の種類のリスナーについて本物のログファイルに対してアサートする。
     const logDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sse-clamp-log-'));
     const enableListener =
       kind === 'local-control'
@@ -53396,6 +55621,7 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
       const before = getSseOccupancy();
 
       // 51 = floor(64 × 0.8): the pairing listener's own headroom clamp.
+      // 51 = floor(64 × 0.8): ペアリングリスナー自身の余裕の上限。
       const lanStreams: Response[] = [];
       for (let i = 0; i < 51; i++) {
         const res = await fetch(`${lanBase}/session/sess-${kind}-${i}/events`, {
@@ -53434,6 +55660,7 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
       );
 
       // The primary listener and LAN short requests retain their headroom.
+      // プライマリのリスナーと LAN の短いリクエストは余裕を保つ。
       const primaryStream = await fetch(
         `http://127.0.0.1:${primaryPort}/session/sess-${kind}-primary/events`,
       );
@@ -53477,6 +55704,9 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
       await pair.restore();
       // The logger appends by path, so removing its log dir while the daemon
       // still drains recreates daemon.log and the parent rmdir hits ENOTEMPTY.
+      //
+      // 日本語
+      // ロガーはパスで追記するので、デーモンがまだドレイン中にログディレクトリを消すと daemon.log が再作成され、親の rmdir が ENOTEMPTY になる。
       await handle?.close();
       handle = undefined;
       await fsp.rm(logDir, {
@@ -53497,6 +55727,10 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
     // surfaces is their lifecycle plus the listener close force-close.
     // Pin that open generation/ACP streams neither hang shutdown nor leak
     // their shared slots.
+    //
+    // 日本語
+    // リーパーは決定により REST 専用のまま。他の面の上限はそれぞれのライフサイクルと、リスナーのクローズ時の強制クローズで担保される。
+    // 開いた生成/ACP ストリームが終了処理をハングさせず、共有スロットも漏らさないことを固定する。
     const before = getSseOccupancy();
     handle = await runQwenServe(
       { hostname: '127.0.0.1', port: 0, mode: 'http-bridge' },
@@ -53532,6 +55766,9 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
     ws.close();
     // Releases ride socket 'close' events, which land a tick after the
     // listener close confirms; the pin is that they all land.
+    //
+    // 日本語
+    // 解放はソケットの 'close' イベントに乗り、それはリスナーのクローズ確認の 1 ティック後に届く。固定するのは、それらがすべて届くこと。
     await vi.waitFor(
       () => {
         expect(getSseOccupancy().total).toBe(before.total);
@@ -53544,6 +55781,10 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
     // closeAllConnections() does not reach upgraded sockets; without the
     // lifecycle force timer destroying them, a non-reading WS peer makes
     // handle.close() reject with "did not confirm shutdown" (review R1-1).
+    //
+    // 日本語
+    // closeAllConnections() はアップグレード済みのソケットには届かない。ライフサイクルの強制タイマーがそれらを破棄しないと、読まない
+    // WS の相手のせいで handle.close() が「did not confirm shutdown」で reject される（レビュー R1-1）。
     const before = getSseOccupancy();
     handle = await runQwenServe(
       { hostname: '127.0.0.1', port: 0, mode: 'http-bridge' },
@@ -53577,6 +55818,7 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
       { timeout: 5_000 },
     );
     // The peer never reads and never answers the close frame.
+    // 相手は決して読まず、close フレームにも応答しない。
     await handle.close();
     handle = undefined;
     clientSocket.destroy();
@@ -53598,6 +55840,11 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
     // non-answering upgraded peer. The ws detach terminates the client here;
     // the tracked-destroy loop is the backstop for upgrades no ws server owns
     // (witnessed by the service-level raw-upgrade pin, not by this one).
+    //
+    // 日本語
+    // local-control サービスの固定は disable() の確定だけをアサートする。こちらの固定は、応答しないアップグレード済みの相手に対して
+    // disable したとき、計上された LAN スロットがベースラインに戻ることをアサートする。ここでは ws の切り離しがクライアントを終了させ、
+    // 追跡付きの破棄ループは ws サーバーが所有しないアップグレードの後ろ盾になる（それはサービスレベルの生アップグレードの固定で証明され、ここではない）。
     const pair = await enablePairingListener({ maxConnections: 256 });
     handle = pair.handle;
     const { lanBase, lanAuth } = pair;
@@ -53644,6 +55891,9 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
       ws?.close();
       // Bounded: on a mutant that wedges disable(), an unbounded await here
       // would mask the explicit race rejection with a test timeout.
+      //
+      // 日本語
+      // 上限付き: disable() を固まらせるミュータントでは、ここで上限なしに await すると明示的な競合による reject がテストタイムアウトに隠れてしまう。
       await Promise.race([
         pair.restore(),
         new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
@@ -53661,6 +55911,12 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
     // and every surface inherits the phantom occupancy (review R1-2).
     // Gate the virtual-subagent runtime resolution — a real await window
     // spanning event-loop iterations, unlike the microtask-only normal path.
+    //
+    // 日本語
+    // REST ルートは遅れて計上する（非同期の購読ハンドシェイクの後）。その窓の中でクライアントが中断すると、ルートの finalize リスナーが
+    // 登録される「前」に res の 'close' が発火する。占有モジュールの破棄済みガード/クローズフックの後ろ盾がないと、共有スロットは
+    // 恒久的に漏れ、すべての面が幻の占有を引き継ぐ（レビュー R1-2）。
+    // 仮想サブエージェントのランタイム解決をゲートする — マイクロタスクだけの通常経路と違い、イベントループの反復をまたぐ本物の await の窓になる。
     let releaseHandshake!: () => void;
     const handshake = new Promise<void>((resolve) => {
       releaseHandshake = resolve;
@@ -53717,6 +55973,10 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
     // route is still parked in the gated handshake — before its finalize
     // listeners register. Only then resolve the handshake onto the dead
     // socket; the late count must not leak the slot.
+    //
+    // 日本語
+    // ルートがゲートされたハンドシェイクで待機している間（finalize リスナーの登録前）に、サーバーに切断を観測させる（res の 'close' が発火）。
+    // その後で初めて死んだソケットに対してハンドシェイクを解決する。遅れた計上がスロットを漏らしてはならない。
     await vi.waitFor(
       () => {
         expect(serverSocket?.destroyed).toBe(true);
@@ -53733,6 +55993,7 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
     );
     expect(getActiveSseCount()).toBe(beforeRest);
     // No phantom occupancy: a fresh client is admitted, not permanently 503.
+    // 幻の占有なし: 新しいクライアントは受け付けられ、恒久的な 503 にならない。
     const next = await fetch(
       `http://127.0.0.1:${port}/session/${createVirtualSubagentSessionId('parent-1', 'agent-2')}/events`,
     );
@@ -53752,6 +56013,9 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
     // The session-scoped GET /acp branch (Acp-Session-Id header) is the
     // stream clients use during turns; its count must not be invisible
     // (review R1-5).
+    //
+    // 日本語
+    // セッションスコープの GET /acp 分岐（Acp-Session-Id ヘッダー）はクライアントがターン中に使うストリーム。その計上が見えないままであってはならない（レビュー R1-5）。
     handle = await runQwenServe(
       { hostname: '127.0.0.1', port: 0, mode: 'http-bridge' },
       { bridge: parkedBridge() },
@@ -53759,6 +56023,7 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
     const port = (handle.server.address() as { port: number }).port;
     const connId = await acpInitialize(port);
     // The session/new reply rides the connection SSE stream (POST acks 202).
+    // session/new の返答は接続の SSE ストリームに乗る（POST は 202 で応答する）。
     const connStream = await fetch(`http://127.0.0.1:${port}/acp`, {
       headers: {
         accept: 'text/event-stream',
@@ -53807,6 +56072,9 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
     expect(sessionId).toBeTruthy();
     // Baseline with the connection stream already open: the delta below
     // isolates the session-scoped branch's count.
+    //
+    // 日本語
+    // 接続ストリームを既に開いた状態でのベースライン: 下の差分でセッションスコープ分岐の計上だけを切り出す。
     const before = getSseOccupancy();
     const stream = await fetch(`http://127.0.0.1:${port}/acp`, {
       headers: {
@@ -53860,6 +56128,10 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
     // Enforcement at the 503 site under the same override, consolidated
     // here from a duplicate pin (review R2-3): saturate, then the exact
     // refusal body and the deep-health aggregate pair at saturation.
+    //
+    // 日本語
+    // 同じ上書きのもとでの 503 の地点での強制。重複した固定からここに統合した（レビュー R2-3）: 飽和させ、その後飽和時の正確な
+    // 拒否の本文と、深いヘルスチェックの集計の対を確認する。
     const streams: Response[] = [];
     for (let i = 0; i < 5; i++) {
       const res = await fetch(
@@ -53911,6 +56183,10 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
     // The unlimited sentinel must reach deep health as null, not a
     // coerced 0: monitors comparing connected >= max would otherwise read
     // an intentionally unlimited daemon as saturated (review R3-8).
+    //
+    // 日本語
+    // 無制限の番兵値（sentinel）は、強制変換された 0 ではなく null として深いヘルスチェックに届かなければならない: connected >= max を
+    // 比較する監視は、さもなくば意図的に無制限のデーモンを飽和と読んでしまう（レビュー R3-8）。
     const deep2 = (await (
       await fetch(`http://127.0.0.1:${port2}/health?deep=1`)
     ).json()) as {
@@ -53928,6 +56204,11 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
     // primary listener's bound IS the aggregate, so its pair counts the
     // daemon total (review R1-6 round 3). The fixture keeps the readings
     // apart (2 LAN + 1 primary streams; 51 vs 204).
+    //
+    // 日本語
+    // ペアリングリスナーでのプローブは集計ではなくそのリスナーの 51 の上限に支配される: その対は LAN のみの占有と LAN の上限を読み、
+    // 集計の対はデーモン全体のまま。プライマリリスナーの上限は集計そのものなので、その対はデーモン全体を数える（レビュー R1-6 round 3）。
+    // フィクスチャは読み値を区別できるようにしている（LAN 2 本 + プライマリ 1 本のストリーム、51 vs 204）。
     const pair = await enablePairingListener({ maxConnections: 256 });
     handle = pair.handle;
     const { lanBase, lanAuth } = pair;
@@ -53967,6 +56248,9 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
       expect(lanDeep.connectedClientsMax).toBe(204);
       // Primary's governing bound is the aggregate, so its pair counts the
       // daemon total, not the primary-local share (review R1-6 round 3).
+      //
+      // 日本語
+      // プライマリの支配的な上限は集計なので、その対はプライマリ局所の分ではなくデーモン全体を数える（レビュー R1-6 round 3）。
       expect(primaryDeep.listenerConnectedClients).toBe(total);
       expect(primaryDeep.listenerConnectedClientsMax).toBe(204);
       expect(lanDeep.listenerConnectedClients).toBe(
@@ -53991,9 +56275,17 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
     // The shared gate must mark the {error, code} branch so the access log
     // records WHY the 503 happened, not just the status. Without the mark
     // the line carries no code and the refusal is unattributable.
+    //
+    // 日本語
+    // 共有ゲートは {error, code} の分岐に印を付けなければならず、そうすることでアクセスログはステータスだけでなく 503 の「理由」を記録する。
+    // 印がないとログ行に code がなく、拒否の原因が特定できない。
     const daemonLog = fakeDaemonLog();
     // The host allowlist reads getPort lazily; it must see the real bound
     // port, not baseOpts.port, or every request 403s at the Host gate.
+    //
+    // 日本語
+    // host の許可リストは getPort を遅延的に読む。baseOpts.port ではなく本当にバインドされたポートを見なければならず、そうでないと
+    // すべてのリクエストが Host ゲートで 403 になる。
     let port = 0;
     const app = createServeApp(
       { ...baseOpts, maxConnections: 10, maxSseConnections: 1 },
@@ -54039,6 +56331,10 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
     // With --max-sse-connections 5 the aggregate binds on EVERY listener
     // (the gate tests it first), so a pairing-listener probe must read 5 —
     // not the 51 clamp that no request on that listener can ever reach.
+    //
+    // 日本語
+    // --max-sse-connections 5 のとき集計の上限は「すべての」リスナーで効く（ゲートはそれを最初に判定する）ので、ペアリングリスナーでの
+    // プローブは、そのリスナー上のどのリクエストも決して到達できない 51 の上限ではなく 5 を読まなければならない。
     const pair = await enablePairingListener({
       maxConnections: 10,
       maxSseConnections: 5,
@@ -54065,6 +56361,10 @@ describe('Unified SSE admission/occupancy (issue #17554)', () => {
       // stream is refused by the aggregate while its own count stays 0,
       // so its reported pair must show that saturation, not free headroom
       // (review R1-6 round 3 acceptance).
+      //
+      // 日本語
+      // プライマリリスナーで飽和させる: ペアリングリスナーの次のストリームは、自身の計上が 0 のままでも集計によって拒否されるので、
+      // その報告する対は空いた余裕ではなくその飽和を示さなければならない（レビュー R1-6 round 3 の受け入れ条件）。
       const streams: Response[] = [];
       for (let i = 0; i < 5; i++) {
         const res = await fetch(
@@ -54129,6 +56429,11 @@ describe('Deferred #17502 review pins (issue #17554, follow-up 4)', () => {
     // pinned in sse-writer-idle-budget.test.ts; this pins the ARM GATE
     // behaviorally: no idle polling interval is registered, and a stalled
     // writer is never evicted.
+    //
+    // 日本語
+    // runQwenServe の起動処理は 0 を拒否するので、オプトアウトは createServeApp の直接埋め込みでしか到達できない。リゾルバーの向き（0 → 0）は
+    // sse-writer-idle-budget.test.ts で固定済み。こちらは仕掛けのゲートを振る舞いで固定する: アイドルのポーリング間隔は登録されず、
+    // 停止したライターも決して退去させられない。
     const { isStalled } = spyOnForcedSseStall({
       stallMarker: 'event: session_update',
     });
@@ -54153,11 +56458,16 @@ describe('Deferred #17502 review pins (issue #17554, follow-up 4)', () => {
     // (250ms…5000ms) means the arm gate ignored the zero budget, and an
     // EMPTY list means the heartbeat itself was lost (review R2-1 —
     // `every` on [] is vacuously true).
+    //
+    // 日本語
+    // 仕掛けてよいのは 15 秒のハートビートだけ: アイドルのポーリング間隔（250ms…5000ms）があれば仕掛けのゲートが予算 0 を無視したことを
+    // 意味し、「空」のリストならハートビート自体が失われたことを意味する（レビュー R2-1 — [] に対する `every` は空虚に true になる）。
     const newIntervals = intervalSpy.mock.calls
       .slice(idxBeforeOpen)
       .map((c) => c[1]);
     expect(newIntervals).toEqual([15_000]);
     // Well past where a small positive budget would have evicted.
+    // 小さな正の予算なら退去していたはずの時点を十分に過ぎている。
     await new Promise((r) => setTimeout(r, 700));
     expect(getActiveSseCount()).toBe(beforeActive + 1);
     const { sawMarker, ended } = await readSseUntilMarker(
@@ -54175,6 +56485,10 @@ describe('Deferred #17502 review pins (issue #17554, follow-up 4)', () => {
     // 0 < idleForMs < budget the reaper must stand down; past the budget it
     // must evict. Deleting the comparison (evict on any unresolved stall)
     // turns the first assertion red.
+    //
+    // 日本語
+    // `< budget` の比較分岐を固定する: 0 < idleForMs < budget となるティックではリーパーは引き下がり、予算を過ぎたら退去しなければならない。
+    // 比較を削除する（未解決の停止があれば常に退去）と最初のアサーションが赤になる。
     const { isStalled } = spyOnForcedSseStall({
       stallMarker: 'event: session_update',
     });
@@ -54199,6 +56513,7 @@ describe('Deferred #17502 review pins (issue #17554, follow-up 4)', () => {
     }
     expect(isStalled()).toBe(true);
     // The 2000ms budget polls at 500ms; tick it manually at idleForMs≈500.
+    // 2000ms の予算は 500ms ごとにポーリングする。idleForMs≈500 で手動で進める。
     const reaper = intervalSpy.mock.calls
       .slice(idxBeforeOpen)
       .find((c) => c[1] === 500);
@@ -54212,9 +56527,11 @@ describe('Deferred #17502 review pins (issue #17554, follow-up 4)', () => {
       nowSpy.mockRestore();
     }
     // Within budget: no eviction, the slot is still held.
+    // 予算内: 退去なし、スロットはまだ保持されている。
     await new Promise((r) => setTimeout(r, 300));
     expect(getActiveSseCount()).toBe(beforeActive + 1);
     // Past budget: the next tick must evict.
+    // 予算超過: 次のティックで退去しなければならない。
     const pastSpy = vi
       .spyOn(performance, 'now')
       .mockReturnValue(performance.now() + 2500);
@@ -54264,6 +56581,9 @@ describe('Deferred #17502 review pins (issue #17554, follow-up 4)', () => {
   it('clears the idle timer when the stream closes', async () => {
     // A closed stream must not leave its reaper interval armed; deleting
     // clearInterval(idleTimer) from the cleanup turns this red.
+    //
+    // 日本語
+    // 閉じたストリームはリーパーの間隔を仕掛けたまま残してはならない。後始末から clearInterval(idleTimer) を削除するとこれが赤になる。
     const intervalSpy = vi.spyOn(globalThis, 'setInterval');
     const clearSpy = vi.spyOn(globalThis, 'clearInterval');
     handle = await runQwenServe(
@@ -54334,6 +56654,7 @@ it('auto-records prompt, mid-turn-message, and shell inputs into workspace input
     const sessionId = created.body.sessionId as string;
 
     // 1. Prompt with submittedPrompt metadata records the user-typed original.
+    // 1. submittedPrompt メタデータ付きのプロンプトは、ユーザーが入力した元の文を記録する。
     await request(app)
       .post(`/session/${sessionId}/prompt`)
       .set('Authorization', 'Bearer tkn')
@@ -54346,6 +56667,7 @@ it('auto-records prompt, mid-turn-message, and shell inputs into workspace input
       .expect(202);
 
     // 2. Host-generated prompts explicitly opt out of composer history.
+    // 2. ホストが生成したプロンプトはコンポーザーの履歴から明示的にオプトアウトする。
     await request(app)
       .post(`/session/${sessionId}/prompt`)
       .set('Authorization', 'Bearer tkn')
@@ -54358,6 +56680,7 @@ it('auto-records prompt, mid-turn-message, and shell inputs into workspace input
       .expect(202);
 
     // 3. A normal prompt without optional metadata is still recorded.
+    // 3. 任意のメタデータなしの通常のプロンプトも引き続き記録される。
     await request(app)
       .post(`/session/${sessionId}/prompt`)
       .set('Authorization', 'Bearer tkn')
@@ -54367,6 +56690,7 @@ it('auto-records prompt, mid-turn-message, and shell inputs into workspace input
       .expect(202);
 
     // 4. Channel-marked prompt must NOT enter composer input history.
+    // 4. チャネルの印が付いたプロンプトはコンポーザーの入力履歴に入ってはならない。
     await request(app)
       .post(`/session/${sessionId}/prompt`)
       .set('Authorization', 'Bearer tkn')
@@ -54379,6 +56703,7 @@ it('auto-records prompt, mid-turn-message, and shell inputs into workspace input
       .expect(202);
 
     // 5. Mid-turn message records into prompt history.
+    // 5. mid-turn メッセージはプロンプト履歴に記録される。
     await request(app)
       .post(`/session/${sessionId}/mid-turn-message`)
       .set('Authorization', 'Bearer tkn')
@@ -54414,6 +56739,7 @@ it('auto-records prompt, mid-turn-message, and shell inputs into workspace input
       });
 
     // 6. Shell command records into shell history.
+    // 6. シェルコマンドはシェル履歴に記録される。
     await request(app)
       .post(`/session/${sessionId}/shell`)
       .set('Authorization', 'Bearer tkn')

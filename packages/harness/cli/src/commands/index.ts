@@ -79,6 +79,22 @@ import {
   type StartupWorkspaceArgs,
 } from '../startup/startupWorkspace.js';
 
+// 【補足】このファイルの役割: CLI のルートコマンド（`qwen [query...] [options]`）を
+// Commander で組み立てる中心モジュール。src/qwen.tsx の main 処理から createCommand() が呼ばれる。
+// 主な責務:
+//   1. 全ルートオプション（-m, -p, --resume, --permission-mode など）の定義
+//   2. サブコマンド（mcp / plugins / skills / hooks / agents）と
+//      アプリプラグイン由来の端末コマンド・ルートオプションの登録（app-plugins/commands.ts）
+//   3. 起動時の設定（Settings）と .env の読み込み、起動ワークスペース（resume 先など）の解決
+//   4. 解析結果を検証・正規化して CliArgs を作る（buildCliArgs）
+//   5. ルートアクションで startup/rootCommandHandler.ts の handleRootCommand() に処理を渡す
+// yargs から Commander へ移行した経緯があり、yargs 互換の挙動を再現している箇所がある。
+
+// 【補足】本解析の前に「下見（probe）」として rawArgv を解析し、起動ワークスペースの
+// 決定に必要な引数（--resume / --session-id / --cwd など）を取り出す。
+// 次の場合は undefined を返し、ワークスペース解決をルートアクション内まで遅らせる:
+// ヘルプ・バージョン表示、プラグインのアクション付きオプション指定、
+// 位置引数がサブコマンド名の可能性がある場合など。
 function readStartupWorkspaceArgs(
   program: CommandUnknownOpts,
   rawArgv: readonly string[],
@@ -86,6 +102,8 @@ function readStartupWorkspaceArgs(
 ): StartupWorkspaceArgs | undefined {
   // 只复用 Commander 的参数名与参数个数，不执行校验回调、命令或环境默认值。
   // 单独的解析器避免污染正式解析的累加参数和 option 来源。
+  // Commander の引数名と引数の個数だけを再利用し、検証コールバック・コマンド・環境変数の既定値は実行しない。
+  // 別のパーサーを使うことで、本番の解析で値を累積する引数やオプションの由来（source）を汚さない。
   const probe = new Command()
     .enablePositionalOptions()
     .exitOverride()
@@ -115,6 +133,9 @@ function readStartupWorkspaceArgs(
       hasPluginAction ||
       // 外部命令依赖项目 .env 完成发现，此时无法区分子命令与位置 prompt。
       // 等 Commander 确认进入根 action 后再处理，不能预先消费其 --resume。
+      // 外部コマンドはプロジェクトの .env を読んでから見つかるため、この時点ではサブコマンドと
+      // 位置引数のプロンプトを区別できない。Commander がルートのアクションに入ると確定してから処理し、
+      // その --resume を先に消費してはならない。
       (operands.length > 0 &&
         (!isMultiSessionHost(opts) ||
           program.commands.some((command) =>
@@ -131,10 +152,14 @@ function readStartupWorkspaceArgs(
     };
   } catch {
     // 缺少必需参数等错误交给正式解析统一报告。
+    // 必須引数の不足などのエラーは、本番の解析でまとめて報告させる。
     return undefined;
   }
 }
 
+// 【補足】resourceRoot（プロジェクトディレクトリ等）を基準に設定を解決し、設定ファイルの
+// エラーは警告フィードバックとして UI に流す（起動は止めない）。
+// settingSources で読み込む層（user / project / local）を絞れる。
 function loadStartupSettings(
   resourceRoot: string,
   settingsService: SettingsService,
@@ -157,6 +182,11 @@ const PUBLIC_PERMISSION_MODE_VALUES = [
   'auto',
 ] as const;
 
+// 【補足】PUBLIC_PERMISSION_MODE_VALUES はヘルプに表示する権限モードの一覧（'plan' は含めない）。
+// `as const` で各要素を文字列リテラル型として固定し、読み取り専用のタプルにする。
+//
+// collect(): 同じオプションを複数回指定したとき値を配列に累積する Commander の引数パーサー。
+// 例: `--allowed-tools a --allowed-tools b` → ['a', 'b']
 function collect(val: string, prev: string[] | undefined): string[] {
   return prev ? [...prev, val] : [val];
 }
@@ -185,6 +215,9 @@ function getCommandNames(cmd: CommandUnknownOpts): string[] {
   return names;
 }
 
+// 【補足】値を取るルートオプションのフラグ一覧。プラグインが rawArgv から
+// サブコマンド名を探すとき、`-m foo` の foo をコマンド名と誤認しないために使う
+// （resolveAppPluginTerminalCommands() の valueOptionFlags として渡される）。
 const GLOBAL_OPTIONS_WITH_VALUE = new Set([
   '-m',
   '--model',
@@ -239,6 +272,9 @@ const GLOBAL_OPTIONS_WITH_VALUE = new Set([
   '--add-dir',
 ]);
 
+// 【補足】-p/--print、--prompt、--input-format stream-json のいずれかがあれば
+// 「明示的なヘッドレス（非対話）実行」と判定する。true の場合はサブコマンドを登録せず、
+// 位置引数がサブコマンド名と同じでもプロンプトとして扱う（createCommand() 参照）。
 function isExplicitHeadlessArgv(
   program: CommandUnknownOpts,
   rawArgv: readonly string[],
@@ -272,6 +308,10 @@ function isExplicitHeadlessArgv(
   }
 }
 
+// 【補足】--attachment で渡されたファイルを、プロンプト先頭に付ける `@<パス>` 参照の列に変換する。
+// 相対パスは baseDir 基準で絶対パス化し、重複を除き、最大 5 件まで（超過は例外）。
+// escapePath() で空白などをエスケープし、@ 参照の解析で途切れないようにする。
+// prependLegacyAttachments(): 既存プロンプトの前にこの接頭辞を連結する。
 function buildAttachmentPrefix(
   attachments: string[] | undefined,
   baseDir: string,
@@ -312,6 +352,15 @@ function prependLegacyAttachments(
  * Builds validated `CliArgs` from the raw Commander parse result.
  */
 // Commander の生の解析結果から、検証済みの `CliArgs` を組み立てる。
+// 【補足】主な処理順:
+//   1. 未知の --flag 拒否、コマンド名の打ち間違いの提案（編集距離 1 以内）
+//   2. CLI で明示されたオプション名・環境変数から補ったオプション名の記録
+//   3. --output-format / --permission-mode の値検証（不正なら reportStartupInputError で終了）
+//   4. 位置引数（query）を対話モードなら promptInteractive、非対話なら prompt に振り分け
+//   5. worktree / resume / name / カンマ区切り配列などの値の正規化
+//   6. --attachment の @ 参照をプロンプトへ付加
+//   7. --dangerously-skip-permissions / --yolo を bypass_permissions に変換
+// parsedResult を直接書き換えてから CliArgs として返す（`as unknown as` は型を強制変換する二段キャスト）。
 async function buildCliArgs(
   parsedResult: Record<string, unknown>,
   program: CommandUnknownOpts,
@@ -592,6 +641,8 @@ async function buildCliArgs(
   return opts as unknown as CliArgs;
 }
 
+// 【補足】子孫コマンドすべてに、親の出力先設定・ヘルプ設定・exitOverride（エラー時に
+// process.exit せず例外を投げる設定）を再帰的に引き継ぐ。理由は createCommand() 末尾のコメント参照。
 function propagateExitAndOutputSettings(cmd: CommandUnknownOpts): void {
   for (const child of cmd.commands) {
     child.configureOutput(cmd.configureOutput());
@@ -633,6 +684,15 @@ export function buildSuggestionCandidates(
 // ---------------------------------------------------------------------------
 // ルートコマンドの生成
 
+// 【補足】createCommand() の全体の流れ（コード上の記述順と実行順が異なる点に注意）:
+//   A. ルートコマンドと全オプションを定義し、.action() にルートアクションを登録する
+//      （アクション本体は parse 時に実行されるため、後で定義する builtinRootOptions や
+//       startupWorkspace をクロージャ経由で参照できる）。
+//   B. プラグインのルートオプションを登録し、明示的ヘッドレスでなければサブコマンドを登録する。
+//   C. preAction フックで、通常のサブコマンド実行前にフレームワークを 'local' 構成で起動する。
+//   D. 起動 Settings と .env を読み、起動ワークスペースを解決する（resume 等で別ディレクトリなら読み直し）。
+//   E. 動的なプラグイン端末コマンドを解決し、最後に出力・終了設定を子孫へ伝播する。
+// 呼び出し元の src/qwen.tsx が返された Command に対して parseAsync() を呼ぶ【推測】。
 export async function createCommand(
   settingsService: SettingsService = createCliSettingsService({
     environmentPolicy: 'session',
@@ -937,6 +997,13 @@ export async function createCommand(
     )
     .version(await getVersion(), '-v, --version')
     .action(async (query, options) => {
+      // 【補足】ルートアクション（サブコマンドに一致しなかった場合に実行される）:
+      //   1. プラグインのアクション付きオプションが指定されていれば、検証して該当アクションを実行し終了。
+      //      ただし --list-models のような組み込みの「表示して終了」オプションがあり、
+      //      それを製品側が置き換えていない場合は通常経路に任せる。
+      //   2. 起動ワークスペースが未解決なら、ここで resume 先などを解決し、必要なら設定を読み直す。
+      //   3. buildCliArgs() で CliArgs を作り、handleRootCommand() で TUI/ヘッドレス等の起動へ進む。
+      // `??=` は左辺が null/undefined のときだけ代入する演算子。
       if (!builtinRootOptions.hasAction()) builtinRootOptions.validate(options);
       let cliArgs: CliArgs | undefined;
       if (builtinRootOptions.hasAction()) {
@@ -990,6 +1057,9 @@ export async function createCommand(
       if (!startupWorkspace) {
         // 环境仅用于命令发现。位置 prompt 确认属于根命令后，先撤销注入再解析
         // 会话，避免旧目录的环境值或 Settings 缓存泄漏到 Resume。
+        // 環境変数はコマンド探索のためだけに読み込んだもの。位置引数のプロンプトがルートコマンドに
+        // 属すると確定したら、注入した環境を先に取り消してからセッションを解決し、
+        // 古いディレクトリの環境変数値や Settings のキャッシュが Resume に漏れないようにする。
         restoreLoadedEnvironment();
         startupWorkspace = await resolveStartupWorkspace({
           ...options,
@@ -1002,6 +1072,8 @@ export async function createCommand(
           path.resolve(initialResourceRoot)
         ) {
           // 归属未变，只恢复解析期间撤销的环境；复用 Settings，避免重复迁移和告警。
+          // 所属ディレクトリが変わらないなら、解決中に取り消した環境変数を戻すだけにする。
+          // Settings は再利用し、設定移行や警告が重複して実行されるのを避ける。
           loadEnvironment(initialSettings.merged, initialResourceRoot);
         } else {
           clearSettingsCache();
@@ -1083,6 +1155,10 @@ export async function createCommand(
     )
       return;
     // 普通子命令也进入同一个 Framework，但本地操作不启动登录或后台服务。
+    // 通常のサブコマンドも同じ Framework を通るが、ローカル操作なのでログインや
+    // バックグラウンドサービスは起動しない（command: 'local'）。
+    // 【補足】ルート自身・プラグイン由来のコマンド（独自に起動する）・startFramework 未指定
+    // （パーサーだけを使うテスト等）の場合は何もしない。
     const options = command.optsWithGlobals() as unknown as CliArgs;
     const input = {
       argv: options,
@@ -1101,6 +1177,10 @@ export async function createCommand(
   );
   // CLI 负责启动设置及 .env；先读取，才能让会话探测看到环境中的 SESSION_ID。
   // 多会话宿主只读用户来源，不先加载启动目录的项目环境。
+  // 起動時の設定と .env の読み込みは CLI が担う。先に読み込んでおくことで、セッションの探索が
+  // 環境変数の SESSION_ID を参照できる。
+  // マルチセッションのホスト（SDK/ACP など）はユーザー設定だけを読み、起動ディレクトリの
+  // プロジェクト環境は先に読み込まない。
   const settingSources =
     workspaceArgs && isMultiSessionHost(workspaceArgs)
       ? (['user'] as const)
@@ -1122,6 +1202,8 @@ export async function createCommand(
   let initialSettings = launchSettings;
   if (path.resolve(initialResourceRoot) !== path.resolve(launchResourceRoot)) {
     // Resume / Worktree 换了归属，撤销旧目录环境后再加载；同目录直接复用。
+    // Resume や Worktree によって所属ディレクトリが変わった場合は、古いディレクトリの環境を
+    // 取り消してから読み込み直す。同じディレクトリならそのまま再利用する。
     restoreLoadedEnvironment();
     clearSettingsCache();
     initialSettings = loadStartupSettings(

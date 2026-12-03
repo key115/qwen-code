@@ -9328,6 +9328,8 @@ describe('HTTP Managed Session store', () => {
     },
   );
 
+  // 【補足】スナップショットの最終ページを読んだ後の 2 回目の /restore で、ライター世代が上がっていた
+  // （別ライターに乗っ取られた）場合は、読み取りを「this writer では読めない」として拒否することを検証。
   it('refuses a writer takeover after the last snapshot page was read', async () => {
     const server = new FakeManagedSessionStore();
     const { stores, session } = await bootStoresAndSession(server);
@@ -9384,6 +9386,10 @@ describe('HTTP Managed Session store', () => {
     'transaction-revision',
     'cursor',
     'resource-missing',
+    // 【補足】ネイティブ・スナップショットの様々な破損（形式・スコープ・範囲・ページ数・ダイジェスト・
+    // ハッシュチェーン・リソース集計・リビジョン・カーソル・リソース欠落）を検出して読み取りを拒否し、
+    // 通常のトランザクション読み取りへフォールバックしない（=破損を黙って回避しない）ことを検証。
+    // maxBytes 付きの部分読み取りでも同様で、何もコミットしないことも確認する。
   ])(
     'refuses native snapshot %s corruption without fallback, including maxBytes reads',
     async (damage) => {
@@ -9470,6 +9476,9 @@ describe('HTTP Managed Session store', () => {
     },
   );
 
+  // 【補足】以下はジャーナル読み取りの整合性検証（fail closed）テスト群。
+  // ここでは、ヘッドがライター自身の既知のコミット位置より後退していたら拒否し、グラントもその
+  // 後退したヘッドに合わせ直さない（2 回目も拒否・トランザクションを読みに行かない）ことを検証。
   it("rejects a restore head regressed below the writer's committed position", async () => {
     const server = new FakeManagedSessionStore();
     const { stores, session } = await bootStoresAndSession(server);
@@ -9478,11 +9487,13 @@ describe('HTTP Managed Session store', () => {
         sessionKey: SESSION_KEY,
       });
       // The honest head reads fine, then the server forgets a commit.
+      // 正直なヘッドは問題なく読め、その後サーバーがコミットを 1 つ忘れる。
       await expect(journal.read()).resolves.toBeDefined();
       server.headOverrides['journalRevision'] = 0;
       server.headOverrides['committedSequence'] = 0;
       await expect(journal.read()).rejects.toThrow(/restore head regressed/);
       // The grant is not re-baselined onto a regressed head.
+      // グラントは後退したヘッドに合わせ直されない。
       await expect(journal.read()).rejects.toThrow(/restore head regressed/);
       expect(server.transactionReads).toBe(1);
     } finally {
@@ -9490,6 +9501,7 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】リビジョンとシーケンスのどちらか一方だけが後退した場合も拒否することを検証。
   it.each(['journalRevision', 'committedSequence'] as const)(
     'rejects a restore head regressed only in %s',
     async (override) => {
@@ -9500,6 +9512,7 @@ describe('HTTP Managed Session store', () => {
           sessionKey: SESSION_KEY,
         });
         // The honest head reads fine, then the server regresses one counter.
+        // 正直なヘッドは問題なく読め、その後サーバーがカウンターの 1 つを後退させる。
         await expect(journal.read()).resolves.toBeDefined();
         server.headOverrides[override] = 0;
         await expect(journal.read()).rejects.toThrow(/restore head regressed/);
@@ -9509,6 +9522,8 @@ describe('HTTP Managed Session store', () => {
     },
   );
 
+  // 【補足】ページとヘッドが互いに整合した形で過去の状態へ巻き戻された（ダイジェストや連続性の検査では
+  // 見抜けない）場合でも、ライター自身のコミット位置との比較で拒否し続け、上書きを解除すれば再び読めることを検証。
   it('does not re-baseline the grant onto a self-consistent regressed head', async () => {
     const server = new FakeManagedSessionStore();
     const { stores, session } = await bootStoresAndSession(server);
@@ -9526,6 +9541,8 @@ describe('HTTP Managed Session store', () => {
       // Roll the server back to the create commit, consistently: page and
       // head agree on the prefix, so no digest or contiguity check can
       // refuse it — only the writer's own committed position can.
+      // サーバーを create コミットの時点まで整合的に巻き戻す。ページとヘッドが先頭部分で一致するので、
+      // ダイジェストや連続性の検査では拒否できない。拒否できるのはライター自身のコミット位置だけ。
       const first = server.storedTransactions[0]!;
       server.pageOverrides['transactions'] = [first];
       server.pageOverrides['nextRevision'] = 1;
@@ -9538,6 +9555,8 @@ describe('HTTP Managed Session store', () => {
       await expect(journal.read()).rejects.toThrow(/restore head regressed/);
       // A refusal that re-baselined the grant anyway would let the same
       // consistent head read through on the retry; the position must hold.
+      // 拒否しつつグラントを合わせ直してしまう実装だと、再試行で同じ整合したヘッドが読めてしまう。
+      // 位置は保持されなければならない。
       await expect(journal.read()).rejects.toThrow(/restore head regressed/);
       expect(server.transactionReads).toBe(1);
 
@@ -9554,6 +9573,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】1 ページ 100 件を超えるジャーナル（107 トランザクション）を、ページングで 2 回取得して
+  // 正しく復元できることを検証。
   it('restores a journal spanning more than one transaction page', async () => {
     const server = new FakeManagedSessionStore();
     const { stores, session } = await bootStoresAndSession(server);
@@ -9568,10 +9589,12 @@ describe('HTTP Managed Session store', () => {
     const scan = await journal.read();
     expect(scan.committed).toBe(session.authority.committedSequence);
     // 107 transactions over a 100-per-page limit takes two page fetches.
+    // 1 ページ 100 件の上限で 107 トランザクションを読むには、ページ取得が 2 回必要。
     expect(server.transactionReads).toBe(2);
     await session.close();
   });
 
+  // 【補足】保存されたトランザクションの journalRevision が連番でない（欠番・飛び番）なら拒否することを検証。
   it('rejects a journal whose stored revisions are not contiguous', async () => {
     const server = new FakeManagedSessionStore();
     const { stores, session } = await bootStoresAndSession(server);
@@ -9582,6 +9605,7 @@ describe('HTTP Managed Session store', () => {
     await session.close();
   });
 
+  // 【補足】トランザクション本文のバイトがメタデータの recordDigest（SHA-256）と一致しなければ拒否することを検証。
   it('rejects a journal whose transaction bytes do not match their metadata', async () => {
     const server = new FakeManagedSessionStore();
     const { stores, session } = await bootStoresAndSession(server);
@@ -9596,6 +9620,8 @@ describe('HTTP Managed Session store', () => {
     ['committedSequence', 99],
     ['lastCommitDigest', 'a'.repeat(64)],
     ['activationEpoch', 7],
+    // 【補足】読み込んだトランザクション列の結果（シーケンス・最終コミットダイジェスト・エポック）が
+    // ヘッドの値と食い違う場合に拒否することを検証。
   ])(
     'rejects a journal that does not match the durable head (%s=%s)',
     async (key, value) => {
@@ -9618,6 +9644,8 @@ describe('HTTP Managed Session store', () => {
     ['state', 'SEALED'],
     ['writerGeneration', 2],
     ['compactedThroughRevision', 1],
+    // 【補足】ヘッドがリカバリー停止中・封印済み・別ライター世代・圧縮済み（compacted）など、
+    // このライターが扱えない状態なら読み取りを拒否することを検証。
   ])(
     'rejects a restore head not addressable by this writer (%s=%s)',
     async (key, value) => {
@@ -9635,6 +9663,7 @@ describe('HTTP Managed Session store', () => {
     },
   );
 
+  // 【補足】メタデータ（eventsDigest など）とレコード内容の不一致を検出して拒否することを検証。
   it('rejects stored transaction metadata that disagrees with its records', async () => {
     const server = new FakeManagedSessionStore();
     const { stores, session } = await bootStoresAndSession(server);
@@ -9642,6 +9671,8 @@ describe('HTTP Managed Session store', () => {
     await expect(journal.read()).resolves.toBeDefined();
     // The metadata/records equality runs after the byte/digest check, so a
     // eventsDigest tamper — not a byte tamper — is what reaches it.
+    // メタデータとレコードの等価性検査はバイト/ダイジェスト検査の後に走るので、そこまで到達するのは
+    // バイトの改ざんではなく eventsDigest の改ざんである。
     server.editStoredTransaction(0, { eventsDigest: '1'.repeat(64) });
     await expect(journal.read()).rejects.toThrow(
       /metadata does not match its records/,
@@ -9649,6 +9680,8 @@ describe('HTTP Managed Session store', () => {
     await session.close();
   });
 
+  // 【補足】ページが「これ以上無い（hasMore: false）」と言うのにヘッドはまだ先にある場合、
+  // 履歴を黙って切り詰めずに失敗させることを検証。
   it('rejects when a page reports no more while the head is still ahead', async () => {
     const server = new FakeManagedSessionStore();
     const { stores, session } = await bootStoresAndSession(server);
@@ -9660,6 +9693,8 @@ describe('HTTP Managed Session store', () => {
     const journal = await stores.journalStore.open({ sessionKey: SESSION_KEY });
     // A real (non-empty) page that claims to end the journal while the head
     // says otherwise must fail the read, not silently truncate history.
+    // 実際の（空でない）ページがジャーナルの終わりを主張しているのにヘッドがそうでないと言うなら、
+    // 履歴を黙って切り詰めるのではなく、読み取りを失敗させなければならない。
     server.pageOverrides['hasMore'] = false;
     server.headOverrides['journalRevision'] = 99;
     await expect(journal.read()).rejects.toThrow(
@@ -9668,6 +9703,7 @@ describe('HTTP Managed Session store', () => {
     await session.close();
   });
 
+  // 【補足】ヘッドが先にあるのに空ページが返る（進まない）場合は、無限ループを避けて拒否することを検証。
   it('rejects an empty transaction page while the journal head is ahead', async () => {
     const server = new FakeManagedSessionStore();
     const { stores, session } = await bootStoresAndSession(server);
@@ -9677,6 +9713,7 @@ describe('HTTP Managed Session store', () => {
     await session.close();
   });
 
+  // 【補足】ページの nextRevision が含まれるトランザクションと矛盾する場合に拒否することを検証。
   it('rejects a transaction page whose nextRevision disagrees with itself', async () => {
     const server = new FakeManagedSessionStore();
     const { stores, session } = await bootStoresAndSession(server);
@@ -9688,6 +9725,8 @@ describe('HTTP Managed Session store', () => {
     await session.close();
   });
 
+  // 【補足】コミット受領証が送ったトランザクション（journalRevision 等）を正しく反映していなければ拒否し、
+  // 書き込み失敗ラッチ（writesStopped）を立てることを検証。
   it('rejects a commit receipt that does not echo the submitted transaction', async () => {
     const server = new FakeManagedSessionStore();
     const { stores, session } = await bootStoresAndSession(server);
@@ -9701,15 +9740,21 @@ describe('HTTP Managed Session store', () => {
     );
     // The write-failure latch stops every later write through this authority,
     // including the release close() would commit.
+    // 書き込み失敗のラッチ（latch: 一度立つと戻らないフラグ）は、このオーソリティを通る以後の
+    // すべての書き込みを止める。close() がコミットするはずの release も含む。
     expect(session.authority.writesStopped).toBe(true);
     await session.close().catch(() => undefined);
   });
 
   it.each([
     // The verdict/mint gate (R24).
+    // 判定/発行（verdict/mint）ゲート（R24）。
     'child_run_lineage_minted',
     // A session message the store's lineage refuses (H4d).
+    // ストアの系譜（lineage）検査が拒否するセッションメッセージ（H4d）。
     'session_message_lineage_refused',
+    // 【補足】これらの 409 はロールバック可能な拒否として扱い、書き込み停止にせず、
+    // 修正した再試行は同じオーソリティでコミットできることを検証。
   ])(
     'treats the %s refusal as rollbackable and commits the corrected retry',
     async (code) => {
@@ -9748,11 +9793,13 @@ describe('HTTP Managed Session store', () => {
       );
       // The refusal is a rollbackable non-commit, never the write failure
       // that latches the authority's log shut behind it.
+      // この拒否はロールバック可能な非コミットであり、オーソリティのログを閉じてしまう書き込み失敗ではない。
       await expect(appendMessage(session, 1, messageRef)).rejects.toThrow(
         ManagedSessionCommitRejectedError,
       );
       expect(session.authority.writesStopped).toBe(false);
       // The corrected retry commits on the same resident authority.
+      // 修正した再試行は、同じ常駐オーソリティ上でコミットされる。
       await appendMessage(session, 2, messageRef);
       expect(session.authority.writesStopped).toBe(false);
       expect(attempts).toBe(2);
@@ -9764,6 +9811,9 @@ describe('HTTP Managed Session store', () => {
     },
   );
 
+  // 【補足】MCP 設定の更新（manageMcp）は原子的（atomic）な操作なので、unsupported_feature 等の 409 拒否は
+  // 「何も適用されていない」と確定でき、その前に結果不明の 503 が 0〜1 回あっても書き込み停止にならず、
+  // 次の試行で正常にコミットできることを検証。flatMap でコードと試行回数の組み合わせを生成している。
   it.each(
     ['unsupported_feature', 'turn_active', 'session_context_busy'].flatMap(
       (code) =>
@@ -9849,6 +9899,8 @@ describe('HTTP Managed Session store', () => {
     },
   );
 
+  // 【補足】上の特例は MCP 設定だけのもの。通常のメッセージコミットが同じ unsupported_feature で拒否された
+  // 場合は従来どおり恒久的な拒否として書き込み停止にすることを検証。
   it('keeps the permanent refusal behavior for non-MCP commits with the same guard code', async () => {
     const server = new FakeManagedSessionStore();
     const { stores, session } = await bootStoresAndSession(server);
@@ -9878,6 +9930,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】コミットの外側のリトライ（最大 3 回）それぞれがガード競合用の 1.2 秒予算を作り直すのではなく、
+  // 1 つの共有予算を使い切ったら終わることを、経過時間と試行回数で検証。
   it('spends one contention budget across the commit retries', async () => {
     const server = new FakeManagedSessionStore();
     const { stores, session } = await bootStoresAndSession(server, 1_200);
@@ -9909,6 +9963,8 @@ describe('HTTP Managed Session store', () => {
     const started = Date.now();
     // A contended refusal past the shared budget is a definite non-commit,
     // not an unknown outcome: the type must stay the store's own error.
+    // 共有予算を超えた競合拒否は「確実な非コミット」であって結果不明ではない。
+    // 型はストア自身のエラー（HttpError）のままでなければならない。
     const failed = await appendMessage(session, 1, messageRef).catch(
       (cause: unknown) => cause,
     );
@@ -9920,17 +9976,22 @@ describe('HTTP Managed Session store', () => {
     expect(failed).not.toBeInstanceOf(ManagedSessionAppendUnsettledError);
     // main's scalar-envelope assertion stays: the error still carries the
     // store's request id.
+    // main ブランチ側のスカラー・エンベロープのアサーションは残す。エラーは引き続きストアの request id を持つ。
     expect((failed as ManagedSessionStoreHttpError).details).toEqual({
       request_id: 'r-4',
     });
     // Each of the commit's three attempts restarting its own 1 200 ms of
     // guard retries would take ~3.6 s and ~15 fetches.
+    // コミットの 3 回の試行それぞれが 1200ms 分のガード・リトライをやり直すと、約 3.6 秒・約 15 回の fetch になる。
     expect(Date.now() - started).toBeLessThan(1_200 + 1_000);
     expect(attempts).toBeLessThanOrEqual(6);
     // The failed commit latched the log shut, so closing cannot settle.
+    // 失敗したコミットがログを閉じた（ラッチした）ので、close は決着できない（エラーは無視する）。
     await session.close().catch(() => undefined);
   });
 
+  // 【補足】ガードの応答が遅く、2 回目の試行が共有期限で中断（abort）された場合、その中断で共有予算が
+  // 閉じられ、外側のループが新たな試行を始めない（試行 2 回・約 1.0〜1.6 秒で終わる）ことを検証。
   it('lets a deadline abort after a slow guard answer close the shared commit budget', async () => {
     const server = new FakeManagedSessionStore();
     const { stores, session } = await bootStoresAndSession(server, 1_200);
@@ -9939,6 +10000,8 @@ describe('HTTP Managed Session store', () => {
     // The guard holds its answer for 500 ms, slower than an instant 503:
     // the second attempt aborts at the shared deadline instead of
     // returning a contended refusal the outer loop would recognize.
+    // ガードは応答を 500ms 保留する（即時の 503 より遅い）。そのため 2 回目の試行は、外側のループが
+    // 認識できる競合拒否を返す前に、共有期限で中断される。
     server.fetch.mockImplementation(async (input, init) => {
       if (requestUrl(input).endsWith('/transactions:commit')) {
         const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
@@ -9978,12 +10041,17 @@ describe('HTTP Managed Session store', () => {
     // loop used to restart a fresh 1 200 ms attempt behind the spent budget
     // (a third fetch at ~1 450 ms and the settle at ~1 950 ms). Once the
     // shared deadline governs restarts, the loop stops at the first abort.
+    // 期限による中断は通信エラーとして届くので、以前は外側のコミットループが使い切った予算の後ろで
+    // 新たに 1200ms の試行を再開していた（約 1450ms に 3 回目の fetch、約 1950ms に決着）。
+    // 共有期限が再開を支配するようになってからは、ループは最初の中断で止まる。
     expect(elapsedMs).toBeGreaterThanOrEqual(1_000);
     expect(elapsedMs).toBeLessThan(1_600);
     expect(attempts).toBe(2);
     await session.close().catch(() => undefined);
   });
 
+  // 【補足】同じ状況で、最終エラーが「ストア利用不可の通信エラー」ではなく、先に受けたガード競合
+  // （503 tenant_guard_contended, contentionExhausted）として報告されることを検証。
   it('names a budget-closing slow guard after its earlier contended refusal', async () => {
     const server = new FakeManagedSessionStore();
     const { stores, session } = await bootStoresAndSession(server, 1_200);
@@ -9993,6 +10061,8 @@ describe('HTTP Managed Session store', () => {
     // outlives the shared deadline and is aborted, so the terminal error
     // used to arrive as a transport failure that renamed the guard
     // contention an unavailable store (#13800 R1-7).
+    // 1 回目の試行は時間内に競合を返し、2 回目は共有期限を超えて中断される。そのため以前は最終エラーが
+    // 通信エラーとして届き、ガード競合を「ストア利用不可」と呼び変えてしまっていた（#13800 R1-7）。
     server.fetch.mockImplementation(async (input, init) => {
       if (requestUrl(input).endsWith('/transactions:commit')) {
         const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
@@ -10036,17 +10106,23 @@ describe('HTTP Managed Session store', () => {
     // Named at the deadline abort itself: the commit stops there instead
     // of the outer loop restarting until a later attempt happens to end
     // in the store's own refusal (four fetches, ~2.7 s).
+    // 期限による中断そのものの時点で名前（エラー種別）を付ける。コミットはそこで止まり、外側のループが
+    // たまたま後の試行でストア自身の拒否に行き着くまで再開し続ける（4 回の fetch、約 2.7 秒）ことはない。
     expect(attempts).toBe(2);
     expect(Date.now() - started).toBeLessThan(1_600);
     await session.close().catch(() => undefined);
   });
 
+  // 【補足】コミットが参照するリソースがサーバー側に無い（409 managed_session_resource_missing）場合、
+  // 型付きのエラーで報告し、失敗したコミットがステージ済みのバイトを解放しない（再送時にも本文に
+  // bytesBase64 として載る）こと、ヘッドは動かずステージ済み本文もまだ読めることを検証。
   it('surfaces a typed 409 for a resource missing server-side and keeps staged bytes for retry', async () => {
     const server = new FakeManagedSessionStore();
     const { stores, session } = await bootStoresAndSession(server);
     const journal = await stores.journalStore.open({ sessionKey: SESSION_KEY });
 
     // A staged-but-never-committed body must survive the failed append.
+    // ステージされたが一度もコミットされていない本文は、追記の失敗後も生き残らなければならない。
     const retryRef = await stores.resourceStore.publish(
       'managed-message',
       Buffer.from('{"retry":true}', 'utf8'),
@@ -10054,6 +10130,8 @@ describe('HTTP Managed Session store', () => {
     // A staged ref the failed transaction actually carries, so the retry
     // assertion below measures bytes the commit body posts, not just
     // clear() not running.
+    // 失敗したトランザクションが実際に運ぶステージ済み参照。これにより下の再送アサーションは、
+    // 単に clear() が走らなかったことではなく、コミット本文が送るバイトそのものを測ることになる。
     const stagedRef = await stores.resourceStore.publish(
       'managed-session_metadata',
       Buffer.from('{"title":"t"}', 'utf8'),
@@ -10137,6 +10215,8 @@ describe('HTTP Managed Session store', () => {
 
     // Re-post the same transaction: a failed commit must not release the
     // bytes it carries, or the retry loses them to the same 409 forever.
+    // 同じトランザクションを再送する。失敗したコミットが運んでいたバイトを解放してはならない。
+    // 解放すると、再送は同じ 409 で永遠に失敗し続けることになる。
     await expect(
       journal.appendTransaction([
         envelope('managed_session_event_v1', events[0], 'rec-retry-event'),
@@ -10155,6 +10235,8 @@ describe('HTTP Managed Session store', () => {
     // The 409 landed before anything committed, so the failed commit released
     // nothing: the head is unmoved and the previously staged body is still
     // readable.
+    // 409 は何もコミットされる前に返ったので、失敗したコミットは何も解放していない。
+    // ヘッドは動かず、以前ステージした本文もまだ読める。
     await expect(journal.read()).resolves.toMatchObject({
       committed: session.authority.committedSequence,
     });
@@ -10164,6 +10246,8 @@ describe('HTTP Managed Session store', () => {
     await session.close();
   });
 
+  // 【補足】インライン上限を超えるリソースの公開が、allocate → upload → finalize の 3 ルートで
+  // 外部化（OSS: オブジェクトストレージ）され、ジャーナルコミット無しで読めることを検証。
   it('externalizes resources that exceed the inline limit over the OSS routes', async () => {
     const server = new FakeManagedSessionStore();
     const routes: string[] = [];
@@ -10203,6 +10287,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】外部化の 3 リクエストの順序と中身を詳細に検証: allocate はライター識別とメタデータを本文に、
+  // upload / finalize はクエリ文字列にライター識別を載せ、upload 本文は base64 のバイト、finalize は本文なし。
   it('externalizes an oversized resource through allocate, upload and finalize in order', async () => {
     const server = new FakeManagedSessionStore();
     const requests: Array<{ url: string; body?: Record<string, unknown> }> = [];
@@ -10279,6 +10365,8 @@ describe('HTTP Managed Session store', () => {
       expect(finalize!.body).toBeUndefined();
       // The staged ref reads back locally, and a cold read proves the bytes
       // landed server-side without a journal commit.
+      // ステージ済み参照はローカルで読み戻せ、コールド読み取りでジャーナルコミット無しに
+      // バイトがサーバー側へ届いていることを証明する。
       await expect(stores.resourceStore.read(ref)).resolves.toEqual(bytes);
       await expect(stores.toolResultResources.read(ref)).resolves.toEqual(
         bytes,
@@ -10289,6 +10377,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】外部化の各段階（allocate / upload / finalize）で 1 回だけ 500 が返っても、
+  // その段階をリトライして完了できることを検証。
   it.each(['allocate', 'upload', 'finalize'])(
     'retries a transient %s failure while externalizing a resource',
     async (stage) => {
@@ -10341,6 +10431,7 @@ describe('HTTP Managed Session store', () => {
     },
   );
 
+  // 【補足】upload が 400 invalid_request で拒否されたら終端エラーとして扱い、リトライも finalize もしないことを検証。
   it('surfaces a 400 invalid_request from the upload route without finalizing', async () => {
     const server = new FakeManagedSessionStore();
     const routes: string[] = [];
@@ -10354,6 +10445,7 @@ describe('HTTP Managed Session store', () => {
         if (pathname.endsWith(':upload')) {
           routes.push('upload');
           // Strip the payload so the store's base64 bounds refuse it.
+          // ペイロードを取り除き、ストアの base64 検査で拒否されるようにする。
           return server.fetch(input, { ...init, body: JSON.stringify({}) });
         }
         if (pathname.endsWith(':finalize')) routes.push('finalize');
@@ -10372,12 +10464,16 @@ describe('HTTP Managed Session store', () => {
         remoteCode: 'invalid_request',
       } satisfies Partial<ManagedSessionStoreHttpError>);
       // A 400 is terminal: one upload attempt, no finalize behind it.
+      // 400 は終端エラー: upload の試行は 1 回だけで、その後に finalize は続かない。
       expect(routes).toEqual(['upload']);
     } finally {
       await stores.close();
     }
   });
 
+  // 【補足】ツール結果のチャンク・マニフェストを参照する受領証をコミットすると、全 part がアップロードされ、
+  // 再オープン後に同じマニフェストを参照する受領証では part を再アップロードせず（bytesBase64 無しの参照で）
+  // 再利用し、part も読めることを検証。
   it('commits and reuses every part of a private outcome manifest after reopen', async () => {
     const server = new FakeManagedSessionStore();
     const open = await createSessionOpener(server);
@@ -10459,6 +10555,9 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】巨大なメッセージがマニフェスト＋複数 part のチャンクに分割され、各 part がインライン上限以下で
+  // トランザクションと一緒に送られること、読み取り専用スナップショットでは欠落・バイト矛盾を検出すること、
+  // コールド再オープン後に元のレコードとして投影（projection）できることを検証。
   it('commits an oversized message as chunks and projects it after a cold reopen', async () => {
     const server = new FakeManagedSessionStore();
     const open = await createSessionOpener(server);
@@ -10503,6 +10602,7 @@ describe('HTTP Managed Session store', () => {
     expect(manifests).toHaveLength(1);
     expect(parts.length).toBeGreaterThan(1);
     // Every part travels with the transaction, each under the inline limit.
+    // すべての part はトランザクションと一緒に送られ、それぞれインライン上限以下に収まる。
     for (const part of parts) {
       expect(
         Buffer.from(String(part.bytesBase64), 'base64').byteLength,

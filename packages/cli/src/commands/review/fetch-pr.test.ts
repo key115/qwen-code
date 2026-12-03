@@ -1406,6 +1406,9 @@ describe('fetch-pr report assembly', () => {
       await reportFor({});
       // build-test reads the plan for its file list, so the plan exists
       // before the prebuild runs; the outcome then lands in a rewrite.
+      // build-test はファイル一覧を plan から読むので、plan は prebuild 実行前に存在する。
+      // その後、結果は書き直し（2 回目の書き込み）に反映される。
+      // 【補足】invocationCallOrder は vitest が全モック横断で振る通し番号で、呼び出し順序の検証に使う。
       const writes = planWrites();
       expect(writes).toHaveLength(2);
       expect(writes[0]).not.toHaveProperty('dependencies');
@@ -1422,6 +1425,8 @@ describe('fetch-pr report assembly', () => {
       // The session ledger keys on the plan's mtime — the run epoch every
       // downstream fence reads through — so it must record the rewrite,
       // not the write the prebuild superseded.
+      // セッション台帳は plan の mtime（下流のすべての柵 fence が読む「実行エポック」）をキーにするので、
+      // prebuild で置き換えられた書き込みではなく、書き直しの方を記録しなければならない。
       const { appendRunSession } = await import('./lib/run-ledger.js');
       expect(vi.mocked(appendRunSession)).toHaveBeenCalledWith(OUT);
       expect(
@@ -1436,6 +1441,8 @@ describe('fetch-pr report assembly', () => {
       expect(producerMocks.prebuildWorktree).not.toHaveBeenCalled();
       // And the plan is written exactly once — byte-for-byte the pre-prebuild
       // fetch, for every local review.
+      // そして plan はちょうど 1 回だけ書かれる。すべてのローカルレビューで、prebuild 導入前の fetch と
+      // バイト単位で同じになる。
       expect(planWrites()).toHaveLength(1);
     });
 
@@ -1444,6 +1451,9 @@ describe('fetch-pr report assembly', () => {
       // default is welded — a prebuild started under the built-in 120s
       // default dies mid-install with the whole fetch-pr call, so the
       // review degrades to the pre-prebuild flow instead.
+      // ローカルの形: オプトインは設定されているが、それをカバーするセッションの既定値が組み込まれていない。
+      // 組み込みの 120 秒の既定値のもとで始めた prebuild は、インストールの途中で fetch-pr 呼び出しごと
+      // 強制終了されるので、代わりにレビューは prebuild 導入前の流れに劣化する（警告を出してスキップ）。
       producerMocks.prebuildCovered.mockReturnValue(false);
       const report = await reportFor({});
       expect(report).not.toHaveProperty('dependencies');
@@ -1458,6 +1468,8 @@ describe('fetch-pr report assembly', () => {
     it('skips the prebuild on an empty diff, where the skill stops before any agent runs', async () => {
       // A resolvable base whose range diffs to nothing: the capture
       // succeeds and is empty, which is the one shape `emptyDiff` accepts.
+      // 解決可能な base だが、その範囲の差分が空: 取得は成功し中身は空。これが `emptyDiff` の
+      // 受け入れる唯一の形である（スキルはエージェントを動かす前に停止するので prebuild は不要）。
       producerMocks.resolveMergeBase.mockReturnValue({
         sha: 'b'.repeat(40),
         baseFetchFailed: false,
@@ -1473,6 +1485,11 @@ describe('fetch-pr report assembly', () => {
       // so the start line must precede it — a run killed mid-prebuild
       // otherwise ends its log at the plan write with no trace of where it
       // died. DEPS' 1234ms rounds to the 1s the success line quotes.
+      //
+      // 日本語
+      // この呼び出しは戻るまで何も出力しないブロッキングな前処理なので、開始行はその前に出さなければ
+      // ならない。そうしないと、prebuild の途中で kill された実行のログは plan の書き込みで終わり、
+      // どこで止まったかの手がかりが残らない。DEPS の 1234ms は、成功行が示す 1s に丸められる。
       await reportFor({});
       const calls = producerMocks.writeStderrLine.mock.calls;
       const startIdx = calls.findIndex(([line]: unknown[]) =>
@@ -1498,6 +1515,7 @@ describe('fetch-pr report assembly', () => {
       );
     });
 
+    // 不完全な prebuild（インストール失敗など）は note 付きで stderr に開示され、build-test が従来どおり自前で行うと伝えること。
     it('discloses an incomplete prebuild on stderr, with the note', async () => {
       producerMocks.prebuildWorktree.mockReturnValue({
         installed: false,
@@ -1518,6 +1536,8 @@ describe('fetch-pr report assembly', () => {
     });
   });
 
+  // 【補足】リースロック: 同じ PR を別セッションがレビュー中なら、何も壊さずに分かりやすいエラーで拒否する。
+  // foreignLease は「別セッション（session-other）が保持するリース」のフィクスチャ。
   describe('lease lock', () => {
     const foreignLease = {
       sessionId: 'session-other',
@@ -1538,6 +1558,8 @@ describe('fetch-pr report assembly', () => {
       );
       // The lock must consult THIS PR's lease: mockReturnValueOnce is
       // argument-blind, so an unwired target leaves the race undetected.
+      // ロックはこの PR のリースを参照しなければならない: mockReturnValueOnce は引数を見ないので、
+      // ターゲットが正しく配線されていなくても競合は検出されないままになってしまう。
       expect(vi.mocked(readReviewWorktreeLease)).toHaveBeenCalledWith(
         process.cwd(),
         'pr-42',
@@ -1545,10 +1567,13 @@ describe('fetch-pr report assembly', () => {
       // The decision must receive the lease that was read — same hazard, one
       // call over: an unwired `holder` makes the service return false for
       // every lease, silently disabling the lock.
+      // 判定関数には読み取ったリースが渡されなければならない。1 つ隣の呼び出しで同じ危険がある:
+      // `holder` が配線されていないと、サービスはすべてのリースに false を返し、ロックが黙って無効になる。
       expect(vi.mocked(reviewLeaseHeldByAnotherSession)).toHaveBeenCalledWith(
         foreignLease,
       );
       // Nothing was touched on the way out.
+      // 抜ける途中で何にも触れていない。
       expect(vi.mocked(createReviewWorktreeLease)).not.toHaveBeenCalled();
       expect(vi.mocked(clearReviewWorktreeLeaseIfOwned)).not.toHaveBeenCalled();
       expect(producerMocks.git).not.toHaveBeenCalled();
@@ -1558,6 +1583,7 @@ describe('fetch-pr report assembly', () => {
       expect(producerMocks.writeFileSync).not.toHaveBeenCalled();
     });
 
+    // 保持者のセッションがもう存在しない場合に備え、エラーメッセージに削除すべきリースファイル名が含まれること。
     it('names the lease file to delete when the holder session is gone', async () => {
       vi.mocked(readReviewWorktreeLease).mockReturnValueOnce(foreignLease);
       vi.mocked(reviewLeaseHeldByAnotherSession).mockReturnValueOnce(true);
@@ -1573,6 +1599,12 @@ describe('fetch-pr report assembly', () => {
       // normalizes `'5/.'` onto `review-pr-5`. Unvalidated, a malformed
       // number sails past the gate lease-less and deletes a live holder's
       // worktree (#9205 with the lock never engaged).
+      //
+      // 日本語
+      // リースのゲートは `pr-\d+` 形式のターゲットにしか働かないが、`cleanStale` はどんな入力に対しても
+      // `worktreePath(prNumber)` を破壊する。`path.join` は `'5/.'` を `review-pr-5` に正規化するからである。
+      // 検証しなければ、不正な番号はリースなしでゲートを素通りし、生きている保持者のワークツリーを削除してしまう
+      // （ロックが一度も働かない形の #9205）。つまり「ロックの対象」と「破壊する対象」を一致させる検証である。
       await expect(reportFor({ pr_number: '5/.' })).rejects.toThrow(
         'fetch-pr: pr_number must be a positive integer, got "5/."',
       );
@@ -1587,6 +1619,9 @@ describe('fetch-pr report assembly', () => {
       // `'0'` matches `\d+`; only `Number(prNumber) <= 0` rejects it.
       // Unpinned, fetch-pr engages the gate for `pr-0` and stale-cleans
       // `review-pr-0` lease-less before the fetch fails.
+      // `'0'` は `\d+` に一致し、それを拒否するのは `Number(prNumber) <= 0` だけ。これを固定しないと、
+      // fetch-pr は `pr-0` に対してゲートを働かせ、fetch が失敗する前にリースなしで `review-pr-0` を
+      // 古いものとして掃除してしまう。
       await expect(reportFor({ pr_number: '0' })).rejects.toThrow(
         'fetch-pr: pr_number must be a positive integer, got "0"',
       );
@@ -1600,6 +1635,9 @@ describe('fetch-pr report assembly', () => {
       // them, and a lease-less run builds the whole review state with no
       // lock against concurrent sessions (#9205). Fail closed like the
       // takeover rule does.
+      // 素のターミナルから実行した fetch-pr はどちらの ID も持たない。リースの書き込みはその場合何もせず、
+      // リースなしの実行は並行セッションに対するロックなしでレビュー状態全体を構築してしまう（#9205）。
+      // 引き継ぎ（takeover）規則と同じく、安全側に倒して失敗させる。
       delete process.env['QWEN_CODE_SESSION_ID'];
       delete process.env['QWEN_CODE_PROMPT_ID'];
 
@@ -1615,6 +1653,8 @@ describe('fetch-pr report assembly', () => {
     it('lets the holding session re-fetch its own lease', async () => {
       // Ownership is per session, not per prompt: a later round re-fetches
       // while its own earlier prompt's lease is still on disk.
+      // 所有権はプロンプト単位ではなくセッション単位: 後のラウンドは、自分の以前のプロンプトのリースが
+      // まだディスク上にある状態で再取得する。
       vi.mocked(readReviewWorktreeLease).mockReturnValueOnce({
         ...foreignLease,
         sessionId: 'session-self',
@@ -1628,6 +1668,8 @@ describe('fetch-pr report assembly', () => {
       // Pin the lease's ARGUMENTS — the service silently no-ops on a malformed
       // target or missing ids, so an unwired field writes nothing and voids
       // the lock with every other test still green.
+      // リースの引数を固定する。サービスは不正なターゲットや ID 欠落のとき黙って何もしないので、
+      // 配線されていないフィールドがあると何も書かれずロックが無効になり、他のテストはすべて緑のままになる。
       expect(vi.mocked(createReviewWorktreeLease)).toHaveBeenCalledWith(
         expect.objectContaining({
           sessionId: 'session-self',
@@ -1637,6 +1679,8 @@ describe('fetch-pr report assembly', () => {
           // Through the REAL (unmocked) path helper, so the expectation
           // tracks the platform separator instead of pinning a POSIX
           // literal against it.
+          // 本物の（モックしていない）パスヘルパーを通すので、期待値は POSIX 形式のリテラルに固定されず、
+          // プラットフォームの区切り文字に追従する。
           worktreePath: worktreePath('42'),
           branch: 'qwen-review/pr-42',
         }),
@@ -1644,6 +1688,9 @@ describe('fetch-pr report assembly', () => {
       // Success must NOT clear the lease: it persists so a concurrent session
       // cannot stale-clean this run's live worktree. A catch→finally refactor
       // would delete it here while every rollback test stays green.
+      // 成功時はリースを消してはならない: 並行セッションがこの実行の生きたワークツリーを古いものとして
+      // 掃除できないよう、リースは残り続ける。catch を finally に変えるリファクタリングをすると、
+      // ロールバック系のテストはすべて緑のままで、ここでリースが削除されてしまう。
       expect(vi.mocked(clearReviewWorktreeLeaseIfOwned)).not.toHaveBeenCalled();
     });
 
@@ -1654,6 +1701,14 @@ describe('fetch-pr report assembly', () => {
       // keeps every other test green while widening that window.
       // refExists true so BOTH destructive legs of cleanStale run — the
       // branch deletion must also come after the lease is visible.
+      //
+      // 日本語
+      // この順序こそがロックの有効範囲（window）: セッション A がネットワーク待ちの fetch 中にセッション B が
+      // 始まっても、B は A のリースを見なければならない。書き込みを破壊的な手順やネットワーク処理の後へ
+      // 移すと（#9205 の割り込み）、他のテストはすべて緑のままでその隙間が広がる。
+      // refExists を true にして cleanStale の破壊的な 2 つの処理（ワークツリー解放とブランチ削除）を両方実行させる。
+      // ブランチ削除もリースが見えるようになった後でなければならない。
+      // 【補足】`!` は TypeScript の非 null アサーション（undefined でないと宣言する）。
       producerMocks.refExists.mockReturnValue(true);
 
       await reportFor({});
@@ -1682,6 +1737,16 @@ describe('fetch-pr report assembly', () => {
       //
       // So the assertion is ordering, not just refusal: NOTHING may have run.
       // Not the lease read, not the sweep, not one git call.
+      //
+      // 日本語
+      // 起動ディレクトリは、ここで明示的な `-C` を付けずに実行するすべての git コマンドがリポジトリを
+      // 見つける場所であり、入れ子の構成ではそのディレクトリが外側のレビューの読み書き可能なマウントの中にある。
+      // 手順 4 の `worktree add` だけを判定していたため、`cleanStale` の強制削除と PR の fetch は、
+      // ゲートが信用しないまさにそのポインタ経由で解決されていた。仕込まれたリポジトリを通じた fetch は
+      // その transport 設定を読み込み、ホスト上で実行してしまう。
+      //
+      // だから検証は拒否だけでなく順序である: 何も実行されていてはならない。
+      // リースの読み取りも、掃除（sweep）も、git 呼び出し 1 つも。
       producerMocks.untrustedRepositoryFrom.mockReturnValue(
         'the launch dir resolves to an admin entry inside the review temp dir',
       );
@@ -1700,6 +1765,9 @@ describe('fetch-pr report assembly', () => {
       // listing under this suite's mock, so a guard placed ahead of the gate
       // runs silently and the refusal below it still fires — the message
       // assertion alone cannot see the order.
+      // `gitRaw` も git 呼び出しであり、スクラッチディレクトリのガードはそれを 1 回（`ls-files -s -z`）行ってから
+      // `.qwen/tmp` を作る。このスイートのモックでは空の一覧を返すので、ゲートより前に置かれたガードは
+      // 黙って実行され、その後の拒否も発生する。メッセージの検証だけでは順序が見えない。
       expect(producerMocks.gitRaw).not.toHaveBeenCalled();
       expect(producerMocks.mkdirSync).not.toHaveBeenCalled();
       expect(producerMocks.execFileSync).not.toHaveBeenCalled();
@@ -1712,6 +1780,9 @@ describe('fetch-pr report assembly', () => {
   // rest of the state: the lock refuses any later session that finds another
   // session's lease, so one left behind blocks every later review of this PR
   // until it is deleted by hand.
+  // リース書き込み後に処理された失敗は、他の状態と一緒にリースもロールバックしなければならない:
+  // ロックは別セッションのリースを見つけた後続セッションをすべて拒否するので、取り残されたリースは
+  // 手で削除されるまでこの PR の以後のレビューをすべてブロックしてしまう。
   describe('lease rollback on failure', () => {
     it('clears the lease when the PR fetch fails', async () => {
       producerMocks.git.mockImplementation(() => {
@@ -1733,6 +1804,9 @@ describe('fetch-pr report assembly', () => {
       // must not delete it: the session is still mid-review, and dropping
       // the lock lets a session refused minutes earlier through the
       // emptied gate to stale-clean the live worktree (#9205).
+      // ドリフト再起動（drift restart）は自分の以前のリースを保持したまま入ってくる。失敗してもそれを
+      // 削除してはならない: セッションはまだレビュー途中であり、ロックを外すと数分前に拒否されたセッションが
+      // 空になったゲートを通り抜け、生きたワークツリーを古いものとして掃除してしまう（#9205）。
       vi.mocked(readReviewWorktreeLease).mockReturnValueOnce({
         sessionId: 'session-self',
         promptId: 'prompt-earlier',
@@ -1766,6 +1840,10 @@ describe('fetch-pr report assembly', () => {
       // reference-transaction hook channel, and an ungated spawn there executes
       // whatever hooks a planted pointer configures. The wrapper also carries
       // the sanitized env and the timeout the direct spawn lacked.
+      // 直接の `execFileSync` ではなく `lib/git` のゲート付きラッパーを通す: ロールバックは起動ディレクトリで
+      // 実行され、`branch -D` は reference-transaction フックが発火する経路であり、そこでゲートなしに
+      // プロセスを起動すると、仕込まれたポインタが設定したフックが何でも実行されてしまう。
+      // ラッパーは、直接起動に欠けていた無害化された環境変数とタイムアウトも備えている。
       expect(producerMocks.gitOpt).toHaveBeenCalledWith(
         'branch',
         '-D',
@@ -1782,6 +1860,9 @@ describe('fetch-pr report assembly', () => {
       // `branch -D` lets another session through the emptied gate while the
       // deletion is still pending. Compare the FIRST clear: the outer catch's
       // second clear fires after the branch leg anyway.
+      // 後片付けは取得時の順序を鏡写しにする: まず破壊的なブランチのロールバック、リースの解放は最後。
+      // `branch -D` より前に解放すると、削除が保留中のまま別セッションが空のゲートを通り抜けてしまう。
+      // 比較するのは最初の解放: 外側の catch による 2 回目の解放は、どのみちブランチ処理の後に起きる。
       expect(producerMocks.gitOpt.mock.invocationCallOrder[0]!).toBeLessThan(
         vi.mocked(clearReviewWorktreeLeaseIfOwned).mock.invocationCallOrder[0]!,
       );
@@ -1793,6 +1874,12 @@ describe('fetch-pr report assembly', () => {
       // skipping the record on a failed base fetch left a previous round's
       // value standing in the lease, and the anchor then AUTHENTICATED a plan
       // the mount had rewritten back to that stale sha.
+      //
+      // 日本語
+      // `base-tree` が判断に使うホスト側アンカー（merge base）を記録する唯一の本番呼び出し元。
+      // アンカーは plan を所有する取得（capture）に属していなければならない: base の fetch 失敗時に記録を
+      // 省いていたため、前のラウンドの値がリースに残り、マウント側でその古い sha に書き戻された plan を
+      // アンカーが「正当」と認めてしまっていた。
       const recorded = vi.mocked(recordReviewWorktreeLeaseMergeBase);
 
       producerMocks.resolveMergeBase.mockImplementation(() => ({
@@ -1802,6 +1889,8 @@ describe('fetch-pr report assembly', () => {
       await reportFor({});
       // The session id is passed too, so a capture that lost the
       // acquisition race cannot write its base over the live review's lease.
+      // セッション ID も渡すので、取得競争に負けた取得処理が、生きているレビューのリースに自分の base を
+      // 上書きすることはできない。
       expect(recorded).toHaveBeenCalledWith(
         process.cwd(),
         'pr-42',
@@ -1814,6 +1903,9 @@ describe('fetch-pr report assembly', () => {
       // the sha may be stale, which `base-tree` refuses on. Left in the plan
       // alone, that ruling was the reviewed code's to flip (R5-7); and it is
       // not a reason to leave the anchor pointing at someone else's round.
+      // fetch に失敗したラウンドも記録する。ただし「sha が古いかもしれない」という取得側の判定
+      // （stale: true、`base-tree` はこれを拒否する）を付ける。plan の中だけに置くと、その判定は
+      // レビュー対象のコードが反転できてしまう（R5-7）。また、アンカーを他人のラウンドに向けたままにする理由にもならない。
       recorded.mockClear();
       producerMocks.resolveMergeBase.mockImplementation(() => ({
         sha: 'mb-stale',
@@ -1829,6 +1921,7 @@ describe('fetch-pr report assembly', () => {
       );
 
       // No merge base at all: nothing to anchor, and nothing recorded.
+      // merge base がまったく無い: アンカーにするものがなく、何も記録しない。
       recorded.mockClear();
       producerMocks.resolveMergeBase.mockImplementation(() => ({
         sha: null,
@@ -1846,8 +1939,15 @@ describe('fetch-pr report assembly', () => {
       // then re-wrapped the refusal as `Failed to create worktree at …`,
       // indistinguishable from an infrastructure failure. Outside, it reaches
       // the lease rollback, which spawns no git at all, and the user unmangled.
+      //
+      // 日本語
+      // 2 回目の確認は、取得した ref をロールバックする catch を持つ try の「外」にある。内側で投げていたときは、
+      // 拒否がそのロールバックに捕まり、拒否が「信用できない」と宣言したばかりのポインタ経由で ref を削除し
+      // （`branch -D` は reference-transaction フックの経路）、さらに拒否を `Failed to create worktree at …` として
+      // 包み直していたため、インフラの失敗と区別がつかなかった。外側なら、git を一切起動しないリースの
+      // ロールバックに到達し、利用者には加工されないまま届く。
       producerMocks.untrustedRepositoryFrom
-        .mockReturnValueOnce(null) // the hoisted gate at the top of the run
+        .mockReturnValueOnce(null) // the hoisted gate at the top of the run （実行冒頭に引き上げられたゲート）
         .mockReturnValueOnce(
           '/repo/.qwen/tmp/review-pr-42 resolves to an admin entry inside the review temp dir',
         );
@@ -1872,6 +1972,14 @@ describe('fetch-pr report assembly', () => {
       // out at the link's target: outside the review temp dir, where
       // `mountRootFor` answers null and the build/test phase runs
       // unsandboxed in a directory the planter chose.
+      //
+      // 日本語
+      // `cleanStale` の releaseWorktree は、シンボリックリンクの祖先を経由した解放を拒否する（1 行出力して
+      // リンクを残す）。したがって「掃除が終わった直後」は `wt` の親が本物である証拠にならない。
+      // 起動ディレクトリのゲートの隣に祖先チェックがないと、`mkdirSync(dirname(wt))` はリンク経由で作成し、
+      // `git worktree add` は PR のコードをリンク先にチェックアウトしてしまう: そこはレビュー用一時ディレクトリの
+      // 外で、`mountRootFor` は null を返し、ビルド/テスト段階が仕込んだ者の選んだディレクトリで
+      // サンドボックスなしに実行される。
       const tmpParent = join(process.cwd(), '.qwen', 'tmp');
       const linkStat = {
         isSymbolicLink: () => true,
@@ -1895,6 +2003,15 @@ describe('fetch-pr report assembly', () => {
       // appears afterwards. Step 4's `mkdirSync(dirname(wt))` takes the very
       // same arguments, so the count is what tells them apart: a second call
       // is the create through the link.
+      //
+      // 日本語
+      // リンク経由では何も作られていない（mkdir も worktree add もない）。取得した ref は拒否後も残り、
+      // 次の実行の cleanStale が掃除する（このチェックはロールバックの try の外にある）。
+      //
+      // mkdir は 0 回ではなく 1 回: 入口のガードがこれらより前に `.qwen/tmp` を作る。そのときモックは、
+      // 問い合わせられた相対パス表記に対してまだ ENOENT を返す。このテストが仕込むリンクは後から現れるものである。
+      // 手順 4 の `mkdirSync(dirname(wt))` はまったく同じ引数を取るので、両者を区別するのは回数であり、
+      // 2 回目の呼び出しがあればそれはリンク経由の作成である。
       expect(producerMocks.mkdirSync).toHaveBeenCalledTimes(1);
       expect(producerMocks.git).not.toHaveBeenCalledWith(
         'worktree',
@@ -1919,6 +2036,14 @@ describe('fetch-pr report assembly', () => {
       // here; `mkdirSync(dirname(wt))` is then a no-op on the real parent and
       // `git worktree add wt ref` creates and checks out THROUGH the link —
       // measured on git 2.43, exit 0 with the tree in the external directory.
+      //
+      // 日本語
+      // 祖先チェックは `dirname(wt)` だけを確認し `wt` 自体は見ていなかったので、宛先そのものに仕込まれた
+      // リンク（2 つのうち安価な仕込み方）はそのまま素通りしていた。`releaseWorktree` は到達できる末端の
+      // リンクを削除するが、`cleanStale` は解放が `freed: false` を報告しても警告するだけ（`.qwen/tmp` の
+      // EACCES で十分起きる）でここまで進む。すると `mkdirSync(dirname(wt))` は本物の親に対して何もせず、
+      // `git worktree add wt ref` はリンクを通して作成・チェックアウトする。git 2.43 で実測し、
+      // 終了コード 0 で外部ディレクトリにツリーができた。
       const wt = join(process.cwd(), '.qwen', 'tmp', 'review-pr-42');
       const linkStat = {
         isSymbolicLink: () => true,
@@ -1933,6 +2058,7 @@ describe('fetch-pr report assembly', () => {
         /refusing to create a review worktree at .*is a symlink/,
       );
       // The entry guard's mkdir only — see the ancestor test above.
+      // 入口ガードの mkdir だけ。上の祖先テストを参照。
       expect(producerMocks.mkdirSync).toHaveBeenCalledTimes(1);
       expect(producerMocks.git).not.toHaveBeenCalledWith(
         'worktree',
@@ -1964,6 +2090,9 @@ describe('fetch-pr report assembly', () => {
       // not only the wrapped catches: a run that dies on the final report
       // write exits non-zero while the lease persists, refusing every later
       // review of this PR until the file is deleted by hand.
+      // ロールバックは、包まれた catch だけでなく、リース書き込み後に例外を投げうるすべての経路に届かなければ
+      // ならない: 最後のレポート書き込みで死んだ実行は、リースを残したまま非 0 で終了し、ファイルが手で
+      // 削除されるまでこの PR の以後のレビューをすべて拒否してしまう。
       producerMocks.writeFileSync.mockImplementationOnce(() => {
         throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
       });
@@ -1981,6 +2110,9 @@ describe('fetch-pr report assembly', () => {
       // EACCES on a shared runner, EROFS on a read-only fs — must not mask the
       // failure that triggered the rollback, and the lease wedge it would
       // otherwise report is secondary to naming the real cause.
+      // ロールバックはベストエフォート（tryRemove）: 削除できないリースファイル（共有ランナーでの EACCES、
+      // 読み取り専用 fs での EROFS）が、ロールバックの引き金となった失敗を覆い隠してはならない。
+      // リースが詰まることの報告は、本当の原因を示すことに比べれば二次的である。
       producerMocks.git.mockImplementation(() => {
         throw new Error('network down');
       });
@@ -1997,6 +2129,8 @@ describe('fetch-pr report assembly', () => {
   it('preserves the earliest window opening across drift restarts of the same PR', async () => {
     // A drift restart reruns fetch-pr and overwrites this report; the audit
     // boundary must keep reaching back to the abandoned attempt's opening.
+    // ドリフト再起動は fetch-pr を再実行してこのレポートを上書きする。監査の境界（auditSince）は、
+    // 放棄された試行の開始時点まで遡り続けなければならない。
     producerMocks.readFileSync.mockReturnValue(
       JSON.stringify({
         prNumber: '42',
@@ -2012,6 +2146,8 @@ describe('fetch-pr report assembly', () => {
     // On a third restart the prior report already carries an auditSince
     // EARLIER than its own fetchedAt; that earliest opening must win, not the
     // prior fetchedAt. Seeds both so the auditSince-preference branch runs.
+    // 3 回目の再起動では、前のレポートがすでに自身の fetchedAt より早い auditSince を持っている。
+    // 勝つべきはその最も早い開始時点であり、前の fetchedAt ではない。両方を仕込んで auditSince 優先の分岐を通す。
     producerMocks.readFileSync.mockReturnValue(
       JSON.stringify({
         prNumber: '42',
@@ -2029,6 +2165,9 @@ describe('fetch-pr report assembly', () => {
     // bound inherited exactly the far-future forgery it exists to reject,
     // and cleanup's `comments?since=<far future>` audit then returned
     // nothing. The bound compares numerically.
+    // `'+275760-09-13…'` は Date の最大値として解析されるのに、辞書順ではどの `'2026-…'` 文字列よりも前に並ぶ。
+    // 文字列比較の境界は、まさに拒否するための遠い未来の偽造値を引き継いでしまい、cleanup の
+    // `comments?since=<遠い未来>` 監査は何も返さなかった。境界は数値で比較する。
     producerMocks.readFileSync.mockReturnValue(
       JSON.stringify({
         prNumber: '42',
@@ -2040,6 +2179,7 @@ describe('fetch-pr report assembly', () => {
     expect(report.auditSince).toBe(report.fetchedAt);
   });
 
+  // 同じパスに残っていた別 PR（#999）のレポートからは監査ウィンドウを引き継がないこと。
   it('does not inherit a window from a DIFFERENT PR left at the same path', async () => {
     producerMocks.readFileSync.mockReturnValue(
       JSON.stringify({
@@ -2054,9 +2194,11 @@ describe('fetch-pr report assembly', () => {
   it('warns (not silently resets) when a prior report exists but is corrupt', async () => {
     // A crash mid-write leaves truncated JSON. Silently resetting auditSince
     // would let a bypass write from the abandoned attempt escape the window.
+    // 書き込み途中のクラッシュは途切れた JSON を残す。auditSince を黙ってリセットすると、放棄された試行での
+    // バイパス書き込みが監査ウィンドウから漏れてしまう（だから警告を出す）。
     producerMocks.readFileSync.mockReturnValue('{"prNumber":"42","audit');
     const report = await reportFor({});
-    expect(report.auditSince).toBe(report.fetchedAt); // best available
+    expect(report.auditSince).toBe(report.fetchedAt); // best available （得られる最善の値）
     const warned = producerMocks.writeStderrLine.mock.calls
       .map((c) => String(c[0]))
       .some((l) => l.includes('not valid JSON'));
@@ -2064,6 +2206,9 @@ describe('fetch-pr report assembly', () => {
   });
 
   // ---- the --since incremental branches, driven through the real handler ----
+  // ---- --since による増分レビューの分岐を、本物のハンドラ経由で動かす ----
+  // 【補足】増分レビュー: 前回レビュー済みのコミット（アンカー）から head までに変わったファイルだけに
+  // レビュー範囲を絞る仕組み。ANCHOR/BASE は 40 桁の疑似 SHA。
 
   const ANCHOR = 'a'.repeat(40);
   const BASE = 'b'.repeat(40);
@@ -2079,6 +2224,14 @@ describe('fetch-pr report assembly', () => {
    * and `b.ts` is dropped. The saving is the untouched file; over-inclusion
    * inside a touched file is the deliberate price of never dropping a hunk
    * two independent Myers alignments place differently.
+   *
+   * 日本語
+   * 絞り込みはファイル単位なので、2 つのファイルにまたがる 1 つの一貫した履歴を用意する（上の図）。
+   *
+   * このラウンドで触れるのは `a.ts` だけなので、公開されるスコープは `a.ts` のセクション全体
+   * （アンカー時点のラウンドでカバー済みのハンクも含む両方のハンク）で、`b.ts` は除外される。
+   * 節約になるのは触れていないファイルである。触れたファイル内で余分に含めてしまうのは、2 つの独立した
+   * Myers 差分アルゴリズムの位置合わせが異なる位置に置くハンクを決して落とさないための、意図的な代償である。
    */
   const FULL_DIFF = [
     'diff --git a/a.ts b/a.ts',
@@ -2101,7 +2254,7 @@ describe('fetch-pr report assembly', () => {
     '+y2',
     '',
   ].join('\n');
-  /** `anchor..head`: only `a.ts` changed since the anchor. */
+  /** `anchor..head`: only `a.ts` changed since the anchor. （アンカー以降に変わったのは `a.ts` だけ） */
   const DELTA_DIFF = [
     'diff --git a/a.ts b/a.ts',
     '--- a/a.ts',

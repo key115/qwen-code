@@ -18,6 +18,15 @@ import {
   ENV_PROJECT_DIR,
 } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: `qwen hooks migrate --from-claude` の実装。
+// カレントディレクトリの .claude/settings.local.json（無ければ .claude/settings.json）から
+// Claude Code のフック設定（hooks 節）を読み取り、この CLI のプロジェクト設定
+// （CONFIG_DIR/settings.json の hooks.<イベント名>）へ書き込む。
+// 呼び出し元: commands/hooks/index.ts（`hooks` コマンドに migrate サブコマンドとして登録）。
+// 【注意: 実装との差異】コメント中の「Gemini 形式」は継承元プロジェクト（Gemini CLI）時代の
+// 呼び名で、実際の移行先はこの CLI（BRAND_CLI_NAME）の設定形式である。
+// フックとは、ツール実行前後などのイベントで任意のシェルコマンドを走らせる仕組み。
+
 /**
  * Migrate a Claude Code hook configuration to Gemini format
  */
@@ -27,6 +36,10 @@ function migrateClaudeHook(claudeHook: unknown): unknown {
     return claudeHook;
   }
 
+  // 【補足】移行するのは command / type / timeout だけで、それ以外の未知フィールドは捨てる。
+  // command 中の $CLAUDE_PROJECT_DIR は、この CLI のプロジェクトディレクトリ環境変数名に置換する。
+  // 置換に関数（`() => ...`）を使うのは、置換文字列中の `$` が `$&` 等の特殊パターンとして
+  // 解釈されるのを避けるため。
   const hook = claudeHook as Record<string, unknown>;
   const migrated: Record<string, unknown> = {};
 
@@ -64,6 +77,8 @@ function migrateClaudeHooks(claudeConfig: unknown): Record<string, unknown> {
     return {};
   }
 
+  // 【補足】入力の形: { hooks: { <イベント名>: [ { matcher?, sequential?, hooks: [ {type, command, timeout} ] } ] } }
+  // 出力は hooks 節の中身（イベント名 → 定義配列）だけを返す。配列でないイベント値は無視する。
   const config = claudeConfig as Record<string, unknown>;
   const geminiHooks: Record<string, unknown> = {};
 
@@ -199,6 +214,8 @@ export async function handleMigrateFromClaude(): Promise<boolean> {
 
   // Load current settings
   // 現在の設定を読み込む。
+  // 【補足】プロジェクトスコープの設定ファイルを編集し、イベントごとに hooks.<event> を
+  // 丸ごと上書きする（既存の同名イベントの定義とはマージしない）。戻り値は保存成功かどうか。
   const settings = await resolveCommandSettings(workingDir);
   const saved = settings.mutateScope(SettingScope.Project, (editor) => {
     for (const [event, definitions] of Object.entries(migratedHooks)) {
@@ -218,6 +235,8 @@ export async function handleMigrateFromClaude(): Promise<boolean> {
   return saved;
 }
 
+// 【補足】Commander の migrate サブコマンドを作る。--from-claude 指定時だけ移行を実行し、
+// 成否を終了コード（成功 0 / 失敗 1）で返す。未指定なら使い方を表示して終了する。
 export function createMigrateCommand(): Command {
   return new Command('migrate')
     .description(`Migrate hooks from Claude Code to ${BRAND_CLI_NAME}`)

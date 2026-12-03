@@ -34,6 +34,7 @@ export const DEFAULT_DAEMON_BASE_URL = 'http://127.0.0.1:4170';
 // 【補足】chrome.storage.local に保存する際のキー名。値は Partial<DaemonConfig> 形式のオブジェクト。
 const STORAGE_KEY = 'qwen.daemon';
 
+// 【補足】次の行は ESLint 向けの宣言で、ブラウザ／拡張機能環境のグローバル変数を未定義エラーにしないためのもの（global 宣言 = 「これらは既に存在する変数」）。
 /* global console */
 
 /** Whether a URL points at the local loopback interface. （URL がローカルのループバックインターフェースを指しているかどうか） */

@@ -114,7 +114,7 @@ describe('resolveAoneWorkspaceRepo', () => {
     expect(await resolveAoneWorkspaceRepo(repo)).toBeUndefined();
   });
 
-  // 【補足】第 2 引数の env に GIT_DIR が紛れ込んでいても（デーモンを git フック内から起動した場合など）、
+  // 【補足】第 2 引数の env に GIT_DIR が紛れ込んでいても（【推測】git フック内からデーモンを起動した場合などを想定）、
   // core の gitEnv() で無害化されて、検査対象のリポジトリ自身の origin が読まれることを確認する。
   it('sanitizes the origin probe env like every sibling git spawn', async () => {
     execSync(
@@ -303,7 +303,7 @@ describe('parseAoneMrView', () => {
     });
   });
 
-  // 【補足】空の detailUrl や `javascript:` スキーム（UI でリンクとして描画された場合の XSS の温床）は拒否する。
+  // 【補足】空の detailUrl や `javascript:` スキームは拒否する（【推測】UI でリンクとして描画されたときの XSS を防ぐ意図）。
   it('refuses a view without a usable detailUrl', () => {
     expect(() =>
       parseAoneMrView({ mergeRequest: { state: 'opened', detailUrl: '' } }, 1),
@@ -667,6 +667,9 @@ describe('the a1 exec layer', () => {
   });
 });
 
+// 【補足】保存済みの URL が、指定リポジトリ（repoPath）の指定 MR 番号の detailUrl
+// （https://code.alibaba-inc.com/<repo>/codereview/<id>）と同一とみなせるかを判定する関数のテスト。
+// session-pr-refresh のスイープで「どの番号を a1 で view するか」を選ぶのに使われる。
 describe('isAoneDetailUrlForRepo', () => {
   const repoPath = 'jspt/agentic_coding';
   const WEB =
@@ -675,6 +678,7 @@ describe('isAoneDetailUrlForRepo', () => {
   it('matches only the detailUrl shape a1 actually produces', () => {
     expect(isAoneDetailUrlForRepo(repoPath, 26430560, WEB)).toBe(true);
     // Case, trailing slash, and query noise normalize away.
+    // ホスト名の大文字小文字、末尾スラッシュ、クエリといったノイズは正規化で取り除かれる。
     expect(
       isAoneDetailUrlForRepo(
         repoPath,
@@ -683,6 +687,7 @@ describe('isAoneDetailUrlForRepo', () => {
       ),
     ).toBe(true);
     // `:443` is the https default — WHATWG origin drops it.
+    // `:443` は https の既定ポートなので、WHATWG の URL 仕様ではオリジンから省かれる（同一扱い）。
     expect(
       isAoneDetailUrlForRepo(
         repoPath,
@@ -697,6 +702,10 @@ describe('isAoneDetailUrlForRepo', () => {
     // equality, else the sweep would view a number whose state can never
     // land (burning a capped slot). Git host, http scheme, and an explicit
     // port all canonicalize differently from a1's web-host https detailUrl.
+    // 同一性の判定は updateSessionPrStates の「正規化後の完全一致」と一致していなければならない。
+    // さもないとスイープが、状態を決して反映できない番号を view してしまう（上限付きの枠を浪費する）。
+    // git 用ホスト（gitlab.*）、http スキーム、明示的な非既定ポートは、いずれも a1 が返す
+    // Web ホストの https detailUrl とは異なる形に正規化される。
     expect(
       isAoneDetailUrlForRepo(
         repoPath,
@@ -720,6 +729,7 @@ describe('isAoneDetailUrlForRepo', () => {
     ).toBe(false);
   });
 
+  // 【補足】別リポジトリ、別の MR 番号、GitHub の URL はもちろん不一致。
   it('refuses other repos, other numbers, and other platforms', () => {
     expect(
       isAoneDetailUrlForRepo(
@@ -743,6 +753,7 @@ describe('isAoneDetailUrlForRepo', () => {
       ),
     ).toBe(false);
     // The legacy fabricated shape is NOT the detailUrl shape.
+    // 旧来の（自前で組み立てていた）`.../pull/<id>` 形式は detailUrl の形ではない。
     expect(
       isAoneDetailUrlForRepo(
         repoPath,

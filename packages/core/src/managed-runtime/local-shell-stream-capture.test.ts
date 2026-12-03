@@ -766,6 +766,11 @@ describe('LocalShellStreamCapture', () => {
     // One refused page publish blinds the whole capture: the manifest must
     // name that now, not at the next writable publish, or a reader keeps
     // seeing a healthy open capture over a stream that went blind mid-run.
+    // ページ公開が 1 回拒否されるだけでキャプチャ全体が見えなくなる: マニフェストはそれを次の書き込み可能な
+    // 公開時ではなく「今」示さなければならない。そうしないと、読み手は実行途中で見えなくなったストリームの上に
+    // 健全な open のキャプチャを見続けることになる。
+    // 【補足】finalize を待たず、finish の時点で告知版（unknown / partial / storage_failed）が公開されること、
+    // その後の確定は別の改訂（3）として success を記録することを検証する。
     const r = await rig({ segmentsPerPage: 1 });
     await r.captured.open();
     r.captured.setStarted(1);
@@ -774,6 +779,7 @@ describe('LocalShellStreamCapture', () => {
     await r.captured.write('stdout', Buffer.alloc(1024 * 1024, 3));
     expect(r.captured.brokenReason).toEqual({ reason: 'storage_failed' });
     // The announcement rides its owner's queue, ahead of finalize.
+    // 告知は所有ストリームのキューに乗って、finalize より先に行われる。
     await r.captured.finish('stdout', false);
     expect(r.manifests).toHaveLength(2);
     const announced = r.manifests.at(-1)!;
@@ -788,11 +794,15 @@ describe('LocalShellStreamCapture', () => {
     expect(final.capture?.captureStatus).toBe('partial');
     // The announced revision is never the settled envelope's manifest: the
     // settle publish writes its own revision and owns that ref.
+    // 告知用の改訂が確定エンベロープのマニフェストになることは無い: 確定時の公開は自分自身の改訂を書き、
+    // その参照を所有する。
     const settled = r.manifests.at(-1)!;
     expect(settled['executionStatus']).toBe('success');
     expect(settled['revision']).toBe(3);
   });
 
+  // 【補足】セグメント公開が 1 回だけ conflict を返す（一時的な競合）場合、内部で再試行（最大 3 回）して
+  // 成功し、ラッチせずに complete で終わることを検証する（withConflictRetry の動作確認）。
   it('retries a transient conflict before it ever latches', async () => {
     const r = await rig({ segmentsPerPage: 1 });
     await r.captured.open();
@@ -810,6 +820,10 @@ describe('LocalShellStreamCapture', () => {
     expect(final.capture?.captureStatus).toBe('complete');
   });
 
+  // 【補足】revisionPerSegment=true（ワーカー系統）で、短い出力ごとに flushPartial() する場合を検証する。
+  // フラッシュごとに新ページを使うのではなく、開いている最後のページに 1 セグメントずつ足して公開し直すので、
+  // 5 回のフラッシュでページは [3, 2] セグメントの 2 枚だけ。マニフェストは open + 5 + 確定 の 7 版で、
+  // すべて正当な後継かつチェーンの続きであり、最終的なバイト数・ダイジェストが書いた内容と一致する。
   it('grows the open page with each partial flush instead of spending a page per flush', async () => {
     const r = await rig({ segmentsPerPage: 3, revisionPerSegment: true });
     await r.captured.open();
@@ -830,6 +844,7 @@ describe('LocalShellStreamCapture', () => {
     expect(final.capture?.captureStatus).toBe('complete');
     // The open revision, one per flushed segment, and the settle; every step
     // a valid successor.
+    // open 時の改訂、フラッシュしたセグメントごとに 1 つ、そして確定。どの段階も正当な後継である。
     expect(r.manifests).toHaveLength(1 + 5 + 1);
     for (let index = 1; index < r.manifests.length; index++) {
       expect(
@@ -860,6 +875,9 @@ describe('LocalShellStreamCapture', () => {
     );
   });
 
+  // 【補足】flushPartial() 中のセグメント公開が 3 回連続で拒否される（再試行の上限を超える）場合、
+  // flushPartial は例外を投げずに完了し、storage_failed をラッチすることを検証する。ストリームが
+  // 詰まらない（wedge しない）ので後続の write や finalize も進み、最終結果に storage_failed が記録される。
   it('latches a failed partial flush instead of wedging the stream', async () => {
     const r = await rig({ segmentsPerPage: 1 });
     await r.captured.open();
@@ -882,6 +900,11 @@ describe('LocalShellStreamCapture', () => {
     // bound after about a minute of one-line-per-second output, and the
     // size_limit error escaped the worker process. The flush must latch
     // the capture broken instead, and the settle must degrade honestly.
+    // 元々のクラッシュ: フラッシュごとに 1 ページ使うキャプチャが、1 秒 1 行の出力を約 1 分続けると
+    // 64 ページの上限を使い切り、size_limit エラーがワーカープロセスの外へ漏れた。フラッシュは代わりに
+    // キャプチャを故障状態としてラッチし、確定時は正直に劣化を報告しなければならない。
+    // 【補足】1 ページ 1 セグメントで 70 回フラッシュし、size_limit がラッチされること、マニフェストは
+    // open + 64 版で止まること、確定結果は unavailable / size_limit / manifest: null になることを検証する。
     const r = await rig({ segmentsPerPage: 1 });
     await r.captured.open();
     r.captured.setStarted(1);
@@ -892,6 +915,8 @@ describe('LocalShellStreamCapture', () => {
     expect(r.captured.brokenReason).toEqual({ reason: 'size_limit' });
     // The open revision plus one per admitted page; the refused flushes
     // and the best-effort degradation announcement add no manifests.
+    // open 時の改訂に、受け付けられたページごとに 1 つを足したもの。拒否されたフラッシュと、ベストエフォートの
+    // 劣化告知はマニフェストを増やさない。
     expect(r.manifests).toHaveLength(1 + 64);
     await r.captured.write('stdout', Buffer.from('later\n'));
     await expect(r.captured.flushPartial('stdout')).resolves.toBeUndefined();
@@ -908,6 +933,10 @@ describe('LocalShellStreamCapture', () => {
     // revisionPerSegment grows the open page up to segmentsPerPage, so a
     // 300-tick run (the real-daemon witness fixture) spends two pages, not
     // 300, and settles complete far below the 64-page bound.
+    // revisionPerSegment は開いたページを segmentsPerPage まで育てるので、300 ティックの実行（実デーモンでの
+    // 検証用フィクスチャ）は 300 ページではなく 2 ページしか使わず、64 ページの上限よりはるかに少ない量で
+    // complete として確定する。
+    // 【補足】ページ構成が [256, 44] セグメントになることまで確認している。
     const r = await rig({ segmentsPerPage: 256, revisionPerSegment: true });
     await r.captured.open();
     r.captured.setStarted(1);
@@ -933,6 +962,8 @@ describe('LocalShellStreamCapture', () => {
     ]);
   });
 
+  // 【補足】finalize の第 4 引数（終了情報）を省略しても、事前に setProcessResult() で設定した終了コード（7）が
+  // 最終マニフェストに記録されることを検証する。open() を呼ばずに使う経路の確認も兼ねる【推測】。
   it('settles exit evidence set through the process result', async () => {
     const r = await rig();
     r.captured.setStarted(1);

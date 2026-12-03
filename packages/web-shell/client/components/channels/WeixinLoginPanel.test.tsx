@@ -543,6 +543,8 @@ describe('WeixinLoginPanel', () => {
     expect(buttonByText('Log in with QR code')).toBeUndefined();
   });
 
+  // 【補足】アクセシビリティ: 文字 QR の <pre> を role="img" と aria-label 付きの画像として公開し、
+  // スクリーンリーダーが記号の羅列を読み上げないようにすること。
   it('exposes the QR as a named image rather than a wall of glyphs', async () => {
     await renderPanel();
     await act(async () => {
@@ -554,9 +556,13 @@ describe('WeixinLoginPanel', () => {
     // The literal, not the same translator lookup the component performs:
     // `getTranslator` falls back to the key itself, so a missing catalog entry
     // would make both sides `channels.weixin.qrAlt` and pass.
+    // コンポーネントと同じ翻訳関数の結果ではなく、リテラルで比較する: `getTranslator` は訳が無いとキー
+    // そのものを返すので、カタログに項目が無いと両辺とも `channels.weixin.qrAlt` になってテストが通ってしまう。
     expect(pre?.getAttribute('aria-label')).toBe('WeChat login QR code');
   });
 
+  // 【補足】セキュリティ: javascript: スキームなど危険な URL はリンクにしないこと
+  // （実装は messages/Markdown の isSafeHref で判定。XSS 対策）。
   it('refuses to link an unsafe QR URL', async () => {
     await renderPanel({
       start: vi.fn().mockResolvedValue({
@@ -572,6 +578,7 @@ describe('WeixinLoginPanel', () => {
     expect(container.querySelector('a')).toBeNull();
   });
 
+  // 【補足】安全な https URL なら、文字 QR が無いときにリンクとして表示すること（上のテストの対になる正常系）。
   it('links a safe QR URL when the encoder could not render it', async () => {
     await renderPanel({
       start: vi.fn().mockResolvedValue({
@@ -589,6 +596,7 @@ describe('WeixinLoginPanel', () => {
     );
   });
 
+  // 【補足】フロー開始の失敗時はエラーを表示し、ログインボタンを無効化したまま固まらない（再押下できる）こと。
   it('surfaces a start failure without leaving the panel wedged', async () => {
     await renderPanel({
       start: vi.fn().mockRejectedValue(new Error('upstream unavailable')),
@@ -602,6 +610,7 @@ describe('WeixinLoginPanel', () => {
     expect(buttonByText('Log in with QR code')?.disabled).toBe(false);
   });
 
+  // 【補足】アンマウント後はポーリングのタイマーが止まり、poll が呼ばれなくなること。
   it('stops polling once unmounted', async () => {
     const { poll } = await renderPanel();
 
@@ -625,6 +634,9 @@ describe('WeixinLoginPanel', () => {
     // The daemon keeps the flow and its upstream polling alive without a
     // browser, so closing the editor must drop it — otherwise four abandoned
     // attempts exhaust the flow cap and real logins are refused.
+    // デーモンはブラウザが無くてもフローと上流へのポーリングを生かし続けるので、エディタを閉じるときは
+    // それを破棄しなければならない。さもないと放棄された 4 つの試行がフロー数の上限を使い切り、
+    // 本物のログインが拒否される。
     const { cancel } = await renderPanel();
 
     await act(async () => {
@@ -641,6 +653,9 @@ describe('WeixinLoginPanel', () => {
     // and immediately closing the dialog leaves the POST in flight, so the
     // flow is born after the panel is gone — and would poll the upstream for
     // its whole deadline unless the resolved start drops it.
+    // アンマウント時のクリーンアップがキャンセルできるのは、それが知っているフローだけ。ログインを押して
+    // すぐダイアログを閉じると POST が処理中のまま残り、フローはパネルが消えた後に生まれる。解決した
+    // start 側でそれを破棄しない限り、期限いっぱいまで上流をポーリングし続けてしまう。
     let resolveStart: (flow: DaemonWeixinLoginFlow) => void = () => undefined;
     const start = vi.fn().mockReturnValue(
       new Promise<DaemonWeixinLoginFlow>((resolve) => {
@@ -664,6 +679,7 @@ describe('WeixinLoginPanel', () => {
     expect(cancel).toHaveBeenCalledWith('flow-1');
   });
 
+  // 【補足】アンマウント後に届いた start の結果が既に終了状態（ready）なら、キャンセルしないこと。
   it('leaves a flow that was already terminal when the start resolved', async () => {
     let resolveStart: (flow: DaemonWeixinLoginFlow) => void = () => undefined;
     const start = vi.fn().mockReturnValue(
@@ -688,6 +704,7 @@ describe('WeixinLoginPanel', () => {
     expect(cancel).not.toHaveBeenCalled();
   });
 
+  // 【補足】ポーリングで完了（ready）を確認済みのフローは、アンマウント時にキャンセルしないこと。
   it('does not cancel a flow that already finished', async () => {
     const { cancel } = await renderPanel({
       poll: vi.fn().mockResolvedValue({ id: 'flow-1', status: 'ready' }),
@@ -709,6 +726,8 @@ describe('WeixinLoginPanel', () => {
     // Waiting is the normal state until the operator scans. A one-shot timer
     // re-armed only on a status change fires once and then stops, leaving the
     // QR frozen forever — the mock must therefore repeat one status.
+    // オペレーターがスキャンするまでは waiting が通常状態。状態が変わったときだけ再設定する単発タイマーだと
+    // 1 回発火して止まり、QR が永遠に固まってしまう。だからモックは同じ状態を返し続けなければならない。
     const poll = vi.fn().mockResolvedValue(WAITING);
     await renderPanel({ poll });
 
@@ -733,6 +752,8 @@ describe('WeixinLoginPanel', () => {
   it('recovers from a transient poll failure and clears the error', async () => {
     // A non-terminal flow renders no refresh button, so a poll loop that stopped
     // on the first network blip would strand the operator with no way to retry.
+    // 終了していないフローには Refresh ボタンが出ないので、最初のネットワーク瞬断でポーリングが止まると、
+    // オペレーターは再試行の手段が無いまま取り残されてしまう。
     const poll = vi
       .fn()
       .mockRejectedValueOnce(new Error('network blip'))
@@ -761,6 +782,10 @@ describe('WeixinLoginPanel', () => {
     // poll timer keyed on that identity is cleared and restarted every time,
     // so under continuous re-rendering it never fires — the QR sits at
     // "waiting" forever. The mocks stay stable; only the object identity churns.
+    // 実際のホストは再描画のたびに新しい api オブジェクトを渡してくる。その同一性をキーにしたポーリング
+    // タイマーは毎回クリアされて再始動するので、再描画が続くと一度も発火せず、QR は永遠に "waiting" の
+    // ままになる。モック関数自体は同じで、変わるのはオブジェクトの同一性だけ。
+    // 【補足】ポーリング間隔（1.5 秒）より短い 400ms ごとに再描画しても、ポーリングが成立することを確かめる。
     const poll = vi.fn().mockResolvedValue({ id: 'flow-1', status: 'ready' });
     const status = vi.fn().mockResolvedValue(LOGGED_OUT);
     const start = vi.fn().mockResolvedValue(WAITING);
@@ -781,6 +806,7 @@ describe('WeixinLoginPanel', () => {
     });
 
     // Re-render every 400ms across more than one poll interval.
+    // ポーリング間隔 1 回分を超える期間にわたり、400ms ごとに再描画する。
     for (let i = 0; i < 8; i += 1) {
       await act(async () => {
         await vi.advanceTimersByTimeAsync(400);
@@ -792,6 +818,7 @@ describe('WeixinLoginPanel', () => {
     expect(container.textContent).toContain('WeChat connected.');
   });
 
+  // 【補足】poll が undefined（フローが消えた）を返したら QR を閉じ、アカウント状態を再取得して表示に戻ること。
   it('treats a vanished flow as a return to the account view', async () => {
     const status = vi
       .fn()
@@ -811,6 +838,9 @@ describe('WeixinLoginPanel', () => {
   });
 });
 
+// 【補足】ローカライズの検証群。英語・中国語の各状態で、翻訳キー（channels.weixin.*）がそのまま
+// 画面に漏れていないこと、中国語カタログが英語と実際に異なる（翻訳漏れのフォールバックでない）ことを確かめる。
+// `['en', 'zh-CN'] as const` でリテラル型の配列にし、language 引数の型を 'en' | 'zh-CN' に絞っている。
 describe('WeixinLoginPanel localization', () => {
   it.each(['en', 'zh-CN'] as const)(
     'renders the logged-out copy in %s without raw keys',
@@ -824,6 +854,8 @@ describe('WeixinLoginPanel localization', () => {
       expect(container.textContent).not.toContain('channels.weixin.');
       // The zh catalog must actually differ from EN, or this case would pass
       // on a missing translation that silently fell back.
+      // 中国語カタログは英語と実際に異なっていなければならない。そうでないと、翻訳が欠けて黙って
+      // フォールバックした場合でもこのケースが通ってしまう。
       if (language === 'zh-CN') {
         expect(t('channels.weixin.loggedOut')).toBe('未登录');
         expect(t('channels.weixin.login')).toBe('扫码登录');
@@ -869,6 +901,8 @@ describe('WeixinLoginPanel localization', () => {
       expect(pre?.getAttribute('role')).toBe('img');
       // Literals: a translator lookup on both sides would pass on a missing
       // key, which is exactly the regression this pins.
+      // リテラルで比較する: 両辺で翻訳関数を引くと、キーが欠けていても通ってしまう。それこそがこのテストが
+      // 固定している退行（regression）である。
       expect(pre?.getAttribute('aria-label')).toBe(
         language === 'zh-CN' ? '微信登录二维码' : 'WeChat login QR code',
       );

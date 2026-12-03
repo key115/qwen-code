@@ -185,6 +185,7 @@ describe('raceLongLived', () => {
     expect(patched).toBe('resolved ack');
   });
 
+  // 【補足】work 側の reject が、同じ Error インスタンスのまま呼び出し元に伝わること。
   it('passes through a failure of the work', async () => {
     const longLived = deferred<never>();
     const failure = new Error('call failed');
@@ -193,6 +194,8 @@ describe('raceLongLived', () => {
     ).rejects.toBe(failure);
   });
 
+  // 【補足】同じ longLived を待つ複数の呼び出しが、longLived の reject（例: チャネル切断）で
+  // すべて同じエラーで失敗すること。内部では 1 つのリアクションが全 waiter に通知する。
   it('rejects every waiting call when the long-lived promise rejects', async () => {
     const longLived = deferred<never>();
     const first = raceLongLived(deferred<string>().promise, longLived.promise);
@@ -203,6 +206,8 @@ describe('raceLongLived', () => {
     await expect(second).rejects.toBe(closed);
   });
 
+  // 【補足】longLived が既に reject 済みの後に始まった呼び出しも即座に同じエラーで失敗すること
+  // （実装では state.settled の場合に素の Promise.race へフォールバックする経路）。
   it('rejects calls that start after the long-lived promise rejected', async () => {
     const longLived = deferred<never>();
     const closed = new Error('channel closed');
@@ -215,6 +220,8 @@ describe('raceLongLived', () => {
     ).rejects.toBe(closed);
   });
 
+  // 【補足】longLived が reject ではなく resolve した場合（例: 停止を値で通知する { kind: 'stopped' }）、
+  // 待機中の呼び出しはその値で resolve されること。
   it('resolves waiting calls with the value of a long-lived promise that fulfills', async () => {
     const longLived = deferred<{ kind: 'stopped' }>();
     const waiting = raceLongLived(
