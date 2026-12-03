@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: FileCommandLoader.ts（ユーザー/プロジェクト/拡張機能のディレクトリにある
+// .toml/.md ファイルをカスタムスラッシュコマンドに変換するローダー）の総合的な単体テスト。
+// 本番では slashCommandProcessor.ts などが CommandService.create() に渡すローダーの 1 つとして使う。
+// 主な検証観点:
+// 1. 探索: ~/.qwen/commands（ユーザー）と <project>/.qwen/commands（プロジェクト）、拡張機能、シンボリックリンク、
+//    サブディレクトリによる名前空間（git/commit.toml → /git:commit）
+// 2. 不正ファイルの無視（TOML 構文エラー、prompt 欠落）とファイル名の正規化（':' → '_'）
+// 3. プロンプト処理パイプライン（prompt-processors）の組み立て: {{args}} 置換・!{...} シェル実行・@{...} ファイル埋め込み
+//    がどのプロセッサで、どの順序で適用されるか
+// 4. シェル実行に確認が必要な場合の confirm_shell_commands 応答、フォルダ信頼（trust）による読み込み可否
+// ファイルシステムは mock-fs で仮想化し、ShellProcessor / AtFileProcessor はモックに置き換えている。
 import * as path from 'node:path';
 import type { Config } from '@qwen-code/qwen-code-core';
 import { Storage } from '@qwen-code/qwen-code-core';
@@ -24,6 +35,13 @@ import { DefaultArgumentProcessor } from './prompt-processors/argumentProcessor.
 import type { CommandContext } from '../ui/commands/types.js';
 import { AtFileProcessor } from './prompt-processors/atFileProcessor.js';
 
+// 【補足】モックの設定:
+// - AtFileProcessor（@{path} を読み込んだファイル内容へ展開）と ShellProcessor（!{cmd} を実行結果へ展開）は
+//   process() を vi.fn() に差し替え、実ファイル読み込みや実シェル実行をさせない。
+// - ConfirmationRequiredError は「実行前にユーザー確認が必要なシェルコマンドがある」ことを表す例外で、
+//   テスト内で投げられるよう同等のクラスを用意している。
+// - DefaultArgumentProcessor は本物の実装を使いつつ、コンストラクタ呼び出し回数を数えられるよう vi.fn() で包む。
+// - core の isCommandAllowed / ShellExecutionService も実行させないためにモック化する。
 const mockShellProcess = vi.hoisted(() => vi.fn());
 const mockAtFileProcess = vi.hoisted(() => vi.fn());
 vi.mock('./prompt-processors/atFileProcessor.js', () => ({
@@ -80,6 +98,10 @@ describe('FileCommandLoader', () => {
         const userArgsRaw = context?.invocation?.args || '';
         // This is a simplified mock. A real implementation would need to iterate
         // through all parts and process only the text parts.
+        //
+        // 日本語
+        // これは簡略化したモック。本物の実装なら全パーツを走査してテキストパーツだけを処理する必要がある。
+        // 【補足】ここでは最初のテキストパーツの {{args}} をユーザー引数で置換して返すだけにしている。
         const firstTextPart = prompt.find(
           (p) => typeof p === 'string' || 'text' in p,
         );
@@ -104,6 +126,8 @@ describe('FileCommandLoader', () => {
     mock.restore();
   });
 
+  // 【補足】最も基本的なケース: ユーザーコマンドディレクトリの test.toml が /test になり、実行すると
+  // prompt の内容が submit_prompt（LLM へ送るプロンプト）として返ることを検証する。
   it('loads a single command from a file', async () => {
     const userCommandsDir = Storage.getUserCommandsDir();
     mock({
@@ -143,6 +167,12 @@ describe('FileCommandLoader', () => {
   // available in the standard CI environment. Therefore, we skip these tests
   // on Windows to prevent CI failures. The core functionality is still
   // validated on Linux and macOS.
+  //
+  // 日本語
+  // Windows でシンボリックリンクを作るには特別な権限が必要で、標準の CI 環境では使えない。
+  // そのため CI の失敗を避けるためにこれらのテストは Windows ではスキップする。
+  // 中核の機能は Linux と macOS で検証される。
+  // 【補足】itif(条件) は条件が真なら it、偽なら it.skip を返す小さなヘルパー。
   const itif = (condition: boolean) => (condition ? it : it.skip);
 
   itif(process.platform !== 'win32')(
@@ -155,6 +185,7 @@ describe('FileCommandLoader', () => {
           'test.toml': 'prompt = "This is a test prompt"',
         },
         // Symlink the user commands directory to the real one
+        // ユーザーコマンドディレクトリを実ディレクトリへのシンボリックリンクにする
         [userCommandsDir]: mock.symlink({
           path: realCommandsDir,
         }),
@@ -211,6 +242,8 @@ describe('FileCommandLoader', () => {
     expect(commands).toHaveLength(2);
   });
 
+  // 【補足】以下 2 テスト: サブディレクトリがコロン区切りの名前空間になることを検証する
+  // （gcp/pipelines/run.toml → gcp:pipelines:run、git/commit.toml → git:commit）。
   it('creates deeply nested namespaces correctly', async () => {
     const userCommandsDir = Storage.getUserCommandsDir();
 
@@ -254,6 +287,9 @@ describe('FileCommandLoader', () => {
     expect(command.name).toBe('git:commit');
   });
 
+  // 【補足】同名 test.toml がユーザーとプロジェクトの両方にある場合、ローダーは両方を
+  // 「ユーザー → プロジェクト」の順で返すことを検証する。どちらを採用するかは CommandService の
+  // 後勝ちルールに任せる（結果としてプロジェクト側が優先される）。
   it('returns both user and project commands in order', async () => {
     const userCommandsDir = Storage.getUserCommandsDir();
     const projectCommandsDir = new Storage(

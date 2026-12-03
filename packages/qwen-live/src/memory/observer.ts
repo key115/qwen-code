@@ -17,13 +17,32 @@ import { OBSERVER_PROMPT } from './prompts.js';
 import { formatTimestamp } from './recorder.js';
 import { indexText } from './tokenize.js';
 
+// 【補足】このファイルの役割: 「視覚観察（observer）」機能。会話中に画面またはカメラの画像を定期的に
+// 視覚対応 LLM（既定 qwen3.7-plus）へ送り、「いま何が見えるか」を中国語 1 文で記述させ、
+// stm_env テーブルに環境メモとして保存する。後で omniretrieve ツール（source='env'）で
+// 「さっき机の上に何があった？」のような質問に答えるための材料になる。
+// - ObserverClient: LLM 呼び出し（memory/session.ts の observeNext() から定期的に呼ばれる）
+// - cleanObservation(): LLM の返答を 1 文に整形する
+// - recordObservation(): 観察文を DB と全文検索インデックス（env_fts）に保存する
+// 既定では無効（config の observer.enabled=false）。UI の「視覚記憶」トグルで有効化される。
+
 export { OBSERVER_PROMPT } from './prompts.js';
+// 【補足】観察対象の画像の出どころ。'screen' は画面共有のスクリーンショット、'camera' はカメラ映像。
 export type MemoryVisualSource = 'screen' | 'camera';
+// 【補足】観察用の 1 フレーム。image は JPEG の Base64 文字列（data URL の接頭辞なし）。
 export interface MemoryVisualFrame {
   image: string;
   source: MemoryVisualSource;
 }
 
+// 【補足】LLM の返答を「保存できる 1 文」に整える。指示しても前置きや Markdown が混ざることがあるため。
+// 1. 文字列でない・空なら ''（保存しない）
+// 2. コードフェンス ``` や強調記号 *、見出し #、箇条書き記号を除去
+// 3. 最初の空でない行だけを取り、「好的」「以下是」「okay」等の決まり文句の前置きを削る
+// 4. 最初の文末記号（。！？!?）までで切る。無ければ末尾に「。」を足す
+// 5. maxChars を超えたら切り詰める。末尾 1/4 以内に読点（，、,）があればそこで切ってから「。」を付ける
+// 6. 6 文字未満なら意味のある観察ではないとして ''
+// 文字数は [...str].length（コードポイント単位）で数える。str.length は UTF-16 単位なので絵文字等で狂うため。
 export function cleanObservation(
   text: unknown,
   maxChars = 400,
@@ -70,6 +89,8 @@ export function cleanObservation(
   return first;
 }
 
+// 【補足】ObserverClient の生成オプション。fetch と transport はテスト用の差し込み口で、
+// transport を渡すと HTTP を使わずにその関数がプロンプトとフレームを受け取って返答を返す。
 export interface ObserverClientOptions {
   config: MemoryConfig['observer'];
   connection: MemoryConnection;
@@ -82,6 +103,9 @@ export interface ObserverClientOptions {
   ) => Promise<string>;
 }
 
+// 【補足】視覚観察用の LLM クライアント。MemorySession（session.ts）がセッションごとに 1 つ生成する。
+// 接続先は resolveCompletionConnection()（completion.ts）で決まり、observer.baseUrl 未設定なら
+// Realtime と同じエンドポイント・API キーを共用する。
 export class ObserverClient {
   private readonly connection: MemoryConnection;
   constructor(private readonly options: ObserverClientOptions) {

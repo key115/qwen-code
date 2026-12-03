@@ -43,10 +43,19 @@ import java.util.stream.Collectors;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: HarnessRequestChannel の結合寄りテスト（H2 の MySQL 互換モードで実 DB を使う）。
+// HarnessRequestChannel は Java 標準の HttpClient を継承した「疑似 HTTP クライアント」で、SDK（HostedHarnessClient）が
+// 送る HTTP リクエストを実際のネットワークには流さず、DB の ma_harness_request テーブルに「リクエスト項目」として積む。
+// work pull 方式のワーカー（holder）は作業ポーリングでこの項目を受け取り（requests.deliver）、返答を書き戻す（requests.reply）。
+// これにより、コントロールプレーンからアドレスで直接到達できないワーカーへも、SDK の呼び出しをそのまま届けられる。
+// 呼び出し元: HarnessPoolConnector が pull holder ごとに SDK クライアントの httpClient としてこのチャネルを組み込む。
+// 検証の主眼: 認証情報を DB に残さないこと、配置（Placement）の担当でないセッションを拒否すること、
+// タイムアウトや担当交代（takeover）時の結果の扱い（「変更済み」か「結果不明」か）。
 class HarnessRequestChannelTest {
     private static final String TENANT = "tenant";
     private static final String SESSION = "session";
     private static final URI BASE = URI.create("http://holder-channel.invalid");
+    // 【補足】上は実在しないダミーのベース URL（.invalid ドメイン）。チャネルは実際には接続せず DB 経由で届ける。
     private final ExecutorService holders = Executors.newSingleThreadExecutor();
     private final AtomicInteger queued = new AtomicInteger();
     private final AtomicReference<byte[]> polled = new AtomicReference<>();
@@ -57,6 +66,9 @@ class HarnessRequestChannelTest {
     private HarnessRequestChannel channel;
     private Placement owner;
 
+    // 【補足】テストごとに新しいインメモリ DB を作り、セッション 2 件を登録し、SESSION を pod-a / boot-a に割り当てる。
+    // queued はリクエスト項目が積まれた回数（ワーカーへの通知コールバック）、polled はワーカーが直近のポーリングで
+    // 送ってきた機能文書（capabilities）を返すサプライヤーとしてチャネルに渡す。
     @BeforeEach
     void setup() {
         var source = new JdbcDataSource();
@@ -82,6 +94,12 @@ class HarnessRequestChannelTest {
         channel.close();
     }
 
+    // 【補足】基本経路の検証: HTTP リクエストが DB のリクエスト項目としてワーカーに届き、ワーカーの返答が HTTP レスポンスとして返る。
+    // 重要なのは秘密情報を項目に残さないこと:
+    //   - ヘッダーは許可されたもの（content-type, x-qwen-client-id）だけ。Authorization や不明なヘッダーは落とす
+    //   - 本文の managedSessionStore.writerToken（書き込み用トークン）は削除する
+    // DB に保存される項目から認証情報が漏れると、DB を読めるだけで他者がワーカーへ書き込めてしまうため。
+    // 項目にはセッション ID と配置の epoch が付き、古い世代の担当では処理されないようにしている。
     @Test
     void anExchangeTravelsAsARequestItemWithoutCredentialsAndReturnsTheHolderReply() throws Exception {
         List<Request> delivered = holder(request -> new Reply(202,
@@ -115,6 +133,8 @@ class HarnessRequestChannelTest {
         assertThat(body.path("managedSessionStore").has("writerToken")).isFalse();
     }
 
+    // 【補足】/capabilities のようにセッションを含まないパスは、どのセッションの項目として積むか決められないので IOException になる。
+    // forSession(SESSION, ...) の中で呼べば、そのセッションの項目として積まれ、ワーカーの返答が返る。
     @Test
     void capabilityNegotiationQueuesOnTheSessionOfTheCallThatNeedsTheClient() throws Exception {
         var capabilities = HttpRequest.newBuilder(BASE.resolve("/capabilities"))
@@ -136,6 +156,8 @@ class HarnessRequestChannelTest {
         assertThat(delivered.getFirst().exchange().body()).isNull();
     }
 
+    // 【補足】ワーカーが直近のポーリングで機能文書を送っていれば、/capabilities にはそれをそのまま返し、
+    // リクエスト項目を作らない（DB 往復と待ち時間を省く）。
     @Test
     void answersCapabilityNegotiationFromTheHoldersPolledDocumentWithoutARequestItem() throws Exception {
         polled.set(bytes("{\"v\":1,\"features\":[\"hosted_harness_private_v1\"]}"));
@@ -151,6 +173,10 @@ class HarnessRequestChannelTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_harness_request", Integer.class)).isZero();
     }
 
+    // 【補足】チャネルで扱えないものを拒否する:
+    //   - SSE（text/event-stream）のような長時間ストリームは項目往復では表現できないので IOException
+    //   - このワーカー（pod-a）が担当していないセッション（other は pod-b 担当）は harness_placement_changed
+    // いずれも DB に項目を作らない。
     @Test
     void refusesStreamsAndSessionsThisHolderDoesNotHold() {
         var stream = HttpRequest.newBuilder(BASE.resolve("/session/" + SESSION + "/events"))
@@ -165,6 +191,8 @@ class HarnessRequestChannelTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_harness_request", Integer.class)).isZero();
     }
 
+    // 【補足】返答がないままタイムアウトしたら HttpTimeoutException（＝結果不明）とし、項目を EXPIRED にする。
+    // 期限切れの項目は後からワーカーに配信されない（呼び出し元が諦めた後に実行される「幽霊実行」を防ぐ）。
     @Test
     void anUnansweredExchangeTimesOutAsAnUnknownOutcomeAndCannotBeDeliveredAfterwards() {
         var request = HttpRequest.newBuilder(BASE.resolve("/session/" + SESSION + "/status"))
@@ -176,6 +204,10 @@ class HarnessRequestChannelTest {
         assertThat(requests.deliver("boot-a", 32, 16L << 20)).isEmpty();
     }
 
+    // 【補足】担当交代（takeover）のタイミングで結果の扱いが変わることを検証する:
+    //   1. 項目がまだ配信されていない間に takeover → harness_placement_changed（確実に未実行なので安全に再送できる）
+    //   2. 項目が新担当（boot-b）へ配信された後に再び takeover → HttpTimeoutException（実行されたか分からない＝結果不明）
+    // 呼び出し元は前者なら別の担当へやり直し、後者なら状態を確認してから判断する必要がある。
     @Test
     void aTakeoverAnswersPlacementChangedBeforeDeliveryAndAnUnknownOutcomeAfterIt() throws Exception {
         var request = HttpRequest.newBuilder(BASE.resolve("/session/" + SESSION + "/actions/a/resolve"))
@@ -228,6 +260,7 @@ class HarnessRequestChannelTest {
         return delivered;
     }
 
+    // 【補足】DB のリクエスト項目が count 件以上になるまで最大 5 秒待つ。
     private void awaitItems(int count) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         while (jdbc.queryForObject("SELECT COUNT(*) FROM ma_harness_request", Integer.class) < count) {

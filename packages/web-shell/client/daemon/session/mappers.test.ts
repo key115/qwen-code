@@ -1166,6 +1166,12 @@ describe('updateConnectionFromDaemonEvent', () => {
     // status alone; the reducer resumes an evidence-limited Goal by restarting
     // its window), but the wire copy is the client's only copy of the record
     // -- the pin is that mapping does not quietly narrow it.
+    // マッパーは Goal レコードを検証した後、フィールドを 1 つずつ組み立て直す。これはまさに、新しく
+    // 追加されたフィールドが黙って落とされてしまう原因になる処理である。今やクライアント側のロジックで
+    // `limitKind` を見る箇所は無い（再開できるかは status だけで決まり、リデューサーは証跡（evidence）上限で
+    // 止まった Goal をそのウィンドウを再開することで再開させる）。しかし通信で届いた値がクライアントにとって
+    // そのレコードの唯一のコピーなので、ここで固定（pin）しているのは「変換で情報を黙って削らない」ことである。
+    // 【補足】limitKind は Goal が usage_limited（上限到達で停止）になった理由の種類。
     const next = applyEvent(
       { status: 'connected', workspaceCwd: '/workspace' },
       {
@@ -1205,6 +1211,7 @@ describe('updateConnectionFromDaemonEvent', () => {
     });
   });
 
+  // 【補足】トークン予算（token_budget）超過で止まった場合の limitKind も保持される。
   it('carries a token_budget limitKind through from the wire', () => {
     const next = applyEvent(
       { status: 'connected', workspaceCwd: '/workspace' },
@@ -1250,6 +1257,10 @@ describe('updateConnectionFromDaemonEvent', () => {
     (limitKind) => {
       // The mapper enumerates the kinds by value, so a kind it does not name
       // is dropped on the live path even though the daemon sent it.
+      // マッパーは種類を値で列挙して判定しているので、列挙に無い種類は daemon が送ってきても
+      // ライブ経路（イベント経由の更新）で落とされてしまう。
+      // 【補足】そのためターン数上限（turn_budget）・稼働時間上限（time_budget）も列挙に含まれていることを確認し、
+      // あわせて上限値 turnBudget / activeTimeBudgetMs も引き継がれることを確かめる。
       const next = applyEvent(
         { status: 'connected', workspaceCwd: '/workspace' },
         {
@@ -1295,6 +1306,9 @@ describe('updateConnectionFromDaemonEvent', () => {
   it('leaves out the cadence ceilings when the daemon omits them', () => {
     // Spreading them in unconditionally would leave `turnBudget: undefined` on
     // the record, which renders the same but does not compare the same.
+    // 無条件にスプレッドで展開すると、レコードに `turnBudget: undefined` が残ってしまう。描画結果は同じだが、
+    // 比較（構造の等価判定）では同じにならない。
+    // 【補足】cadence ceilings = ターン数・稼働時間の上限値。daemon が送らなければキー自体を作らない。
     const next = applyEvent(
       { status: 'connected', workspaceCwd: '/workspace' },
       {
@@ -1335,6 +1349,9 @@ describe('updateConnectionFromDaemonEvent', () => {
   it('drops the checkpoint health an older daemon still sends', () => {
     // Goals no longer run evidence checkpoints and no surface draws these
     // two fields, so the field-by-field rebuild leaves them behind.
+    // Goal はもう証跡チェックポイント（evidence checkpoint）を実行せず、この 2 フィールドを描画する画面も無い。
+    // そのためフィールド単位の組み立て直しでは、これらを持ち越さない。
+    // 【補足】古い daemon がまだ送ってくる不要フィールドを、UI 状態に紛れ込ませないことの確認。
     const next = applyEvent(
       { status: 'connected', workspaceCwd: '/workspace' },
       {
@@ -1373,6 +1390,7 @@ describe('updateConnectionFromDaemonEvent', () => {
     expect(next.goalState?.goal).not.toHaveProperty('lastCheckpointFailure');
   });
 
+  // 【補足】未知の limitKind（'not-a-kind'）はそのまま通さずに捨てる。UI が想定外の値で表示を誤らないため。
   it('drops an unknown limitKind rather than passing it through', () => {
     const next = applyEvent(
       { status: 'connected', workspaceCwd: '/workspace' },
@@ -1414,6 +1432,9 @@ describe('updateConnectionFromDaemonEvent', () => {
     // would leave `tokensUsed: undefined` on the record, which reads the same
     // to the renderer but not to the structural comparisons this state goes
     // through.
+    // 古い daemon はこの 2 フィールド（消費トークン数とトークン予算）をどちらも送らない。無条件にスプレッドで
+    // 展開すると、レコードに `tokensUsed: undefined` が残る。描画側から見れば同じだが、この状態が通る
+    // 構造比較では同じにならない。
     const next = applyEvent(
       { status: 'connected', workspaceCwd: '/workspace' },
       {
@@ -1451,6 +1472,7 @@ describe('updateConnectionFromDaemonEvent', () => {
     expect(Object.keys(goal!)).not.toContain('tokenBudget');
   });
 
+  // 【補足】goal が空オブジェクト（必須フィールド欠落）のような不正なスナップショットは無視し、状態を変えない。
   it('ignores malformed Goal snapshots', () => {
     const current: DaemonConnectionState = {
       status: 'connected',

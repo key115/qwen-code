@@ -370,17 +370,27 @@ describe('getShellContextEnvVars', () => {
       // slot holds whichever booted first — and every later session would then
       // hand its subprocesses another session's directory, where it would look
       // for that session's transcripts and find none (or worse, find theirs).
+      //
+      // 日本語
+      // 1 つの daemon プロセスに 2 つのセッション、2 つのワークスペース。プロセス全体で 1 つの
+      // スロットだと最初に起動したセッションの値しか持てず、後続のセッションはサブプロセスに他セッションの
+      // ディレクトリを渡してしまう。サブプロセスはそこで自分のセッションのトランスクリプトを探しても
+      // 見つからない（さらに悪いと、他人のものを見つけてしまう）。
+      // 【補足】registerSessionProjectDir() でセッション ID → プロジェクトディレクトリの対応表に登録し、
+      // ALS 内のセッション ID でそれを引くのが実装の仕組み。process.env は最初のセッションの値のまま残る。
       registerSessionProjectDir('sess-A', '/proj/A');
       registerSessionProjectDir('sess-B', '/proj/B');
-      process.env['QWEN_CODE_PROJECT_DIR'] = '/proj/A'; // the first to boot
+      process.env['QWEN_CODE_PROJECT_DIR'] = '/proj/A'; // the first to boot （最初に起動したセッション）
 
       const a = inSession('sess-A');
       const b = inSession('sess-B');
 
       expect(a['QWEN_CODE_PROJECT_DIR']).toBe('/proj/A');
-      expect(b['QWEN_CODE_PROJECT_DIR']).toBe('/proj/B'); // NOT A's
+      expect(b['QWEN_CODE_PROJECT_DIR']).toBe('/proj/B'); // NOT A's （A のものではない）
     });
 
+    // 【補足】セッション終了時に unregister すれば対応表から消えることを確認する。消えないと長時間動く
+    // daemon でセッションごとのエントリが溜まり続ける（メモリリーク）うえ、古い値が返り続ける。
     it('drops a session entry on unregister — no daemon leak', () => {
       registerSessionProjectDir('sess-X', '/proj/X');
       expect(inSession('sess-X')['QWEN_CODE_PROJECT_DIR']).toBe('/proj/X');
@@ -389,6 +399,7 @@ describe('getShellContextEnvVars', () => {
       expect(inSession('sess-X')['QWEN_CODE_PROJECT_DIR']).toBeUndefined();
     });
 
+    // 【補足】通常の CLI（1 プロセス 1 セッション）では ALS にセッションが無いので process.env の値を使う。
     it('falls back to the env var for the single-session CLI', () => {
       process.env['QWEN_CODE_PROJECT_DIR'] = '/proj/only';
       expect(getShellContextEnvVars()['QWEN_CODE_PROJECT_DIR']).toBe(
@@ -402,6 +413,10 @@ describe('getShellContextEnvVars', () => {
       // Daemon mode: process.env holds the FIRST session's ID forever
       // (constructor guard `sessionEnvClaimed` in config.ts), so a later
       // session must win via its own async context.
+      //
+      // 日本語
+      // daemon モード: process.env には最初のセッションの ID がずっと残る（config.ts のコンストラクタの
+      // ガード `sessionEnvClaimed`）ので、後続のセッションは自分の非同期コンテキストの値で勝たなければならない。
       process.env['QWEN_CODE_SESSION_ID'] = 'stale-first-session';
       const env = inSession('current-session');
       expect(env['QWEN_CODE_SESSION_ID']).toBe('current-session');
@@ -416,6 +431,12 @@ describe('getShellContextEnvVars', () => {
     it('isolates concurrent sessions in the same process', async () => {
       // Regression: two daemon sessions interleaving must each see their
       // own ID at spawn time, even though process.env is a single slot.
+      //
+      // 日本語
+      // 退行防止: 2 つの daemon セッションの処理が交互に進んでも、process.env が 1 つのスロットしか
+      // 無いにもかかわらず、spawn 時点でそれぞれ自分の ID を見なければならない。
+      // 【補足】setTimeout で 5ms 待つことで、A と B の非同期処理をイベントループ上で交錯させる。
+      // AsyncLocalStorage は await をまたいでも run() 開始時の値を保つので、両方とも自分の ID が返る。
       process.env['QWEN_CODE_SESSION_ID'] = 'stale-first-session';
       const envAfterDelay = (sessionId: string) =>
         sessionIdContext.run(sessionId, async () => {
@@ -438,6 +459,11 @@ describe('getShellContextEnvVars', () => {
       // A subprocess that must report which model ran (the /review compose
       // step) has no other authoritative source — settings files miss /model
       // switches and describe the wrong home under QWEN_HOME isolation.
+      //
+      // 日本語
+      // 実際にどのモデルが動いたかを報告する必要のあるサブプロセス（/review の compose ステップ）には、
+      // ほかに信頼できる情報源が無い。設定ファイルは /model による切り替えを反映せず、QWEN_HOME で
+      // 分離している場合は別のホームを記述してしまう。
       process.env['QWEN_CODE_MODEL'] = 'qwen3-coder-plus';
       expect(getShellContextEnvVars()['QWEN_CODE_MODEL']).toBe(
         'qwen3-coder-plus',
@@ -447,6 +473,10 @@ describe('getShellContextEnvVars', () => {
     it('omits the key when no Config has claimed the slot', () => {
       // Same rule as the session ID: nothing in process.env means the
       // spawn-site spread has nothing stale to leak, so absence is correct.
+      //
+      // 日本語
+      // セッション ID と同じ規則: process.env に何も無ければ spawn 箇所のスプレッドに漏れる古い値も
+      // 無いので、キーが無いことが正しい。
       expect('QWEN_CODE_MODEL' in getShellContextEnvVars()).toBe(false);
     });
 

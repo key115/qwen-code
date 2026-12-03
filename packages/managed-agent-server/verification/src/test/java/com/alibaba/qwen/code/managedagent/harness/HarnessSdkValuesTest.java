@@ -30,7 +30,17 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: SDK 境界（SdkHarnessBoundary / HarnessSdkValues）の単体テスト。
+// ハーネスとの通信には外部 SDK（HostedHarnessClient 等）を使うが、SDK の例外型（DaemonHttpException など）を
+// コントロールプレーン全体に広げると SDK への依存が漏れるため、境界でプロジェクト独自の例外型
+// （HarnessHttpFailure / HarnessTransportFailure / HarnessProtocolFailure など）に変換する。
+// 検証の主眼: 変換しても情報（HTTP ステータス・本文・エラーコード・原因 cause・抑制例外 suppressed）が失われないこと、
+// 遅延実行（ストリーム読み取り・CompletionException）で後から起きた失敗も変換されること、
+// 無関係な例外・Error は変換せずそのまま通すこと。
+// SDK の例外クラスはコンストラクターが非公開のため、sdk() ヘルパーでリフレクションを使って生成する。
 class HarnessSdkValuesTest {
+    // 【補足】接続喪失（HarnessAttachmentLostFailure）は呼び出し元が回復処理をするための合図なので、境界で別の例外に
+    // 包み直さず同じインスタンスのまま通すこと（原因には変換済みの HarnessHttpFailure が入る）。
     @Test
     void attachmentRecoverySignalSurvivesTheSdkBoundary() throws Exception {
         var refused = sdk(DaemonHttpException.class, new Class<?>[] {String.class, int.class, String.class},
@@ -43,6 +53,7 @@ class HarnessSdkValuesTest {
                 .hasCauseInstanceOf(HarnessHttpFailure.class);
     }
 
+    // 【補足】機能判定のメソッドは境界がそのまま委譲先に転送する（以下 2 件も同様）。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void boundaryForwardsModelConfigurationCapability(boolean supported) {
@@ -71,6 +82,7 @@ class HarnessSdkValuesTest {
         verify(delegate).supportsSavedLifecycle("hosted-workspace-external-files/1");
     }
 
+    // 【補足】HTTP エラーの変換で、ステータス・応答本文・エラーコード・本文の任意フィールド・メッセージ・原因がすべて保たれる。
     @Test
     void httpStatusBodyFieldsAndTransportCauseSurviveTheBoundary() throws Exception {
         var cause = new IOException("disconnected");
@@ -85,6 +97,8 @@ class HarnessSdkValuesTest {
         assertThat(mapped).hasMessage(http.getMessage()).hasCause(cause);
     }
 
+    // 【補足】CompletionException（非同期処理の失敗の包み）の中の SDK 例外や、抑制例外（suppressed）として付いた SDK 例外も
+    // 変換されること。外側が無関係な例外でも、原因に SDK 例外があれば HarnessFailure に包み直す。
     @Test
     void deferredFailuresAndSuppressedSdkFailuresAreConverted() throws Exception {
         var protocol = sdk(DaemonProtocolException.class, new Class<?>[] {String.class}, "malformed");
@@ -99,6 +113,8 @@ class HarnessSdkValuesTest {
                 .isInstanceOf(HarnessFailure.class).hasCauseInstanceOf(HarnessProtocolFailure.class);
     }
 
+    // 【補足】世代不一致（期待した bootId と実際の bootId が違う＝ワーカーが再起動した）の例外は、両 bootId とコードを保って変換。
+    // 無関係な例外は同じインスタンスのまま返し、null の回復情報は null のまま。
     @Test
     void generationIdentityAndUnrelatedFailuresKeepTheirMeaning() throws Exception {
         var generation = sdk(HostedHarnessGenerationException.class,
@@ -112,6 +128,9 @@ class HarnessSdkValuesTest {
         assertThat(HarnessSdkValues.recovery(null)).isNull();
     }
 
+    // 【補足】イベントストリームが一定時間（45 秒）無音だった例外は、HarnessStreamIdleFailure（転送失敗の一種）に変換し、
+    // 無音タイムアウトの長さを保持する。ストリームは作成後に遅延して読まれるため、next() 時点の失敗も変換対象。
+    // observe=true は観測用ストリーム（observeStream）、false は通常ストリーム（stream）。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void streamIdleFailuresKeepTheirTypedReasonAndBoundOnDeferredReads(boolean observe) throws Exception {
@@ -137,6 +156,7 @@ class HarnessSdkValuesTest {
         });
     }
 
+    // 【補足】成功時は委譲先の戻り値を同じインスタンスで返し、即座に投げられた SDK 例外（HTTP・転送）は変換して投げる。
     @Test
     void boundaryPreservesResultsAndMapsImmediateFailures() throws Exception {
         var delegate = mock(HarnessConnector.class);
@@ -162,6 +182,8 @@ class HarnessSdkValuesTest {
         verify(delegate).cancel("tenant", "session");
     }
 
+    // 【補足】コンテキスト圧縮の準備（prepare）は送信を遅延したまま返す（この時点で submit を呼ばない）。
+    // 後で submit したときの失敗（CompletionException 内の SDK 例外）も変換される。
     @Test
     void compressionSubmissionStaysDeferredAndMapsLaterFailures() throws Exception {
         var delegate = mock(HarnessConnector.class);
@@ -177,6 +199,8 @@ class HarnessSdkValuesTest {
         verify(submission).submit();
     }
 
+    // 【補足】ストリーム作成時点では元ストリームに触れず（遅延）、その後の next / eventEpoch / recoveryBlocked / close の
+    // 各操作で起きた SDK 例外がすべて HarnessTransportFailure に変換されることを検証する。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void streamReadsAndCloseMapFailuresAfterCreation(boolean observe) throws Exception {
@@ -207,6 +231,7 @@ class HarnessSdkValuesTest {
         verify(source).close();
     }
 
+    // 【補足】SDK と無関係な実行時例外や Error（AssertionError など）は変換せず、そのまま投げる。
     @Test
     void boundaryKeepsUnrelatedFailuresAndErrorsUnchanged() {
         var delegate = mock(HarnessConnector.class);
@@ -218,6 +243,7 @@ class HarnessSdkValuesTest {
         assertThatThrownBy(boundary::isAvailable).isSameAs(fatal);
     }
 
+    // 【補足】SDK の例外クラスを、非公開コンストラクターをリフレクションで呼び出して生成するヘルパー。
     private static <T extends Throwable> T sdk(Class<T> type, Class<?>[] parameters, Object... arguments) throws Exception {
         var constructor = type.getDeclaredConstructor(parameters);
         constructor.setAccessible(true);

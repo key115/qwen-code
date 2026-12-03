@@ -20,6 +20,24 @@ import {
   type DaemonTurnNavigationClient,
 } from './turn-navigation-store.js';
 
+// 【補足】このファイルの役割: turn-navigation-store.ts の createDaemonTurnNavigationStore（ターン単位ナビゲーション・
+// 過去履歴閲覧・会話検索を担う外部ストア）の単体テスト。
+// daemon との通信（getTurnIndexPage / getTranscriptPage）は vi.fn() のモックで置き換え、応答を
+// mockResolvedValue（Promise を成功させる）/ mockRejectedValue（失敗させる）で台本どおりに返す。
+// 検証の主な観点:
+//   1. ターンインデックス（各ターンの序数 ordinal と turnId の一覧）をページ単位で取得・キャッシュ・追い出す
+//   2. locateOrdinal: ターンがライブウィンドウにあれば live、無ければ過去ページを取得して historical として位置を返す
+//   3. 過去ページの前後読み込み（loadOlder / loadNewer / loadViewportBoundary）と、
+//      ライブウィンドウが進んで生じた隙間（ギャップ）の回復
+//   4. セッション切替・切断・巻き戻し（rewind）後に、古い非同期応答で状態を壊さない（世代番号による破棄）
+//   5. 巨大セッション（413 等）での 'legacy' モードへのフォールバック
+//   6. 送信直後でまだインデックスに無い「仮（provisional）ターン」とライブのブロックの突き合わせ
+// 用語: 「legacy レンジ」= locateOrdinal でターンへジャンプして作るアンカー型レンジ、
+//       「sequential レンジ」= openBeforeLive でライブ端から遡って作る逐次型レンジ（transcript-page-table.ts 参照）。
+
+// 【補足】ターンインデックスの応答（DaemonSessionTurnIndexPage）を作るヘルパー。
+// start から連番の序数を振り、turnId をそのままラベルに、promptId は `prompt-<turnId>` とする。
+// 既定の totalTurns は start + 件数（＝このページが末尾ページ）。
 function turnPage(
   start: number,
   ids: string[],
@@ -42,6 +60,9 @@ function turnPage(
   };
 }
 
+// 【補足】トランスクリプト 1 ページの応答を作るヘルパー。引数が文字列 1 つならターンへのジャンプ応答とみなし
+// targetRecordId も設定する。配列なら単なる記録の並び（境界読み込みの応答など）として扱う。
+// `string | string[]` はユニオン型（どちらかの型）で、typeof で実行時に分岐している。
 function transcriptPage(
   turnId: string | string[],
   options: Partial<DaemonSessionTranscriptPage> = {},
@@ -59,6 +80,8 @@ function transcriptPage(
   };
 }
 
+// 【補足】ライブウィンドウに置くユーザー発言ブロックを作る（observeLiveBlocks に渡す用）。
+// sourceRecordIds に turnId を入れることで、ストアは「このターンはライブ上の id のブロックにある」と判断できる。
 function userBlock(
   id: string,
   turnId: string,
@@ -76,6 +99,7 @@ function userBlock(
   };
 }
 
+// 【補足】ライブウィンドウに置く assistant 応答ブロックを作る（ターンの先頭ではない記録を表す）。
 function assistantBlock(id: string, recordId: string): DaemonTranscriptBlock {
   return {
     id,
@@ -88,6 +112,9 @@ function assistantBlock(id: string, recordId: string): DaemonTranscriptBlock {
   };
 }
 
+// 【補足】daemon クライアントのモックを作る。`vi.fn<型>()` で引数・戻り値の型付きモック関数を作り、
+// 各テストで mockResolvedValue 等により応答を設定する。owner はクライアント同一性の判定用オブジェクトで、
+// 別の owner を渡すと「新しい接続」とみなされる。materialize は下で定義する簡易変換関数。
 function createClient() {
   const getTurnIndexPage =
     vi.fn<DaemonTurnNavigationClient['getTurnIndexPage']>();

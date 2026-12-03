@@ -341,7 +341,7 @@ export class EmbeddingBackfiller {
   }
 
   // 【補足】キューの処理完了を最大 timeoutMs だけ待つ。完了したら true、時間切れなら false。
-  // 【推測】主にテストや終了処理で「裏処理が終わるまで待つ」ために使う。
+  // 【補足】現状、本番コードからの呼び出しは無くテスト（embed.test.ts 等）で裏処理の完了を待つのに使われている。
   async drain(timeoutMs = 5000): Promise<boolean> {
     if (!this.running) return true;
     let timer: ReturnType<typeof setTimeout> | undefined;

@@ -790,6 +790,9 @@ describe.skipIf(!['linux', 'darwin'].includes(process.platform))(
       },
     );
 
+    // 【補足】存在しないエントリーファイルを指定して起動に失敗した場合、FAILED となり、
+    // 起動権の記録（launch.claim）は stop 後も削除・変更されないことを検証する。
+    // claim を消すと「まだ誰も起動していない」と誤解され、二重起動につながるため。
     it('retires a failed spawn without deleting its unique launch claim', async () => {
       const request = {
         ...ensureRequest(),
@@ -824,6 +827,9 @@ describe.skipIf(!['linux', 'darwin'].includes(process.platform))(
       });
     });
 
+    // 【補足】ランチャーがワーカーを起動した後、pid.json の公開（fs.link による原子的な書き込み）に失敗しても、
+    // 次の ensure/observe で同じワーカーを回収でき（PID が変わらない＝二重起動しない）、
+    // stop でそのワーカーを確実に止められることを検証する。
     it('recovers the same worker when the launcher cannot publish its PID', async () => {
       const request = ensureRequest();
       const link = fs.link;
@@ -855,6 +861,14 @@ describe.skipIf(!['linux', 'darwin'].includes(process.platform))(
       expect(() => process.kill(Number(original['pid']), 0)).toThrow();
     }, 60_000);
 
+    // 【補足】起動途中（STARTING）のワーカーに stop が来た場合の競合を検証する。
+    // 1. entry.mjs を書き換え、ワーカーが「entered ファイルを書いた後、continue ファイルができるまで待つ」ようにする
+    //    （起動途中で意図的に止めておくためのゲート）
+    // 2. その間の stop は retryable: true の retirement_pending で保留され、stop.json（退役フェンス）はまだ書かれない
+    // 3. ゲートを開けてワーカーを READY にした後、同じ retirementId で stop すると、同じ PID のワーカーが
+    //    退役し cleanProof に retirementId が記録される
+    // 起動途中のプロセスを置き去りにしたまま「退役済み」としないため。
+    // expect.poll は条件が満たされるまで繰り返し評価する vitest の機能。
     it('waits for the original starting worker before writing its retirement fence', async () => {
       const request = ensureRequest();
       const entered = path.join(root, 'entered');
@@ -906,6 +920,8 @@ describe.skipIf(!['linux', 'darwin'].includes(process.platform))(
       expect(() => process.kill(Number(original['pid']), 0)).toThrow();
     }, 60_000);
 
+    // 【補足】制御プレーンが期待する qwen のバージョンとノード上のバージョンが違う場合、
+    // 起動権（launch.claim）を取る前に version_conflict（再試行不可）で拒否することを検証する。
     it('refuses a changed pinned Qwen version before claiming a launch', async () => {
       const request = ensureRequest();
       const response = await bootstrap({
@@ -928,6 +944,8 @@ describe.skipIf(!['linux', 'darwin'].includes(process.platform))(
       ).rejects.toMatchObject({ code: 'ENOENT' });
     });
 
+    // 【補足】既存の空ディレクトリを probe して得た身元を、そのまま（作り直したり補完したりせず）
+    // register-storage で登録できることを検証する。
     it('can register an existing empty directory without synthesizing its birth identity', async () => {
       const empty = path.join(root, 'empty');
       await mkdir(empty);
@@ -959,6 +977,9 @@ describe.skipIf(!['linux', 'darwin'].includes(process.platform))(
       ).toEqual({ identity: original, marker: registered });
     });
 
+    // 【補足】ワークスペースのルート、または作業ディレクトリ（cwdRelative）が読み取り専用（0o500）の場合、
+    // probe（ディレクトリのプレビュー）が失敗することを検証する。root ユーザーは権限を無視して書けてしまうため
+    // スキップする（process.getuid?.() は Windows では未定義なのでオプショナルチェーンで呼ぶ）。
     it.skipIf(process.getuid?.() === 0).each(['root', 'cwd'])(
       'refuses a read-only %s during directory preview',
       async (selection) => {
@@ -984,6 +1005,9 @@ describe.skipIf(!['linux', 'darwin'].includes(process.platform))(
       },
     );
 
+    // 【補足】writeSshPrivateJson を 12 並列で書きつつ、書き込み完了まで readSshPrivateJson で読み続け、
+    // 読めたときは常に完全な JSON であること（途中まで書かれた壊れた内容が見えない）を検証する。
+    // まだファイルが無い瞬間の ENOENT だけは許容する。「一時ファイル → link」による原子的な公開の確認。
     it('publishes only complete immutable JSON records under concurrent readers and writers', async () => {
       const file = path.join(stateDirectory, 'atomic.json');
       const value = { record: 'x'.repeat(32 * 1024) };
