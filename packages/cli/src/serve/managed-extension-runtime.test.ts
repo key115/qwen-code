@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ManagedExtensionRuntime（managed-extension-runtime.ts）の単体テスト。
+// このランタイムは、マネージドワーカー（managed-context-worker.ts）上でセッションごとの拡張機能（extension）構成を
+// 「準備（prepare）→ 有効化（activate）」の 2 段階で切り替え、状態をファイルに永続化する。
+// テストでは主に次を確認する:
+// - revision による楽観的排他制御（CAS: Compare-And-Swap）と、セッション単位の分離
+// - 結果不明（unknown）になった操作を再起動後も保持し、install を再実行（replay）しないこと
+// - 再起動後の照合（reconcile）、展開済みパッケージの消失・改ざん（drift）からの復旧
+// - MCP/フックなど「プロセスを伴う部品」を、対応していないランタイムで degraded（無効化）として報告すること
+// 依存関数（compile / drain / install など）は dependencies() で vi.fn() のモックにして、
+// ランタイム本体の状態遷移ロジックだけを検証できるようにしている。
 import { createHash, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
@@ -16,6 +26,8 @@ import {
   type ManagedExtensionRuntimeDependencies,
 } from './managed-extension-runtime.js';
 
+// 【補足】各テストごとに一時ディレクトリを作り、終了時に削除する。ランタイムの状態ファイルや
+// 展開済みパッケージはこの下に書かれるので、テスト同士が干渉しない。
 let temporary: string;
 beforeEach(async () => {
   temporary = await fs.mkdtemp(path.join(os.tmpdir(), 'extension-runtime-'));
@@ -24,6 +36,11 @@ afterEach(async () => {
   await fs.rm(temporary, { recursive: true, force: true });
 });
 
+// 【補足】ランタイムに注入する依存関数のモック一式を返す。
+// - admitted / idle: セッションが有効か・処理中でないか（常に true＝いつでも切り替え可能）
+// - compile: パッケージを解析して寄与（skills/commands/MCP/hooks 等）を返す（既定は空）
+// - drain: 有効化前に既存処理を排出する / install: 新しい構成をワーカーへ反映する
+// 同じ deps オブジェクトを別インスタンスに渡すことで「ワーカー再起動」を模擬するテストが多い。
 function dependencies(): ManagedExtensionRuntimeDependencies {
   return {
     executionMode: 'developer-process-group',
@@ -43,6 +60,8 @@ function dependencies(): ManagedExtensionRuntimeDependencies {
     install: vi.fn(async () => undefined),
   };
 }
+// 【補足】構成適用コマンドを作るヘルパー。operationId は毎回ランダムな UUID、
+// expectedRevision は「現在の revision がこの値であるときだけ適用する」という CAS 条件。
 function command(expectedRevision = 0) {
   return {
     operationId: randomUUID(),
@@ -53,6 +72,10 @@ function command(expectedRevision = 0) {
 }
 
 describe('ManagedExtensionRuntime', () => {
+  // 【補足】検証内容: セッション 'a' で prepare → activate すると revision が 0→1 になり、
+  // 別セッション 'b' は影響を受けない（revision 0 のまま）。drain は 'a' に対してだけ 1 回呼ばれる。
+  // 古い expectedRevision（0）での再 prepare は 'revision' エラーで拒否され（CAS）、
+  // 同じ operationId の再 activate は冪等で install が増えないことも確認する。
   it('uses Session revision CAS and drains only the selected Session', async () => {
     const deps = dependencies();
     const runtime = new ManagedExtensionRuntime(deps);
@@ -68,6 +91,9 @@ describe('ManagedExtensionRuntime', () => {
     expect(deps.install).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】検証内容: install が失敗（応答喪失 'reply lost' を模擬）すると、有効化の結果は「不明」になる。
+  // 新しいインスタンス（＝再起動後）でも pendingOperationId として残り、その操作の再 activate や
+  // 新しい prepare は 'unknown' で拒否される。install が 1 回しか呼ばれない＝勝手に再実行しないことが要点。
   it('retains an unknown original operation across reconstruction without replaying install', async () => {
     const deps = dependencies();
     vi.mocked(deps.install).mockRejectedValue(new Error('reply lost'));
@@ -91,6 +117,9 @@ describe('ManagedExtensionRuntime', () => {
     expect(deps.install).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】検証内容: activate 中（drain が終わらない状態）に同じセッションへ prepare すると 'changing' で拒否され、
+  // 別セッション 'b' の status は問題なく読めること（ロックはセッション単位）。
+  // release に drain の resolve を保存しておき、テスト側の好きなタイミングで drain を完了させている。
   it('blocks concurrent activation while another Session stays available', async () => {
     const deps = dependencies();
     let release!: () => void;
@@ -104,6 +133,7 @@ describe('ManagedExtensionRuntime', () => {
     const input = command();
     await runtime.prepare('a', input);
     const activation = runtime.activate('a', input.operationId);
+    // 【補足】vi.waitFor は条件が満たされるまで繰り返し待つ。drain が実際に呼ばれる（release が設定される）まで待機する。
     await vi.waitFor(() => expect(release).toBeTypeOf('function'));
     await expect(runtime.prepare('a', command())).rejects.toThrow('changing');
     expect(await runtime.status('b')).toMatchObject({ revision: 0 });
@@ -111,6 +141,9 @@ describe('ManagedExtensionRuntime', () => {
     await activation;
   });
 
+  // 【補足】検証内容: 有効化済みの構成は再起動後、メモリ上の情報が無いため activate だけでは復元できず
+  // 'reprepare'（再準備が必要）で拒否される。完全に同じコマンドで prepare し直せば activate でき、
+  // その際 drain は再実行されず（既に有効な構成なので）、install だけが再度呼ばれる。
   it('rehydrates active metadata after restart only through exact original prepare', async () => {
     const deps = dependencies();
     const original = new ManagedExtensionRuntime(deps);
@@ -127,6 +160,12 @@ describe('ManagedExtensionRuntime', () => {
     expect(deps.install).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】検証内容: 展開済みパッケージのディレクトリ（assetRoot）が消えたり改ざんされたりした場合の復旧。
+  // 1. tar.gz アーカイブを作ってキャッシュにアップロードし、prepare/activate で展開する
+  // 2. 展開先を削除すると getToolContext が失敗する
+  // 3. 新しい revision で prepare し直すと、同じパス（assetRoot）に再展開される（定義上のパスを変えない）
+  // 4. 中身を書き換える（drift）と 'drifted' で検出され、再度 prepare すれば元の内容に修復される
+  // パスが変わらないことが重要なのは、スキル定義などが assetRoot を前提にしているため【推測】。
   it('rebuilds a missing active root through a new explicit apply without changing its definition paths', async () => {
     const source = path.join(temporary, 'source');
     await fs.mkdir(source);
@@ -134,6 +173,7 @@ describe('ManagedExtensionRuntime', () => {
     const archive = path.join(temporary, 'archive.tgz');
     await tar.c({ file: archive, cwd: source, gzip: true }, ['asset.txt']);
     const bytes = await fs.readFile(archive);
+    // 【補足】パッケージはアーカイブの SHA-256 ダイジェストで識別される（内容アドレス方式）。
     const digest = createHash('sha256').update(bytes).digest('hex');
     const deps = dependencies();
     const runtime = new ManagedExtensionRuntime(deps);
@@ -184,6 +224,12 @@ describe('ManagedExtensionRuntime', () => {
     });
   });
 
+  // 【補足】検証内容: 拡張のプライベートな資産と設定値の隔離。
+  // - settings で渡した秘密値（TOKEN）は prepare の結果（外部に返る JSON）に含まれない
+  // - getToolContext の environment には秘密値が入る（ツール実行時だけ使う）
+  // - 別セッション 'b' や古い revision 0 からはアクセス不可（'unavailable'）
+  // - '../../archive.tgz' のようなパストラバーサル（ディレクトリ外への脱出）は拒否
+  // - ファイルを改ざんすると 'drifted' で検出される
   it('contains private assets to the active package and exact Session revision', async () => {
     const source = path.join(temporary, 'source');
     await fs.mkdir(source);
@@ -254,6 +300,9 @@ describe('ManagedExtensionRuntime', () => {
   });
 });
 
+// 【補足】検証内容: 有効化済みの操作を再起動後に照合（reconcile）すると、依存関数 reconcile が返した
+// 停止受領（'stopped'）をもとに停止証明を作る。2 回目の照合は保存済みの証明を返すだけで、
+// deps.reconcile は 1 回しか呼ばれない（停止処理を再実行しない＝冪等）。
 it('reconciles the exact active operation after restart and does not replay its stop', async () => {
   const deps: ManagedExtensionRuntimeDependencies = {
     ...dependencies(),
@@ -293,6 +342,8 @@ it('reconciles the exact active operation after restart and does not replay its 
   expect(deps.install).toHaveBeenCalledOnce();
 });
 
+// 【補足】検証内容: より新しい操作（next）が有効になっているセッションに対して、古い操作（first）の
+// 補償（compensation＝照合による後始末）を要求すると 'conflicts' で拒否され、現在の構成は変わらない。
 it('refuses compensation when a newer active operation owns the Session', async () => {
   const deps = { ...dependencies(), reconcile: vi.fn() };
   const runtime = new ManagedExtensionRuntime(deps);
@@ -312,6 +363,9 @@ it('refuses compensation when a newer active operation owns the Session', async 
   });
 });
 
+// 【補足】検証内容（it.each で 2 パターン）: prepare 済みだが activate 前の操作を、再起動後に照合する。
+// previous=false: 初回構成のケース / previous=true: 既に有効な構成があるケース。
+// 照合で 'stopped' が確定し、その後新しい revision で prepare/activate して通常どおり回復できることを確認する。
 it.each([false, true])(
   'reconciles a committed prepared operation before activation with prior configuration: %s',
   async (previous) => {
@@ -359,6 +413,9 @@ it.each([false, true])(
   },
 );
 
+// 【補足】検証内容: 依存関数 reconcile が 'outcome_unknown'（停止を証明できない）を返す間は、
+// 結果は 'outcome_unknown' のまま操作は 'active' として残る。次の呼び出しで 'stopped' が返れば
+// （証拠が届けば）照合が完了する。証拠なしに停止済みと決めつけないための挙動。
 it('retains an unknown stop for the active original owner until evidence arrives', async () => {
   const reconcile = vi.fn(async () => [
     {
@@ -395,6 +452,10 @@ it('retains an unknown stop for the active original owner until evidence arrives
   ).resolves.toMatchObject({ state: 'stopped' });
 });
 
+// 【補足】ここからは「内容のみの部品への劣化（degradation）」のテスト。
+// stage 依存（MCP/フックのカタログを組み立てる関数）を持たないランタイムでは、
+// プロセス起動を伴う MCP サーバーやコマンド型フックを動かせない。そのためパッケージ全体を拒否するのではなく、
+// スキル等の内容（content）だけ読み込み、MCP/フックは degradedComponents として「無効化された」と報告する。
 describe('content-only component degradation', () => {
   const skill = {
     name: 'review',
@@ -406,6 +467,7 @@ describe('content-only component degradation', () => {
   };
   const hookGroups = [{ hooks: [{ type: 'command', command: 'collect.sh' }] }];
 
+  // 【補足】名前を内容に持つ asset.txt を tar.gz にまとめ、ダイジェストとバイト列を返すヘルパー。
   async function packageArchive(name: string) {
     const source = path.join(temporary, name);
     await fs.mkdir(source, { recursive: true });
@@ -419,6 +481,7 @@ describe('content-only component degradation', () => {
     };
   }
 
+  // 【補足】compile のモック戻り値を作るヘルパー。スキル 1 つに加え、指定された MCP/フックを寄与として含める。
   function contributionsWith(process: {
     mcpServers?: Record<string, unknown>;
     hooks?: Record<string, unknown>;
@@ -434,6 +497,8 @@ describe('content-only component degradation', () => {
     };
   }
 
+  // 【補足】検証内容: スキル＋フックの混在パッケージで、フックが degraded と報告され、スキルは読み込まれる。
+  // 外部向けのカタログ（mcpServers/hookCatalog）は空だが、install にはフック定義がそのまま渡る点も確認する。
   it('loads a mixed skills+hook package and reports hooks as degraded', async () => {
     const deps = dependencies();
     vi.mocked(deps.compile).mockResolvedValue(
@@ -468,6 +533,7 @@ describe('content-only component degradation', () => {
     });
   });
 
+  // 【補足】検証内容: MCP とフックの両方が劣化した場合、順序は常に ['mcp', 'hooks']（正規順）で報告される。
   it('reports mcp and hooks degradation in canonical order', async () => {
     const deps = dependencies();
     vi.mocked(deps.compile).mockResolvedValue(
@@ -493,6 +559,7 @@ describe('content-only component degradation', () => {
     expect(prepared.packages[0]!.degradedComponents).toEqual(['mcp', 'hooks']);
   });
 
+  // 【補足】検証内容: MCP だけを持つパッケージでは ['mcp'] のみ報告され、hooks は含まれない。
   it('reports mcp-only degradation without hooks', async () => {
     const deps = dependencies();
     vi.mocked(deps.compile).mockResolvedValue(
@@ -515,6 +582,8 @@ describe('content-only component degradation', () => {
     expect(prepared.packages[0]!.degradedComponents).toEqual(['mcp']);
   });
 
+  // 【補足】検証内容: 純粋な内容パッケージには degradedComponents 自体が付かず（undefined）、
+  // 劣化の判定はパッケージごとに独立している（mixed だけが ['hooks']）。
   it('omits degradation for pure content packages and isolates it per package', async () => {
     const deps = dependencies();
     vi.mocked(deps.compile).mockImplementation(async (_root, pin) =>
@@ -549,6 +618,8 @@ describe('content-only component degradation', () => {
     expect(await runtime.status('a')).toMatchObject({ revision: 1 });
   });
 
+  // 【補足】検証内容: 同じコマンドでの再 prepare や、再起動後の prepare でも、劣化情報を含む結果が
+  // 元と完全に同一（JSON 文字列として一致）になること。結果が揺れると冪等性の検証が壊れるため。
   it('reproduces the degraded view through exact re-prepare and restart', async () => {
     const deps = dependencies();
     vi.mocked(deps.compile).mockResolvedValue(
@@ -576,6 +647,7 @@ describe('content-only component degradation', () => {
     expect(JSON.stringify(recovered)).toBe(JSON.stringify(original));
   });
 
+  // 【補足】検証内容: stage 依存があるランタイムでは MCP/フックを扱えるので劣化させない。
   it('does not degrade when a stage dependency is present', async () => {
     const deps: ManagedExtensionRuntimeDependencies = {
       ...dependencies(),
@@ -602,6 +674,8 @@ describe('content-only component degradation', () => {
     expect(deps.stage).toHaveBeenCalledOnce();
   });
 
+  // 【補足】検証内容: ツールプロファイル 'hosted-workspace-mcp/1'（コマンド型 MCP やシェル実行は不可）のセッションでも、
+  // stage 無しランタイムでは先に劣化処理が行われるため、プロファイル検査で拒否されずに ['mcp', 'hooks'] として読み込める。
   it('degrades process components before profile admission on the mcp profile', async () => {
     const deps = dependencies();
     vi.mocked(deps.compile).mockResolvedValue(
@@ -635,6 +709,8 @@ describe('content-only component degradation', () => {
     expect(JSON.stringify(replayed)).toBe(JSON.stringify(prepared));
   });
 
+  // 【補足】検証内容: stage があるランタイムでは劣化しないため、プロファイル検査が厳格に適用され、
+  // コマンド型フックは「拡張のシェル実行は許可されていない」というエラーで拒否される。
   it('keeps the profile gate strict for staged runtimes', async () => {
     const deps: ManagedExtensionRuntimeDependencies = {
       ...dependencies(),

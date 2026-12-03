@@ -17,6 +17,21 @@ import { stageManagedExtensionManifests } from './managed-extension-manifests.js
 import { ManagedExtensionProcessOwners } from './managed-extension-process.js';
 import { ManagedRuntimeLedger } from './managed-runtime-ledger.js';
 
+// 【補足】このファイルの役割: managed-extension-manifests.ts の stageManagedExtensionManifests()
+// （拡張機能パッケージ群から MCP サーバー／フックのマニフェストを組み立てる処理）のテスト。
+// 主な観点:
+// - 秘密の設定値（sensitive な settings）は、公開されるピン情報（mcpServers / hookCatalog）や
+//   ダイジェスト計算に混ざらず、プロセスへ渡す private なマニフェストの env にだけ入る。
+// - 変化していないパッケージの MCP リビジョンは維持され、ワーカー再構築後も同じピンに復元できる。
+// - （macOS のみ）本物の MCP サーバー／フックのサブプロセスに、各パッケージが宣言した設定だけが届く。
+// - フックの表示用メタデータや HTTP フックの if 条件がステージング後も保たれる。
+// 【補足】hydrated は「展開済みパッケージのルート → 貢献物と環境変数（設定値）」を返すコールバックで、
+// 本番では managed-context-worker.ts がパッケージを展開した結果を返す。テストでは固定値を返す。
+
+// 【補足】秘密の値だけ変えた 2 回のステージングで公開ピン（mcpServers / hookCatalog）が完全に同じ
+// ＝秘密がダイジェスト入力に入っていないことを確認する。一方、プロセス用マニフェストの env には
+// 宣言済みの TOKEN だけが入り、未宣言の UNDECLARED は入らない。元の contributions も書き換えない。
+// 設定のリビジョン（settingsRevision）を上げた場合はダイジェストが変わる（値は隠しつつ変更は検知できる）。
 it('keeps private settings out of public MCP and Hook digest inputs', () => {
   const workspace = {
     tenantId: 'tenant',
@@ -97,6 +112,12 @@ it('keeps private settings out of public MCP and Hook digest inputs', () => {
   );
 });
 
+// 【補足】MCP サーバーのリビジョン管理を検証する。手順:
+// 1. 初回ステージング結果をセッション 'root' にインストールする。
+// 2. 同じパッケージで再ステージング（expectedRevision 6→7）しても、内容が同じなので同じピンのまま。
+// 3. 別セッション 'other-root' では既存のインストールが無いので、新しいリビジョン（8）が採番される。
+// 4. ワーカー再構築（新しい ManagedMcpRuntime）後でも、preparedMcpServers を渡せば以前と同じピンに復元できる。
+// 5. 同じ serverId で別ダイジェストの定義が既にある場合は 'duplicate' エラーで拒否する。
 it('keeps unchanged package MCP revisions and restores their exact pins after worker reconstruction', () => {
   const workspace = {
     tenantId: 'tenant',
@@ -196,6 +217,14 @@ it('keeps unchanged package MCP revisions and restores their exact pins after wo
   ).toThrow('duplicate');
 });
 
+// 【補足】（macOS のみ。developer-process-group モードが必要なため）本物のサブプロセスで環境変数の受け渡しを検証する。
+// 2 つのパッケージ 'one' / 'two' がそれぞれ TOKEN と自分専用の ONLY_ONE / ONLY_TWO を宣言する。
+// - MCP サーバー: node -e で動く最小の JSON-RPC サーバー（server）。tools/list の応答で、ツール説明に
+//   自分が見えている環境変数（probe）を JSON で埋め込んで返す。
+// - フック: 同じ probe を systemMessage として出力するコマンド。
+// それぞれを mcp-configure / hook-execute で実行し、各プロセスに「自パッケージの TOKEN と自分専用の設定だけ」
+// が見え、他パッケージの設定や未宣言の値（UNDECLARED）は見えないことを確認する。
+// 「recipe env mappings なしで」とは、MCP 定義側で env を明示的に対応付けなくても宣言済み設定が届くという意味。
 it.skipIf(process.platform !== 'darwin')(
   'delivers only each package declared settings to real MCP and Hook subprocesses without recipe env mappings',
   async () => {
@@ -317,6 +346,8 @@ createInterface({input:process.stdin}).on("line",line=>{
         },
       }),
     });
+    // 【補足】MCP 設定・フック実行の操作許可証（OperationGrant）を作るヘルパー。domain と phases で
+    // 許可する操作の種類と段階を指定し、有効期限は 60 秒後。
     const grant = (
       operationId: string,
       domain: OperationGrant['domain'],
@@ -341,6 +372,9 @@ createInterface({input:process.stdin}).on("line",line=>{
       leaseDurationMs: 60_000,
       expiresAt: Date.now() + 60_000,
     });
+    // 【補足】まず公開情報に秘密（'-secret'）が含まれないことを確認し、マニフェストをセッションに
+    // インストールしてから、パッケージごとに MCP 設定 → 状態ポーリング（vi.waitFor、最大 10 秒）→
+    // フック実行 → 状態ポーリング の順に検証する。
     try {
       expect(
         JSON.stringify({
@@ -430,6 +464,10 @@ createInterface({input:process.stdin}).on("line",line=>{
   },
 );
 
+// 【補足】command / http / prompt の 3 種類のフックについて、ステージング後の config に元の定義が保たれ、
+// 表示用メタデータ（description・statusMessage）を個別に付けても両方付けても失われないことを検証。
+// 最後に HTTP フックの if 条件（例: 'Bash(git *)' のときだけ発火）も保たれることを確認する。
+// これらが落ちると UI 表示や発火条件が変わってしまう。
 it('preserves hook display metadata and the HTTP if condition while staging an extension', () => {
   const workspace = {
     tenantId: 'tenant',

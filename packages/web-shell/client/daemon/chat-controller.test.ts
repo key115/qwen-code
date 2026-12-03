@@ -13,6 +13,16 @@ import {
   type DaemonPromptSettlement,
 } from './chat-controller.js';
 
+// 【補足】このファイルの役割: ./chat-controller.ts の createDaemonChatController() を検証する。
+// これは daemon（qwen serve）用のチャットコントローラーで、UI からの操作（送信 submit、中断 cancel、
+// ツール承認 respondApproval、質問回答 respondQuestion）を ./chat-intents.ts の意図エンジンに記録し、
+// daemon からのイベント（ターン終了 = prompt settlement、承認適用 = decision settlement、
+// 承認リクエストの有効性 = approval currency）を証拠として各操作に結び付ける。
+// 中心の不変条件は「POST が受理された（admission）だけでは確立（established）としない」こと。
+// 実際の通信はせず、harness() が依存（deps）をすべて偽物に差し替えて、POST の応答とイベントの
+// 到着順序をテストから自由に制御する。呼び出し元は ./useDaemonChatController.ts。
+
+// 【補足】外から resolve/reject できる Promise（Deferred パターン）。POST の応答待ち状態を作るのに使う。
 function deferredAdmission() {
   let resolve!: (admission: Admission) => void;
   let reject!: (error: unknown) => void;
@@ -23,8 +33,16 @@ function deferredAdmission() {
   return { promise, resolve, reject };
 }
 
+// 【補足】送信内容（入力欄の値）。中身はテストの関心外なので固定値。
 const input: ComposerSubmit = { text: 'hello' };
 
+// 【補足】テストハーネス: コントローラーに渡す依存（deps）を偽物で組み立て、操作用の関数群を返す。
+// - submitPrompt/cancelPrompt/submitPermission/submitQuestionAnswers は Deferred を作って配列に積むだけ
+//   （＝POST が応答待ちのまま止まる）。テストは admitSubmit/resolveCancel 等で好きな時点に応答させる。
+// - submitPrompt の onAdmitted(promptId) は「daemon がこの送信に promptId を割り当てた」ことを通知する
+//   コールバック。後で届くターン終了イベントは promptId で送信と対応付けられる。
+// - subscribe* で登録されたリスナーを保持し、emitPrompt/emitDecision/emitCurrency で daemon イベントを模擬する。
+// - overrides で任意の deps を差し替えられる（getter 付きのプロパティもそのまま生かす）。
 function harness(overrides?: Partial<DaemonChatControllerDeps>) {
   let promptListener: ((e: DaemonPromptSettlement) => void) | undefined;
   let decisionListener: ((e: DaemonDecisionSettlement) => void) | undefined;
@@ -96,11 +114,14 @@ function harness(overrides?: Partial<DaemonChatControllerDeps>) {
   };
   // Apply overrides preserving property descriptors so a getter-backed fact
   // stays live (object spread would flatten it to a snapshot value).
+  // プロパティ記述子（property descriptor）を保ったまま上書きを適用し、getter で提供される値が
+  // 常に最新を返すようにする（オブジェクトのスプレッド構文だと、その時点の値に平坦化されてしまう）。
   if (overrides) {
     Object.defineProperties(deps, Object.getOwnPropertyDescriptors(overrides));
   }
 
   const controller = createDaemonChatController(deps);
+  // 【補足】応答待ちの POST を古い順に 1 つ取り出す。無ければテストの書き間違いなので例外にする。
   const shift = (
     queue: Array<ReturnType<typeof deferredAdmission>>,
     label: string,
@@ -112,6 +133,9 @@ function harness(overrides?: Partial<DaemonChatControllerDeps>) {
   return {
     controller,
     deps,
+    // 【補足】admitSubmit: promptId を割り当てて即座に POST を応答させる。
+    // startSubmit: promptId だけ割り当て、応答はテスト側で後から行う（Deferred を返す）。
+    // holdSubmit: promptId の割り当ても応答も行わず、生の送信情報を返す（順序を細かく制御する用）。
     admitSubmit(promptId: string, admission: Admission = 'accepted') {
       const next = submitTransports.shift();
       if (!next) throw new Error('no submit transport in flight');
@@ -161,6 +185,9 @@ function harness(overrides?: Partial<DaemonChatControllerDeps>) {
   };
 }
 
+// 【補足】操作行（operations）から送信行や種類別の行を取り出す小さなヘルパー。
+// `ReturnType<typeof harness>['controller']` は「harness の戻り値型の controller プロパティの型」を
+// 型レベルで取り出す書き方（Java には無い、型から型を計算する機能）。
 const submitOp = (controller: ReturnType<typeof harness>['controller']) =>
   controller.operations.find((op) => op.kind === 'submit');
 const opsOf = (
@@ -168,7 +195,9 @@ const opsOf = (
   kind: string,
 ) => controller.operations.filter((op) => op.kind === kind);
 
+// 【補足】受理（admission）と確立（establishment）の区別に関する基本動作。
 describe('daemon controller: admission is not establishment', () => {
+  // 【補足】送信 POST が受理されても 'unsettled'・phase 'running'。ターン完了イベントで established・idle になる。
   it('a resolved submit transport stays unsettled until the turn settles', async () => {
     const h = harness();
     const pending = h.controller.submit(input);
@@ -182,6 +211,7 @@ describe('daemon controller: admission is not establishment', () => {
     expect(h.controller.phase).toBe('idle');
   });
 
+  // 【補足】ターンが失敗で終わったら送信行も failed になり、phase は idle に戻る。
   it('a failed turn terminalizes the submit as failed', async () => {
     const h = harness();
     const pending = h.controller.submit(input);
@@ -192,6 +222,7 @@ describe('daemon controller: admission is not establishment', () => {
     expect(h.controller.phase).toBe('idle');
   });
 
+  // 【補足】受理されなかった送信は行を作らず、後で同じ promptId のイベントが来ても何も起きない。
   it('a rejected submit is not tracked and settles nothing', async () => {
     const h = harness();
     const pending = h.controller.submit(input);
@@ -205,7 +236,9 @@ describe('daemon controller: admission is not establishment', () => {
   });
 });
 
+// 【補足】ターン終了イベントは promptId で送信試行に対応付けられる。別の試行に影響しないことの確認。
 describe('daemon controller: witness correlation by prompt id', () => {
+  // 【補足】失敗した試行 pA への遅れた完了イベントで、再試行 pB を確立させてはならない。
   it('a late event for a finished attempt cannot establish a retry on the same target', async () => {
     const h = harness();
     const a = h.controller.submit(input);
@@ -227,6 +260,7 @@ describe('daemon controller: witness correlation by prompt id', () => {
     expect(submitOp(h.controller)?.state).toBe('established');
   });
 
+  // 【補足】pB の完了が pA より先に届いても、pB だけが確立し pA は running のまま。
   it('out-of-order events keep their effect on the attempt they name', async () => {
     const h = harness();
     const a = h.controller.submit(input);
@@ -244,6 +278,7 @@ describe('daemon controller: witness correlation by prompt id', () => {
     expect(h.controller.phase).toBe('idle');
   });
 
+  // 【補足】POST 応答前にターン完了が届いた場合、受理判明まで submitting のままで、判明時に確立する。
   it('evidence delivered while the POST is in flight is applied once admission resolves', async () => {
     const h = harness();
     const pending = h.controller.submit(input);
@@ -257,6 +292,8 @@ describe('daemon controller: witness correlation by prompt id', () => {
     expect(h.controller.phase).toBe('idle');
   });
 
+  // 【補足】自分が送っていない prompt（他のクライアント等）のイベントは保持しない。後で同じ id が
+  // 割り当てられても、その古いイベントで確立させない。
   it('a terminal event for a prompt we never dispatched cannot certify a later attempt', async () => {
     const h = harness();
     h.emitPrompt({ promptId: 'pX', outcome: 'completed' });
@@ -269,6 +306,7 @@ describe('daemon controller: witness correlation by prompt id', () => {
     expect(submitOp(h.controller)?.state).toBe('running');
   });
 
+  // 【補足】重複・再送されたイベントで確立済みの状態が覆らないこと。
   it('a duplicate terminal event does not re-settle an established attempt', async () => {
     const h = harness();
     const pending = h.controller.submit(input);
@@ -280,7 +318,9 @@ describe('daemon controller: witness correlation by prompt id', () => {
   });
 });
 
+// 【補足】中断（cancel）は「現在実行中のターン（キューの先頭）」を対象にする。
 describe('daemon controller: cancel targets the active turn', () => {
+  // 【補足】中断 POST が受理されても cancelling 表示を続け、ターンが cancelled で終わってから idle・確立になる。
   it('a resolved cancel stays cancelling until the turn settles cancelled', async () => {
     const h = harness();
     const submit = h.controller.submit(input);
@@ -297,6 +337,7 @@ describe('daemon controller: cancel targets the active turn', () => {
     expect(opsOf(h.controller, 'cancel')[0]?.state).toBe('established');
   });
 
+  // 【補足】ターン終了後の中断は確立せず、cancelling 表示に固まらない（latch しない）こと。
   it('a cancel after the turn already settled does not certify and does not latch', async () => {
     const h = harness();
     const submit = h.controller.submit(input);
@@ -311,6 +352,7 @@ describe('daemon controller: cancel targets the active turn', () => {
     expect(h.controller.phase).toBe('idle');
   });
 
+  // 【補足】送信が複数キューにあるとき、中断の対象は先頭（FIFO の head）の実行中ターン A。
   it('a cancel binds the active (FIFO-head) turn, not a queued prompt', async () => {
     const h = harness();
     const a = h.controller.submit(input);
@@ -324,6 +366,8 @@ describe('daemon controller: cancel targets the active turn', () => {
     await cancel;
     // The active turn A is cancelled; the cancel must settle on A's event, not
     // wait for the unrelated queued prompt B to complete.
+    // 実行中のターン A が中断される。中断は A のイベントで確定すべきで、無関係なキュー内の
+    // B の完了を待ってはならない。
     h.emitPrompt({ promptId: 'pA', outcome: 'cancelled' });
     expect(opsOf(h.controller, 'cancel')[0]?.state).toBe('established');
     expect(h.controller.phase).not.toBe('cancelling');
@@ -337,6 +381,9 @@ describe('daemon controller: cancel targets the active turn', () => {
     // terminal event arrives while both POSTs are in flight, then the cancel
     // resolves rejected. Binding that rejected cancel would prune p1's
     // retained in-flight witness and strand the submit.
+    // 中断は実行中のターン p1 に対して送られ、両方の POST が応答待ちの間にターン終了イベントが届き、
+    // その後中断が rejected で応答する。拒否された中断を対応付けてしまうと、p1 の保留中の証拠が
+    // 削除され、送信が宙に浮いてしまう（確立できなくなる）。
     const cancel = h.controller.cancel();
     h.emitPrompt({ promptId: 'p1', outcome: 'completed' });
     h.resolveCancel('rejected');
@@ -349,12 +396,16 @@ describe('daemon controller: cancel targets the active turn', () => {
   });
 });
 
+// 【補足】ツール実行の承認（approval）と質問（question）への回答。承認は「リクエストが有効（live）か」
+// が重要で、置き換えられた（superseded）リクエストへの回答は確立しない。
 describe('daemon controller: approvals and questions', () => {
+  // 【補足】有効な r1 への回答は、POST 受理後も unsettled で、「適用された」イベントで確立する。
   it('a decision applied to a live request establishes', async () => {
     const h = harness();
     h.emitCurrency('r1', true);
     const pending = h.controller.respondApproval('r1', 'allow');
     // The transport receives the request and option the surface chose.
+    // トランスポートには、画面で選ばれたリクエストと選択肢がそのまま渡される。
     expect(h.permissionCalls).toEqual([{ requestId: 'r1', optionId: 'allow' }]);
     h.resolvePermission();
     const result = await pending;
@@ -363,6 +414,7 @@ describe('daemon controller: approvals and questions', () => {
     expect(opsOf(h.controller, 'approval')[0]?.state).toBe('established');
   });
 
+  // 【補足】無効化済み r1 への回答は、適用イベントが来ても failed になる（UI に成功と表示しない）。
   it('a decision on a superseded request never establishes', async () => {
     const h = harness();
     h.emitCurrency('r1', true);
@@ -375,6 +427,7 @@ describe('daemon controller: approvals and questions', () => {
     expect(h.controller.phase).toBe('idle');
   });
 
+  // 【補足】証拠が来なければ、受理済みでも unsettled のまま。
   it('an accepted decision without evidence stays unsettled', async () => {
     const h = harness();
     h.emitCurrency('r1', true);
@@ -385,6 +438,7 @@ describe('daemon controller: approvals and questions', () => {
     expect(opsOf(h.controller, 'approval')[0]?.state).toBe('unsettled');
   });
 
+  // 【補足】適用失敗（applied: false）後の再試行は、前回の失敗判定を引き継がず、自分の証拠で確立する。
   it('a retry after a failed decision earns its own evidence', async () => {
     const h = harness();
     h.emitCurrency('r1', true);
@@ -398,12 +452,14 @@ describe('daemon controller: approvals and questions', () => {
     h.resolvePermission();
     const retryResult = await retry;
     // The retry must not inherit the previous attempt's failed verdict.
+    // 再試行は前回の試行の失敗判定を引き継いではならない。
     expect(retryResult.outcome).toBe('unsettled');
     h.emitDecision({ requestId: 'r1', applied: true });
     const approvals = opsOf(h.controller, 'approval');
     expect(approvals[approvals.length - 1]?.state).toBe('established');
   });
 
+  // 【補足】拒否された回答は行を残さず、その後の正常な回答と証拠の対応付けを乱さない。
   it('a rejected decision dispatch does not corrupt the correlation', async () => {
     const h = harness();
     h.emitCurrency('r1', true);
@@ -420,6 +476,7 @@ describe('daemon controller: approvals and questions', () => {
     expect(opsOf(h.controller, 'approval')[0]?.state).toBe('established');
   });
 
+  // 【補足】同じリクエストへの回答が進行中なら、2 回目（deny）は送信せず rejected を返す（二重回答の防止）。
   it('a second decision dispatch while one is live is refused', async () => {
     const h = harness();
     h.emitCurrency('r1', true);
@@ -429,6 +486,8 @@ describe('daemon controller: approvals and questions', () => {
     const secondPromise = h.controller.respondApproval('r1', 'deny');
     // If the second dispatch were not refused it would create a transport;
     // resolve it so the case fails on the row count, not a hang.
+    // 2 回目の送信が拒否されなかった場合はトランスポートが作られてしまう。テストが永久に待つ
+    // （ハング）のではなく行数の検査で失敗するよう、あれば応答させておく。
     h.resolvePermissionIfPending();
     const second = await secondPromise;
     expect(second.admission).toBe('rejected');
@@ -437,6 +496,7 @@ describe('daemon controller: approvals and questions', () => {
     expect(opsOf(h.controller, 'approval')[0]?.state).toBe('established');
   });
 
+  // 【補足】質問への回答も承認と同様に、適用イベントで確立する。
   it('a question answer applied to its request establishes', async () => {
     const h = harness();
     const answers: readonly QuestionAnswer[] = [
@@ -444,6 +504,7 @@ describe('daemon controller: approvals and questions', () => {
     ];
     const pending = h.controller.respondQuestion('q1', answers);
     // The transport receives the request and the exact answers chosen.
+    // トランスポートには、リクエストと選ばれた回答がそのまま渡される。
     expect(h.questionCalls).toEqual([{ requestId: 'q1', answers }]);
     h.resolveQuestion();
     await pending;
@@ -452,7 +513,10 @@ describe('daemon controller: approvals and questions', () => {
   });
 });
 
+// 【補足】deps の値（メッセージ、状態、機能など）をそのまま公開すること、購読の解放などのライフサイクル。
 describe('daemon controller: pass-through facts and lifecycle', () => {
+  // 【補足】識別子やプロバイダー由来の値を加工せずそのまま公開すること（capabilities は同一参照）。
+  // modelSelection は deps に無いので undefined。
   it('exposes identity and provider facts without re-deriving them', () => {
     const capabilities: ChatCapabilities = regionsToCapabilities([
       'modelSelection',
@@ -475,6 +539,7 @@ describe('daemon controller: pass-through facts and lifecycle', () => {
     expect(h.controller.modelSelection).toBeUndefined();
   });
 
+  // 【補足】コントローラーは値をコピーして保持せず、毎回 deps から読む。getter の値が変われば即反映される。
   it('reads fact fields live so a getter-backed deps stays current', () => {
     let queueLength = 0;
     const h = harness({
@@ -487,12 +552,16 @@ describe('daemon controller: pass-through facts and lifecycle', () => {
     expect(h.controller.statusFacts.queueLength).toBe(3);
   });
 
+  // 【補足】進行中の操作が無ければ、deps.settledPhase（'failed'）がそのまま phase になる。
   it('reports the settled failed phase when no operation holds it open', () => {
     const h = harness({ settledPhase: 'failed' });
     expect(h.controller.operations).toHaveLength(0);
     expect(h.controller.phase).toBe('failed');
   });
 
+  // 【補足】deps.responding（daemon 側で応答中）なら、このクライアントが送信していなくても running。
+  // 中断中は cancelling を優先表示する。送信行が無い状態での中断は行を作らず（受理でも unknown でも
+  // operations は空）、unknown の結果は outcome 'failed' として返すだけ。responding が false になれば idle。
   it('reports running while deps.responding is true, prioritizes cancelling over responding, and avoids fabricating failed cancel operations', async () => {
     let responding = true;
     let resolveCancel!: (value: Admission) => void;
@@ -531,6 +600,8 @@ describe('daemon controller: pass-through facts and lifecycle', () => {
     expect(h.controller.phase).toBe('idle');
   });
 
+  // 【補足】deps.signal（AbortSignal）が中断されたら 3 種類のイベント購読をすべて解除する。
+  // コンポーネントのアンマウント時などに購読が残り、メモリリークや古い状態更新が起きるのを防ぐ。
   it('releases all three evidence subscriptions when the signal aborts', () => {
     const abort = new AbortController();
     const h = harness({ signal: abort.signal });
@@ -543,6 +614,7 @@ describe('daemon controller: pass-through facts and lifecycle', () => {
     expect(h.hasCurrencyListener()).toBe(false);
   });
 
+  // 【補足】最初から中断済みの signal なら、購読しても即座に解除する。
   it('releases subscriptions when constructed with an already-aborted signal', () => {
     const h = harness({ signal: AbortSignal.abort() });
     expect(h.hasPromptListener()).toBe(false);
@@ -550,6 +622,8 @@ describe('daemon controller: pass-through facts and lifecycle', () => {
     expect(h.hasCurrencyListener()).toBe(false);
   });
 
+  // 【補足】各フィールドを取り違えずに公開すること、loadOlder（過去履歴の読み込み）を deps の this を保ったまま
+  // 呼べること（this が失われると sentinel を読めず 'bound' にならない）を確認する。
   it('passes through each fact field distinctly and binds loadOlder', async () => {
     const messages = [{ id: 'm1' }] as unknown as Parameters<
       typeof createDaemonChatController
@@ -586,6 +660,8 @@ describe('daemon controller: pass-through facts and lifecycle', () => {
       sessionOps,
       // Reads a sentinel off `this`, so it only resolves 'bound' when the
       // controller keeps the deps binding.
+      // `this` から目印（sentinel）を読むので、コントローラーが deps への束縛（binding）を保っている
+      // 場合にだけ 'bound' に解決される。
       loadOlder(this: { loadOlderSentinel?: string }) {
         return Promise.resolve(this.loadOlderSentinel);
       },
@@ -603,13 +679,18 @@ describe('daemon controller: pass-through facts and lifecycle', () => {
   });
 });
 
+// 【補足】POST 応答待ち中のイベント到着や、送信・中断・承認が競合する順序での対応付けを検証する。
+// 実運用ではネットワーク遅延により、SSE イベントと POST の応答がどちらの順でも届きうるため。
 describe('daemon controller: in-flight and racing correlation', () => {
+  // 【補足】1 回目の回答 POST が応答待ちの間でも、2 回目は拒否される。
   it('a second decision dispatch while the first POST is in flight is refused', async () => {
     const h = harness();
     h.emitCurrency('r1', true);
     const first = h.controller.respondApproval('r1', 'allow');
     // The dispatch records the pending row before the POST resolves, so the
     // refusal is decided by the live (pending) attempt itself.
+    // 送信処理は POST の応答前に pending 行を記録するので、拒否の判断はその進行中（pending）の
+    // 試行自体に基づいて行われる。
     expect(opsOf(h.controller, 'approval')[0]?.state).toBe('pending');
     const second = await h.controller.respondApproval('r1', 'deny');
     expect(second.admission).toBe('rejected');
@@ -620,6 +701,7 @@ describe('daemon controller: in-flight and racing correlation', () => {
     expect(opsOf(h.controller, 'approval')[0]?.state).toBe('established');
   });
 
+  // 【補足】再試行の POST 中に届いた適用イベントは、前回（失敗済み）ではなく再試行の方を確立する。
   it('decision evidence during a retry POST settles the retry, not the previous attempt', async () => {
     const h = harness();
     h.emitCurrency('r1', true);
@@ -637,6 +719,7 @@ describe('daemon controller: in-flight and racing correlation', () => {
     ).toBe(true);
   });
 
+  // 【補足】適用イベントで確立した後、遅れて届いた/再送された失敗イベントでは覆らない。
   it('a decision settles the active attempt and a late duplicate is a no-op', async () => {
     const h = harness();
     h.emitCurrency('r1', true);
@@ -646,10 +729,12 @@ describe('daemon controller: in-flight and racing correlation', () => {
     h.emitDecision({ requestId: 'r1', applied: true });
     expect(opsOf(h.controller, 'approval')[0]?.state).toBe('established');
     // A late/replayed event for the now-terminal attempt cannot re-settle it.
+    // 既に終了した試行に対する遅延・再送イベントは、それを確定し直せない。
     h.emitDecision({ requestId: 'r1', applied: false });
     expect(opsOf(h.controller, 'approval')[0]?.state).toBe('established');
   });
 
+  // 【補足】拒否された回答の POST 中に届いた証拠は破棄され、次の試行の確立に流用されない。
   it('a rejected decision dispatch leaves no evidence for the next attempt', async () => {
     const h = harness();
     h.emitCurrency('r1', true);
@@ -663,6 +748,7 @@ describe('daemon controller: in-flight and racing correlation', () => {
     expect(retryResult.outcome).toBe('unsettled');
   });
 
+  // 【補足】有効性は証拠が届いた時点で固定される。有効な間に適用イベントが来れば、その後無効化されても確立する。
   it('currency is frozen at evidence time: live then superseded still establishes', async () => {
     const h = harness();
     h.emitCurrency('r1', true);
@@ -674,6 +760,7 @@ describe('daemon controller: in-flight and racing correlation', () => {
     expect(opsOf(h.controller, 'approval')[0]?.state).toBe('established');
   });
 
+  // 【補足】無効な間に届いた証拠は、後でリクエストが有効に戻っても確立に使えない。
   it('evidence produced while superseded cannot certify even if live again at bind', async () => {
     const h = harness();
     h.emitCurrency('r1', true);
@@ -685,9 +772,12 @@ describe('daemon controller: in-flight and racing correlation', () => {
     await pending;
     // Single delivery while superseded: never established, and given the
     // failed terminal exit so it does not leak a permanent non-terminal row.
+    // 置き換え中に 1 回だけ配信された: 決して確立せず、終了状態 failed を与えて、
+    // 永久に終わらない行が残る（リークする）のを防ぐ。
     expect(opsOf(h.controller, 'approval')[0]?.state).toBe('failed');
   });
 
+  // 【補足】承認の POST 中に届いた適用イベントも、受理判明時に反映して確立する。
   it('decision evidence delivered during the POST is applied once admission resolves', async () => {
     const h = harness();
     h.emitCurrency('r1', true);
@@ -698,10 +788,13 @@ describe('daemon controller: in-flight and racing correlation', () => {
     expect(result.outcome).toBe('established');
   });
 
+  // 【補足】試行が無いときの適用イベント（孤立イベント）は何も作らず、後の試行にも流用されない。
   it('an orphan decision creates nothing and cannot certify a later attempt', async () => {
     const h = harness();
     // Same request id the later attempt will use: an orphan event with no
     // active attempt must not be retained to certify it.
+    // 後の試行が使うのと同じリクエスト id: 対応する試行が無い孤立イベントを保持して、
+    // 後の試行の確立に使ってはならない。
     h.emitDecision({ requestId: 'r1', applied: true });
     expect(h.controller.operations).toHaveLength(0);
     h.emitCurrency('r1', true);
@@ -711,6 +804,7 @@ describe('daemon controller: in-flight and racing correlation', () => {
     expect(result.outcome).toBe('unsettled');
   });
 
+  // 【補足】送信 POST 中に中断が受理され、その後送信が rejected になった場合（順序 1）、中断は failed で終わる。
   it('a cancel bound before its submit rejects is terminalized (order 1)', async () => {
     const h = harness();
     const submit = h.controller.submit(input);
@@ -724,6 +818,7 @@ describe('daemon controller: in-flight and racing correlation', () => {
     expect(h.controller.phase).toBe('idle');
   });
 
+  // 【補足】送信が先に rejected、その後中断が受理された場合（順序 2）も、中断は failed で終わる。
   it('a cancel whose submit rejected first takes the failed exit (order 2)', async () => {
     const h = harness();
     const submit = h.controller.submit(input);
@@ -737,6 +832,7 @@ describe('daemon controller: in-flight and racing correlation', () => {
     expect(h.controller.phase).toBe('idle');
   });
 
+  // 【補足】中断の応答前に次の送信 pB が始まり送信行が置き換わっても、中断は pA の cancelled で確立する。
   it('a cancel still settles when a later submit supersedes its target rows', async () => {
     const h = harness();
     const a = h.controller.submit(input);
@@ -754,6 +850,8 @@ describe('daemon controller: in-flight and racing correlation', () => {
     expect(h.controller.phase).not.toBe('cancelling');
   });
 
+  // 【補足】送信 pA の POST が応答待ちのまま中断・次の送信・2 回目の中断が進んでも、最後に pA の受理が
+  // 届けば、保留していた cancelled イベントで pA は確立する。
   it('a submit in flight whose cancel row is superseded still settles', async () => {
     const h = harness();
     const a = h.controller.submit(input);
@@ -763,6 +861,7 @@ describe('daemon controller: in-flight and racing correlation', () => {
     await cancel;
     h.emitPrompt({ promptId: 'pA', outcome: 'cancelled' });
     // The first cancel settled on its own turn's terminal event.
+    // 1 回目の中断は、自分の対象ターンの終了イベントで確定した。
     expect(opsOf(h.controller, 'cancel')[0]?.state).toBe('established');
     const b = h.controller.submit(input);
     h.admitSubmit('pB');
@@ -778,6 +877,8 @@ describe('daemon controller: in-flight and racing correlation', () => {
     expect(h.controller.phase).not.toBe('running');
   });
 
+  // 【補足】promptId の割り当て（onAdmitted）より前に終了イベントが届いた場合も送信は確立し、
+  // その終わったターンを中断の対象にしない。
   it('a terminal event before onAdmitted settles the submit and is not a cancel target', async () => {
     const h = harness();
     const pending = h.controller.submit(input);
@@ -790,6 +891,8 @@ describe('daemon controller: in-flight and racing correlation', () => {
     expect(h.controller.phase).toBe('idle');
     // A live turn behind the finished one: the cancel must target the live
     // turn, not bind the dead finished prompt at the queue head.
+    // 終わったターンの後ろに実行中のターンがある: 中断は実行中のターンを対象にすべきで、
+    // キュー先頭に残った終了済みの prompt に結び付けてはならない。
     const live = h.controller.submit(input);
     h.admitSubmit('pL');
     await live;
@@ -800,6 +903,7 @@ describe('daemon controller: in-flight and racing correlation', () => {
     expect(opsOf(h.controller, 'cancel')[0]?.state).toBe('established');
   });
 
+  // 【補足】中断する前にターンが自然に completed で終わったら、中断は失敗扱い（中断の効果は起きていない）。
   it('a cancel whose target turn completes on its own is failed, not established', async () => {
     const h = harness();
     const submit = h.controller.submit(input);
@@ -812,6 +916,7 @@ describe('daemon controller: in-flight and racing correlation', () => {
     expect(opsOf(h.controller, 'cancel')[0]?.state).toBe('failed');
   });
 
+  // 【補足】受理されなかった送信は中断対象にならず、中断は確立しない。
   it('a rejected submit leaves no live cancel target', async () => {
     const h = harness();
     const submit = h.controller.submit(input);
@@ -826,6 +931,7 @@ describe('daemon controller: in-flight and racing correlation', () => {
     expect(opsOf(h.controller, 'cancel')[0]?.state).not.toBe('established');
   });
 
+  // 【補足】承認 POST が例外で失敗しても行は終了状態になり（固まらない）、再度回答でき、その回答は確立できる。
   it('a thrown permission POST gives the approval an exit and stays answerable', async () => {
     const h = harness();
     h.emitCurrency('r1', true);
@@ -837,10 +943,12 @@ describe('daemon controller: in-flight and racing correlation', () => {
     const result = await second;
     expect(result.admission).toBe('accepted');
     // The retry is not just admitted: it can still be certified.
+    // 再試行は受理されるだけでなく、確立もまだ可能である。
     h.emitDecision({ requestId: 'r1', applied: true });
     expect(opsOf(h.controller, 'approval')[0]?.state).toBe('established');
   });
 
+  // 【補足】中断 POST が例外でも、ターン終了後に cancelling のまま固まらない。
   it('a thrown cancel does not latch cancelling after the turn terminal', async () => {
     const h = harness();
     const submit = h.controller.submit(input);
@@ -853,6 +961,8 @@ describe('daemon controller: in-flight and racing correlation', () => {
     expect(h.controller.phase).not.toBe('cancelling');
   });
 
+  // 【補足】onAdmitted でターンが確認された後に送信 POST が例外になった場合、送信行は abandon されるが、
+  // そのターンは daemon 上で動いているので中断の対象として残る。
   it('a thrown submit after admission keeps the confirmed turn cancellable', async () => {
     const h = harness();
     const submit = h.controller.submit(input);
@@ -862,6 +972,8 @@ describe('daemon controller: in-flight and racing correlation', () => {
     await submit;
     // The submit row takes the abandon exit (client cannot confirm admission),
     // but onAdmitted confirmed the turn, so it stays a live cancel target.
+    // 送信行は abandon の終了経路を取る（クライアントは受理を確認できない）が、onAdmitted が
+    // ターンを確認済みなので、実行中の中断対象として残る。
     expect(h.controller.phase).not.toBe('running');
     const cancel = h.controller.cancel();
     h.resolveCancel();
@@ -871,6 +983,7 @@ describe('daemon controller: in-flight and racing correlation', () => {
     expect(h.controller.phase).not.toBe('cancelling');
   });
 
+  // 【補足】拒否された送信に対する重なった 2 つの中断は、どちらも failed で終わる。
   it('two overlapping cancels on a rejected prompt both terminalize', async () => {
     const h = harness();
     const submit = h.controller.submit(input);
@@ -888,6 +1001,7 @@ describe('daemon controller: in-flight and racing correlation', () => {
     expect(h.controller.phase).not.toBe('cancelling');
   });
 
+  // 【補足】質問回答の POST が例外でも、再回答でき確立できる。
   it('a thrown question POST gives the question an exit and stays answerable', async () => {
     const h = harness();
     const first = h.controller.respondQuestion('q1', [
@@ -905,6 +1019,7 @@ describe('daemon controller: in-flight and racing correlation', () => {
     expect(opsOf(h.controller, 'question')[0]?.state).toBe('established');
   });
 
+  // 【補足】同じ質問への回答が進行中なら、2 回目は拒否される。
   it('a second question dispatch while one is live is refused', async () => {
     const h = harness();
     const first = h.controller.respondQuestion('q1', [
@@ -919,6 +1034,8 @@ describe('daemon controller: in-flight and racing correlation', () => {
     expect(opsOf(h.controller, 'question')).toHaveLength(1);
   });
 
+  // 【補足】コントローラー作成時点で既に有効な承認リクエスト（liveApprovalRequestIds）を初期値として登録する。
+  // 画面の再描画などでコントローラーが作り直されても、有効性の情報を失わないため。
   it('seeds approval currency for requests live at construction', async () => {
     const h = harness({
       liveApprovalRequestIds: ['r1'],
@@ -934,6 +1051,8 @@ describe('daemon controller: in-flight and racing correlation', () => {
   it('seeds from the live-id list, not pendingApprovals membership', async () => {
     // A superseded approval stays listed in pendingApprovals until confirmed;
     // it is not in liveApprovalRequestIds, so it must not be seeded live.
+    // 置き換えられた承認は確認されるまで pendingApprovals に残るが、liveApprovalRequestIds には
+    // 含まれないので、有効として初期登録してはならない。
     const h = harness({
       liveApprovalRequestIds: [],
       pendingApprovals: [{ id: 'r2', status: 'superseded' }],
@@ -945,6 +1064,7 @@ describe('daemon controller: in-flight and racing correlation', () => {
     expect(opsOf(h.controller, 'approval')[0]?.state).toBe('failed');
   });
 
+  // 【補足】r1 の適用イベントは r1 だけを確立し、r2 は unsettled のまま。
   it('a decision for one request does not settle another', async () => {
     const h = harness();
     h.emitCurrency('r1', true);
@@ -965,6 +1085,7 @@ describe('daemon controller: in-flight and racing correlation', () => {
     );
   });
 
+  // 【補足】完了したターン pA は中断キューから取り除かれ、次の中断は pB を対象にする。
   it('a finished prompt is evicted from the cancel queue', async () => {
     const h = harness();
     const a = h.controller.submit(input);
@@ -981,6 +1102,8 @@ describe('daemon controller: in-flight and racing correlation', () => {
     expect(opsOf(h.controller, 'cancel')[0]?.state).toBe('established');
   });
 
+  // 【補足】履歴ページングの 4 つのフラグを deps から毎回読み、取り違えないこと。
+  // 二重ループで「i 番目だけ true」の組み合わせを全通り試し、各フラグが正しいプロパティに対応することを確認する。
   it('projects live history pagination facts from deps', () => {
     const flags = {
       hasOlderHistory: false,
@@ -1027,6 +1150,8 @@ describe('daemon controller: in-flight and racing correlation', () => {
     }
   });
 
+  // 【補足】activeTurnId は送信キュー（FIFO）の先頭ターン。中断結果の target.turnId には「中断を送った時点」の
+  // 先頭ターンが記録され、確定時点の先頭ではないことを確認する。
   it('tracks activeTurnId along the FIFO prompt queue and stamps it on cancel results', async () => {
     const h = harness();
     expect(h.controller.activeTurnId).toBeUndefined();
@@ -1035,6 +1160,7 @@ describe('daemon controller: in-flight and racing correlation', () => {
     await s1;
     expect(h.controller.activeTurnId).toBe('p1');
     // Queueing p2 behind p1 keeps p1 as the active cancel target.
+    // p1 の後ろに p2 を積んでも、中断対象は p1 のまま。
     const s2 = h.controller.submit(input);
     h.admitSubmit('p2');
     await s2;
@@ -1043,6 +1169,9 @@ describe('daemon controller: in-flight and racing correlation', () => {
     // queue head advances to p2 before cancel1 settles: the returned target
     // must still carry the dispatch-time subject ('p1'), not the settle-time
     // head ('p2') (pins R2-3 against a settle-time queue read).
+    // cancel1 の応答待ち中に p1 の終了を発行し、cancel1 の確定前にキュー先頭を p2 に進める。
+    // 返される target は確定時点の先頭（'p2'）ではなく、送信時点の対象（'p1'）を保っていなければ
+    // ならない（確定時にキューを読む実装への退行を防ぐ R2-3 の固定テスト）。
     const cancel1 = h.controller.cancel();
     h.emitPrompt({ promptId: 'p1', outcome: 'completed' });
     expect(h.controller.activeTurnId).toBe('p2');
@@ -1063,12 +1192,15 @@ describe('daemon controller: in-flight and racing correlation', () => {
     expect(resIdle.target.turnId).toBeUndefined();
   });
 
+  // 【補足】作り直したコントローラーは livePromptIds（実行中の prompt 一覧）で FIFO を復元する。
+  // 重複と空文字を除去しないと、1 回の終了イベントで p1 が消えきらず先頭に残り続けてしまう。
   it('seeds and deduplicates livePromptIds so a re-created controller keeps its FIFO head without latching settled prompts', () => {
     const h = harness({ livePromptIds: ['p1', 'p1', '', 'p2'] });
     expect(h.controller.activeTurnId).toBe('p1');
     h.emitPrompt({ promptId: 'p1', outcome: 'completed' });
     // Deduplication ensures one terminal event clears p1 instead of leaving a
     // duplicate p1 latched at the FIFO head.
+    // 重複除去により、1 回の終了イベントで p1 が消える。重複した p1 が FIFO 先頭に残り続けることはない。
     expect(h.controller.activeTurnId).toBe('p2');
     h.emitPrompt({ promptId: 'p2', outcome: 'completed' });
     expect(h.controller.activeTurnId).toBeUndefined();

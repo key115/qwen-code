@@ -5,11 +5,22 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: mcp-resource-generators.ts の processMcpResourceMentions() のユニットテスト。
+// ユーザー入力中の `@サーバー名:リソースURI`（例: `@docs:doc://schema`）を見つけ、MCP サーバーから
+// そのリソース（ドキュメント等）を読み込んで添付としてモデルに渡す処理を検証する。
+// 重点は (1) URI の完全一致（クエリ文字列も含めて丸ごと扱い、似た URI に勝手に置き換えない）、
+// (2) 権限チェック、(3) 一部失敗しても成功分は返す、(4) タイムアウト・ターン中断（AbortSignal）の伝播。
+//
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ReadResourceResult } from '@modelcontextprotocol/client';
 import type { Resource } from '@modelcontextprotocol/client';
 import { processMcpResourceMentions } from './mcp-resource-generators.js';
 
+// 【補足】テスト用の MCP リソース源（mcpResources）を組み立てる。
+// - resources: 登録済みリソース。クエリ付き URI や空パラメータ付き URI など紛らわしいものを含める。
+// - readResource: 読み込みのモック。既定では「content of <URI>」を返す。第 3 引数の AbortSignal を後で検査する。
+// - findResource: `サーバー名:URI` を最初のコロンで分割し、両方が完全一致するリソースだけを返す。
+// - canUseServer: サーバーの利用許可（既定は許可）。
 function setup() {
   const resources = [
     { name: 'Schema', uri: 'doc://schema', serverName: 'docs' },
@@ -42,13 +53,17 @@ function setup() {
   return { resources, source, readResource, context: { mcpResources: source } };
 }
 
+// 【補足】フェイクタイマー（vi.useFakeTimers）を使ったテストの後、本物のタイマーに戻して他テストへの影響を防ぐ。
 afterEach(() => vi.useRealTimers());
 
 describe('processMcpResourceMentions', () => {
+  // 【補足】ホスト側がリソース源（context）を渡して明示的に有効化しない限り、メンションがあっても何も読まないこと。
   it('requires explicit host opt-in', async () => {
     expect(await processMcpResourceMentions('@docs:doc://schema')).toEqual([]);
   });
 
+  // 【補足】同じ URI が 2 回書かれても読み込みは 1 回だけ（重複排除）で、`?rev=1&format=json` や
+  // 空値の `?rev=` を含む URI 全体をそのまま読み込み・添付に使うこと（途中で切らない）。
   it('reads each exact resource once, preserving the entire URI', async () => {
     const { context, readResource } = setup();
     const attachments = await processMcpResourceMentions(
@@ -65,6 +80,8 @@ describe('processMcpResourceMentions', () => {
     ]);
   });
 
+  // 【補足】未登録の URI（rev=2）や未知のサーバーを、登録済みの似た URI（doc://schema）に「格下げ」して読まないこと。
+  // 勝手に別リソースを読むと、ユーザーの意図と違う内容をモデルに渡してしまう。
   it('does not downgrade an unknown URI to a registered base URI', async () => {
     const { context, readResource } = setup();
     expect(
@@ -76,6 +93,8 @@ describe('processMcpResourceMentions', () => {
     expect(readResource).not.toHaveBeenCalled();
   });
 
+  // 【補足】単語の途中の `x@docs:...`（メールアドレス等）やバックスラッシュでエスケープした `\@docs:...` は
+  // メンションとして扱わないこと。String.raw はエスケープを解釈しない生の文字列リテラル。
   it('ignores embedded and escaped mentions', async () => {
     const { context, readResource } = setup();
     expect(
@@ -87,6 +106,7 @@ describe('processMcpResourceMentions', () => {
     expect(readResource).not.toHaveBeenCalled();
   });
 
+  // 【補足】サーバーの利用が権限で許可されていなければ、読み込み自体を行わないこと（セキュリティ上の確認）。
   it('checks server permission before reading', async () => {
     const { context, source, readResource } = setup();
     source.canUseServer.mockReturnValue(false);
@@ -96,6 +116,8 @@ describe('processMcpResourceMentions', () => {
     expect(readResource).not.toHaveBeenCalled();
   });
 
+  // 【補足】1 つ目は読み込み例外、2 つ目はクライアント無し（undefined）でも、3 つ目の成功分は失わず返すこと。
+  // mockRejectedValueOnce / mockResolvedValueOnce は「次の 1 回だけ」の戻り値を指定するモック API。
   it('preserves successes when another resource fails or has no client', async () => {
     const { context, readResource } = setup();
     readResource.mockRejectedValueOnce(new Error('read failed'));
@@ -109,6 +131,7 @@ describe('processMcpResourceMentions', () => {
     ]);
   });
 
+  // 【補足】同じ URI でもサーバーが違えば別リソースとして両方読むこと（サーバー＋URI の組で識別）。
   it('keeps server identities distinct for the same URI', async () => {
     const { resources, context, readResource } = setup();
     resources.push({
@@ -124,6 +147,9 @@ describe('processMcpResourceMentions', () => {
     expect(attachments.map((a) => a.server)).toEqual(['docs', 'other']);
   });
 
+  // 【補足】応答しない読み込み（永遠に解決しない Promise）があっても、10 秒のタイムアウトで
+  // その読み込みの AbortSignal を中断（aborted=true）し、他の成功分は返すこと。
+  // フェイクタイマーで時間を進めて待ち時間なしに検証し、最後にタイマーが残っていない（後片付け済み）ことも確認する。
   it('aborts timed-out reads while preserving successful resources', async () => {
     vi.useFakeTimers();
     const { context, readResource } = setup();
@@ -141,6 +167,8 @@ describe('processMcpResourceMentions', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  // 【補足】ターン全体の中断（ユーザーが Esc でキャンセル等）を表す AbortController を abort すると、
+  // 処理全体がその理由（error）で reject され、実行中の読み込みにも中断が伝わること。
   it('propagates turn cancellation and aborts the active read', async () => {
     const { context, readResource } = setup();
     const controller = new AbortController();
@@ -157,6 +185,7 @@ describe('processMcpResourceMentions', () => {
     expect(readSignal.aborted).toBe(true);
   });
 
+  // 【補足】すでに中断済みのシグナルが渡されたら、読み込みを始めずに reject すること。
   it('does not read after cancellation', async () => {
     const { context, readResource } = setup();
     const controller = new AbortController();

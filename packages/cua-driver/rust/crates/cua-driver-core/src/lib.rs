@@ -22,6 +22,15 @@
 //! - 要求には `jsonrpc: "2.0"`、`id`（任意の値）、`method` を含め、必要に応じて `params` を指定する。
 //! - `id` のない通知は応答せず読み飛ばす。
 
+// 【補足】このファイルの役割: クレート cua-driver-core のルート（Java でいうパッケージ全体の入口）。
+// cua-driver は、AI エージェントが PC の画面を見てマウス・キーボードを操作する
+// （CUA: Computer Use Agent）ためのドライバーで、MCP サーバーとして動作する。
+// このクレートは OS に依存しない共通部分（MCP プロトコル、ツール定義、録画、セッション管理など）を持ち、
+// OS 固有の実装は crates/platform-macos・platform-windows・platform-linux が担う。
+// 下の定数・関数は、ホストアプリへの「埋め込みモード」を判定するための環境変数まわりの共通定義。
+//
+// 【補足】RESPONSIBILITY_DISCLAIMED_ENV: 【推測】macOS で TCC（プライバシー権限）の責任主体を
+// 親アプリから切り離して再実行（disclaim re-exec）したかどうかを子プロセスに伝える目印の環境変数。
 pub const RESPONSIBILITY_DISCLAIMED_ENV: &str = "CUA_DRIVER_RS_RESPONSIBILITY_DISCLAIMED";
 
 /// Embedded mode (`CUA_DRIVER_EMBEDDED=1` / `--embedded`): the daemon runs as
@@ -66,6 +75,7 @@ pub const PARENT_LIVENESS_STDIN_ENV: &str = "CUA_DRIVER_PARENT_LIVENESS_STDIN";
 /// Only the exact value `1` counts — fail-safe for anything else.
 ///
 /// 値が厳密に `1` の場合だけ有効にする。ほかの値では安全な既定の動作を選ぶ。
+// 【補足】`is_some_and` は「Some かつ条件を満たすか」を 1 回で判定するメソッド（Java の Optional.filter(...).isPresent() に近い）。
 pub fn embedded_mode() -> bool {
     std::env::var_os(EMBEDDED_ENV).is_some_and(|v| v == "1")
 }
@@ -81,6 +91,9 @@ pub fn parent_liveness_stdin_enabled() -> bool {
     embedded_mode() && std::env::var_os(PARENT_LIVENESS_STDIN_ENV).is_some_and(|value| value == "1")
 }
 
+// 【補足】以下はこのクレートのサブモジュール宣言。`pub mod x;` で同じディレクトリの x.rs を
+// 公開モジュールとして取り込む（Java の package 宣言とは逆に、親側が子を列挙する）。
+// `mod computer_use;` のように pub が無いものはクレート内部専用。
 pub mod action_record;
 pub mod action_target;
 pub mod authorization;
@@ -130,5 +143,6 @@ pub mod video_ffmpeg;
 pub mod window_inspection;
 pub mod window_target;
 
+// 【補足】よく使う型を cua_driver_core 直下から使えるように再公開（re-export）する。
 pub use cua_driver_contract::{CaptureScope, EscalationReason};
 pub use recording::RecordingSession;

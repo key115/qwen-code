@@ -15,6 +15,14 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: AgentDefinitionExtensions（contracts/catalog）の入力検証を検証するテスト。
+// エージェント定義（Agent Definition）には拡張として次の 3 つを載せられる:
+//   - skills: 名前・説明・本文（プロンプト）からなるスキル。静的カタログ（skills()）と
+//     セッション用カタログ（sessionSkills()）で上限や許可フィールドが異なる
+//   - mcp_servers: 使う MCP サーバーを ID・リビジョン・定義ダイジェストで固定（pin）する指定
+//   - hook_catalog: フック定義カタログを ID・リビジョン・ダイジェストで固定する指定
+// 不正な入力はすべて HTTP 409 / コード "agent_definition_unsupported" / details.field=<該当フィールド> で拒否される。
+// 外部から受け取る定義なので、サイズ上限・パス脱出（../）・不正 Unicode・余計なフィールドを厳しく弾くのが目的。
 class AgentDefinitionExtensionsTest {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final Map<String, Object> SKILL = Map.of(
@@ -22,6 +30,12 @@ class AgentDefinitionExtensionsTest {
     private static final Map<String, Object> MCP = Map.of(
             "server_id", "docs", "server_revision", 1, "definition_digest", "a".repeat(64));
 
+    // 【補足】静的スキルについて次を検証する:
+    //   1. 本文の前後空白なども含め、入力した内容がそのまま（JSON として同一に）保存される
+    //   2. null や空リストは空として扱う
+    //   3. ワークスペースに紐づかない定義（第 2 引数 false）ではスキル自体を受け付けない
+    //   4. allowed_tools / hooks / model など、副作用を伴う・未対応のオプションが含まれていたら拒否する
+    //      （黙って無視すると、利用者はツール制限が効いていると誤解するため）
     @Test
     void staticSkillsKeepTheirOriginalBytesAndNeverApplySideEffectOptions() throws Exception {
         Map<String, Object> skill = new LinkedHashMap<>(SKILL);
@@ -40,6 +54,10 @@ class AgentDefinitionExtensionsTest {
         }
     }
 
+    // 【補足】静的スキルのサイズ上限が文字数ではなく UTF-8 のバイト数で数えられることを検証する。
+    // 例: "界" は UTF-8 で 3 バイトなので、名前は 42 文字（126 バイト）は OK、43 文字（129 バイト）は NG。
+    // description は 4096 バイト、body は 32768 バイトちょうどまで OK で、多バイト文字 1 つ追加で NG。
+    // カタログ全体についても、件数上限 16、名前の重複禁止、合計サイズの上限（25000 バイト × 2 は超過）を確認する。
     @Test
     void staticSkillLimitsUseUtf8AndValidateTheWholeCatalog() {
         Map<String, Object> skill = new LinkedHashMap<>(SKILL);
@@ -70,6 +88,8 @@ class AgentDefinitionExtensionsTest {
         assertRefused("skills", () -> AgentDefinitionExtensions.skills(oversizedCatalog, true));
     }
 
+    // 【補足】model_invocable（モデルが自発的に呼べるか）/ user_invocable（ユーザーが呼べるか）という
+    // 呼び出し可否フラグは、セッション用カタログ（sessionSkills）でのみ受け付け、静的カタログでは拒否することを検証する。
     @ParameterizedTest
     @ValueSource(strings = {"model_invocable", "user_invocable"})
     void invocationFlagsAreOnlyAcceptedOnSessionCatalogs(String field) {
@@ -79,6 +99,9 @@ class AgentDefinitionExtensionsTest {
         assertThat(AgentDefinitionExtensions.sessionSkills(List.of(skill))).containsExactly(skill);
     }
 
+    // 【補足】セッション用カタログは静的カタログより大きい独自の上限を持つことを検証する:
+    // 本文 1 件あたり 512KiB まで（+1 バイトで NG）、件数 256 件まで（257 件で NG）、
+    // 合計サイズにも上限がある（512KiB の本文 5 件で NG）。呼び出し可否フラグもそのまま保持される。
     @Test
     void sessionCatalogHasSeparateBoundsAndPreservesInvocationPolicy() {
         var skill = new LinkedHashMap<>(SKILL);
@@ -106,6 +129,9 @@ class AgentDefinitionExtensionsTest {
         assertRefused("skills", () -> AgentDefinitionExtensions.sessionSkills(catalog));
     }
 
+    // 【補足】スキル名として不正なもの（空、空白、スペース・スラッシュ・改行を含む、
+    // 対になっていないサロゲート文字 \uD800 ＝ 不正な Unicode）を拒否することを検証する。
+    // 名前は文字・数字・_ : . - のみ許可される（AgentDefinitionExtensions.SKILL_NAME）。
     @ParameterizedTest
     @ValueSource(strings = {"", " ", "bad name", "bad/name", "bad\nname", "\uD800"})
     void refusesInvalidSkillNames(String name) {
@@ -114,6 +140,7 @@ class AgentDefinitionExtensionsTest {
         assertRefused("skills", () -> AgentDefinitionExtensions.skills(List.of(skill), true));
     }
 
+    // 【補足】description と body が空白だけ、または不正な Unicode の場合に拒否することを検証する。
     @ParameterizedTest
     @ValueSource(strings = {"", " ", "\t\n", "\uD800"})
     void refusesBlankOrInvalidUnicodeSkillText(String text) {
@@ -124,6 +151,10 @@ class AgentDefinitionExtensionsTest {
         }
     }
 
+    // 【補足】base_directory（スキルの基準ディレクトリ）として曖昧・危険なパスを拒否することを検証する。
+    // 絶対パス、親ディレクトリへの脱出（..）、. や // を含む非正規形、末尾スラッシュ、バックスラッシュ、
+    // Windows のドライブ指定、URL スキーム風、改行や NEL（\u0085）などの制御文字、不正 Unicode。
+    // ワークスペース外のファイルを読ませる（パストラバーサル）攻撃を防ぐため。
     @ParameterizedTest
     @ValueSource(strings = {"", "/tmp", "../secret", "a/../b", "a/./b", "./a", "a//b", "a/", "a\\b",
             "C:/tmp", "file:tmp", "a\nfile", "a\u0085file", "\uD800"})
@@ -133,6 +164,14 @@ class AgentDefinitionExtensionsTest {
         assertRefused("skills", () -> AgentDefinitionExtensions.skills(List.of(skill), true));
     }
 
+    // 【補足】MCP サーバーの固定指定（pin）を検証する:
+    //   1. snake_case の入力（server_id 等）が camelCase（serverId 等）に変換され、リビジョンは long になる
+    //   2. ツールプロファイルが MCP または SHELL のときのみ受け付け、FILES / READ / 未知のプロファイルでは拒否。
+    //      MCP プロファイルでは pin が必須（null は拒否）
+    //   3. 同じ pin の重複は拒否
+    //   4. リビジョンは 1 以上の整数で、JavaScript の安全な整数の最大値（2^53-1 = 9007199254740991）まで。
+    //      0・負数・小数・文字列・2^53 は拒否（【推測】JSON を JavaScript/TypeScript 側で読んだときに精度が落ちないようにするため）
+    //   5. command のような実行内容そのものを持ち込むフィールドは拒否（定義はダイジェストで固定された登録済みのものだけ）
     @Test
     void mcpPinsSupportOrdinaryShellAndPreserveSafeIntegerRevisions() {
         assertThat(AgentDefinitionExtensions.mcpServers(List.of(MCP), WorkspaceToolProfiles.MCP))
@@ -160,6 +199,8 @@ class AgentDefinitionExtensionsTest {
         assertRefused("mcp_servers", () -> AgentDefinitionExtensions.mcpServers(List.of(pin), WorkspaceToolProfiles.MCP));
     }
 
+    // 【補足】フックカタログの pin はワークスペースに紐づく定義でのみ受け付け、ID・リビジョン・ダイジェストの
+    // 識別情報だけを運ぶことを検証する。headers（認証ヘッダーなど秘密情報になり得る）のような余計なフィールドは拒否する。
     @Test
     void hookCatalogsRequireWorkspaceAndOnlyCarryTheDefinitionIdentity() {
         Map<String, Object> pin = new LinkedHashMap<>(Map.of("catalog_id", "review", "catalog_revision", 2,
@@ -172,6 +213,8 @@ class AgentDefinitionExtensionsTest {
         assertRefused("hook_catalog", () -> AgentDefinitionExtensions.hookCatalog(pin, true));
     }
 
+    // 【補足】operation が「409 / agent_definition_unsupported / details.field=field」の ManagedAgentException で
+    // 失敗することを確認する共通アサーション。API クライアントがどのフィールドが原因か分かることを保証する。
     private static void assertRefused(String field, Runnable operation) {
         assertThatThrownBy(operation::run).isInstanceOfSatisfying(ManagedAgentException.class, error -> {
             assertThat(error.getStatus()).isEqualTo(409);

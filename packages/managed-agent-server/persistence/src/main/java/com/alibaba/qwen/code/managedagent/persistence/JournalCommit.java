@@ -30,6 +30,17 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
 
+// 【補足】このファイルの役割: Managed Session の「ジャーナル（Session の全イベントを追記していく正本ログ）」に
+// 1 トランザクション分のイベント群をコミットする中核処理。JdbcManagedSessionStore.commit() から委譲される
+// （HTTP 入口は server の ManagedSessionStoreController。呼び出し元はランタイム側のライター）。
+// 1 回のコミットで行うこと:
+//   - リクエストの静的検証（validateCommit）と、ライター（書き込み主体）・配置・ヘッド状態の検証（フェンシング）
+//   - 同じコマンドの再送なら前回結果を返す（冪等な再生 replay）
+//   - 添付リソースの保存（JournalResourceWrites）と内容検証（チェックポイント・ホスト復旧記録・診断情報）
+//   - 拡張レコード・アクションへの反映、ma_session_journal_tx への記録、ma_session_head（Session の先頭状態）の前進
+//   - コミット確定後のイベント転送（publishJournalAfterCommit）
+// 【補足】ヘッドの journal_revision / committed_sequence / last_commit_digest を「期待値つき」で検査することで、
+// 複数ライターの競合や取りこぼしを楽観的排他（optimistic concurrency）で検出する。
 final class JournalCommit {
     private final JournalFencing fencing;
     private final JournalLifecycleAuthorization lifecycleAuthorization;
@@ -65,6 +76,14 @@ final class JournalCommit {
 
     CommitReceipt commit(String tenantId, String sessionId, String writerToken,
             CommitTransactionRequest request, RuntimeLifecycleAuthority authority) {
+        // 【補足】処理の大まかな流れ:
+        //   1. スコープ・資格情報・ライフサイクル権限を検証し、リクエスト本体を静的に検証する。
+        //   2. ホスト型クリーンアップを含むなら配置ロックを取り、Session ルートをロックして配置を確認する。
+        //   3. 同じ (operation, commandId) のコミットが既にあれば replay() で前回のレシートを返す。
+        //   4. ストレージ状態・ヘッド・ライターを検証し、新しいリビジョン番号を決める。
+        //   5. リソースを書き込み、各リソースとイベントの内容を検証・反映する。
+        //   6. ジャーナル Tx 行を INSERT し、ヘッド行を UPDATE して、コミット後に転送を予約する。
+        // authority（ライフサイクル操作の権限）が null なら通常コミット。
         JournalStoreRows.validateScope(tenantId, request.workspaceId(), sessionId);
         fencing.requireCredential(tenantId, request.workspaceId(), sessionId,
                 writerToken);
@@ -128,6 +147,9 @@ final class JournalCommit {
                 "journal revision");
         resourceWrites.commitResources(tenantId, sessionId, request, revision,
                 now, validated.resources());
+        // 【補足】このトランザクションで宣言されたリソース ID の一覧（census = 台帳）。ホスト復旧記録などが
+        // 入れ子で参照するリソースは、この台帳に載っているものに限る（closureReader で強制）。
+        // reader はリソース読み出しを HashMap でキャッシュし、同じリソースを何度も DB から読まないようにする。
         Set<String> declaredResources = new HashSet<>();
         for (var resource : request.resources() == null ? List.<CommitResource>of() : request.resources()) {
             declaredResources.add(resource.resourceId());
@@ -151,6 +173,8 @@ final class JournalCommit {
                         head.journalRevision(), declaredResources, reader);
             }
         };
+        // 【補足】リソースの種類（kind）ごとに中身を検証する: チェックポイント履歴・ページ付きチェックポイント・
+        // ホスト復旧記録／アクションオプション・モデル診断・実行診断（64 KiB 以下）。
         for (var resource : request.resources() == null ? List.<CommitResource>of() : request.resources()) {
             if (ManagedCheckpointHistory.KIND.equals(resource.kind())) {
                 ObjectNode ref = JournalStoreRows.JSON.valueToTree(resource);
@@ -174,6 +198,9 @@ final class JournalCommit {
                         JdbcManagedExtensionRecordStore.readBody(evidence));
             }
         }
+        // 【補足】レコード本体は JSON Lines（1 行 1 JSON）。managedSession フィールドを持つ行が Managed 固有イベントで、
+        // ここで (a) 診断イベントの収集、(b) Session を起こすべき入力（wake input）の検出、
+        // (c) ホスト復旧イベントの検証、(d) hosted.cleanup イベントのクリーンアップ参照への反映を行う。
         List<JsonNode> diagnosticEvents = new ArrayList<>();
         boolean wakeInput = false;
         for (String line :
@@ -203,6 +230,8 @@ final class JournalCommit {
                 validated.recordBytes(), reader);
         JdbcManagedExtensionRecordStore.require(ManagedActivityDiagnostics.matchesCommit(diagnosticEvents,
                 request.operation(), request.commandId(), request.contentDigest()), "Execution diagnostic commit digest conflicts.");
+        // 【補足】ライフサイクル操作が進行中（プロトコルでフェンス済み）の Session への通常コミットは、
+        // その操作の決着に必要なレコードしか書けないよう制限する。
         if (authority == null && fencing.lifecycleProtocolFenced(tenantId, sessionId)) {
             extensionRecords.requireLifecycleSettlement(tenantId, sessionId, validated.recordBytes(),
                     reader);
@@ -246,6 +275,8 @@ final class JournalCommit {
                 request.latestCheckpointResourceId(),
                 validated.recordBytes(), validated.recordBytes().length,
                 validated.recordDigest(), now.getTime());
+        // 【補足】activation = このコミットで Session の起動（activation）状態が変わったか。配置が QUIESCING
+        // （停止準備中）のときに、新しい起動を active にしようとするコミットは拒否する。
         var activation = JournalStoreRows.activationChange(
                 applied.lastActivation());
         if (placement != null && "QUIESCING".equals(placement.state()) && activation != null
@@ -261,6 +292,9 @@ final class JournalCommit {
                 && activationHeadRevision == head.journalRevision())) {
             activationHeadRevision = revision;
         }
+        // 【補足】ヘッド行を新リビジョンへ前進させる。wake_head_revision / cleanup_head_revision は
+        // 「直前のリビジョンまで処理済み」だった場合だけ新リビジョンへ進める（CASE WHEN 旧値 = 現リビジョン）。
+        // 起床処理やクリーンアップ処理が追いついていない場合は値を据え置き、後で処理されるようにする。
         jdbc.update("UPDATE ma_session_head SET"
                         + " journal_revision = ?, committed_sequence = ?,"
                         + " is_wake_pending = is_wake_pending OR ?,"
@@ -309,6 +343,8 @@ final class JournalCommit {
     // ため渡さない。転送が有効でなければ何もしない。
     void publishJournalAfterCommit(byte[] recordBytes) {
         JournalEventTransport transport = journalEventTransport;
+        // 【補足】Spring のトランザクション同期が有効なら afterCommit コールバックに登録し、DB コミット成功後に
+        // 転送する（ロールバックされた記録を外部に流さないため）。同期が無い（トランザクション外）なら即時転送。
         if (transport == null) {
             return;
         }
@@ -325,6 +361,11 @@ final class JournalCommit {
                 });
     }
 
+    // 【補足】DB を見ずにできるリクエスト検証（ID・ダイジェスト・カウンタ・サイズ上限・Base64 デコード）をまとめて行う。
+    // - recordBytes（JSON Lines）の SHA-256 が recordDigest と一致し、行数が recordCount と一致すること。
+    // - session.create（Session 生成の最初のコミット）は、シーケンス 0・イベント 0 件・ダイジェスト連鎖なし・2 レコード。
+    // - それ以外は firstSequence..lastSequence の件数 = eventCount、レコード数 = eventCount + 1（先頭はトランザクション見出し【推測】）。
+    // - 各リソースはインライン（bytesBase64 あり）なら長さとダイジェストが一致し、合計がトランザクション上限以下であること。
     static ValidatedCommit validateCommit(
             CommitTransactionRequest request) {
         JournalStoreRows.validateStableId(request.transactionId(), "transactionId", 128);
@@ -462,6 +503,9 @@ final class JournalCommit {
                 resources);
     }
 
+    // 【補足】ライターが前提としたヘッド状態（期待リビジョン・期待シーケンス・直前コミットのダイジェスト）が
+    // 現在の DB と一致するかを確認する（楽観的排他）。ずれていれば 409 で「再読み込みしてやり直せ」と返す。
+    // さらに起動エポックが古くないこと、復旧状態が READY であること、シーケンスが途切れず続いていることを確認する。
     void validateHead(JournalStoreRows.HeadRow head,
             CommitTransactionRequest request) {
         if (request.expectedJournalRevision() != head.journalRevision()
@@ -497,6 +541,9 @@ final class JournalCommit {
         }
     }
 
+    // 【補足】同じコマンドキーの再送（ネットワーク再試行など）への応答。保存済みトランザクションと全項目
+    // （ライタートークンのハッシュまで）が一致すれば、前回と同じレシートを replayed = true で返す。
+    // 1 つでも違えば「同じキーで別内容」として冪等性衝突（409）にする。
     CommitReceipt replay(JournalStoreRows.TransactionRow existing,
             CommitTransactionRequest request, String recordDigest,
             String writerToken) {
@@ -534,6 +581,7 @@ final class JournalCommit {
                 existing.commitDigest(), true);
     }
 
+    // 【補足】validateCommit() の結果（デコード済みレコード、ダイジェスト、検証済みリソース一覧）。
     record ValidatedCommit(byte[] recordBytes, String recordDigest,
             List<JournalResourceWrites.ValidatedResource> resources) {
     }

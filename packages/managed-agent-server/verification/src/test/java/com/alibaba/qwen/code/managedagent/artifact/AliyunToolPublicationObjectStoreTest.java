@@ -34,9 +34,15 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: adapters/artifact/AliyunToolPublicationObjectStore（Alibaba Cloud OSS を使うツール公開データの保存先）のテスト。
+// このアダプターは、ツール公開（tool publication）の成果物を OSS バケットに書き込み（putIfAbsent）・範囲読み取り（openRange）・
+// 削除（deleteIfPresent）する。前提として、バケットは非公開（Private ACL）でバージョニング無効でなければならない
+// （バージョニングが有効だと削除しても旧版が残り、上書き防止や確実な削除の前提が崩れるため）。
+// OSS クライアントは Mockito の mock にし、実際のクラウドには接続しない。
 class AliyunToolPublicationObjectStoreTest {
     private final OSS client = mock(OSS.class);
 
+    // 【補足】非公開 ACL のバケットを返すようスタブしてからストアを生成する（コンストラクターが ACL とバージョニングを確認するため）。
     private AliyunToolPublicationObjectStore store() {
         var acl = new AccessControlList();
         acl.setCannedACL(CannedAccessControlList.Private);
@@ -44,6 +50,8 @@ class AliyunToolPublicationObjectStoreTest {
         return new AliyunToolPublicationObjectStore(client, "private-bucket");
     }
 
+    // 【補足】生成後にバケットのバージョニングが Enabled / Suspended に変わっていたら、削除を拒否（IllegalStateException）し、
+    // deleteObject を呼ばないことを検証する。Suspended でも過去の版が残りうるため拒否対象。
     @ParameterizedTest
     @ValueSource(strings = {"Enabled", "Suspended"})
     void deletionRejectsVersioningEnabledAfterConstruction(String state) {
@@ -55,6 +63,7 @@ class AliyunToolPublicationObjectStoreTest {
         verify(client, never()).deleteObject("private-bucket", "exact/key");
     }
 
+    // 【補足】同様に、バージョニングが有効化されていたら書き込みも拒否し、putObject のどのオーバーロードも呼ばないことを検証する。
     @ParameterizedTest
     @ValueSource(strings = {"Enabled", "Suspended"})
     void putRejectsVersioningEnabledAfterConstruction(String state) {
@@ -78,6 +87,8 @@ class AliyunToolPublicationObjectStoreTest {
         verify(client, never()).putObject(anyString(), anyString(), any(File.class), any(ObjectMetadata.class));
     }
 
+    // 【補足】openRange(key, offset=2, length=3) が OSS の範囲指定 [2, 4]（終端を含む）に正しく変換されること、
+    // 読み取り時にはバージョニングの再確認を行わないことを検証する。clearInvocations で生成時の呼び出し記録を消してから検査する。
     @Test
     void openRangeRequestsTheExactRangeWithoutAVersioningProbe() throws IOException {
         var objects = store();
@@ -105,6 +116,8 @@ class AliyunToolPublicationObjectStoreTest {
         verify(client, never()).getBucketVersioning("private-bucket");
     }
 
+    // 【補足】1 回目の getObject が一時的なエラー（InternalError）なら再試行し、2 回目で成功すること、
+    // 渡したガード（呼び出し側の事前チェック処理。ここではカウンター）が試行ごとに実行されることを検証する。
     @Test
     void openRangeRetriesTransientReadsAndRerunsTheGuard() throws IOException {
         var objects = store();
@@ -127,12 +140,15 @@ class AliyunToolPublicationObjectStoreTest {
         verify(client, never()).getBucketVersioning("private-bucket");
     }
 
+    // 【補足】バージョニング無効なら、指定したバケットとキーそのままで deleteObject を呼ぶことを検証する。
     @Test
     void unversionedDeletionUsesTheExactBucketAndKey() {
         store().deleteIfPresent("exact/key");
         verify(client).deleteObject("private-bucket", "exact/key");
     }
 
+    // 【補足】OSS の削除失敗は ToolPublicationStorageException に包み、元の例外を cause として保持することを検証する。
+    // ApiExceptionHandler はこの例外の理由（ACCESS_DENIED 等）を見て HTTP 応答を決める。
     @Test
     void deletionPreservesStorageFailures() {
         var objects = store();

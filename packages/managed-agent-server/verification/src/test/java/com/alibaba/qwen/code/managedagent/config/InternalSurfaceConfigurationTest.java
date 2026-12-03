@@ -10,10 +10,19 @@ import org.springframework.mock.web.MockHttpServletResponse;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: InternalSurfaceConfiguration（server の config パッケージ）の単体テスト。
+// このサーバーは 1 つのプロセスで「公開 API（/v1/...）」と「内部 API（/internal/...: セッションストアや
+// ランタイムブローカーなど Harness 向け）」の 2 つの面（surface）を持つ。内部ポート（internal-server.port）を
+// 設定すると、Tomcat にもう 1 つのリスナーを追加し、RoutingFilter（サーブレットフィルター）が
+// 「受信したポート」と「パス」を見て、違う面へのリクエストを 404 で門前払いする。
+// テストは Spring を起動せず、MockHttpServletRequest の setLocalPort() で受信ポートを偽装してフィルターを直接呼ぶ。
+// MockFilterChain.getRequest() が null でなければ「フィルターを通過して次へ渡された」ことを意味する。
 class InternalSurfaceConfigurationTest {
     private static final int INTERNAL = 4183;
     private static final int PUBLIC = 8080;
 
+    // 【補足】内部ポートが 0（未設定）ならフィルターは何もせず全リクエストを通す。
+    // また、他のフィルター（認証など）より先に動くよう最優先（HIGHEST_PRECEDENCE）の順序であることも確認する。
     @Test
     void staysInactiveWithoutADedicatedPort() throws Exception {
         RoutingFilter filter = new RoutingFilter(properties(0),
@@ -27,6 +36,8 @@ class InternalSurfaceConfigurationTest {
         assertThat(filter.getOrder()).isEqualTo(Ordered.HIGHEST_PRECEDENCE);
     }
 
+    // 【補足】4 通りの組み合わせを確認する:
+    // 内部パス × 公開ポート → 404 / 公開パス × 内部ポート → 404 / 内部パス × 内部ポート → 通過 / 公開パス × 公開ポート → 通過
     @Test
     void keepsEachSurfaceOnItsOwnListener() throws Exception {
         RoutingFilter filter = new RoutingFilter(properties(INTERNAL),
@@ -63,6 +74,9 @@ class InternalSurfaceConfigurationTest {
         assertThat(fourth.getRequest()).isNotNull();
     }
 
+    // 【補足】パスの別表記によるすり抜け対策。%69（= "i" の URL エンコード）や ";"・";x=1"（パスパラメーター）を
+    // 混ぜても、Spring が実際にルーティングする正規化後のパスで内部 API と判定し、公開ポートでは 404 にする。
+    // 判定が生の文字列比較だと "/internal" で始まらないと誤認され、内部 API が公開側から呼べてしまう。
     @Test
     void classifiesNormalizedSpellingsOnTheRoutedPath() throws Exception {
         RoutingFilter filter = new RoutingFilter(properties(INTERNAL),
@@ -117,6 +131,10 @@ class InternalSurfaceConfigurationTest {
         assertThat(internalChain.getRequest()).isNotNull();
     }
 
+    // 【補足】次の 2 テストは警告ログの確認。内部リスナーをループバック以外（10.0.0.8）で待ち受けると、
+    // 内部 API の認証情報が平文（cleartext）でネットワークを流れるため警告を出す。
+    // 2 つ目は、公開リスナーに TLS（SSL）を設定していても内部リスナーには適用されないので、やはり警告することを確認する。
+    // ログは Logback の ListAppender をロガーに一時的に付けてメモリ上に集めて検査する。
     @Test
     void warnsWhenTheInternalListenerLeavesLoopbackWithoutTls() {
         ch.qos.logback.classic.Logger logger =
@@ -173,6 +191,7 @@ class InternalSurfaceConfigurationTest {
         return properties;
     }
 
+    // 【補足】指定パスへの GET を、指定ポートで受信したことにした模擬リクエストを作る。
     private static MockHttpServletRequest request(String path, int port) {
         MockHttpServletRequest request = new MockHttpServletRequest("GET",
                 path);

@@ -10,6 +10,13 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 
+// 【補足】このファイルの役割: ランタイム（エージェント実行環境）の古いバインディングや実行記録を定期削除する
+// JdbcRuntimeRetention（runtimebroker 側の保持期間処理）に対して、「Managed Agent 側でまだ参照されているので
+// 消してはいけない」かどうかを答える参照ガード（ReferenceGuard インターフェースの実装）。
+// server の RuntimeRetentionConfiguration で new され、JdbcRuntimeRetention に渡される。
+// 【補足】runtimebroker モジュールは Managed Agent のテーブル構造を知らないため、ma_* テーブルを見る判定を
+// このクラスに外出し（依存性逆転）している。ガードが true を返したバインディング／実行は削除されずに残る。
+// 【補足】各 SQL は JDBC の生の Connection で実行する（呼び出し元のトランザクション・接続をそのまま使うため）。
 public final class ManagedRuntimeRetentionGuard implements JdbcRuntimeRetention.ReferenceGuard {
     // The plain equalities reach the record's unique key; the binary casts
     // keep the match byte-exact under the PAD SPACE collation.
@@ -21,6 +28,15 @@ public final class ManagedRuntimeRetentionGuard implements JdbcRuntimeRetention.
             + " CAST(record_id AS BINARY(2048)) = CAST(? AS BINARY(2048)) AND"
             + " settled_at IS NOT NULL LIMIT 1";
 
+    // 【補足】ランタイムバインディング（binding_id + 世代 generation）がまだ必要かを判定する。次のどれか 1 つでも
+    // 当てはまれば true（= 保持）:
+    //   1. Runtime Session がまだ実行用ストレージ（execution_storage_id）を持っている
+    //   2. このバインディングを対象とするワークスペース退役操作（WORKSPACE_RETIREMENT）が記録されている
+    //   3. ホスト型クリーンアップの参照（HOSTED_CLEANUP）が残っている
+    //   4. Session ジャーナルのクリーンアップが最新リビジョンまで検証されていない
+    //   5. 子実行（child_run）が未確定
+    //   6. バックグラウンド Shell の子実行が未確定
+    // || の短絡評価により、どれかが true になった時点で残りの SQL は発行しない。
     @Override
     public boolean bindingReferenced(Connection connection, RuntimeBindingRecord binding)
             throws SQLException {
@@ -51,6 +67,10 @@ public final class ManagedRuntimeRetentionGuard implements JdbcRuntimeRetention.
                 binding.getGeneration(), scope.getTenantId(), scope.getWorkspaceId());
     }
 
+    // 【補足】Session ヘッド（ma_session_head）のうち、クリーンアップが最新ジャーナルリビジョンまで追いついて
+    // いない（cleanup_head_revision ≠ journal_revision）かつ、削除済み＆圧縮完了ではないものがあるかを調べる。
+    // 隔離キー（isolationKey）があればそれが 1 つの Session を指すので直接引き、なければ
+    // バインディング上の全 Runtime Session を JOIN で辿る。
     private static boolean unverifiedCleanupHistory(Connection connection, RuntimeBindingRecord binding)
             throws SQLException {
         var request = binding.getRequest();
@@ -77,6 +97,9 @@ public final class ManagedRuntimeRetentionGuard implements JdbcRuntimeRetention.
         // Deduplicate owners by binary identity to avoid scanning a Session for every process.
         // Session を開く際は、呼び出しに対応する :process 行がないことを Shell が起動しなかった証拠
         // として扱う。プロセスごとに Session を走査しないよう、所有者をバイナリ識別子で重複排除する。
+        // 【補足】つまり、未確定のバックグラウンド Shell（task_kind = background_shell）がある Session で
+        // ":process" 付きのツール実行行を消すと、Shell が起動済みだった事実が失われ誤判定につながる。
+        // そのため該当する実行行を持つバインディングは保持する。
         return exists(
                 connection,
                 "SELECT 1 FROM (SELECT DISTINCT e.harness_session_id FROM ma_tool_execution e WHERE"
@@ -100,6 +123,8 @@ public final class ManagedRuntimeRetentionGuard implements JdbcRuntimeRetention.
 
     private static boolean childRunUnsettled(Connection connection, RuntimeBindingRecord binding) throws SQLException {
         String tenantId = binding.getRequest().getScope().getTenantId();
+        // 【補足】バインディングを複数 Session で共有する方式なら、そのバインディング上の全所有 Session を
+        // 列挙して 1 つずつ確認する。共有しない方式なら隔離キー = 唯一の Session ID だけを確認する。
         if (HarnessOwnership.sharesRuntimeSessions(binding.getRequest())) {
             // Guards run before any deletion, and a settled child run cannot reopen, so owners
             // whose Runtime Sessions a later visit removes were already settled.
@@ -148,6 +173,10 @@ public final class ManagedRuntimeRetentionGuard implements JdbcRuntimeRetention.
                         || !sessionId.equals(rows.getString("session_id"))) {
                     return false;
                 }
+                // 【補足】判定:
+                //   - 親も子実行 ID も無い → ルート Session なので子実行の確定待ちは無い（false）
+                //   - 片方だけ有る → 系譜が壊れている／作成途中なので安全側に倒して保持（true）
+                //   - 両方有る → 親 Session 側の child_run レコードが確定済み（settled）でなければ保持
                 String parent = rows.getString("parent_session_id");
                 String run = rows.getString("parent_child_run_id");
                 if (parent == null && run == null) {
@@ -165,6 +194,7 @@ public final class ManagedRuntimeRetentionGuard implements JdbcRuntimeRetention.
         }
     }
 
+    // 【補足】個々のツール実行記録が、出力キャプチャ（ma_output_capture）から参照されていれば保持する。
     @Override
     public boolean executionReferenced(Connection connection, String executionCallId)
             throws SQLException {
@@ -178,6 +208,7 @@ public final class ManagedRuntimeRetentionGuard implements JdbcRuntimeRetention.
         return value == null ? null : value.getBytes(StandardCharsets.UTF_8);
     }
 
+    // 【補足】SQL が 1 行でも返すかどうか。全クエリに 10 秒のタイムアウトを付け、保持処理が長時間ブロックされるのを防ぐ。
     private static boolean exists(Connection connection, String sql, Object... parameters)
             throws SQLException {
         try (var statement = connection.prepareStatement(sql)) {

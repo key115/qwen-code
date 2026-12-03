@@ -34,6 +34,15 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: ManagedSessionResourcesService（control-plane の catalog パッケージ）の単体テスト。
+// このサービスは、セッションが使うスキル・コマンド・MCP サーバーを保存済みの記録（拡張機能の構成バンドル、
+// MCP 設定記録、カタログ）からたどって組み立て、診断用 JSON（ManagedDiagnosticsController 経由）として返す。
+// テストの組み立て方:
+//   - 記録ストア（ManagedExtensionRecordStore）はモックで、記録本体はフィールド resources（Map）に
+//     resource() ヘルパーで登録する。readCommittedResource() は resourceId でこの Map を引く。
+//   - latest() で「最新の構成記録」、selection() で MCP 選択設定、history() で MCP 設定記録の履歴を差し替える。
+// 主に検証する性質: 秘密情報（PRIVATE...）を出さない / 失敗した新しい操作より最後に有効だったバンドルを使う /
+// 件数・バイト数の上限を超えたらエラーではなく partial（部分的）と印を付ける / 権限チェックが先。
 class ManagedSessionResourcesServiceTest {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String DIGEST = "b".repeat(64);
@@ -45,6 +54,10 @@ class ManagedSessionResourcesServiceTest {
     private final Map<String, StoredResource> resources = new LinkedHashMap<>();
     private final ManagedSessionResourcesService service = new ManagedSessionResourcesService(sessions, skills, definitions, records, JSON);
 
+    // 【補足】既定の前提: actor はセッションを閲覧でき、ワークスペースが紐付き、スキル・構成記録・MCP 記録は
+    // いずれも空。readCommittedResource() は resources に登録済みの記録を返し、未登録なら 409 resource_missing
+    // を投げる（「記録が参照しているのに本体が無い」状況を再現するため）。
+    // 257 は MCP 記録の読み出し上限 256 件 + 1 件（上限超えを検知するための番兵）。
     @BeforeEach
     void reader() {
         when(sessions.requireReadableSession("tenant", "actor", "session")).thenReturn(session);
@@ -64,6 +77,12 @@ class ManagedSessionResourcesServiceTest {
         });
     }
 
+    // 【補足】有効（active）なバンドルがあるときの基本形。結果の skills には次の 3 つが順に入る。
+    //   0: ベースのスキル（モデルだけが呼べる model-only）
+    //   1: 拡張機能パッケージのスキル（extensionId 付き）
+    //   2: 拡張機能のコマンド（kind=command、利用者が呼べる）
+    // 拡張機能由来の MCP サーバーは origin=extension、まだ接続状態が分からないので liveState/discovery は unknown。
+    // body・prompt・command などの中身や内部参照（contributionsRef 等）が出力に含まれないことも確認する。
     @Test
     void includesBaseModelOnlySkillsAndActiveExtensionSkillsAndCommandsWithoutPrivateContent() throws Exception {
         when(skills.effective(session)).thenReturn(List.of(Map.of("name", "model-only", "description", "Base",
@@ -96,6 +115,9 @@ class ManagedSessionResourcesServiceTest {
         assertThat(result.toString()).doesNotContain("PRIVATE", "contributionsRef", "definitionDigest", "assetRoot");
     }
 
+    // 【補足】最初のバンドルがまだ準備中（preparing）の間、installedSkills() は空の Optional を返す。
+    // 「インストール済みスキルは 0 件」ではなく「まだ分からない」を意味し、呼び出し側
+    // （ManagedSkillCatalogService）はセッション作成時の初期スキル選択を表示し続けられる。
     @Test
     void firstPreparingBundleKeepsTheInitialSkillSelectionVisible() throws Exception {
         when(session.tenantId()).thenReturn("tenant");
@@ -104,6 +126,9 @@ class ManagedSessionResourcesServiceTest {
         assertThat(service.installedSkills(session)).isEmpty();
     }
 
+    // 【補足】有効なバンドルのうち、セッションのスキル一覧（installedSkills / スラッシュコマンド用カタログ）に
+    // 入るのはスキルだけで、コマンド（commands）は入らないことを確認する。
+    // 実物の ManagedSkillCatalogService を組み立てて、カタログ API 側の結果でも同じになることを見る。
     @Test
     void activeBundleCommandsAreNotSessionSkills() throws Exception {
         when(session.tenantId()).thenReturn("tenant");
@@ -125,6 +150,10 @@ class ManagedSessionResourcesServiceTest {
                 .containsExactly(new WebShellSkill("package-skill", "Package"));
     }
 
+    // 【補足】有効なバンドルが存在すれば、それが初期スキル選択（initialSelection）を完全に置き換えることの確認。
+    // 1. 最初のバンドル: 利用者が呼べる suite:review だけが表示される（user_invocable=false の suite:private は除外）。
+    // 2. 空のバンドル（revision 2）に更新: 一覧は空になり、初期選択やパッケージリポジトリへ戻って補うことはしない。
+    // 「空」と「未確定」を区別しないと、削除したはずのスキルが初期選択から復活してしまう。
     @Test
     void activeBundlesReplaceInitialPinsInTheSlashCatalogEvenWhenEmpty() throws Exception {
         when(session.tenantId()).thenReturn("tenant");
@@ -151,6 +180,9 @@ class ManagedSessionResourcesServiceTest {
         verifyNoInteractions(packages);
     }
 
+    // 【補足】最新の構成記録（revision 2）が失敗（failed）している場合、その記録が持つ previousBundleRef
+    // （wrong）を信用せず、previousRecordRef をたどって最後に active だった記録（revision 1）のバンドルを使う。
+    // 結果は activeOperationPhase=failed を示しつつ、activeConfigRevision=1・サーバー "active" の状態を返す。
     @Test
     void usesTheLastActiveBundleInsteadOfANewerFailedOperationsPreviousBundle() throws Exception {
         ObjectNode active = bundle(1);
@@ -168,6 +200,9 @@ class ManagedSessionResourcesServiceTest {
         assertThat(result.toString()).doesNotContain("wrong");
     }
 
+    // 【補足】独立 MCP 選択（independentMcpSelections）の件数上限の境界値テスト。
+    // 有効 32 件 + 削除済みの墓標（tombstone、state=removed）64 件 = 96 件までは complete、
+    // 墓標が 65 件（計 97 件）になると不正なリソース（invalid_resource）として partial になる。
     @Test
     void boundsRetainedTombstonesInIndependentSelections() throws Exception {
         ObjectNode active = bundle(1);
@@ -185,6 +220,10 @@ class ManagedSessionResourcesServiceTest {
         assertThat(rejected.path("coverageReasons").toString()).contains("invalid_resource");
     }
 
+    // 【補足】構成記録の連鎖（previousRecordRef で過去へたどるリンクリスト）の長さ上限 64 件の境界値テスト。
+    // 1. preparing / failed を交互に 64 件つないだ連鎖は最後までたどれるので complete。
+    // 2. 先頭に 65 件目を足すと上限を超え、configuration_history_limit で partial になる。
+    //    このとき有効なバンドルを推測で作らず、activeConfigRevision は null のままにする。
     @Test
     void boundsTheConfigurationChainAndDoesNotInventAnActiveBundle() throws Exception {
         ObjectNode activeRef = resource("managed-extension-config-bundle", bundle(0));
@@ -205,6 +244,13 @@ class ManagedSessionResourcesServiceTest {
         assertThat(bounded.path("coverageReasons").toString()).contains("configuration_history_limit");
     }
 
+    // 【補足】MCP サーバーの「直近の試行」と「公開済みカタログ」を分けて報告することの確認。
+    // 1. 履歴 = [失敗した試行（revision 2）, 公開済み（revision 1）]: attempt* は 2・failed・outcome_unknown、
+    //    カタログ側（serverRevision/catalogRevision）は 1 のまま。カタログは古い試行のものなので
+    //    historical=true・discovery=stale。inputSchema や headers などの中身は出さない。
+    // 2. 履歴を公開済みだけにすると discovery=complete。
+    // 3. 公開済み記録を released（解放済み）にすると再び stale。
+    // 4. 選択設定で state=removed にすると selectionState=removed がそのまま反映される。
     @Test
     void separatesARecentFailedAttemptFromThePublishedCatalogAndHonorsSelectionAndRelease() throws Exception {
         selection(pin("server").put("state", "enabled"));
@@ -236,6 +282,9 @@ class ManagedSessionResourcesServiceTest {
         assertThat(get().at("/servers/0/selectionState").asText()).isEqualTo("removed");
     }
 
+    // 【補足】hosted-mcp-settings（MCP 選択設定）の有効件数上限 32 件の境界値テスト。
+    // 有効 32 件 + 墓標 1 件は受理（33 件すべて表示）。有効が 33 件になると設定全体を不正として扱い、
+    // servers は空・availability/configCoverage は partial になる（一部だけ表示して誤解させない）。
     @Test
     void readsThirtyTwoLiveSelectionsPlusRetainedTombstonesAndRejectsAnOverfilledLiveCount() throws Exception {
         ObjectNode settings = JSON.createObjectNode().put("kind", "hosted-mcp-settings");
@@ -258,6 +307,9 @@ class ManagedSessionResourcesServiceTest {
         assertThat(rejected.path("servers")).isEmpty();
     }
 
+    // 【補足】MCP 記録が上限 256 件を超えて返ってきた場合（257 件目 = 番兵 sentinel）の扱い。
+    // 履歴は途中で切れているので historyCoverage=partial とし、最新の試行状態（attempt* など）は
+    // 「分からない」として null にする。番兵の記録本体は読まない（読み出し量を上限内に抑えるため）。
     @Test
     void marksAHistoryWindowHistoricalAndDoesNotReadTheSentinel() throws Exception {
         selection(pin("server").put("state", "enabled"));
@@ -277,6 +329,11 @@ class ManagedSessionResourcesServiceTest {
         verify(records, never()).readCommittedResource("tenant", "session", sentinel);
     }
 
+    // 【補足】読み出し上限（8MiB）と出力上限（1MiB）を UTF-8 のバイト数で数えることの確認。
+    // 1. byteLength が 8MiB+1 の構成記録は本体を読まずに resource_read_limit で partial とする。
+    // 2. "界"（UTF-8 で 3 バイト）× 1365 の説明を持つスキル 256 件で出力を膨らませる。文字数でなくバイト数で
+    //    数えないと 1MiB を超えてしまう。スキル一覧を切り詰め（outputTruncated=true）、1MiB 以内に収める。
+    //    切り詰めたのはスキルだけなので、MCP 履歴は complete のまま、試行状態も残る。
     @Test
     void enforcesReadAndOutputBudgetsInUtf8Bytes() throws Exception {
         ObjectNode oversized = resource("managed-config_install", JSON.createObjectNode());
@@ -302,6 +359,9 @@ class ManagedSessionResourcesServiceTest {
         assertThat(truncated.at("/servers/0/releaseState").asText()).isEqualTo("active");
     }
 
+    // 【補足】MCP カタログのツール一覧（capability）を切り詰めた場合は、前のテストと違って履歴に関する主張も
+    // 取り下げる: historyCoverage=partial、試行状態は null、discovery は stale。
+    // ツール一覧が欠けているのに「探索完了・履歴完全」と表示すると誤解を招くため。
     @Test
     void capabilityOutputTruncationRemovesClaimsAboutCompleteHistory() throws Exception {
         selection(pin("server").put("state", "enabled"));
@@ -320,6 +380,9 @@ class ManagedSessionResourcesServiceTest {
         assertThat(truncated.at("/servers/0/discovery/tools").asText()).isEqualTo("stale");
     }
 
+    // 【補足】2 点を確認する。
+    // - 閲覧できない actor（denied）なら 404 を返し、スキル・定義・記録の読み出しを一切行わない。
+    // - 何も無いセッションは available（空の一覧）、ワークスペースが無いセッションは unsupported と区別する。
     @Test
     void authorizesBeforeReadingAndDistinguishesUnsupportedFromAnEmptyInventory() {
         when(sessions.requireReadableSession("tenant", "denied", "session"))
@@ -337,16 +400,20 @@ class ManagedSessionResourcesServiceTest {
         return service.get("tenant", "actor", "session");
     }
 
+    // 【補足】以下はテストデータ組み立て用ヘルパー。
+    // latest(): 渡した記録を「最新の構成記録」として diagnosticConfigRef() が返すようにする。
     private void latest(ObjectNode config) throws Exception {
         when(records.diagnosticConfigRef("tenant", "session")).thenReturn(Optional.of(resource("managed-config_install", config)));
     }
 
+    // 【補足】selection(): MCP サーバー 1 件だけを選択した hosted-mcp-settings を最新の構成記録にする。
     private void selection(ObjectNode pin) throws Exception {
         ObjectNode settings = JSON.createObjectNode().put("kind", "hosted-mcp-settings");
         settings.putArray("servers").add(pin);
         latest(settings);
     }
 
+    // 【補足】history(): MCP 設定記録の履歴（新しい順）を差し替える。ObjectNode... は Java の可変長引数。
     private void history(ObjectNode... recordsToSave) throws Exception {
         List<JsonNode> refs = new ArrayList<>();
         for (ObjectNode record : recordsToSave) {
@@ -355,6 +422,9 @@ class ManagedSessionResourcesServiceTest {
         when(records.diagnosticMcpRecordRefs("tenant", "session", 257)).thenReturn(refs);
     }
 
+    // 【補足】resource(): 値を JSON バイト列にして SHA-256 ダイジェストを計算し、resources に本体を登録したうえで、
+    // 本番の記録が持つのと同じ形の参照（resourceId・kind・byteLength・digest）を返す。
+    // サービスは参照の byteLength で読み出し量を見積もり、digest で本体の正しさを確かめる。
     private ObjectNode resource(String kind, JsonNode value) throws Exception {
         byte[] bytes = JSON.writeValueAsBytes(value);
         String digest = DigestUtils.sha256Hex(bytes);
@@ -364,6 +434,8 @@ class ManagedSessionResourcesServiceTest {
                 .put("byteLength", bytes.length).put("digest", digest);
     }
 
+    // 【補足】contributions(): 拡張機能の提供物（skills/commands/mcpServers）を、パーツ 1 個 + マニフェストという
+    // 本番と同じ 2 段構成で登録し、マニフェストへの参照を返す。readExtensionContributions() は元の値を返すようにする。
     private ObjectNode contributions(ObjectNode value) throws Exception {
         ObjectNode part = resource("managed-extension-contributions-part", value);
         ObjectNode manifest = JSON.createObjectNode().put("kind", "managed-extension-contributions").put("formatVersion", 1)
@@ -374,6 +446,9 @@ class ManagedSessionResourcesServiceTest {
         return ref;
     }
 
+    // 【補足】pin(): MCP サーバーを ID・リビジョン・定義ダイジェストで固定（pin）する参照。
+    // bundle(): 空の拡張機能構成バンドル。addSelections(): 先頭だけ enabled、残りの有効分は disabled、
+    // それ以降は removed（墓標）の独立 MCP 選択を指定件数ずつ追加する。
     private static ObjectNode pin(String id) {
         return JSON.createObjectNode().put("serverId", id).put("serverRevision", 1).put("definitionDigest", DIGEST);
     }
@@ -393,6 +468,10 @@ class ManagedSessionResourcesServiceTest {
         }
     }
 
+    // 【補足】config(): 拡張機能構成の操作記録（hosted-extension-config）を作る。
+    //   previous: 1 つ前の記録への参照（連鎖をたどるため）、bundle: この操作で有効になったバンドル、
+    //   baseline: 操作前のバンドル（previousBundleRef）。phase が active なら段階実行・有効化の確認応答（ack）を
+    //   2 件ずつ付け、failed なら error を付ける。サービスの記録検証を通る最小限の完全な形にしてある。
     private ObjectNode config(int recordRevision, int configRevision, String phase, JsonNode previous, JsonNode bundle, JsonNode baseline) throws Exception {
         String operation = "12345678-1234-4234-8234-" + String.format("%012d", configRevision);
         ObjectNode value = JSON.createObjectNode().put("kind", "hosted-extension-config").put("formatVersion", 1)
@@ -421,6 +500,7 @@ class ManagedSessionResourcesServiceTest {
         return value;
     }
 
+    // 【補足】catalog(): MCP カタログ本体。出力に出てはいけない inputSchema の中身と headers に "PRIVATE" を入れてある。
     private static ObjectNode catalog(int revision) {
         ObjectNode value = JSON.createObjectNode().put("serverId", "server").put("serverRevision", 1)
                 .put("definitionDigest", DIGEST).put("configRevision", revision).put("connectionGeneration", 1).put("catalogRevision", 1);
@@ -432,6 +512,8 @@ class ManagedSessionResourcesServiceTest {
         return value;
     }
 
+    // 【補足】configuration(): MCP 設定記録。catalog を渡すと「接続が確立しカタログ公開済み（settled）」、
+    // null なら「受理されただけ（admitted / intent）」の状態になる。
     private static ObjectNode configuration(int revision, JsonNode catalog) throws Exception {
         ObjectNode value = (ObjectNode) JSON.readTree("""
                 {"configurationId":"configure-1","runtimeSessionId":"mcp:session","serverId":"server","serverRevision":1,

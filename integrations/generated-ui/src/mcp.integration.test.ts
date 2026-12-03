@@ -3,6 +3,13 @@
  * Copyright 2026 Qwen Team
  * SPDX-License-Identifier: Apache-2.0
  */
+// 【補足】このファイルの役割: ビルド済みの Generated UI MCP サーバー（dist/main.js・dist/bundled-main.js）を
+// 実際に子プロセスとして起動し、MCP クライアントから stdio 経由で呼び出す結合テスト（integration test）。
+// 単体テスト（contracts.test.ts / check.test.ts）では確かめられない次の点を検証する:
+//   - ツール一覧・入力スキーマ・App リソース（HTML）が正しく公開されるか
+//   - サーバー側事前チェック（VIEW_ERROR）や入力検証エラー（INVALID_DOCUMENT）が短く安全なメッセージで返るか
+//   - ビルド成果物を別ディレクトリへ移したり npm pack したりしても node_modules なしで動くか
+// 実行前に `npm run build` で dist/ を作っておく必要がある。モックは使わず、本物のプロセスと通信する。
 import { execFileSync } from 'node:child_process';
 import { cp, mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -23,10 +30,14 @@ import {
   type ShowInput,
 } from './contracts.js';
 
+// 【補足】packageRoot はパッケージのルート（src/ の 1 つ上）。fileURLToPath(new URL(...)) は
+// ESM で「このファイルからの相対パス」を OS のファイルパスに変換する定石。
+// directories / clients は各テストで作った一時ディレクトリと MCP クライアントを記録し、afterEach で後片付けする。
 const packageRoot = fileURLToPath(new URL('../', import.meta.url));
 const bundle = join(packageRoot, 'dist/main.js');
 const directories: string[] = [];
 const clients: Client[] = [];
+// 【補足】正常に表示できる入力例（作業者数 × 25 を容量として表示する）。多くのテストで共通に使う。
 const input: ShowInput = {
   title: 'Capacity estimate',
   summary: 'An illustrative local calculation; adjust inputs to compare.',
@@ -36,12 +47,17 @@ const input: ShowInput = {
     'function update(){ui.text("capacity", String(Number(ui.input("workers").value)*25));} ui.on("workers","input",update); update();',
 };
 
+// 【補足】OS の一時ディレクトリ内に作業用ディレクトリを作るヘルパー。サーバーの cwd（作業ディレクトリ）に使い、
+// サーバーがワークスペースにファイルを書かないことの確認にも使う。
 async function temporary(): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), 'qwen-generated-ui-'));
   directories.push(directory);
   return directory;
 }
 
+// 【補足】サーバー（既定は dist/main.js）を Node の子プロセスとして起動し、stdio で接続した MCP クライアントを返す。
+// env: {} で環境変数を空にし、資格情報や設定用の環境変数なしで動くことを確かめている。
+// process.execPath は現在実行中の node バイナリのパス。
 async function connect(cwd: string, path = bundle): Promise<Client> {
   const client = new Client({ name: 'generated-ui-test', version: '1.0.0' });
   clients.push(client);
@@ -57,6 +73,8 @@ async function connect(cwd: string, path = bundle): Promise<Client> {
   return client;
 }
 
+// 【補足】generated_ui_show ツールを呼ぶヘルパー。どの結果（エラー結果を含む）も、
+// サイズ予算（24,000 文字かつ 24,000 UTF-8 バイト）以内であることを毎回確認する。
 async function show(client: Client, args: unknown): Promise<CallToolResult> {
   const result = (await client.callTool({
     name: 'generated_ui_show',
@@ -69,6 +87,8 @@ async function show(client: Client, args: unknown): Promise<CallToolResult> {
   return result;
 }
 
+// 【補足】各テスト後に、開いたクライアント（＝子プロセス）をすべて閉じ、一時ディレクトリを削除する。
+// splice(0) は配列を空にしつつ中身を取り出す書き方。
 afterEach(async () => {
   await Promise.all(clients.splice(0).map((client) => client.close()));
   await Promise.all(
@@ -79,6 +99,12 @@ afterEach(async () => {
 });
 
 describe('built generated UI MCP artifact', () => {
+  // 【補足】2 種類のエントリーポイントを同じ観点で検証するパラメータ化テスト（$entry はタイトル内の置換）:
+  //   - main.js: 手動インストール版拡張（従来の APP_URI。カード状態・copy/download・revises 非対応の説明）
+  //   - bundled-main.js: Qwen Code 同梱版（BUNDLED_APP_URI。状態保存・copy/download・revises 対応の説明）
+  // ツールの説明文、入力スキーマ（各フィールドの上限）、読み取り専用のアノテーション、
+  // App リソース（MIME タイプ、外部接続をすべて禁止する CSP、1 MiB 以内）を確認し、
+  // 最後に、もう一方の URI のリソースは読めない（エントリーごとに 1 つだけ公開する）ことを確かめる。
   it.each([
     { entry: 'main.js', appUri: APP_URI },
     { entry: 'bundled-main.js', appUri: BUNDLED_APP_URI },
@@ -161,6 +187,10 @@ describe('built generated UI MCP artifact', () => {
     },
   );
 
+  // 【補足】同梱版の配置（bundled-main.js を main.js として、app.html・skills・ライセンス表記と一緒にコピー）を、
+  // 空白や中国語を含むパスへ移しても node_modules なしで動くことを確認する。
+  // Qwen Code の製品パッケージに組み込まれたときの配置を再現している。
+  // THIRD_PARTY_NOTICES.txt に同梱ライブラリのライセンスが含まれていることも検証する。
   it('runs the built-in assets from a relocated directory without node_modules', async () => {
     const output = join(
       await temporary(),
@@ -201,6 +231,8 @@ describe('built generated UI MCP artifact', () => {
     expect(await readdir(output)).not.toContain('node_modules');
   });
 
+  // 【補足】初期計算が失敗するビュー（未定義の変数 workers）は、表示されずに isError: true で拒否され、
+  // エラー内容・位置と「5 フィールドすべてを付けて再度呼ぶように」という指示がモデルに返されることを確認する。
   it('rejects a view whose initial calculation fails and names the error', async () => {
     const client = await connect(await temporary());
     const result = await show(client, {
@@ -218,6 +250,9 @@ describe('built generated UI MCP artifact', () => {
     });
   });
 
+  // 【補足】カードの改訂（revises）が事前チェックで失敗した場合、エラーメッセージで
+  // 「revises は元のカード ID のままにする」ようモデルに指示し、修正後の再呼び出しで改訂が成功することを確認する。
+  // モデルが再試行時に revises を落とすと、元カードの置き換えにならず別カードになってしまうため。
   it('names the original card when a revision needs to be retried', async () => {
     const client = await connect(
       await temporary(),
@@ -245,6 +280,13 @@ describe('built generated UI MCP artifact', () => {
     expect(parseToolResult(corrected)).toMatchObject({ revises: cardId });
   });
 
+  // 【補足】並行して作った 2 枚のカードが互いに影響しないこと、App リソースやワークスペースを変更しないことを確認する:
+  //   1. 2 枚を Promise.all で同時に作り、それぞれの内容・documentId が別であること
+  //   2. App リソース（HTML）は呼び出し前と同一で、カード内容を含まないこと（カードごとの差分は結果側にだけ載る）
+  //   3. 同じ内容をもう一度作ると documentId は同じ、cardId は別
+  //   4. cwd（root）にファイルが作られていないこと
+  //   5. ホストへ渡す表示データ（HTML + 結果 + 引数）が 2 MiB 未満に収まること
+  //   6. サーバーを再起動しても同じ内容から同じ documentId が作られる（状態を持たない決定的なハッシュ）
   it('keeps concurrent cards independent without mutating the resource or workspace', async () => {
     const root = await temporary();
     const client = await connect(root);
@@ -291,6 +333,8 @@ describe('built generated UI MCP artifact', () => {
     );
   });
 
+  // 【補足】生成ソース（HTML/JS）が公開部分（content と structuredContent）に漏れず、_meta にだけ入ること、
+  // 中国語や絵文字が往復で壊れないことを確認する。
   it('keeps generated source out of the public summary and round-trips Unicode', async () => {
     const client = await connect(await temporary());
     const candidate = {
@@ -312,6 +356,9 @@ describe('built generated UI MCP artifact', () => {
     expect(result._meta).toHaveProperty(META_KEY);
   });
 
+  // 【補足】不正・過大な入力（空オブジェクト、空タイトル、型違い、上限超え、バイト数超過、エスケープで膨らむ文字、
+  // 巨大な未知キー）は、短い（512 文字未満）エラーで拒否し、部分的なスナップショット（_meta / structuredContent）を返さない。
+  // エラーメッセージに攻撃者由来の値（UNTRUSTED_ キー）を反射しないことも確認する。最後に、拒否後も正常に動くことを確かめる。
   it('rejects invalid or oversized candidates with short errors and no partial snapshot', async () => {
     const client = await connect(await temporary());
     const candidates = [
@@ -347,6 +394,12 @@ describe('built generated UI MCP artifact', () => {
     expect(parseToolResult(await show(client, input))).toMatchObject(input);
   });
 
+  // 【補足】npm pack で実際に配布パッケージを作り、ソースツリーの外で展開して動かす。手順:
+  //   1. npm の CLI を探す（npm 経由で実行中なら npm_execpath、Windows では node 同梱の npm-cli.js、それ以外は PATH の npm）
+  //   2. npm pack --json でパッケージを作り、含まれるファイル一覧を確認（dist/・マニフェスト・スキルを含み、src/ と node_modules/ を含まない）
+  //   3. tar で展開し、展開先の dist/main.js を起動してツール呼び出しとリソース読み取りができることを確認
+  //   4. qwen-extension.json が generated_ui_show だけを公開する設定になっていること
+  // 第 3 引数 45_000 はこのテストのタイムアウト（ミリ秒）。pack と展開に時間がかかるため延長している。
   it('runs the packed extension outside the source tree without node_modules', async () => {
     const output = await temporary();
     const packageManagerCli = process.env['npm_execpath'];

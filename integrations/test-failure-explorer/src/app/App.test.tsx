@@ -5,6 +5,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: app/App.tsx の ReportApp（MCP App の画面本体となる React コンポーネント）の単体テスト。
+// 1 行目の特殊コメントで jsdom（ブラウザ DOM の模擬）環境を使い、本物の React で描画して DOM を検査する。
+// サーバーや MCP ホストは使わず、ReportApp に渡す props を差し替えて振る舞いを確かめる:
+//   - report: 表示データ（ShowData。ヘルパー report() / generatedReport() で作る）
+//   - query: test_report_query を呼ぶ関数のモック（未指定＝ホストがクエリ不可の「読み取り専用」状態）
+//   - sendAnalysis: 分析依頼をホストへ送る関数のモック（未指定＝コピーでの受け渡しのみ）
+// 重点的に検証すること:
+//   - 非同期の競合: 古い応答が新しい表示を上書きしない、不要になった要求を AbortSignal で中断する
+//   - 失敗とデータ無しの区別、接続喪失時に保存済みの証拠を残す
+//   - レポート由来・モデル由来の文字列を HTML として解釈せずテキストとして表示する（XSS 防止）
+//   - 分析依頼は明示的なクリックでのみ 1 回送り、自動再送しない。完了を偽って表示しない
+// 前半の describe('ReportApp') は固定ビュー、後半の describe('generated report views') は LLM 提案の生成ビューの検証。
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -21,10 +33,14 @@ import type { ViewSection } from '../view-spec.js';
 import { ReportApp } from './App.js';
 import type { SendAnalysis } from './analysis-request.js';
 
+// 【補足】React の act() を使うテスト環境であることを React に知らせるフラグ（無いと act 関連の警告が出る）。
+// globalThis を型アサーション（as）で必要なプロパティを持つ型として扱っている。
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
 
+// 【補足】reportId は共通のレポート ID、Query は ReportApp の query props の関数型。
+// mounted は描画したルートとコンテナを記録し、afterEach でアンマウント・DOM から除去する（テスト間の干渉防止）。
 const reportId = `r1_${'a'.repeat(64)}`;
 type Query = (query: ReportQuery, signal: AbortSignal) => Promise<QueryData>;
 const mounted: Array<{ root: Root; container: HTMLElement }> = [];
@@ -36,6 +52,8 @@ afterEach(() => {
   }
 });
 
+// 【補足】一覧の 1 項目（ItemHeader）を作るヘルパー。既定は失敗したテストケース f0:a<index>。
+// overrides で一部のプロパティだけ上書きできる（Partial<T> は T の全プロパティを省略可能にした型）。
 function entry(index: number, overrides: Partial<ItemHeader> = {}): ItemHeader {
   return {
     itemId: `f0:a${index}`,
@@ -50,6 +68,7 @@ function entry(index: number, overrides: Partial<ItemHeader> = {}): ItemHeader {
   };
 }
 
+// 【補足】一覧クエリの応答（ListData）を作るヘルパー。既定は failures コレクションの 2 件で、次ページなし。
 function list(overrides: Partial<ListData> = {}): ListData {
   return {
     protocolVersion: 1,
@@ -66,6 +85,8 @@ function list(overrides: Partial<ListData> = {}): ListData {
   };
 }
 
+// 【補足】固定ビューの表示データ（ShowData）を作るヘルパー。サーバーの summary（出自・申告値・計算値・上限）と
+// 最初のページを含む。provenance の各値が 'unknown' なのは「レポートだけからは分からない」ことを表すため。
 function report(overrides: Partial<ShowData> = {}): ShowData {
   return {
     protocolVersion: 1,
@@ -125,6 +146,7 @@ function report(overrides: Partial<ShowData> = {}): ShowData {
   };
 }
 
+// 【補足】詳細クエリの応答（DetailData）を作るヘルパー。既定は f0:a0 の診断テキスト（18 文字、続きなし）。
 function detail(overrides: Partial<DetailData> = {}): DetailData {
   return {
     protocolVersion: 1,
@@ -141,6 +163,7 @@ function detail(overrides: Partial<DetailData> = {}): DetailData {
   };
 }
 
+// 【補足】生成ビュー（mode: 'generated'）の表示データを作るヘルパー。sections に ViewSpec のセクションを渡す。
 function generatedReport(
   sections: ViewSection[],
   overrides: Partial<ShowData> = {},
@@ -152,6 +175,8 @@ function generatedReport(
   });
 }
 
+// 【補足】生成ビューのセクション例: グループ化なしの失敗一覧（列はタイトル・パス・ステータス）と、
+// 2 つの原因仮説グループ（'Shared setup' は 2 件、'File setup' は 1 件の失敗を参照。f1:error は重複して参照される）。
 const generatedList: ViewSection = {
   kind: 'failure-list',
   groupBy: 'none',
@@ -173,6 +198,9 @@ const generatedGroups: ViewSection = {
   ],
 };
 
+// 【補足】ReportApp を新しいコンテナに描画するヘルパー。戻り値の rerender で props（query・接続通知・sendAnalysis）を
+// 差し替えて再描画でき、接続喪失や機能の消失を模擬できる。nextSendAnalysis に null を渡すと sendAnalysis を外す
+// （undefined だと「元のまま」を意味する既定値になるため、明示的に外すのに null を使う）。
 function render(query?: Query, data = report(), sendAnalysis?: SendAnalysis) {
   const container = globalThis.document.createElement('div');
   globalThis.document.body.appendChild(container);
@@ -204,6 +232,7 @@ function render(query?: Query, data = report(), sendAnalysis?: SendAnalysis) {
   };
 }
 
+// 【補足】aria-label または表示テキストでボタンを探すヘルパー。見つからなければ例外にしてテストを失敗させる。
 function button(container: HTMLElement, label: string): HTMLButtonElement {
   const result = Array.from(container.querySelectorAll('button')).find(
     (candidate) =>
@@ -214,10 +243,12 @@ function button(container: HTMLElement, label: string): HTMLButtonElement {
   return result;
 }
 
+// 【補足】ボタンをクリックし、act() で React の状態更新と非同期処理（Promise の解決）を完了させてから戻る。
 async function click(container: HTMLElement, label: string) {
   await act(async () => button(container, label).click());
 }
 
+// 【補足】一覧の index 番目の項目ボタン（.entry-button）をクリックして詳細を開く。
 async function openEntry(container: HTMLElement, index: number) {
   const target =
     container.querySelectorAll<HTMLButtonElement>('.entry-button')[index];
@@ -225,6 +256,9 @@ async function openEntry(container: HTMLElement, index: number) {
   await act(async () => target.click());
 }
 
+// 【補足】検索欄に文字を入力したことにするヘルパー。React は value プロパティのセッターを監視しているため、
+// HTMLInputElement.prototype の本来のセッターを直接呼んで値を設定し、input イベントを発火させる
+// （input.value = ... と書くだけでは React が変更を検知しない、というテストでよく使う手法）。
 function inputText(container: HTMLElement, value: string) {
   const input = container.querySelector<HTMLInputElement>(
     'input[type="search"]',
@@ -239,6 +273,9 @@ function inputText(container: HTMLElement, value: string) {
   });
 }
 
+// 【補足】外から resolve / reject できる Promise を作るヘルパー（いわゆる deferred）。
+// 応答が返るタイミングをテストで制御し、「古い応答が後から届く」などの競合状態を再現するのに使う。
+// `let resolve!:` の ! は「後で必ず代入される」ことをコンパイラに伝える明確な代入アサーション。
 function deferred<T = QueryData>() {
   let resolve!: (data: T) => void;
   let reject!: (error: Error) => void;
@@ -249,7 +286,11 @@ function deferred<T = QueryData>() {
   return { promise, resolve, reject };
 }
 
+// 【補足】固定ビュー（および共通機能）の ReportApp のテスト群。
 describe('ReportApp', () => {
+  // 【補足】query が無い（ホストがサーバーツールを呼べない）状態でも、保存済みの証拠を表示することを確認する:
+  // 元ファイルのパスとハッシュ、出自（終了コード・完全性・コミット・未処理エラーがいずれも不明）、
+  // 申告値と計算値、6 種類のステータス件数、「Read-only saved result」の表示、最初のページの項目。検索などの操作は無効。
   it('renders saved evidence and all assertion statuses without a query capability', () => {
     const { container } = render();
     expect(container.textContent).toContain('reports/vitest.json');
@@ -268,6 +309,9 @@ describe('ReportApp', () => {
     expect(button(container, 'Assertions').disabled).toBe(true);
   });
 
+  // 【補足】検索は入力しただけでは送られず、Search ボタンを押したときだけ送られる。
+  // 正規表現風の文字列 '[needle].*' もそのままリテラルとして送り、スナップショット全体（まだ表示していない項目 50 を含む）を検索する。
+  // 結果の件数表示（「1–1 of 1 matched」「2 in report」）も確認する。
   it('only submits literal whole-report searches explicitly, including unseen entries', async () => {
     const query = vi
       .fn<Query>()
@@ -291,6 +335,9 @@ describe('ReportApp', () => {
     expect(container.textContent).toContain('2 in report');
   });
 
+  // 【補足】ページ送りでは、UI 側で offset を計算せず、サーバーが返した nextOffset を使う
+  // （予算に合わせてページごとの件数が変わるため、2 → 3 のように不均一になる）。
+  // 「前へ」では記録しておいた直前ページの正確な offset（2）に戻ることを確認する。
   it('uses server-provided offsets for uneven list pages and returns to the exact previous page', async () => {
     const firstPage = list({ matchedCount: 40, nextOffset: 2 });
     const query = vi
@@ -334,6 +381,8 @@ describe('ReportApp', () => {
     expect(container.textContent).toContain('3–3 of 40 matched');
   });
 
+  // 【補足】コレクションを素早く切り替えた場合（Assertions → File errors）、最初の要求は中断され、
+  // 後から届いた古い応答（'Stale assertion'）が最新の結果（'Current file error'）を上書きしないことを確認する。
   it('does not allow a stale collection reply to replace the latest result', async () => {
     const older = deferred();
     const newer = deferred();
@@ -376,6 +425,9 @@ describe('ReportApp', () => {
     );
   });
 
+  // 【補足】コレクションを切り替えると、そのコレクションで使えないステータス絞り込み（skipped）を外し、
+  // 選択肢も変わる（file-errors: all/failed/passed、failures: all/failed）ことを確認する。
+  // select.value を設定して change イベントを発火させるのは、利用者の選択操作の模擬。
   it('clears incompatible status filters when changing collections', async () => {
     const query = vi.fn<Query>().mockImplementation(async (request) =>
       list({
@@ -406,6 +458,11 @@ describe('ReportApp', () => {
     ]);
   });
 
+  // 【補足】詳細表示と一覧の要求は独立して管理される。手順:
+  //   1. 項目 0 の詳細を開く（フォーカスが詳細ペインの見出しへ移る＝アクセシビリティ対応）
+  //   2. 項目 1 を開くと項目 0 の詳細要求は中断される。戻るとフォーカスが一覧の見出しへ戻る
+  //   3. 項目 1 を開いたまま Assertions に切り替えても、詳細要求（項目 1）と一覧要求は中断されない
+  //   4. 古い詳細（'Old diagnostics'）が後から届いても無視され、現在の詳細が表示される
   it('cancels stale details while leaving the independent list request active', async () => {
     const first = deferred();
     const second = deferred();
@@ -449,6 +506,9 @@ describe('ReportApp', () => {
     );
   });
 
+  // 【補足】詳細の各フィールド（diagnostics / path）は別々にページングされ、
+  // 取得に失敗した断片（path の offset 4）だけを Retry で再要求することを確認する。
+  // フィールドを切り替えて戻ったときは、取得済みの断片をキャッシュから表示し、再要求しない（合計 5 回の呼び出し）。
   it('pages each detail field independently and retries the failed fragment', async () => {
     const query = vi
       .fn<Query>()
@@ -500,6 +560,8 @@ describe('ReportApp', () => {
     expect(query).toHaveBeenCalledTimes(5);
   });
 
+  // 【補足】スナップショットが消えた（REPORT_UNAVAILABLE）エラーのとき、エラー内容を表示しつつ既知の概要情報は残し、
+  // 「一致なし」「失敗なし」と誤って表示しない（エラーを空の結果として扱わない）。再試行ボタンは有効。
   it('retains known summary facts on missing snapshot errors and does not claim an empty result', async () => {
     const query = vi
       .fn<Query>()
@@ -514,6 +576,8 @@ describe('ReportApp', () => {
     expect(button(container, 'Retry entries').disabled).toBe(false);
   });
 
+  // 【補足】クエリ機能が失われた（rerender で query を undefined にし、接続喪失の通知を渡す）とき、
+  // 進行中の要求を中断し、保存済みの最初のページ（Failures）に戻す。中断後に届いた応答（Failure 9）は無視される。
   it('restores the saved first page when the query capability disappears, ignoring pending replies', async () => {
     const pending = deferred();
     const query = vi.fn<Query>().mockReturnValue(pending.promise);
@@ -533,6 +597,11 @@ describe('ReportApp', () => {
     expect(container.textContent).toContain('Failure 0');
   });
 
+  // 【補足】次の 4 つの「表示する項目が無い」状況を、それぞれ異なるメッセージで区別することを確認する:
+  //   1. テストケースもファイルエラーも 1 件も無いレポート
+  //   2. 失敗が 0 件の（すべて成功した）レポート
+  //   3. 最初のページが省略された結果（予算超過で firstPage を含められなかった）
+  //   4. 検索条件に一致するものが無い
   it('distinguishes an empty report, a passing report, no matches and an omitted first page', async () => {
     const empty = report({
       firstPage: list({ matchedCount: 0, returnedCount: 0, items: [] }),
@@ -570,6 +639,11 @@ describe('ReportApp', () => {
     );
   });
 
+  // 【補足】失敗項目の選択（チェックボックス）について:
+  //   - 21 件をすべてクリックしても 20 件までしか選べず、21 件目は無効化される
+  //   - コピー用の依頼文（textarea）には reportId と項目 ID だけを含め、タイトル（インジェクション文を含む）やパスは含めない
+  //   - 次のページへ移っても選択は保持され、上限到達中は新しい項目も選べない
+  //   - 選択を解除すると再び選べるようになり、依頼文は消える
   it('keeps failed selections across pages, limits them to 20 and copies only identities', async () => {
     const firstPage = list({
       matchedCount: 22,
@@ -625,6 +699,8 @@ describe('ReportApp', () => {
     expect(container.querySelector('textarea')).toBeNull();
   });
 
+  // 【補足】悪意ある文字列（img の onerror、script タグ、URL）を、一覧・詳細とも HTML 要素としてではなく
+  // 文字どおりのテキストとして表示する（img/script/a/iframe 要素が 0 個）。成功した項目は選択できない。
   it('renders hostile report strings as inert text and keeps passed entries unselectable', async () => {
     const hostile =
       '<img src="https://example.test/x" onerror="alert(1)"><script>bad()</script>';
@@ -660,6 +736,8 @@ describe('ReportApp', () => {
     ).toBe(true);
   });
 
+  // 【補足】アンマウント（カードの破棄）時に、詳細と一覧の両方の要求を中断し、
+  // その後に届いた失敗を無視する（破棄済みのコンポーネントに何も描画しない）ことを確認する。
   it('aborts both request categories on unmount and ignores later failures', async () => {
     const one = deferred();
     const two = deferred();
@@ -682,6 +760,9 @@ describe('ReportApp', () => {
     expect(container.textContent).toBe('');
   });
 
+  // 【補足】ホストがメッセージ送信に対応しない（sendAnalysis なし）場合も、依頼文を手動でコピーする手段は残る:
+  // 送信ボタンは出ず、textarea に読み取り専用の依頼文（reportId と ID のみ、パスは含まない）があり、
+  // 「Select request text」でフォーカスを移して全選択しやすくする。
   it('keeps manual copying available without message capability', async () => {
     const { container } = render();
     await act(async () =>
@@ -702,6 +783,12 @@ describe('ReportApp', () => {
     );
   });
 
+  // 【補足】分析依頼の送信ボタンの振る舞いを検証する:
+  //   - 選択しただけでは送らない。クリック時にだけ送る
+  //   - 同期的な 2 連打でも送信は 1 回だけ（state の更新を待たずに二重送信を防ぐ必要がある）
+  //   - 送信中はボタンと選択解除を無効化するが、検索は使える。ホスト側で確認するよう案内する
+  //   - 受理されたら「デーモンが受理した」とだけ表示し、分析の完了は主張しない
+  //   - 接続が閉じて sendAnalysis が外れても、受理済みの表示は残る
   it('requests review only on click, synchronously prevents duplicates, and reports acceptance without claiming completion', async () => {
     const pending = deferred<{ isError?: boolean }>();
     const sendAnalysis = vi.fn<SendAnalysis>().mockReturnValue(pending.promise);
@@ -734,6 +821,8 @@ describe('ReportApp', () => {
     expect(sendAnalysis).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】ホストの拒否（isError: true）とタイムアウト例外のそれぞれで、受理を確認できなかった旨の固定メッセージを
+  // role="status" 領域に表示し、依頼文は残し、検索や再描画の後も自動的に再送しないことを確認する。
   it.each(['host rejection', 'RPC timeout'] as const)(
     'keeps %s unconfirmed and does not retry on its own',
     async (outcome) => {
@@ -762,6 +851,8 @@ describe('ReportApp', () => {
     },
   );
 
+  // 【補足】送信中に「Cancel request」を押すと送信のシグナルを中断し、「受理されたかは不明」と表示する。
+  // その後に送信が成功で完了しても「受理された」に書き換えず、自動再送もしない（実際にはホストへ届いている可能性があるため）。
   it('cancels the pending RPC and ignores a later success without automatically resending', async () => {
     const pending = deferred<{ isError?: boolean }>();
     const sendAnalysis = vi.fn<SendAnalysis>().mockReturnValue(pending.promise);
@@ -783,6 +874,8 @@ describe('ReportApp', () => {
     expect(sendAnalysis).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】送信中に接続が失われる（sendAnalysis が外れる）と送信を中断し、「受理は不明」と表示して依頼文を残す。
+  // 再接続（sendAnalysis が戻る）しても、中断した依頼を自動で再送しないことを確認する。
   it('aborts review when the connection disappears and does not replay it on reconnection', async () => {
     const pending = deferred<{ isError?: boolean }>();
     const sendAnalysis = vi.fn<SendAnalysis>().mockReturnValue(pending.promise);
@@ -805,6 +898,7 @@ describe('ReportApp', () => {
     expect(container.textContent).not.toContain('daemon accepted');
   });
 
+  // 【補足】送信中にカードが破棄（アンマウント）されると送信を中断し、その後の拒否を無視する（DOM は空のまま）。
   it('aborts pending analysis on teardown and ignores its later rejection', async () => {
     const pending = deferred<{ isError?: boolean }>();
     const sendAnalysis = vi.fn<SendAnalysis>().mockReturnValue(pending.promise);
@@ -823,7 +917,14 @@ describe('ReportApp', () => {
   });
 });
 
+// 【補足】LLM が提案した生成ビュー（ViewSpec）の描画に関するテスト群。
 describe('generated report views', () => {
+  // 【補足】生成ビューの描画を検証する:
+  //   - セクションは ViewSpec に書かれた順序で並び、一覧の列も指定順（duration・status・title）。指定されていない列（パス）は出さない
+  //   - evidence セクションには保存済みの初期詳細（initialDetail）を表示し、追加のクエリは送らない
+  //   - 件数はモデルの主張ではなくサーバーの正規の集計値を表示する
+  //   - 仮説グループが覆う失敗数は重複を除いて数える（f0:a0 と f1:error で 2 / 3）。仮説は「確定した原因ではない」と明記する
+  //   - initialTextFilter は検索欄の初期値として反映される
   it('renders sections and columns in spec order with canonical counts and deduplicated hypothesis coverage', () => {
     const query = vi.fn<Query>();
     const data = generatedReport(
@@ -887,6 +988,9 @@ describe('generated report views', () => {
     expect(query).not.toHaveBeenCalled();
   });
 
+  // 【補足】ファイル別グループ化は「現在のページ内」の項目だけを対象にし、パスのプレビュー（省略表示）が同じでも
+  // ファイル ID（f0 / f1）で区別することを確認する。省略後の文字列で比べると別ファイルが混ざってしまうため。
+  // レポート全体の件数とページ内の件数を区別して表示することも確認する。
   it('groups only the current page by file identity even when path previews are identical', () => {
     const samePreview = { text: 'test/' + 'x'.repeat(315), truncated: true };
     const data = generatedReport(
@@ -921,6 +1025,8 @@ describe('generated report views', () => {
     expect(container.textContent).toContain('1–3 of 40 matched');
   });
 
+  // 【補足】生成ビューに概要セクションが無くても、出自情報・整合性の警告・「全失敗」への導線は必ず表示する。
+  // モデルのレイアウト次第で重要な注意情報が隠れないようにするため。query が無いので全失敗ボタンは無効。
   it('keeps provenance, integrity warnings and all-failures access when summary sections are omitted', () => {
     const data = generatedReport([generatedList]);
     data.summary.consistencyWarningCount = 1;
@@ -939,6 +1045,9 @@ describe('generated report views', () => {
     expect(container.querySelector('.status-counts')).toBeNull();
   });
 
+  // 【補足】仮説グループの「View group」は、現在の絞り込み（コレクション・検索文字列・ステータス）と failureIds の積集合で問い合わせ、
+  // ページ送りや検索語の変更でも failureIds を保つ。「All failures」を押すとすべての絞り込みを解除して
+  // failures の最初のページに戻ることを確認する。
   it('intersects hypothesis IDs with filters through pagination and clears every filter for all failures', async () => {
     const query = vi.fn<Query>().mockImplementation(async (request) =>
       list({
@@ -1001,6 +1110,7 @@ describe('generated report views', () => {
     expect(container.querySelector('.group-filter')).toBeNull();
   });
 
+  // 【補足】別のグループを続けて選ぶと前のグループの要求を中断し、後から届いた古い応答を無視することを確認する。
   it('cancels a superseded group request and ignores its late reply', async () => {
     const older = deferred();
     const newer = deferred();
@@ -1021,6 +1131,8 @@ describe('generated report views', () => {
     expect(container.textContent).not.toContain('Failure 8');
   });
 
+  // 【補足】クエリ機能が失われたとき、生成ビューでも保存済みの絞り込みページ（検索欄 'original'）と初期詳細に戻し、
+  // グループ・全失敗・検索の操作を無効化する。中断後に届いた応答も無視する。
   it('restores the saved filtered page and evidence on capability loss and keeps query controls disabled', async () => {
     const pending = deferred();
     const query = vi.fn<Query>().mockReturnValue(pending.promise);
@@ -1050,6 +1162,8 @@ describe('generated report views', () => {
     expect(container.textContent).not.toContain('Failure 9');
   });
 
+  // 【補足】予算の都合で初期詳細が省かれていた場合、evidence セクションが指す項目（f1:error）の詳細を 1 回だけ取りに行く。
+  // 取得中に利用者が別の項目を開いたら、初期詳細の要求は中断され、遅れて届いた古い詳細は表示しない。
   it('fetches omitted initial evidence once and lets a later user choice cancel it', async () => {
     const initial = deferred();
     const clicked = deferred();
@@ -1092,6 +1206,8 @@ describe('generated report views', () => {
     expect(query).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】初期詳細の取得に失敗した場合、エラーだけを表示して項目の情報を推測で埋めず（detail-title なし）、
+  // 「Retry initial evidence」で明示的に再試行できることを確認する。
   it('shows initial-evidence errors without invented item facts and supports an explicit retry', async () => {
     const query = vi
       .fn<Query>()
@@ -1116,6 +1232,8 @@ describe('generated report views', () => {
     expect(query).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】モデルが evidence セクションを指定しなくても、項目を開けば詳細とそのページングが使えることを確認する。
+  // 一覧に戻って同じ項目を開き直すと、取得済みの位置（'later'）をキャッシュから表示し再要求しない。
   it('keeps entry details and their paging reachable without a model-chosen evidence section', async () => {
     const query = vi
       .fn<Query>()
@@ -1150,6 +1268,8 @@ describe('generated report views', () => {
     expect(query).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】モデルが書いた文字列（仮説グループのラベル・仮説）も HTML として解釈せずテキストとして表示する。
+  // 生成ビューでも 20 件の選択上限は維持され、依頼文にモデルの文字列は入らず、送信は明示的なクリックでのみ行う。
   it('keeps model text inert and the 20-selection limit and explicit host review intact', async () => {
     const hostile = '<img src="https://example.test/x"><script>send()</script>';
     const sendAnalysis = vi.fn<SendAnalysis>().mockResolvedValue({});
@@ -1194,6 +1314,9 @@ describe('generated report views', () => {
     expect(container.textContent).toContain('does not confirm completion');
   });
 
+  // 【補足】解釈できない保存済みレイアウト（schemaVersion 2）は、showSchema で固定ビュー（'unsupported-view'）に変換される。
+  // このとき絞り込み済み（'hidden filter'）の可能性がある最初のページは表示せず、
+  // 「Load entries」で絞り込みなしの最初のページを明示的に取り直すことを確認する（絞り込み結果を全件と誤解させない）。
   it('renders unknown saved layouts as a usable fixed view without mislabelling a filtered first page', async () => {
     const data = showSchema.parse({
       ...generatedReport([
@@ -1220,6 +1343,8 @@ describe('generated report views', () => {
     expect(container.textContent).toContain('Failure 0');
   });
 
+  // 【補足】同じレポートのカードを 2 枚独立して描画した場合、一方の操作（グループ表示）がもう一方に影響しないこと、
+  // それぞれの初期検索語が保たれることを確認する（モジュール全体で状態を共有していないことの確認）。
   it('keeps independently rendered cards isolated even for the same report', async () => {
     const firstQuery = vi
       .fn<Query>()

@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: examples/provider-extension-local/（プロバイダー側チームがコピーして使う
+// 「ローカル実行型 MCP 拡張」のサンプル実装）が、公開仕様（External Context Provider Extension Profile v1）どおりに
+// 動くかを検証するテスト。サンプルは本体の providers.ts とは独立した実装なので、ここで同等の安全性を確かめる。
+// 検証対象:
+//   - profile.ts: 検索語の正規化（normalizeQuery）と、結果の整形・サイズ制限（renderResult / outputSchema）
+//   - provider.ts: 既存 REST API への検索リクエスト（searchProvider）。fetch と環境変数はスタブで差し替える
+//   - proxy.ts: 環境変数の HTTP_PROXY などに従うプロキシ設定（installEnvironmentProxy）
+//   - dist/main.js: ビルド済みの実行ファイルを MCP サーバーとして起動したときの振る舞い（npm が使える環境のみ）
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { execFile } from 'node:child_process';
@@ -21,13 +29,17 @@ import {
 import { searchProvider } from '../examples/provider-extension-local/src/provider.js';
 import { installEnvironmentProxy } from '../examples/provider-extension-local/src/proxy.js';
 
+// 【補足】execFile（子プロセス実行）を Promise 版にしたもの。npm のビルドや pack を実行するのに使う。
 const execFileAsync = promisify(execFile);
 const packageRoot = new URL('..', import.meta.url);
 const exampleRoot = new URL(
   '../examples/provider-extension-local/',
   import.meta.url,
 );
+// 【補足】npm 経由でテストを実行すると npm_execpath（npm の CLI スクリプトのパス）が設定される。
+// 空の場合（npm を使わない実行）は、ビルドが必要なテストを skipIf でスキップする。
 const npmCli = process.env['npm_execpath'] ?? '';
+// 【補足】サンプルのビルドは時間がかかるので、最初の 1 回だけ実行して Promise を共有する（`??=` は未設定のときだけ代入する演算子）。
 let exampleBuild: Promise<void> | undefined;
 
 function buildExample(): Promise<void> {
@@ -37,6 +49,8 @@ function buildExample(): Promise<void> {
   return exampleBuild;
 }
 
+// 【補足】process.env の値は string | undefined なので、子プロセスに渡せるよう文字列の値だけを残す。
+// filter の `(entry): entry is [string, string]` は型ガードで、絞り込み後の要素型を [string, string] にする。
 function stringEnvironment(env: NodeJS.ProcessEnv): Record<string, string> {
   return Object.fromEntries(
     Object.entries(env).filter(
@@ -45,12 +59,15 @@ function stringEnvironment(env: NodeJS.ProcessEnv): Record<string, string> {
   );
 }
 
+// 【補足】stubGlobal（fetch の差し替え）と stubEnv（環境変数の差し替え）をテストごとに元に戻す。
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
 });
 
 describe('local provider extension example', () => {
+  // 【補足】検索語の正規化: 空白の正規化、空文字の拒否、2000 文字超の拒否。上限は絵文字でも 2000 個まで受け付ける
+  // （コードポイント単位で数えている）ことを確認する。本体の context.ts の normalizeSearchQuery と同じ仕様。
   it('normalizes and bounds provider-independent queries', () => {
     expect(normalizeQuery('  deployment\npolicy  ')).toBe('deployment policy');
     expect(() => normalizeQuery('   ')).toThrow(
@@ -63,6 +80,12 @@ describe('local provider extension example', () => {
     expect(Array.from(normalizeQuery('🙂'.repeat(2000)))).toHaveLength(2000);
   });
 
+  // 【補足】結果整形（renderResult）が仕様どおりかを 4 つの観点で確認する:
+  //   1. 無効な項目（id や content が空）の除外、無限大の score の除去、`<` `>` のエスケープ、全体 4000 文字以内、
+  //      text（JSON 文字列）と structuredContent（オブジェクト）が同じ内容で、出力スキーマ（zod）に合格する
+  //   2. 件数は最大 5 件に制限（capped）
+  //   3. 予算（4000 文字）に収まらない項目は落とし、中身が空の項目は作らない（budgeted）
+  //   4. 予算が厳しいときは score / updatedAt / title を先に落とし、出典の uri は残す（metadataBudgeted）
   it('renders bounded contract-valid output with matching representations', () => {
     const result = renderResult([
       { id: '', content: 'missing id' },
@@ -145,6 +168,10 @@ describe('local provider extension example', () => {
     expect(lastMetadataItem).toHaveProperty('uri');
   });
 
+  // 【補足】ループバックの HTTP（127.0.0.1 / localhost / [::1]）は許可され、1 回だけ安全な設定でリクエストする:
+  // POST /v1/context/search、Bearer 認証、リダイレクト非追従（redirect: 'manual'）、呼び出し元の中断シグナルをそのまま渡す。
+  // 応答の変換も確認する: updated_at（snake_case）と updatedAt（camelCase）のどちらも受け付け、型が違うメタデータは
+  // 項目ごと捨てずにそのフィールドだけ落とし、content が空の項目は除外、数値でない score は落とす。
   it.each([
     'http://127.0.0.1:3000',
     'http://localhost:3000',
@@ -217,6 +244,10 @@ describe('local provider extension example', () => {
     );
   });
 
+  // 【補足】プロバイダーが HTTP の場合、HTTP_PROXY 経由では「フォワードプロキシ」方式（完全な URL を書いた通常のリクエスト）で
+  // 送られ、CONNECT トンネルは使わないことを確認する。テスト用の HTTP サーバーをプロバイダー兼プロキシとして使い、
+  // 通常リクエストと CONNECT 要求を別々に記録している（CONNECT が来たら 502 を返す）。
+  // undici（Node.js の fetch の実装）のグローバル dispatcher を書き換えるので、finally で元に戻す。
   it('uses forward-proxy semantics for HTTP providers', async () => {
     const forwardedRequests: string[] = [];
     const tunnelRequests: string[] = [];
@@ -274,6 +305,8 @@ describe('local provider extension example', () => {
     }
   });
 
+  // 【補足】安全でない／未解決の設定ではリクエストを送らずにエラーにする:
+  // ループバック以外の HTTP、URL に埋め込まれたユーザー名・パスワード、パス付きの URL、展開されていないトークン（${...}）。
   it.each([
     ['http://attacker.example', 'secret'],
     ['https://user:password@provider.example', 'secret'],
@@ -294,6 +327,7 @@ describe('local provider extension example', () => {
     },
   );
 
+  // 【補足】ストリームで届く応答が 1 MiB を 1 バイトでも超えたら拒否する（512 KiB × 2 + 1 バイト）。
   it('rejects streamed provider responses over 1 MiB', async () => {
     const chunk = new Uint8Array(512 * 1024);
     vi.stubGlobal(
@@ -320,6 +354,7 @@ describe('local provider extension example', () => {
     ).rejects.toThrow('Provider response is invalid.');
   });
 
+  // 【補足】ちょうど 1 MiB（空白で埋めた JSON を 2 分割して送る）は受け付けることを確認する境界値テスト。
   it('accepts streamed provider responses at exactly 1 MiB', async () => {
     const body = new TextEncoder().encode(
       JSON.stringify({ items: [] }).padEnd(1024 * 1024, ' '),
@@ -348,6 +383,8 @@ describe('local provider extension example', () => {
     ).resolves.toEqual([]);
   });
 
+  // 【補足】リダイレクト（302）は追従せず、詳細（リダイレクト先など）を含まない固定メッセージで失敗する。
+  // リダイレクト先に資格情報や検索語を送ってしまうのを防ぐ。
   it('rejects redirects without exposing provider details', async () => {
     vi.stubGlobal(
       'fetch',
@@ -366,6 +403,13 @@ describe('local provider extension example', () => {
     ).rejects.toThrow('Provider request failed.');
   });
 
+  // 【補足】ビルド済みのサンプル（dist/main.js）を実際に stdio の MCP サーバーとして起動し、ローカルの偽プロバイダーに
+  // 接続して次を確認する結合テスト:
+  //   1. 公開ツールは context_search の 1 つだけ
+  //   2. プロバイダーが 500 を返したら固定文言のエラーになり、検索語・上流の応答・接続先アドレスを漏らさない
+  //   3. クライアントがキャンセルすると、プロバイダーへの HTTP 接続も切断される
+  //   4. プロバイダーが応答しない場合、サンプル内部のタイムアウト（約 5 秒）でエラーになる
+  // 偽プロバイダーは検索語（query）の値によって振る舞いを変える。
   it.skipIf(!npmCli)(
     'serves the exact profile tool with stable failure and cancellation semantics',
     async () => {
@@ -426,6 +470,7 @@ describe('local provider extension example', () => {
               ),
             ],
             cwd: fileURLToPath(exampleRoot),
+            // 【補足】親プロセスのプロキシ設定を空にし、ループバック宛てはプロキシを使わないようにして、環境に依存しない結果にする。
             env: stringEnvironment({
               ...process.env,
               HTTP_PROXY: '',
@@ -500,9 +545,15 @@ describe('local provider extension example', () => {
         });
       }
     },
+    // 【補足】このテストのタイムアウト（20 秒）。ビルドとタイムアウト待ちを含むため長めにしている。
     20_000,
   );
 
+  // 【補足】サンプルの実行ファイルが、設定不足・不正な URL・不正なプロキシ設定のそれぞれで、決められた 1 行のメッセージを
+  // stderr に出して終了コード 1 で即座に終了すること（タイムアウトで kill されないこと）を確認する。
+  // さらに npm pack --dry-run で、パッケージにビルド済みの dist/main.js が含まれること、
+  // マニフェストの起動引数が `${extensionPath}${/}dist${/}main.js`（拡張のインストール先からの相対パス、${/} は OS のパス区切り）
+  // であることも確認する。
   it.skipIf(!npmCli)(
     'packs an executable that fails fast without provider configuration',
     async () => {
@@ -519,6 +570,14 @@ describe('local provider extension example', () => {
       // under test and the example would start instead of failing fast. The
       // spawned example spreads process.env, so delete the lowercase entries
       // from its copy; stringEnvironment drops the undefined values.
+      //
+      // 日本語
+      // 周囲の環境に依存せず、「プロキシ経由で動く CI ランナー」のシナリオを固定する: undici は小文字の環境変数を
+      // 優先するため、正しい http_proxy が継承されていると、テスト対象の不正な大文字 HTTP_PROXY が隠れてしまい、
+      // サンプルは即座に失敗せずに起動してしまう。起動されるサンプルは process.env を展開してコピーするので、
+      // そのコピーから小文字のエントリを削除する。stringEnvironment が undefined の値を取り除く。
+      // 【補足】親プロセス側には小文字のプロキシ変数（到達できないプロキシ）をわざと設定して「プロキシ環境の CI」を再現し、
+      // 子プロセスに渡す環境では下の `http_proxy: undefined` などでそれを消してから、大文字の HTTP_PROXY だけを検証する。
       vi.stubEnv('http_proxy', 'http://proxy.invalid:3128');
       vi.stubEnv('https_proxy', 'http://proxy.invalid:3128');
       vi.stubEnv('all_proxy', 'http://proxy.invalid:3128');
@@ -553,6 +612,7 @@ describe('local provider extension example', () => {
         ).rejects.toMatchObject({ stderr, code: 1, killed: false });
       }
       // Keep npm pack below off the dead proxy this test pins.
+      // （訳）以下の npm pack が、このテストで固定した使えないプロキシを使わないようにする。
       vi.unstubAllEnvs();
       const { stdout } = await execFileAsync(
         process.execPath,

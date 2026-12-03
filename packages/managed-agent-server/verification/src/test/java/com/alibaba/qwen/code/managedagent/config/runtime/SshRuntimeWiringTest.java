@@ -51,10 +51,23 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: SSH ランタイム（ssh-process: リモートホスト上で SSH 経由でエージェントを動かす方式）の
+// 配線を検証するテスト。主な対象は
+//   - ManagedAgentConfiguration.managedSshConnections(): SSH 接続管理（SshConnections）Bean を作るファクトリーメソッド
+//   - EmbeddedRuntimeBroker: SSH のみ構成のとき、ローカルプロバイダーやローカルファイルを一切使わないこと
+// SSH を選んでいない構成に影響しないこと、起動失敗時に接続のロックを解放すること、
+// 権限（Workspace execution authority）の無いスコープを拒否することを確認する。
 class SshRuntimeWiringTest {
     @TempDir
     Path temporary;
 
+    // 【補足】SSH プロバイダーのファクトリーが未インストール（ServiceLoader から隠したローダー）の場合:
+    //   1. broker 無効なら構成クラスは生成でき、managedSshConnections() は null（SSH 不要）
+    //   2. ssh-process を選んで broker 有効にすると、構成の生成も接続 Bean の生成も "not installed: ssh-process" で失敗
+    //   3. local-process に戻しノードも空にすれば、再び null（SSH 不要）
+    // を検証する。ServiceBaseUrl に "not a URI" を入れているのは、【推測】ツール公開の設定が不正でも
+    // この経路では評価されない（無関係な設定に引きずられない）ことを示すため。
+    // 隔離ローダーのクラスを扱うため、setter 等はすべてリフレクションで呼んでいる。
     @Test
     void missingFactoriesAreRequiredOnlyWhenSshIsSelected() throws Exception {
         try (var loader = RuntimeProviderLoaders.withoutFactoryServices()) {
@@ -97,6 +110,10 @@ class SshRuntimeWiringTest {
         }
     }
 
+    // 【補足】local-process + SSH ノードの混在構成では、SSH 接続を作る前にローカル側の必須設定
+    // （状態ディレクトリ、Node.js 実行ファイル、ワーカーのエントリ、余計な環境変数の禁止）を検証することを確認する。
+    // Map の各エントリは「期待するエラーメッセージ → 設定を壊す操作（Consumer）」。
+    // どのケースでも構成クラスの生成と接続 Bean の生成が同じメッセージで失敗し、ローカルのディレクトリ（absent）が作られないこと。
     @Test
     void mixedBrokerValidatesLocalSettingsBeforeCreatingSshConnections() {
         Map<String, Consumer<ManagedAgentProperties.RuntimeBroker>> invalid = Map.of(
@@ -126,6 +143,15 @@ class SshRuntimeWiringTest {
         }
     }
 
+    // 【補足】SshConnectionManager はエンドポイントごとにソケット用ディレクトリと controller.lock（排他ロック）を持ち、
+    // 同じエンドポイントで 2 つ目を作ろうとすると "owned by another Broker" で失敗する。
+    // このテストは、Spring 起動が後続 Bean の失敗で中断したとき、生成済みの接続 Bean の destroyMethod（close）が
+    // 呼ばれてロックが解放されることを検証する。手順:
+    //   1. 接続 Bean を使う "failingConsumer" Bean を登録。その中で接続 Bean を取得・記録し、
+    //      ロック中は別インスタンスを作れないことを確認してから例外を投げる
+    //   2. context.refresh() が "downstream fixture failed" で失敗する
+    //   3. その後は同じエンドポイントで新しい SshConnectionManager を作れる（＝ロックが解放済み）
+    // finally ではテスト失敗時でもロックファイルとディレクトリが残らないよう後片付けする。
     @Test
     @DisabledOnOs(OS.WINDOWS)
     void failedSpringStartupReleasesTheActualConnectionsBeanControllerLock() throws Exception {
@@ -160,6 +186,16 @@ class SshRuntimeWiringTest {
         }
     }
 
+    // 【補足】SSH のみ構成の EmbeddedRuntimeBroker を組み立て、次を検証する:
+    //   1. 主プロビジョナーは SshRuntimeProvisioner で、それを包む WorkspaceRuntimeProvisioner は ssh-process のみ対応
+    //   2. ワークスペースの close / コンテキスト変更は SSH ストレージに紐づく binding（remote）だけ対応し、
+    //      ローカルストレージの binding（local）や null は非対応
+    //   3. SSH セッションの capabilities はリモートの作業ディレクトリ・ワークスペース ID・session 分離クラスを返す
+    //   4. ワークスペース未割り当て（unbound）や旧ローカルセッション（old-local）の操作は
+    //      "Workspace execution authority" で拒否され、ローカルのストレージルートを問い合わせもしない
+    //   5. 保存済みランタイムの復旧（recoverSavedRuntimes）でもローカルディレクトリを作らず、SSH 接続にも触れない
+    // モック: セッションストア（3 種のセッション）、SSH ワークスペースストア（remote の検証 OK とストレージ情報）、
+    // 実行権限ストア（authority）、SSH 接続（verifyNoInteractions で未使用を確認）。DB は H2 インメモリ。
     @Test
     void sshOnlyBrokerUsesNoLocalProviderOrFilesAndRejectsUnboundAndLocalScopes() {
         var settings = settings();
@@ -229,6 +265,9 @@ class SshRuntimeWiringTest {
         verifyNoInteractions(connections);
     }
 
+    // 【補足】managedSshConnections Bean だけを本番と同じ定義で登録した最小の Spring コンテキストを作るヘルパー。
+    // 本番の @Bean アノテーションから destroyMethod（"close"）を読み取り、同じ値を BeanDefinition に設定することで、
+    // 「コンテキスト破棄時に close される」という本番の挙動をそのまま再現している。
     private static GenericApplicationContext connectionsContext(ManagedAgentProperties settings) throws Exception {
         var context = new GenericApplicationContext();
         context.registerBean("settings", ManagedAgentProperties.class, () -> settings);
@@ -246,6 +285,8 @@ class SshRuntimeWiringTest {
         return context;
     }
 
+    // 【補足】SSH のみ（ssh-process）で broker を有効にした基本設定。ワークスペースファイル機能を有効にし、
+    // ハーネスの能力ダイジェスト（capability digest）とリモートノード 1 台（tenant/actor にアクセス許可）を設定する。
     private static ManagedAgentProperties settings() {
         var settings = new ManagedAgentProperties();
         settings.getHarness().setWorkspaceFilesEnabled(true);

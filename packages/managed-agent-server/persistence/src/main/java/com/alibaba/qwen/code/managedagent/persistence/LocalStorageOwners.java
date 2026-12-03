@@ -26,6 +26,21 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.Function;
 
+// 【補足】このファイルの役割: ローカルディスク上のワークスペースディレクトリ（LOCAL ストレージ）と、
+// その「物理的な所有者（ma_storage_owner）」・「論理的な別名（エイリアス = ma_storage 行）」の対応を扱う static ヘルパー。
+// 用語:
+//   - 物理 ID（physical_id）: ホスト ID・デバイス・inode・作成時刻から作るディレクトリの実体識別子。パス名ではなく
+//     実体で識別するので、シンボリックリンクや同じディレクトリの別パス指定を見抜ける。
+//   - エイリアス: テナントごとの storage_id。1 つの物理ディレクトリに複数テナント／複数 ID の別名が付き得る。
+// 主な利用元: WorkspaceStorageGuard（登録・復旧時の検証全般）、JdbcWorkspaceExecutionStore / WorkspaceOperations /
+// JdbcSessionWorktreeStore（key() で物理 ID を解決）、JdbcSshWorkspaceStore（重複ルート検査）、
+// WorkspaceMigrationAdmission（requireOwner）。
+// 【補足】下の 4 つの *_AUTHORITY_SQL は「そのエイリアスがまだ何かに使われている（権限を持っている）か」を
+// 判定するクエリ。lockCovered() の物理復旧で、復旧元以外のエイリアスが使用中なら復旧を拒否するのに使う。
+//   - SESSION: リソース回収が終わっていない Session がそのストレージを使っている
+//   - RUNTIME: 解放されていないランタイムバインディングがある（失敗でも初期化済みなら使用中扱い）
+//   - OPERATION: 復旧・移行・アップロード・子ワークスペース等の操作が進行中
+//   - HEAD: ストレージ ID 未設定の旧 Session が、ワークスペース経由でこのストレージを使っている
 final class LocalStorageOwners {
     static final String SESSION_AUTHORITY_SQL = "SELECT 1 FROM ma_session WHERE tenant_id = ? AND workspace_storage_id = ? AND is_resource_gc_completed = FALSE LIMIT 1";
     static final String RUNTIME_AUTHORITY_SQL = "SELECT 1 FROM ma_runtime_binding WHERE tenant_id = ? AND storage_id = ?"
@@ -39,6 +54,9 @@ final class LocalStorageOwners {
             + String.join("', '", JdbcChildWorkspaceStore.PREPARING, JdbcChildWorkspaceStore.READY, JdbcChildWorkspaceStore.MERGING,
                     JdbcChildWorkspaceStore.APPLYING, JdbcChildWorkspaceStore.APPLIED, JdbcChildWorkspaceStore.DISCARDING,
                     JdbcChildWorkspaceStore.CONFLICTED, JdbcChildWorkspaceStore.BLOCKED, JdbcChildWorkspaceStore.FAILED) + "'))) LIMIT 1";
+    // 【補足】SQL 文字列中の /*! ... */ は MySQL の「実行されるコメント」（MySQL ではヒントとして解釈され、
+    // 他の DB では単なるコメントとして無視される）。STRAIGHT_JOIN / FORCE INDEX で結合順・使用インデックスを固定し、
+    // 意図しないテーブル全走査（と広範囲のロック）を防ぐ。
     static final String HEAD_AUTHORITY_SQL = "SELECT /*! STRAIGHT_JOIN */ 1 FROM ma_session s USE INDEX (idx_ma_session_storage_scope)"
             + " JOIN ma_session_head h ON h.tenant_id = s.tenant_id AND h.harness_session_id = s.session_id"
             + " AND s.is_publication_retention_registered = 1"
@@ -49,12 +67,17 @@ final class LocalStorageOwners {
     private LocalStorageOwners() {
     }
 
+    // 【補足】ディレクトリ実体の識別情報から物理 ID 文字列を作る。デバイス値が 32 桁の 16 進なら新形式
+    // （local-storage/2）、そうでなければ旧形式の数値デバイス（local-storage/1）として区別する。
     static String physicalKey(StorageIdentityReader.Identity identity) {
         return ManagedIdentityRefs.ref(ManagedIdentityRefs.PHYSICAL_REF_BYTES,
                 identity.device().matches("[0-9a-f]{32}") ? "local-storage/2" : "local-storage/1",
                 identity.hostId(), identity.device(), identity.inode(), identity.birthTime());
     }
 
+    // 【補足】ディレクトリ root の現在の識別情報を読む。新形式で読めても、同じディレクトリが旧形式の識別情報で
+    // 既に所有者登録されていれば旧形式を返す（形式移行後も既存登録と同一視するための互換処理）。
+    // 読み取り失敗は「ワークスペース利用不可」例外に変換する。
     static Identity identity(JdbcTemplate jdbc, StorageIdentityReader identities, Path root) {
         try {
             Identity current = identities.read(root);
@@ -76,6 +99,7 @@ final class LocalStorageOwners {
         }
     }
 
+    // 【補足】期待値 expected と同じ形式（数値デバイスなら旧形式）で読み直す版。比較用。
     static Identity identity(StorageIdentityReader identities, Path root, Identity expected) {
         try {
             return expected.device().matches("[0-9]{1,20}") ? identities.readLegacy(root) : identities.read(root);
@@ -84,6 +108,12 @@ final class LocalStorageOwners {
         }
     }
 
+    // 【補足】ストレージ移行（STORAGE_MIGRATION）が完了済みなら、その際に記録したファイル履歴ディレクトリ
+    // （$QWEN_HOME/file-history）の識別情報が今も同じ実体かを確認する。手順:
+    //   1. 最新の完了済み移行操作から history_identity_json を読む（無ければ何もしない）。
+    //   2. 環境変数 QWEN_HOME が絶対パスで、その file-history が記録されたパスと一致すること。
+    //   3. QWEN_HOME がシンボリックリンクを含まない実パスであり、ディレクトリ実体の識別情報が記録と一致すること。
+    // probe = true（存在確認の試行）では一時的な I/O エラーを「一時的に利用不可」として区別する。
     static void verifyHistory(JdbcTemplate jdbc, ObjectMapper json, StorageIdentityReader identities,
             String tenantId, String storageId, boolean probe) {
         var migrations = jdbc.query("SELECT " + ManagedSchemaProjection.OPERATION.columns() + " FROM ma_operation WHERE operation_kind = 'STORAGE_MIGRATION'"
@@ -121,6 +151,9 @@ final class LocalStorageOwners {
         }
     }
 
+    // 【補足】新しく登録するディレクトリが、同じホスト上の既存の別物理所有者のディレクトリと入れ子
+    // （親子関係）になっていないかを確認する。例: /data/ws が登録済みのとき /data/ws/a や /data は 409。
+    // ホスト単位のドメインロックと FOR UPDATE で、同時登録による検査のすり抜けを防ぐ。
     static void requireNonOverlapping(JdbcTemplate jdbc, StorageIdentityReader.Identity identity) {
         WorkspaceStorageKindGuard.lockDomain(jdbc, "local-storage-host/" + identity.hostId());
         String key = physicalKey(identity);
@@ -147,10 +180,13 @@ final class LocalStorageOwners {
                 : key.equals(stored);
     }
 
+    // 【補足】candidate が root と同じか root 配下か。末尾に "/" を補って比較するので /data/ws と /data/ws2 は別扱い。
     private static boolean contains(String root, String candidate) {
         return root.equals(candidate) || candidate.startsWith(root.endsWith("/") ? root : root + "/");
     }
 
+    // 【補足】エイリアス（ma_storage 行）を読む。無ければ null。テナント・ID が一致しないか、
+    // 種類が LOCAL / UNREGISTERED 以外なら利用不可例外。lock = true なら FOR UPDATE で行ロックする。
     static Map<String, Object> alias(JdbcTemplate jdbc, String tenant, String storage, boolean lock) {
         return alias(jdbc, tenant, storage, lock ? " FOR UPDATE" : "");
     }
@@ -169,6 +205,8 @@ final class LocalStorageOwners {
         return row;
     }
 
+    // 【補足】エイリアスから物理 ID を解決する。トランザクション中なら自動でロック付きにする。
+    // 登録済み（REGISTERED / RETIRING）の LOCAL エイリアスで、対応する物理所有者行がちょうど 1 つある場合だけ成功。
     static String key(JdbcTemplate jdbc, String tenant, String storage) {
         return key(jdbc, tenant, storage, TransactionSynchronizationManager.isActualTransactionActive());
     }
@@ -194,6 +232,15 @@ final class LocalStorageOwners {
         }
         return owners.getFirst();
     }
+    // 【補足】物理復旧（ディレクトリ実体の作り直し等）の前に、同じ物理ディレクトリを共有する全エイリアスを
+    // ロックし、「復旧元以外のエイリアスが使用中でない（= 復旧の影響範囲に収まっている）」ことを確認する。
+    // 手順:
+    //   1. トランザクション必須。復旧元エイリアスから物理 ID を得る。
+    //   2. コミット済み読み取りで同じ物理 ID のエイリアス一覧を取り、(tenant_id, storage_id) 順にロックする。
+    //   3. 物理 ID 用インデックス経由で改めて全エイリアスをロック付きで読み、128 件以下で復旧元を含むことを確認。
+    //   4. 全エイリアスが LOCAL で、復旧元の物理 ID が変わっていないことを確認。
+    //   5. 復旧元以外のエイリアスに SESSION / RUNTIME / OPERATION / HEAD の使用中権限が残っていれば 409。
+    // 戻り値は物理 ID。主な呼び出し元は WorkspaceStorageGuard。
     static String lockCovered(JdbcTemplate jdbc, String tenant, String storage) {
         if (!TransactionSynchronizationManager.isActualTransactionActive()) {
             throw new IllegalStateException("Physical recovery requires a transaction");
@@ -226,6 +273,8 @@ final class LocalStorageOwners {
                 "SELECT tenant_id, storage_id FROM ma_storage WHERE physical_id = ? ORDER BY tenant_id, storage_id LIMIT 129",
                 (row, index) -> new String[] {row.getString("tenant_id"), row.getString("storage_id")}, physical),
                 "Physical recovery alias list is unavailable");
+        // 【補足】String[] は equals/compareTo を持たないので、Comparator を渡した TreeSet で
+        // (tenant_id, storage_id) の辞書順に並べつつ重複を除く。復旧元自身も必ず含める。
         var known = new TreeSet<String[]>(
                 Comparator.comparing((String[] alias) -> alias[0]).thenComparing(alias -> alias[1]));
         known.addAll(listed);
@@ -312,6 +361,8 @@ final class LocalStorageOwners {
      * サーバー停止中に並行してコミットできるのは、同じストレージの別エイリアスに対する保守処理だけで
      * ある。後続の復旧トランザクションが、新しいスナップショットで復旧境界を確認し直す。
      */
+    // 【補足】<T> はジェネリックメソッドの型引数（Java と同じ）。read に渡した処理の戻り値型がそのまま返る。
+    // 通常は DataSource から別接続を借り、autocommit + 読み取り専用にして read を実行し、終わったら閉じる。
     private static <T> T committedRead(JdbcTemplate jdbc, Function<JdbcTemplate, T> read, String failure) {
         var source = Objects.requireNonNull(jdbc.getDataSource());
         if (source instanceof SingleConnectionDataSource) {
@@ -330,6 +381,7 @@ final class LocalStorageOwners {
         return !jdbc.queryForList(sql, Integer.class, arguments).isEmpty();
     }
 
+    // 【補足】復旧元以外のエイリアスがまだ使用中で、復旧の範囲（source cut）に収まらないことを示す 409。
     private static RuntimeBrokerException uncovered() {
         return new RuntimeBrokerException(409, "storage_alias_authority_uncovered",
                 "Another storage alias retains authority outside this recovery source cut.", false);

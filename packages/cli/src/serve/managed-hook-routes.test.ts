@@ -3,6 +3,15 @@
  * Copyright 2026 Qwen Team
  * SPDX-License-Identifier: Apache-2.0
  */
+// 【補足】このファイルの役割: マネージドワーカーのフック（hook）制御 HTTP ルート（MANAGED_HOOK_ROUTE、
+// managed-hook-routes.ts）を、実際に認証ワーカー（startManagedRuntimeAttestationWorker）を起動して
+// fetch で叩く統合寄りのテスト。フックとは「ツール実行前（PreToolUse）などのイベントで任意のコマンドを走らせる」仕組み。
+// 確認する流れ:
+// 1. フックのカタログ（hooks.json）を環境変数 QWEN_MANAGED_HOOK_CONFIG で渡してワーカーを起動
+// 2. コンテキスト束縛（/v3/context）とワークスペース有効化（/v3/activation）を行う
+// 3. 認証やリースエポックが誤ったリクエストは 401/409 で拒否される
+// 4. 正しいリクエストでフックを実行し、実行中はワークスペースを解放（release）できない（409）
+// 5. キャンセル後に 'cancelled' で確定し、ようやく release できる（200）
 import { mkdtemp, writeFile, rm, readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -29,6 +38,7 @@ import {
   WORKSPACE_CONTEXT_CONFIG_REF,
   WORKSPACE_EXECUTION_PROFILE,
 } from './managed-workspace-activation.js';
+// 【補足】afterEach でワーカーを閉じ、一時ディレクトリを削除し、vi.stubEnv で差し替えた環境変数を元に戻す。
 let worker: ManagedRuntimeAttestationWorkerHandle | undefined;
 let directory: string | undefined;
 afterEach(async () => {
@@ -36,6 +46,9 @@ afterEach(async () => {
   if (directory) await rm(directory, { recursive: true, force: true });
   vi.unstubAllEnvs();
 });
+// 【補足】検証内容: フック呼び出しの認証と、「元のコマンドが終わる（drain）まで有効なワークスペースを保持する」こと。
+// key はテナント・ワークスペース・セッションの 3 つ組で、フック実行の権限範囲を表す。
+// pin はどのフックカタログのどの版・どの定義ダイジェストを使うかを固定する値。
 it('authenticates hooks and retains the active workspace until its original command drains', async () => {
   directory = await mkdtemp(path.join(os.tmpdir(), 'qwen-hook-worker-'));
   const key = {
@@ -49,6 +62,8 @@ it('authenticates hooks and retains the active workspace until its original comm
     catalogRevision: 1,
     definitionDigest: 'a'.repeat(64),
   };
+  // 【補足】フックのカタログを書き出す。PreToolUse イベントで「started ファイルを作ってから 30 秒眠る」コマンドを実行する。
+  // failClosed: true はフックが失敗したら処理を止める（安全側に倒す）設定。長く眠るのは「実行中」の状態を作るため。
   const manifest = path.join(directory, 'hooks.json');
   await writeFile(
     manifest,
@@ -79,6 +94,8 @@ it('authenticates hooks and retains the active workspace until its original comm
     }),
   );
   vi.stubEnv('QWEN_MANAGED_HOOK_CONFIG', manifest);
+  // 【補足】ワーカーの起動情報（boot）。token が Bearer 認証のトークン、leaseId/epoch がリース（貸し出し）の識別と世代。
+  // エポックが合わない古いリクエストを 409 で弾くことで、別の管理者からの古い指示を無視できる。
   const boot: ManagedContextBoot = {
     type: 'boot',
     version: 2,
@@ -111,6 +128,7 @@ it('authenticates hooks and retains the active workspace until its original comm
       headers: auth,
       body: JSON.stringify(body),
     });
+  // 【補足】ワークスペースのどこを cwd にするかなどの束縛情報。そのダイジェストを有効化時にも送り、内容の一致を保証する。
   const binding: ManagedContextBinding = {
     tenantId: key.tenantId,
     workspaceId: key.workspaceId,
@@ -142,6 +160,8 @@ it('authenticates hooks and retains the active workspace until its original comm
     (await post('/internal/managed-runtime/v3/activation', activation)).status,
   ).toBe(200);
 
+  // 【補足】フック実行要求の本体。grant は管理側が発行した実行許可（期限・範囲・記録先の参照）で、
+  // ワーカーはこの許可の範囲内でしかフックを動かさない。
   const operation: ManagedHookControl = {
     kind: 'hook-execute',
     pin,
@@ -197,6 +217,7 @@ it('authenticates hooks and retains the active workspace until its original comm
       })
     ).status,
   ).toBe(409);
+  // 【補足】認証に失敗した要求ではフックが実行されていない（started ファイルが無い）ことを確認する。
   await expect(readFile(path.join(directory, 'started'))).rejects.toThrow();
   const started = await post(MANAGED_HOOK_ROUTE, request(operation));
   expect(started.status).toBe(200);
@@ -206,6 +227,9 @@ it('authenticates hooks and retains the active workspace until its original comm
       ...activation,
       operation: 'release',
     });
+  // 【補足】コマンドを安全に隔離するには Linux の cgroup が必要。環境変数 QWEN_MANAGED_HOOK_CGROUP_ROOT が無い
+  // （または Linux 以外の）環境では、フックは実行されず 'managed_hook_command_isolation_unavailable' エラーで確定する。
+  // この分岐では「隔離できないなら実行しない（fail closed）」ことと、その後 release できることを確認して終了する。
   if (
     process.platform !== 'linux' ||
     !process.env['QWEN_MANAGED_HOOK_CGROUP_ROOT']
@@ -231,6 +255,8 @@ it('authenticates hooks and retains the active workspace until its original comm
     expect((await release()).status).toBe(200);
     return;
   }
+  // 【補足】ここから下は cgroup が使える Linux 環境のみ。フックが実際に開始するまで待ち、
+  // 実行中は release が 409 で拒否されることを確認 → hook-cancel で中断 → 'cancelled' で確定 → release が 200。
   await vi.waitFor(async () =>
     expect(await readFile(path.join(directory!, 'started'), 'utf8')).toBe(
       'started',

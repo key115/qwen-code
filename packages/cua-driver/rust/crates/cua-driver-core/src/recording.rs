@@ -18,6 +18,18 @@
 //!
 //! スキーマは Swift／Windows の参照実装の `action.json` と同じ。
 
+// 【補足】このファイルの役割: 「録画（trajectory recording）」の中核。AI エージェントが
+// デスクトップ操作ツール（click、type_text など）を呼ぶたびに、操作前後のスクリーンショット・
+// アクセシビリティ状態（AX/UIA/AT-SPI のツリー）・action.json を turn-NNNNN/ に保存する。
+// 必要なら画面全体の動画（video.rs）とカーソル位置（cursor_sampler.rs）も並行して記録する。
+// 主な呼び出し元:
+//   - `tool.rs` の ToolRegistry のディスパッチ処理: ツール実行前に begin_turn()、
+//     実行後に finish_turn_with_outcome() を呼ぶ（1 回の操作 = 1 ターン）。
+//   - `recording_tools.rs` の start_recording / stop_recording ツール: start() / stop_owner()。
+//   - 各 OS のクレート（例: `cua-driver-sdk/src/runtime.rs`）: 起動時に set_*_fn() で
+//     スクリーンショット等の OS 依存処理をコールバックとして登録する。
+// 書き出したディレクトリは `recording_loader.rs` / `recording_render.rs` や replay_trajectory が読む。
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -41,6 +53,9 @@ use crate::video::{self, VideoBackend, VideoMetadata};
 // (window_id, pid) を取り、PNG の生バイト列を、取得失敗時は None を
 // 返す。ブロッキング処理の write_turn から同期的に呼び出す。
 
+// 【補足】スクリーンショット取得の結果。成功なら png に画像、失敗なら classification に
+// 「なぜ取れなかったか」の固定文字列（例: "capture_failed"）が入り、evidence.json に記録される。
+// `&'static str` はプログラム全体の寿命を持つ文字列定数への参照（Java の String 定数に近い）。
 pub struct ScreenshotCapture {
     pub png: Option<Vec<u8>>,
     pub classification: Option<&'static str>,
@@ -62,6 +77,10 @@ impl ScreenshotCapture {
     }
 }
 
+// 【補足】`Box<dyn Fn(...)>` はヒープ上に置いた任意のクロージャ（Java のラムダ / 関数型インターフェースに相当）。
+// `Send + Sync` は複数スレッドから安全に共有・呼び出しできることの型レベルの保証。
+// コア（このクレート）は OS 依存コードを持たないため、OS 側がこの「差し込み口」に実装を登録する
+// （依存性逆転。Java でいえばインターフェースを定義して実装を外から注入する形）。
 type ScreenshotFnBox = Box<dyn Fn(Option<u64>, Option<i64>) -> ScreenshotCapture + Send + Sync>;
 static SCREENSHOT_FN: OnceLock<ScreenshotFnBox> = OnceLock::new();
 
@@ -153,6 +172,10 @@ pub fn set_ax_snapshot_fn(
 ///
 /// ネイティブの走査処理が自発的に守る上限。走査処理に制御を
 /// 返さないプロバイダーには、コールバック側でも最終的な上限を設ける。
+// 【補足】アクセシビリティツリーの取得（AX walk）は、応答しないアプリがあると長時間ブロックし得る。
+// そのため (1) 走査側が自主的に 1 秒で打ち切る、(2) それでも返らない場合に備え呼び出し側が
+// 2 秒で待つのをやめる（AX_CAPTURE_BACKSTOP）、(3) 同時実行中の取得は最大 4 件・同じ pid は 1 件まで
+// （MAX_AX_CAPTURE_WORKERS）、の 3 段構えで記録処理がツール実行を止めないようにしている。
 pub const RECORDING_AX_WALK_BUDGET: Duration = Duration::from_secs(1);
 const AX_CAPTURE_BACKSTOP: Duration = Duration::from_secs(2);
 const MAX_AX_CAPTURE_WORKERS: usize = 4;
@@ -162,6 +185,9 @@ fn active_ax_captures() -> &'static Mutex<HashSet<Option<i64>>> {
     ACTIVE.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+// 【補足】同時実行数を制限するための「枠」。acquire() で枠を確保し、値が破棄（drop）されると
+// Drop 実装で自動的に枠を返す（RAII。Java の try-with-resources の close() に相当）。
+// 同じ pid の取得が既に走っていれば insert が false になり None（＝枠なし）を返す。
 struct AxCaptureSlot(Option<i64>);
 
 impl AxCaptureSlot {
@@ -185,6 +211,12 @@ impl Drop for AxCaptureSlot {
     }
 }
 
+// 【補足】AX 状態を別スレッドで取得し、最大 AX_CAPTURE_BACKSTOP だけ待つ。
+// 1. コールバック未登録なら "capture_hook_unavailable"、枠が取れなければ "state_capture_busy" で即戻る。
+// 2. 呼び出し元のディスパッチ文脈（CapturedDispatchContext）を引き継いだワーカースレッドで hook を実行。
+// 3. 容量 1 のチャネル（Java の BlockingQueue に相当）で結果を受け取り、タイムアウトなら
+//    "state_capture_timeout"。ワーカーはタイムアウト後も走り続け得るが、枠は終了時に解放される。
+// 戻り値は (取得した JSON バイト列, 取得できなかった理由) の組。
 fn capture_ax_state(
     window_id: Option<u64>,
     pid: Option<i64>,
@@ -246,6 +278,8 @@ pub fn set_element_bounds_fn(
     let _ = ELEMENT_BOUNDS_FN.set(Box::new(f));
 }
 
+// 【補足】1 つの段階（操作前 before / 操作後 after）で取得したデータ一式。
+// state は AX/UIA の JSON、screenshot は PNG。それぞれ取れなかった理由も保持する。
 #[derive(Default)]
 struct TurnCapture {
     state: Option<Vec<u8>>,
@@ -276,6 +310,10 @@ pub struct PendingTurn {
     before: TurnCapture,
 }
 
+// 【補足】ツール呼び出し元の識別情報。session は名前付きセッション ID、transport は接続（トランスポート）ID。
+// 録画に所有者（owner）がいる場合、どちらかが owner と一致する呼び出しだけを記録する（begin_turn_with_capture 参照）。
+// `<'a>` はライフタイム引数で、「借用した文字列の寿命より長く生きない」ことをコンパイラに伝える
+// （Java にはない概念。GC の代わりにコンパイル時に参照の有効性を検査する仕組み）。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RecordingCaller<'a> {
     pub session: Option<&'a str>,
@@ -285,12 +323,16 @@ pub struct RecordingCaller<'a> {
 /// Persistent recording session state owned by one tool registry.
 ///
 /// 一つのツールレジストリが所有する、記録セッションの継続的な状態。
+// 【補足】可変状態は全て RecordingInner にまとめ、Mutex 1 つで保護する（Java の synchronized で
+// 守るフィールド群に相当）。RecordingSession 自体は Arc で共有され、各ツールから参照される。
 pub struct RecordingSession {
     inner: Mutex<RecordingInner>,
 }
 
 struct RecordingInner {
     enabled: bool,
+    // 【補足】start() のたびに 1 増える世代番号。begin_turn で予約したターンを finish_turn で
+    // 確定する前に録画が再開始・停止されていたら、世代が変わっているので書き込まずに捨てる。
     generation: u64,
     /// Session that owns the live recording, stamped on every successful
     /// `start()` from the daemon-injected `_session_id`. The daemon-global
@@ -450,6 +492,10 @@ impl RecordingSession {
     /// 注入した `_session_id`）を設定する。`None` は所有者の
     /// いない匿名の開始（CLI 単発実行／従来の `configure()`）を表す。
     /// 所有者によって停止を制御する方法は `stop_owner()` を参照。
+    ///
+    /// 【補足】処理の流れ: (1) 所有セッションが終了済みなら拒否 → (2) 前回の動画・カーソル記録を停止
+    /// → (3) 出力ディレクトリ作成 → (4) 動画（任意）とカーソルサンプラーを起動 → (5) 初期 session.json を書く
+    /// → (6) owner・世代番号・ターン番号などの状態を更新。Mutex のロックは関数全体で保持する。
     pub fn start(
         &self,
         output_dir: &str,
@@ -504,6 +550,9 @@ impl RecordingSession {
         // 映像、カーソルサンプラー、`record()` 内のターンごと
         // の `t_ms_from_session_start` の計算には、同じ単調時計の起点を
         // 使う。三つのタイムラインをミリ秒単位で一致させるためである。
+        // 【注意: 実装との差異】実際には write_turn() の t_ms_from_session_start は単調時計ではなく
+        // 実時間 now_ms() と session_start_ms の差で計算しており、この Instant を使うのはカーソルサンプラーだけ。
+        // また session.json の "started_at_monotonic_ms" にも実時間（now_ms()）が入る。
         let monotonic_start = Instant::now();
 
         let mut video_present = false;
@@ -779,6 +828,13 @@ impl RecordingSession {
         caller: RecordingCaller<'_>,
         capture_visual_state: bool,
     ) -> Option<PendingTurn> {
+        // 【補足】ターン予約の流れ:
+        // 1. ロック内で「録画中か」「呼び出し元が所有者か」を確認し、ターン番号を採番する。
+        //    このブロック `{ ... }` を抜けるとロックが解放される（スコープ終了で自動 unlock）。
+        // 2. ロック外で引数を整え、クリック座標の解決とスクリーンショット/AX 取得を行う
+        //    （時間がかかるので、ロックを持ったままにしない）。
+        // 3. 再度ロックを取り、その間に録画が止まったり世代が変わっていないか確認してから before_* を書く。
+        // 4. 操作後に finish_turn() へ渡す PendingTurn を返す。
         let (turn_dir, session_start_ms, generation, owner) = {
             let mut inner = self.inner.lock().unwrap();
             if !inner.enabled {
@@ -920,6 +976,8 @@ impl RecordingSession {
         action_record: Option<&crate::action_record::ActionExecutionRecord>,
         result_is_error: bool,
     ) {
+        // 【補足】「予約時と同じ録画がまだ続いているか」を判定するクロージャ。
+        // 操作後の取得（capture_turn）の前後で 2 回確認する。取得中に停止・再開始されたら破棄する。
         let is_live = |inner: &RecordingInner| {
             inner.enabled && inner.generation == pending.generation && inner.owner == pending.owner
         };
@@ -974,8 +1032,9 @@ impl Default for RecordingSession {
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
-// ── 補助処理 ──
+// ── 補助となる処理 ──
 
+// 【補足】1 段階分のスクリーンショットと AX 状態をまとめて取得する。
 fn capture_turn(window_id: Option<u64>, pid: Option<i64>) -> TurnCapture {
     let screenshot = SCREENSHOT_FN
         .get()
@@ -990,6 +1049,9 @@ fn capture_turn(window_id: Option<u64>, pid: Option<i64>) -> TurnCapture {
     }
 }
 
+// 【補足】クリック系ツールのとき、click.png の印を描く座標を決める。
+// 引数に x, y があればそれを使い、無ければ要素インデックス（element_index）から
+// OS 側コールバック（ELEMENT_BOUNDS_FN）で要素中心を求める。クリック系以外は None。
 fn resolve_click_point(
     tool_name: &str,
     args: &Value,
@@ -1013,6 +1075,7 @@ fn resolve_click_point(
     }
 }
 
+// 【補足】段階名（"before" / "after"）を付けて <phase>_state.json と <phase>.png を書く。
 fn write_phase_artifacts(
     turn_dir: &Path,
     phase: &str,
@@ -1028,6 +1091,8 @@ fn write_phase_artifacts(
     Ok(())
 }
 
+// 【補足】evidence.json の 1 項目を作る。取れた → captured、取れるはずだったが取れない → unavailable
+// （理由付き）、そもそも対象 pid が無く取得対象外 → not_applicable。
 fn capture_status(captured: bool, expected: bool, classification: Option<&'static str>) -> Value {
     if captured {
         serde_json::json!({ "status": "captured" })
@@ -1044,6 +1109,8 @@ fn capture_status(captured: bool, expected: bool, classification: Option<&'stati
     }
 }
 
+// 【補足】ターンの証拠マニフェスト evidence.json を書く。後から「どの画像・状態が取れて、
+// 取れなかったものは何故か」を機械的に判断できるようにするためのもの。
 fn write_evidence_manifest(
     turn_dir: &Path,
     before: &TurnCapture,
@@ -1106,6 +1173,13 @@ fn strip_internal_keys(args: &Value) -> std::borrow::Cow<'_, Value> {
     }
 }
 
+// 【補足】ターンを確定し、操作後のファイル群を書き出す。
+// 1. PendingTurn を分割代入（destructuring）で各変数に取り出す（`_` は使わない項目）。
+// 2. クリック系で、対象解決前に拒否された／送信前に拒否された場合は click.png を作らない。
+// 3. action.json（ツール名・引数・結果・時刻・クリック座標・action_truth）を書く。
+// 4. after_state.json / after.png と、互換用の app_state.json / screenshot.png を書く。
+// 5. 操作前画像にクリック位置の印を描いた click.png を書く。
+// 6. evidence.json を書く。
 fn write_turn(
     pending: PendingTurn,
     after: TurnCapture,
@@ -1210,6 +1284,8 @@ fn write_turn(
     Ok(())
 }
 
+// 【補足】一時ファイル（*.tmp）に書いてから rename で置き換える。rename は同一ファイルシステム上では
+// 原子的なので、読み手（レンダラーなど）が書きかけの JSON を読むことを防げる。
 fn write_json_atomic(path: &Path, value: &Value) -> anyhow::Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, serde_json::to_string_pretty(value)?)?;
@@ -1227,6 +1303,7 @@ pub fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+// 【補足】Unix ミリ秒を "2026-01-01T00:00:00.999Z" 形式（ISO-8601、UTC）の文字列にする。action.json の timestamp 用。
 fn iso8601_utc_from_unix_ms(ms: u64) -> String {
     let t = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
         .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
@@ -1278,6 +1355,7 @@ fn video_session_payload(
     })
 }
 
+// 【補足】"~/foo" を "$HOME/foo" に展開する。シェルを経由しないので Rust 側で自前展開が必要。
 fn expand_tilde(path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/") {
         if let Ok(home) = std::env::var("HOME") {
@@ -1287,6 +1365,8 @@ fn expand_tilde(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
+// 【補足】動画バックエンドが「確定済み（finalized）」と報告し、かつファイルが存在して空でないことを確認する。
+// 停止処理が失敗したのに壊れた mp4 を成功扱いしないための検査。
 fn validate_video_metadata(meta: VideoMetadata) -> anyhow::Result<VideoMetadata> {
     if !meta.finalized {
         anyhow::bail!("video backend did not finalize {}", meta.path.display());
@@ -1303,8 +1383,13 @@ fn validate_video_metadata(meta: VideoMetadata) -> anyhow::Result<VideoMetadata>
     Ok(meta)
 }
 
+// 【補足】以下はユニットテスト。`#[cfg(test)]` によりテストビルド時だけコンパイルされる
+// （JUnit のテストクラスを同じファイル内に置くイメージ）。
 #[cfg(test)]
 mod tests {
+    // 【補足】所有者付きの録画では、セッション ID か接続 ID が所有者と一致する呼び出しだけが
+    // ターンを予約できることを検証する。無関係な呼び出しではターン番号も進まないこと、
+    // 所有者が None（匿名）なら誰の呼び出しでも記録されることも確認する。
     #[test]
     fn recording_turns_require_the_owner_session_or_connection() {
         let root = tempfile::tempdir().unwrap();
@@ -1353,6 +1438,9 @@ mod tests {
             .is_some());
     }
 
+    // 【補足】ISO-8601 変換（うるう日やミリ秒を含む）と、action.json の timestamp が
+    // 「session.json の開始時刻 + t_ms_from_session_start」と一致すること、停止時に
+    // session.json を書き直しても開始時刻が変わらないことを検証する。
     #[test]
     fn recording_timestamps_use_iso8601_and_keep_the_start_baseline() {
         for (ms, expected) in [
@@ -1395,6 +1483,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    // 【補足】停止時に必ず失敗する偽の動画バックエンド（テスト用のスタブ）。
     struct FailingVideo;
 
     impl VideoBackend for FailingVideo {
@@ -1403,6 +1492,13 @@ mod tests {
         }
     }
 
+    // 【補足】1 つのテストで 4 ターン分を検証する:
+    //   turn-00001: 座標指定クリック。before.png は begin_turn 時点で書かれ、after.png は finish 後に書かれること、
+    //               互換名（screenshot.png / app_state.json）が after と同内容であること、action_truth が保存されること。
+    //   turn-00002: element_token だけのクリックでも要素中心（モックの bounds）から click_point と click.png が作られること。
+    //   turn-00003: 古いスナップショットのトークン（stale）で対象解決前に拒否された場合、click_point も click.png も無いこと。
+    //   turn-00004: 対象は解決できたが送信前に拒否された（Refused）場合、click_point は残すが click.png は作らないこと。
+    // OS 依存のコールバックはすべて固定バイト列を返すモックに差し替えている。
     #[test]
     fn turn_capture_brackets_action_and_preserves_post_action_aliases() {
         static SCREENSHOTS: AtomicUsize = AtomicUsize::new(0);
@@ -1610,6 +1706,8 @@ mod tests {
         std::fs::remove_dir(&output_dir).expect("remove recording fixture directory");
     }
 
+    // 【補足】ターン予約後に世代番号が変わった（＝録画が再開始された）場合、finish_turn が
+    // action.json を書かずに破棄することを検証する。古い録画のターンが新しい録画に混ざるのを防ぐ。
     #[test]
     fn stale_recording_generation_cannot_finalize_a_reserved_turn() {
         let output_dir = std::env::temp_dir().join(format!(
@@ -1645,6 +1743,8 @@ mod tests {
         std::fs::remove_dir(&output_dir).expect("remove recording directory");
     }
 
+    // 【補足】begin_private_turn（同意を伴うブラウザー操作など）では action.json と evidence.json だけが残り、
+    // 画像・AX 状態は一切保存されず、理由が "privacy_suppressed" と記録されることを検証する。
     #[test]
     fn private_turn_records_metadata_without_visual_or_ax_artifacts() {
         let output_dir = std::env::temp_dir().join(format!(
@@ -1702,6 +1802,8 @@ mod tests {
         std::fs::remove_dir(&output_dir).expect("remove private recording directory");
     }
 
+    // 【補足】動画の確定に失敗したとき、stop_owner がエラーを返しつつ録画自体は停止し、
+    // last_error と session.json の video.error に理由が残ることを検証する。
     #[test]
     fn stop_owner_surfaces_video_finalization_failure() {
         let output_dir = std::env::temp_dir().join(format!(
@@ -1739,6 +1841,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(output_dir);
     }
 
+    // 【補足】validate_video_metadata が「未確定」「空ファイル」を拒否し、確定済みかつ非空のみ通すことを検証する。
     #[test]
     fn video_metadata_requires_finalized_nonempty_output() {
         let output_dir = std::env::temp_dir().join(format!(

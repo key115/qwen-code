@@ -24,6 +24,16 @@
 //! 構造上必須の session.json や recording.mp4 がない場合
 //! は `LoadError` を返す。映像がなければ描画できないためである。
 
+// 【補足】このファイルの役割: 録画ディレクトリ（`recording.rs` の RecordingSession が
+// 書き出す session.json / recording.mp4 / cursor.jsonl / turn-NNNNN/action.json）を読み、
+// オフラインレンダラーが使う構造体 `LoadedTrajectory` に変換する。
+// 主な呼び出し元は `recording_render.rs` の render()。
+// 読み取った ClickEvent / CursorSample / ActionSpan の型は `recording_zoom.rs` で定義され、
+// そこでズーム区間の計算に使われる。
+// ディレクトリ構成の例:
+//   <dir>/session.json, <dir>/recording.mp4, <dir>/cursor.jsonl,
+//   <dir>/turn-00001/action.json, <dir>/turn-00002/action.json, ...
+
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -32,8 +42,9 @@ use thiserror::Error;
 use crate::recording_zoom::{ActionSpan, ClickEvent, CursorSample, WindowBounds};
 
 // ── public types ─────────────────────────────────────────────────────────────
-// ── 公開型 ──
+// ── 公開する型 ──
 
+// 【補足】録画全体の情報（動画の寸法、カーソルサンプル数、表示倍率、動画パス）。
 #[derive(Debug, Clone)]
 pub struct SessionMetadata {
     pub video_width: u32,
@@ -51,6 +62,8 @@ pub struct SessionMetadata {
     pub video_path: PathBuf,
 }
 
+// 【補足】load() の戻り値。trajectory（軌跡）は「録画中にエージェントが行った操作の時系列」の意味。
+// clicks はズーム区間の算出に、action_spans は可変速再生（操作していない区間を早送りする等）に使う。
 #[derive(Debug)]
 pub struct LoadedTrajectory {
     pub metadata: SessionMetadata,
@@ -66,6 +79,8 @@ pub struct LoadedTrajectory {
     pub action_spans: Vec<ActionSpan>,
 }
 
+// 【補足】読み込み失敗の種類。`thiserror` の `#[error("...")]` 属性が Display 実装
+// （エラーメッセージ）を自動生成する。Java でいえば例外クラスの階層を enum 1 つで表したもの。
 #[derive(Debug, Error)]
 pub enum LoadError {
     #[error("session.json not found at {0}")]
@@ -77,8 +92,10 @@ pub enum LoadError {
 }
 
 // ── entry point ──────────────────────────────────────────────────────────────
-// ── 入口 ──
+// ── 入口（外から呼ばれる関数） ──
 
+// 【補足】録画ディレクトリを読む入口。session.json と recording.mp4 は必須（無ければ Err）、
+// それ以外（cursor.jsonl、turn-*）は欠けていても空の Vec で続行する。
 pub fn load(dir: &Path) -> Result<LoadedTrajectory, LoadError> {
     let session_path = dir.join("session.json");
     let cursor_path = dir.join("cursor.jsonl");
@@ -102,6 +119,7 @@ pub fn load(dir: &Path) -> Result<LoadedTrajectory, LoadError> {
 }
 
 // ── session.json ─────────────────────────────────────────────────────────────
+// ── session.json（録画全体のメタデータ）を読む ──
 
 fn load_session_metadata(
     session_path: &Path,
@@ -162,6 +180,10 @@ fn load_session_metadata(
 /// ピクセル寸法を取得する。コマンドがない場合や出力を
 /// 解析できない場合は `None` を返す。レンダラーは
 /// 他に手段がない場合だけ 1920×1080 を使う。
+///
+/// 【注意: 実装との差異】現在の Rust 実装には 1920×1080 へのフォールバックが見当たらない。
+/// session.json に寸法が無く ffprobe も失敗すると、video_width/height は 0 のまま
+/// `recording_render.rs` に渡される。
 fn probe_video_dimensions(video_path: &Path) -> Option<(u32, u32)> {
     use std::process::Command;
     let ffprobe = crate::video_ffmpeg::find_ffprobe()?;
@@ -191,7 +213,12 @@ fn probe_video_dimensions(video_path: &Path) -> Option<(u32, u32)> {
 }
 
 // ── cursor.jsonl ─────────────────────────────────────────────────────────────
+// ── cursor.jsonl（カーソル位置の時系列サンプル）を読む ──
 
+// 【補足】JSON Lines（1 行 1 JSON）形式を 1 行ずつ解析する。壊れた行や x/y の無い行は
+// エラーにせず読み飛ばす（録画が途中で強制終了して最終行が欠けても全体を失わないため）。
+// 最後に時刻 t_ms 順に並べ替える。`partial_cmp` は f64 の比較（NaN があると比較不能なので
+// その場合は Equal 扱い）。Java の Comparator に相当する。
 fn load_cursor_samples(path: &Path) -> Vec<CursorSample> {
     if !path.exists() {
         return Vec::new();
@@ -232,6 +259,9 @@ fn load_cursor_samples(path: &Path) -> Vec<CursorSample> {
 // ── turn-*/action.json → clicks ──────────────────────────────────────────────
 // ── turn-*/action.json からクリックを抽出 ──
 
+// 【補足】ディレクトリ直下の `turn-` で始まるサブディレクトリを全て走査し、
+// クリック系ツールの action.json だけを ClickEvent に変換する。read_dir の順序は OS 依存で
+// 保証されないため、最後に時刻順へ並べ替えている。
 fn load_clicks(dir: &Path) -> Vec<ClickEvent> {
     let mut out = Vec::new();
     let entries = match std::fs::read_dir(dir) {
@@ -261,6 +291,8 @@ fn load_clicks(dir: &Path) -> Vec<ClickEvent> {
     out
 }
 
+// 【補足】1 ターン分の action.json を読み、クリックなら座標と時刻を返す。
+// 戻り値の Option は Java の Optional に相当し、関数内の `?` は「None なら即 None を返す」の意味。
 fn parse_click_turn(action_path: &Path) -> Option<ClickEvent> {
     let text = std::fs::read_to_string(action_path).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
@@ -335,10 +367,13 @@ fn parse_screen_from_summary(summary: &str) -> Option<(f64, f64)> {
     Some((x, y))
 }
 
+// 【補足】ズームの対象とする「クリック系」ツール名。`matches!` は値がパターンのどれかに
+// 一致するかを bool で返すマクロ。
 fn is_click_class_tool(name: &str) -> bool {
     matches!(name, "click" | "double_click" | "right_click")
 }
 
+// 【補足】可変速再生で「操作中」とみなすツール名。クリック系に加えて文字入力系を含む。
 fn is_click_or_type_class_tool(name: &str) -> bool {
     matches!(
         name,
@@ -377,6 +412,9 @@ fn load_action_spans(dir: &Path) -> Vec<ActionSpan> {
     spans
 }
 
+// 【補足】1 ターンを「開始〜終了」の時間区間に変換する。終了時刻は
+// t_ms_from_session_start（ツール完了時刻）、開始時刻は t_start_ms_from_session_start
+// （無ければ終了時刻と同じ＝長さ 0 の区間）。window_bounds は幅・高さが正のときだけ採用する。
 fn parse_action_span(action_path: &Path) -> Option<ActionSpan> {
     let text = std::fs::read_to_string(action_path).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
@@ -421,8 +459,10 @@ fn parse_action_span(action_path: &Path) -> Option<ActionSpan> {
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────
-// ── 補助処理 ──
+// ── 補助となる処理 ──
 
+// 【補足】JSON 値を f64 に変換する。数値（浮動小数・符号付き・符号なし整数）に加え、
+// "123.4" のような文字列も受け付ける。Swift 版など別実装が書いたファイルでも型揺れに耐えるため【推測】。
 fn double_value(v: Option<&Value>) -> Option<f64> {
     let v = v?;
     if let Some(d) = v.as_f64() {

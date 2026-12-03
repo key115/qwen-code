@@ -3,6 +3,19 @@
  * Copyright 2026 Qwen Team
  * SPDX-License-Identifier: Apache-2.0
  */
+// 【補足】このファイルの役割: SessionService の「アーティファクトライブラリ」機能
+// （readSessionArtifactSnapshot / removeSessionArtifactForLibrary(s)）の結合テスト。
+// アーティファクトライブラリは、実行中でない（cold な）セッションも含めて、トランスクリプトに
+// 記録された成果物（ファイル・Web プレビュー等）を一覧・登録解除する機能で、
+// packages/cli/src/serve/server/session-artifact-library.ts（デーモンの HTTP API）から呼ばれる。
+// 主な観点:
+//   1. 登録解除は既存ファイルを書き換えず、末尾に削除イベントを 1 件追記するだけ（append-only）
+//   2. 書き込み前にリース（排他権）・ランタイムの状態をガード関数で確認し、失敗時は何も書かない
+//   3. 壊れた/他セッション混入/巨大すぎるトランスクリプトや、Managed 所有のセッションは安全側で拒否
+//   4. 読込時にメッセージ本文など不要な大きいデータをメモリに保持しない（メモリ予算）
+//   5. 他ワークスペースのセッションやパストラバーサル（'../outside'）を決して読まない
+//   6. 保存済み Web プレビューのファイルは、最後の登録が消えたときにだけ削除し、ワークスペースのファイルは消さない
+// 実ファイルシステムの一時ディレクトリで、実物の SessionService を使って検証する。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
@@ -29,6 +42,8 @@ import {
   SESSION_ARTIFACT_PERSISTENCE_VERSION,
 } from './session-artifact-persistence.js';
 
+// 【補足】テスト全体で共有する状態。id はテストごとのセッション ID、file はそのトランスクリプトのパス、
+// artifactId は seed() が作る 'report.md' アーティファクトの決定的な ID。
 let temp: string;
 let cwd: string;
 let runtime: string;
@@ -38,6 +53,11 @@ let artifactId: string;
 let service: SessionService;
 const stamp = '2026-10-20T00:00:00.000Z';
 
+// 【補足】テスト用トランスクリプトを作るヘルパー。次の 3 レコードを書く:
+//   1. ユーザー発話（user-1）
+//   2. artifactPaths の各ファイルをアーティファクトとして「作成」するイベント（連番 1）
+//   3. アシスタント応答（assistant-1）。2 と 3 はどちらも user-1 を親に持つ
+// archived が true なら chats/archive/ 配下（アーカイブ済みセッション）に置く。
 async function seed(
   archived = false,
   artifactPaths: readonly string[] = ['report.md'],
@@ -109,6 +129,7 @@ async function seed(
   );
 }
 
+// 【補足】テストごとに一時ディレクトリにワークスペースとランタイムを作り、新しい SessionService を用意する。
 beforeEach(async () => {
   temp = await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-library-test-'));
   cwd = path.join(temp, 'workspace');
@@ -118,6 +139,7 @@ beforeEach(async () => {
   artifactId = stableSessionArtifactId(id, 'workspace:report.md');
   service = new SessionService(cwd, { runtimeBaseDir: runtime });
 });
+// 【補足】テスト用に差し替えたフック・上限値を既定に戻す（モジュールレベルの設定なので戻さないと他テストに漏れる）。
 afterEach(async () => {
   setArtifactLibraryRetainedRecordsHookForTest(undefined);
   setArtifactLibraryMaxRetainedEstimateBytesForTest(undefined);
@@ -126,6 +148,13 @@ afterEach(async () => {
 });
 
 describe('persisted artifact library', () => {
+  // 【補足】複数アーティファクトをまとめて登録解除する基本動作（アクティブ/アーカイブの両方で実行）:
+  //   1. 重複 ID や存在しない ID（'absent'）を含めて指定しても、実際に削除された ID だけを返す
+  //   2. ガード関数（assertStorageUnchanged / assertCanMutate）はちょうど 1 回ずつ呼ばれる
+  //   3. ファイルは既存内容をそのまま先頭に保ち、末尾に削除イベント 1 件（連番 2）だけが追記される
+  //   4. 新しい SessionService で読み直しても削除が反映され、墓標・マーカーにも記録される
+  //   5. セッションの場所（active/archived）は変わらず、再度同じ削除をしても何も書かない（冪等）
+  // アクティブなセッションは writer リース、アーカイブ済みは maintenance リースで排他を取る。
   it.each([false, true])(
     'removes a group once and preserves other artifacts across reload (%s)',
     async (archived) => {
@@ -216,6 +245,7 @@ describe('persisted artifact library', () => {
     },
   );
 
+  // 【補足】1 回の削除イベントに入る変更数の上限（800）を超える要求は、書き込み前に拒否する。
   it('rejects groups exceeding the persisted event limit before writing', async () => {
     await seed();
     const before = await fs.readFile(file, 'utf8');
@@ -229,6 +259,9 @@ describe('persisted artifact library', () => {
     expect(await fs.readFile(file, 'utf8')).toBe(before);
   });
 
+  // 【補足】実行中でない（cold な）セッションでも、読込はファイルを一切変えず、登録解除は
+  // アーカイブ状態を保ったまま行えること。会話本文（user/assistant）が失われないこと、
+  // 2 回目の削除は false を返し何も書かないことも確認する。
   it.each([false, true])(
     'reads and unregisters cold artifacts without changing archive state (%s)',
     async (archived) => {
@@ -284,6 +317,9 @@ describe('persisted artifact library', () => {
     },
   );
 
+  // 【補足】削除イベントの後に別の付随レコード（ソースのスナップショット・タイトル）が末尾にあっても、
+  // 再読込で登録解除が見えなくならないこと（有効な枝の判定で取りこぼさないこと）を確認する。
+  // `$archived` はオブジェクト形式の it.each で、テスト名にプロパティ値を埋め込む書式。
   it.each([
     { archived: false, subtype: 'session_sources_snapshot' },
     { archived: true, subtype: 'session_sources_snapshot' },
@@ -349,6 +385,9 @@ describe('persisted artifact library', () => {
     },
   );
 
+  // 【補足】最初のプロンプトより前に書かれたアーティファクトのジャーナル（親が null のレコード）でも、
+  // 登録解除と新しいサービスでの再読込を経て正しく保たれることを確認する。titled はプロンプト前の
+  // タイトルレコードも混ぜるかどうか。
   it.each([
     { archived: false, titled: false },
     { archived: true, titled: false },
@@ -424,6 +463,7 @@ describe('persisted artifact library', () => {
     },
   );
 
+  // 【補足】ストレージのガード（リース喪失など）が失敗したら、何も追記せずエラーを伝播し、状態も変えない。
   it('does not append when a writer/runtime guard fails', async () => {
     await seed();
     const before = await fs.readFile(file, 'utf8');
@@ -441,6 +481,8 @@ describe('persisted artifact library', () => {
     ).toHaveLength(1);
   });
 
+  // 【補足】ガードの待機中にトランスクリプトが変更された場合（ここではガード内で 1 byte 追記）、
+  // 古い前提のまま追記せずに拒否すること（競合で記録が壊れるのを防ぐ）。
   it('rejects a transcript changed while a guard was pending', async () => {
     await seed();
     await expect(
@@ -456,6 +498,8 @@ describe('persisted artifact library', () => {
     ).toBe(false);
   });
 
+  // 【補足】途中で壊れた行や、別セッションのレコードが混入したトランスクリプトは、
+  // 信用できないので SessionArtifactLibraryError で拒否する。
   it.each(['broken', 'foreign'])(
     'rejects incomplete or mixed-session records (%s)',
     async (kind) => {
@@ -479,6 +523,8 @@ describe('persisted artifact library', () => {
     },
   );
 
+  // 【補足】インデックス上限（SESSION_TRANSCRIPT_MAX_INDEX_BYTES）を超えるファイルは、
+  // 本文を読む前にサイズだけで拒否する（fs.truncate で疎なファイルとしてサイズだけ大きくしている）。
   it('rejects an oversized transcript before reading its body', async () => {
     await seed();
     await fs.truncate(file, SESSION_TRANSCRIPT_MAX_INDEX_BYTES + 1);
@@ -487,6 +533,9 @@ describe('persisted artifact library', () => {
     );
   });
 
+  // 【補足】読込時に、アーティファクトに関係ないレコードの重いフィールド（message, toolCallResult,
+  // systemPayload）をメモリに保持しないことを、保持レコードを覗くテスト用フックで確認する。
+  // アーティファクトのイベントだけは systemPayload を保持する。その状態からの削除も正しく動くこと。
   it('rebuilds and mutates artifact snapshots without retaining non-artifact message bodies', async () => {
     await seed();
     const heavyToolResult = {
@@ -562,6 +611,8 @@ describe('persisted artifact library', () => {
     expect(after?.artifacts).toEqual([]);
   });
 
+  // 【補足】以前の上限 64 MiB を超え 1 GiB 未満の正しいトランスクリプトは読めること
+  // （16 MiB のレコードを 4 件追記して 64 MiB 超にしている）。
   it('accepts a valid transcript above the legacy 64 MiB cap and below 1 GiB', async () => {
     await seed();
     const legacyCap = 64 * 1024 * 1024;
@@ -592,6 +643,9 @@ describe('persisted artifact library', () => {
     expect(snapshot?.artifacts.map((item) => item.id)).toEqual([artifactId]);
   });
 
+  // 【補足】ファイルサイズは小さくても、短いレコードが密集して「保持する見積もりバイト数」が
+  // ライブラリ用予算を超える場合は SessionTranscriptTooLargeError（dimension: 'artifact_library'）で拒否する。
+  // 予算をテスト用に 6 KiB へ下げ、エラーに記録された各サイズ値も検証する。
   it('rejects a dense minimal-record transcript when retained estimates exceed the artifact-library budget', async () => {
     expect(ARTIFACT_LIBRARY_MAX_RETAINED_ESTIMATE_BYTES).toBe(
       128 * 1024 * 1024,
@@ -633,10 +687,14 @@ describe('persisted artifact library', () => {
     expect(err.maxBytes).toBe(6 * 1024);
     // Aborting inside the streaming loop keeps measuredBytes just over the
     // 6 KiB budget; hoisting the check after reading all 40 records yields >18 KiB.
+    // 日本語
+    // ストリーミング読込のループ内で中断するので measuredBytes は 6 KiB の予算をわずかに超える程度に留まる。
+    // 40 件すべてを読んでから判定する実装に変えると 18 KiB 超になる（この差でループ内判定を固定している）。
     expect(err.measuredBytes).toBeGreaterThan(6 * 1024);
     expect(err.measuredBytes).toBeLessThan(8 * 1024);
   });
 
+  // 【補足】1 行が行サイズ上限を超える場合は、JSON 解析の前に dimension: 'line' で拒否する。
   it('rejects a single oversized line before parsing during artifact-library reads', async () => {
     await seed();
     await fs.appendFile(
@@ -671,6 +729,7 @@ describe('persisted artifact library', () => {
     expect(err.measuredBytes).toBeLessThan(128 * 1024);
   });
 
+  // 【補足】改行で終わらない巨大な最終行（読込チャンクをまたぐ）でも、末尾処理で行サイズ上限を検出して拒否する。
   it('rejects an oversized unterminated cross-chunk line at the reader tail', async () => {
     await seed();
     await fs.appendFile(
@@ -702,6 +761,7 @@ describe('persisted artifact library', () => {
     expect(err.measuredBytes).toBeLessThan(128 * 1024);
   });
 
+  // 【補足】Managed エンジン所有のトランスクリプトは、Legacy 側から変更（登録解除）させず、内容を変えない。
   it('refuses legacy mutation of a managed-owned transcript', async () => {
     await seed();
     const record = {
@@ -726,6 +786,8 @@ describe('persisted artifact library', () => {
     expect(await fs.readFile(file, 'utf8')).toBe(before);
   });
 
+  // 【補足】他の writer がリースを保持している間は、'certified' 引き継ぎでも管理用の所有権を取れないこと。
+  // 読込は引き続き可能。
   it('cannot obtain management ownership while another writer holds the session', async () => {
     await seed();
     const live = await service.acquireSessionWriterLease(id, {
@@ -748,6 +810,8 @@ describe('persisted artifact library', () => {
     }
   });
 
+  // 【補足】別ワークスペースの SessionService からは見えず（undefined）、'../outside' のような
+  // パストラバーサルの ID も解決しない。
   it('never resolves a foreign workspace or a path traversal', async () => {
     await seed();
     const other = path.join(temp, 'other');
@@ -761,6 +825,8 @@ describe('persisted artifact library', () => {
       await service.readSessionArtifactSnapshot('../outside'),
     ).toBeUndefined();
   });
+  // 【補足】登録解除後にセッションのリネームを行っても（大きな付随レコードが末尾にある場合も含め）、
+  // 会話履歴に欠落（historyGaps）が生じず、墓標も保たれることを確認する。
   it.each([false, true])(
     'preserves history after cold deletion and rename with a large side tail (%s)',
     async (largeTail) => {
@@ -803,6 +869,8 @@ describe('persisted artifact library', () => {
     },
   );
 
+  // 【補足】スナップショットレコードの後でも、要求した 1 件だけを削除し（連番は 51 に進む）、
+  // 未知の種類（'future-kind'）のアーティファクトは警告付きで読み飛ばすことを確認する。
   it('selects only the requested artifact after a snapshot and skips an unknown artifact kind', async () => {
     await seed();
     const original = (await service.readSessionArtifactSnapshot(id))!
@@ -862,6 +930,8 @@ describe('persisted artifact library', () => {
     expect(after?.tombstonedIds).toEqual([second.id]);
   });
 
+  // 【補足】古い連番のイベント（スナップショット 50 の後に 49）は読込では警告付きで部分的に読めるが、
+  // そのジャーナルへの変更は 'session_transcript_corrupt' で拒否し、ファイルを変えない。
   it('reports partial reads but refuses mutations with a stale journal sequence', async () => {
     await seed();
     const original = (await service.readSessionArtifactSnapshot(id))!
@@ -918,6 +988,7 @@ describe('persisted artifact library', () => {
     expect(await fs.readFile(file, 'utf8')).toBe(before);
   });
 
+  // 【補足】アーティファクト登録が 1 件も無い会話では空のライブラリ（連番 0）を返し、削除は false で何も書かない。
   it('returns an empty library for a conversation with no registrations', async () => {
     await seed();
     const lines = (await fs.readFile(file, 'utf8')).trim().split('\n');
@@ -939,6 +1010,8 @@ describe('persisted artifact library', () => {
     expect(await fs.readFile(file, 'utf8')).toBe(before);
   });
 
+  // 【補足】非同期のストレージガードの後で、ランタイムの権限（assertCanMutate）をもう一度確認すること。
+  // ガードを待つ間にランタイムが停止（drain）した場合に、古い権限で書き込まないため。
   it('rechecks runtime authority after the asynchronous storage guard', async () => {
     await seed();
     const before = await fs.readFile(file, 'utf8');
@@ -957,6 +1030,7 @@ describe('persisted artifact library', () => {
     expect(await fs.readFile(file, 'utf8')).toBe(before);
   });
 
+  // 【補足】空のジャーナル（0 byte）は「セッションが見つからない」として undefined を返す。
   it('returns not found for an empty journal', async () => {
     await seed();
     await fs.writeFile(file, '');
@@ -969,6 +1043,8 @@ describe('persisted artifact library', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】別ワークスペースの期待パスに同じファイルがコピーされていても、中の cwd が一致しないため
+  // 所有者違いとして SessionStorageEntryError で拒否する。
   it('rejects foreign ownership even when a transcript exists at the expected path', async () => {
     await seed();
     const other = path.join(temp, 'other');
@@ -983,6 +1059,8 @@ describe('persisted artifact library', () => {
     ).rejects.toThrow(SessionStorageEntryError);
   });
 
+  // 【補足】chats ディレクトリの外に実際にファイル（../outside.jsonl）が存在しても、
+  // パストラバーサルの ID では読まない。
   it('refuses traversal even when an escaped transcript exists', async () => {
     await seed();
     const escaped = (await fs.readFile(file, 'utf8')).replaceAll(
@@ -998,6 +1076,8 @@ describe('persisted artifact library', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】保存済み Web プレビュー（saveArtifactSnapshot で作ったランタイム配下の HTML）の登録を解除すると、
+  // その保存ファイルは削除される（参照の解放）が、ワークスペースの report.md は消さないこと。
   it('releases a removed web-preview snapshot reference without deleting workspace files', async () => {
     await seed();
     const report = path.join(cwd, 'report.md');
@@ -1058,6 +1138,9 @@ describe('persisted artifact library', () => {
     ).toEqual([artifactId]);
   });
 
+  // 【補足】同じ保存プレビューを 2 つの登録（URL 由来 ID と managedId 由来 ID）が共有している場合、
+  // 最後の登録が削除されるまでファイルを残すこと。removeTogether=false では 1 件ずつ削除し、
+  // 1 件目の後はファイルが残り、2 件目の後に削除されることを確認する（参照カウント的な動作）。
   it.each([false, true])(
     'retains a shared preview until its last registration is removed (%s)',
     async (removeTogether) => {

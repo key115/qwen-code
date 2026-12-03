@@ -54,6 +54,18 @@ import static com.alibaba.qwen.code.runtimebroker.persistence.RuntimeAdmissionFe
 import static com.alibaba.qwen.code.runtimebroker.persistence.RuntimeAdmissionFences.requireStorageAdmission;
 import static com.alibaba.qwen.code.runtimebroker.persistence.RuntimeAdmissionFences.storageFence;
 
+// 【補足】このファイルの役割: Runtime バインディング（RuntimeBindingRecord）を MySQL に永続化するリポジトリの実装。
+// 「Runtime バインディング」とは、ワークスペース（テナント・ワークスペース ID・cwd・隔離方式など）に対して
+// 実際に割り当てられた実行環境（コンテナやサンドボックス等の Runtime インスタンス）の対応関係と、
+// そのライフサイクル状態（プロビジョニング中 → READY → ドレイン中 → STOPPED / LOST → RELEASED 等）を表す。
+// 複数のサーバープロセスが同じ DB を共有して協調するため、排他制御はすべて DB の行ロック（SELECT ... FOR UPDATE）と
+// 楽観的ロック（record_version の比較）で行う。主なテーブル:
+//   - ma_runtime_binding: バインディング本体 / ma_runtime_slot: 要求キーごとの「現在有効なバインディング」
+//   - ma_runtime_session: Runtime セッション / ma_tool_execution: ツール実行 / ma_session_head: Harness の状態
+// ロック順序（デッドロック防止のため必ず守る）: テナントの配置ドメイン（lockPlacementDomain）→ セッションルート →
+// バインディング → Runtime セッション → 実行。
+// 生成元: server の config/RuntimeBrokerConfiguration（Spring Bean）や maintenance 配下の保守用 CLI。
+// 呼び出し元: runtime-broker モジュールのサービス層（RuntimeBindingRepository インターフェース経由）。
 /** JDBC Runtime binding repository coordinated through a shared database.
  * 共有データベースを通じて調整する、JDBC ベースの Runtime バインディングリポジトリ。
  */
@@ -100,6 +112,11 @@ public final class JdbcRuntimeBindingRepository
                     "stop_evidence_json",
                     "drain_receipt_json");
 
+    // 【補足】BINDING_COLUMNS は SELECT で読む列の一覧（行 → RuntimeBindingRecord 変換で使う順序と対応）。
+    //
+    // 【補足】secretProtector は Runtime の認証情報やプロビジョニング用シードを暗号化（AES-GCM）して DB に
+    // 保存するための部品。idSupplier は新しいバインディング ID の生成器で、テストでは固定値を差し込める。
+    // sessionRelease は Runtime セッション解放処理の委譲先、journalPacks はジャーナル（操作記録）用で null 可。
     private final DataSource dataSource;
     private final SecretProtector secretProtector;
     private final Supplier<String> idSupplier;
@@ -159,6 +176,9 @@ public final class JdbcRuntimeBindingRepository
         return sessionRelease.beginSessionRelease(sessions, executions, expected);
     }
 
+    // 【補足】recoverLost / finishLostRecovery: 消失（LOST）したバインディングの回復処理。
+    // managed context（管理ワークスペース）のバインディングは、保持者のクリアを別途待つ必要があるため
+    // recoverLost では holdersCleared=false となり、finishLostRecovery で最終段を行う。
     @Override
     public RuntimeBindingRecord recoverLost(RuntimeSessionRepository sessions,
             ToolExecutionRepository executions, RuntimeBindingRecord expected) {
@@ -171,6 +191,15 @@ public final class JdbcRuntimeBindingRepository
         return recoverLost(sessions, executions, expected, true);
     }
 
+    // 【補足】LOST バインディングを RELEASED へ進める本体。手順:
+    //   1. テナントの配置ドメインをロックし、スロット（ma_runtime_slot）とバインディングを FOR UPDATE で読む
+    //   2. 呼び出し元の expected とバージョン・操作（operation）が一致し、操作リースが有効で、状態が LOST で、
+    //      スロットの現役バインディングであることを確認（違えば null = 他者が先に進めた）
+    //   3. 消失の証拠（lossEvidence）がなければまだ回復できないので現状を返す
+    //   4. 進行中のツール実行を放棄（abandon）し、書き込み側が止まり実行が残っていなければ Runtime セッションを解放
+    //   5. まだ有効なセッションが残る、または操作リースが切れた場合は中断
+    //   6. バインディングを RELEASED にし、スロットの active_binding_id を NULL にして退役させる
+    // 途中で現状（current）を返すのは「まだ完了できない」の意味で、呼び出し元が後で再試行する。
     private RuntimeBindingRecord recoverLost(RuntimeSessionRepository sessions,
             ToolExecutionRepository executions, RuntimeBindingRecord expected, boolean holdersCleared) {
         requireSameDataSource(sessions, executions, "Recovery requires the same DataSource");
@@ -258,6 +287,10 @@ public final class JdbcRuntimeBindingRepository
         return admitSession(sessions, expected, true);
     }
 
+    // 【補足】Runtime セッションの受付（admission）。existingOnly=false なら新規挿入まで行い、
+    // true なら既存の READY セッションがあることの確認だけを行う（requireSessionAdmission から）。
+    // 受付前に、ストレージが保守中（storageFence）でないこと、物理ストレージが受付可能なこと、
+    // Harness がドレイン中でないことを確認する。同じ ID の既存セッションがあれば冪等にそれを返す。
     private RuntimeSessionRecord admitSession(
             RuntimeSessionRepository sessions,
             RuntimeSessionRecord candidate,
@@ -328,6 +361,8 @@ public final class JdbcRuntimeBindingRepository
                 });
     }
 
+    // 【補足】解放済み（RELEASED）状態の Runtime セッション行を「墓標（tombstone）」として作る。
+    // 一度解放されたセッション ID が後から再利用・再受付されないようにする目印【推測】。
     @Override
     public RuntimeSessionRecord createSessionTombstone(RuntimeSessionRepository sessions,
             RuntimeSessionRecord candidate) {
@@ -360,6 +395,13 @@ public final class JdbcRuntimeBindingRepository
         });
     }
 
+    // 【補足】ツール実行の受付。冪等キー（idempotency key）で既存の実行があればそれを返し、二重実行を防ぐ。
+    // 流れ:
+    //   1. トランザクション外で既存実行とバインディングを確認（早期リターン用）
+    //   2. ExecutionAdmissionPlacement でロック順序を決め、トランザクション内でエントリをロック
+    //   3. 共有バインディング（複数 Harness セッションが Runtime を共有）か否かで Harness の受付検査を切り替える
+    //   4. バインディングが READY で、Runtime セッションも有効なことを確認して ma_tool_execution に INSERT
+    // 同時に同じ冪等キーで INSERT した場合は一意制約違反になるので、catch 側で勝者の行を読み直して返す。
     @Override
     public ToolExecutionRecord admitExecution(RuntimeSessionRepository sessions,
             ToolExecutionRepository executions, ToolExecutionRecord candidate) {
@@ -432,6 +474,8 @@ public final class JdbcRuntimeBindingRepository
         }
     }
 
+    // 【補足】Harness セッションのドレイン（新規受付を止めて終了に向かわせる）を要求する。
+    // ma_session_head の phase を DRAINING にする upsert。以後 requireHarnessAdmission などがこれを見て受付を拒否する。
     @Override
     public void requestHarnessDrain(String tenantId, String harnessSessionId) {
         BrokerValues.requireId(tenantId, "tenantId");
@@ -450,6 +494,7 @@ public final class JdbcRuntimeBindingRepository
         });
     }
 
+    // 【補足】ドレイン中かどうかをロックなしで読むだけの照会。
     @Override
     public boolean isHarnessDraining(String tenantId, String harnessSessionId) {
         return JdbcRepositorySupport.read(
@@ -473,6 +518,8 @@ public final class JdbcRuntimeBindingRepository
         return JdbcRepositorySupport.read(dataSource, connection -> hasHarnessDrain(connection, tenantId, harnessSessionId));
     }
 
+    // 【補足】プロビジョニング要求に対する受付検査（同じ接続＝同じトランザクション内で実行）。ストレージが
+    // 受付可能であることと、要求の isolationKey（= Harness セッション ID）がドレイン中でないことを確認する。
     private static void requireHarnessAdmission(Connection connection, RuntimeProvisionRequest request)
             throws SQLException {
         requireStorageAdmission(connection, request);
@@ -496,6 +543,12 @@ public final class JdbcRuntimeBindingRepository
         });
     }
 
+    // 【補足】以下の requireHarness* / requireHook* はすべて同じパターン:
+    //   - バインディングが共有型（HarnessOwnership.sharesRuntimeSessions が true、複数 Harness セッションで
+    //     Runtime セッションを共有する）でなければ、bindingRequest なしの基本版に委譲する
+    //   - 共有型なら fence(true, ...) を渡し、「Runtime セッションの所有者として」検査する
+    // HarnessFence.CLEANUP / LEGACY_HOOK は、後始末や Hook 実行のようにドレイン中でも許す必要がある
+    // 操作の種類を RuntimeAdmissionFences 側に伝えるための区分【推測】。
     @Override
     public void requireHarnessAdmission(RuntimeProvisionRequest bindingRequest, RuntimeScope scope, String harnessSessionId,
             RuntimeLifecycleAuthority authority) {
@@ -568,6 +621,10 @@ public final class JdbcRuntimeBindingRepository
         });
     }
 
+    // 【補足】ストレージ移行（migration）などの保守操作のため、ma_storage.fence_operation_id に操作 ID を記録して
+    // ストレージを「保守中」にする。COALESCE により既存のフェンスは上書きされないので、別の操作が既に
+    // 所有していれば読み直した値が一致せず 409（migration_conflict）になる。同じ操作 ID の再実行は冪等に成功する。
+    // フェンス中は admitSession などが "workspace_migrating" で新規受付を拒否する。
     @Override
     public void requestStorageFence(String tenantId, String storageId, String operationId) {
         BrokerValues.requireId(tenantId, "tenantId");
@@ -601,6 +658,7 @@ public final class JdbcRuntimeBindingRepository
                 });
     }
 
+    // 【補足】operationId が null なら「誰かがフェンス中か」、指定ありなら「その操作がフェンス中か」を返す。
     @Override
     public boolean isStorageFenced(String tenantId, String storageId, String operationId) {
         return JdbcRepositorySupport.read(dataSource, connection -> {
@@ -609,6 +667,10 @@ public final class JdbcRuntimeBindingRepository
         });
     }
 
+    // 【補足】ストレージに属するバインディングを binding_id 順に最大 100 件ずつ返す（キーセット方式の
+    // ページング: afterBindingId より大きいものを LIMIT 件）。CAST(... AS BINARY) の比較を併用しているのは、
+    // MySQL の照合順序（collation）では大文字小文字や末尾空白が違っても一致してしまうため、
+    // バイト単位で完全一致する行だけに絞り込む目的である。
     @Override
     public List<RuntimeBindingRecord> findByStorage(String tenantId, String storageId, String afterBindingId, int limit) {
         if (limit < 1 || limit > 100) {
@@ -644,6 +706,8 @@ public final class JdbcRuntimeBindingRepository
                 });
     }
 
+    // 【補足】Harness セッション専用（isolation_class = 'session'、isolation_key = Harness セッション ID）の
+    // バインディングを、上と同じページング方式で返す。Harness のドレイン処理で一括停止対象を探すのに使う。
     @Override
     public List<RuntimeBindingRecord> findByHarnessSession(String tenantId, String harnessSessionId,
             String afterBindingId, int limit) {
@@ -704,6 +768,13 @@ public final class JdbcRuntimeBindingRepository
         }
     }
 
+    // 【補足】JdbcHarnessResources の実装。ワークスペースのクローズ前（JdbcWorkspaceLifecycleStore から、
+    // 呼び出し元のトランザクション内で）に、Harness セッションが使っていた資源がすべて片付いたかを確認する:
+    //   1. セッション専用バインディングをロックして集め、有効な Runtime セッションが残っていれば拒否
+    //   2. この Harness セッションの Runtime セッションを走査し、共有バインディング上のものも対象に加える。
+    //      世代（generation）が合わない、または RELEASED でないものがあれば拒否
+    //   3. この Harness セッションのツール実行がすべて確定（settled）していることを確認
+    // 戻り値のバインディング一覧は、呼び出し元が後続の後始末に使う。
     @Override
     public List<RuntimeBindingRecord> verifyHarnessResources(Connection connection, String tenantId,
             String harnessSessionId) throws SQLException {
@@ -784,6 +855,9 @@ public final class JdbcRuntimeBindingRepository
         return List.copyOf(bindings);
     }
 
+    // 【補足】Harness セッションが確実に停止したことの証明。ドレイン中（DRAINING）であることを前提に、
+    // 専用バインディングがすべて RELEASED で停止の証拠（drain receipt か書き込み停止）があり、
+    // 有効な Runtime セッション・ツール実行が残っていないことを確認する。最後に共有バインディング側も確認する。
     @Override
     public void verifyHarnessStopped(Connection connection, String tenantId, String harnessSessionId) throws SQLException {
         lockPlacementDomain(connection, tenantId);
@@ -880,6 +954,8 @@ public final class JdbcRuntimeBindingRepository
         }
     }
 
+    // 【補足】Runtime セッションが実行用ストレージ（execution_storage_id）のメンバーとして登録されたままか。
+    // 登録が残っていると、そのセッションがまだストレージを保持しているとみなされる。
     private static boolean hasExecutionMembership(Connection connection, RuntimeSessionRecord session) throws SQLException {
         try (var statement = connection.prepareStatement("SELECT runtime_session_id FROM ma_runtime_session"
                 + " WHERE binding_id = ? AND runtime_generation = ? AND runtime_session_id = ?"
@@ -893,6 +969,10 @@ public final class JdbcRuntimeBindingRepository
         }
     }
 
+    // 【補足】受付済みのツール実行を Runtime へ実際に送出（dispatch）してよいかを最終確認し、許可を記録する。
+    // DISPATCHING 状態でキャンセルされていない実行が対象。バインディングと Runtime セッションが今も有効であることを
+    // ロック付きで確認してから、JdbcToolExecutionRepository.authorizeDispatch で owner と送出世代を書き込む。
+    // owner / dispatchGeneration は「どのプロセスの何回目の送出か」を示し、二重送出の検出に使われる【推測】。
     @Override
     public ToolExecutionRecord authorizeDispatch(RuntimeSessionRepository sessions,
             ToolExecutionRepository executions, ToolExecutionRecord expected,
@@ -935,6 +1015,10 @@ public final class JdbcRuntimeBindingRepository
                 });
     }
 
+    // 【補足】プロビジョニング要求に対応するバインディングを探し、なければ作る（find-or-create）。
+    // 要求内容から計算した要求キー（requestKey）ごとに ma_runtime_slot が 1 行あり、その active_binding_id が
+    // 「現在有効なバインディング」を指す。既存が使えればそれを返し、使えなければ新しいバインディングを作って
+    // スロットを付け替える。同じワークスペース・隔離条件の要求に Runtime を 1 つだけ割り当てるための仕組み。
     @Override
     public RuntimeBindingRecord findOrCreate(
             RuntimeProvisionRequest request) {
@@ -959,6 +1043,11 @@ public final class JdbcRuntimeBindingRepository
                         return active;
                     }
 
+                    // 【補足】ここから新規作成。ライフサイクル権限付きの要求（ワークスペースのクローズ等）は、
+                    // 既に一度 Runtime が存在した（lastGeneration != 0）スロットに新しい Runtime を作って
+                    // 元の Runtime を置き換えてはならない（元の Runtime の停止を検証できなくなるため）。
+                    // 新しいバインディングは世代（generation）を +1 し、PROVISIONING 状態で作成する。
+                    // 永続的な識別が必要な要求には、暗号化して保存するプロビジョニング用シードを付ける。
                     if (request.getScope().getLifecycleAuthority() != null
                             && slot.lastGeneration != 0) {
                         throw new RuntimeBrokerException(
@@ -1007,6 +1096,8 @@ public final class JdbcRuntimeBindingRepository
                 });
     }
 
+    // 【補足】要求キーのスロットが指す現役バインディングを返す（作成はしない）。スロットとバインディングの
+    // 内容が食い違っていれば DB の整合性が壊れているので IllegalStateException。
     @Override
     public RuntimeBindingRecord findActive(
             RuntimeProvisionRequest request) {
@@ -1032,6 +1123,9 @@ public final class JdbcRuntimeBindingRepository
         });
     }
 
+    // 【補足】スコープと隔離キーが一致し、終端状態（FAILED / RELEASED）でないバインディングを返す。
+    // scope_id はスコープのハッシュ値なので、読み出した行のスコープが本当に一致するかを再確認し、
+    // ハッシュ衝突（別スコープが同じハッシュになる）を検出したら例外にする。
     @Override
     public List<RuntimeBindingRecord> findActiveByIsolationKey(
             RuntimeScope scope, String isolationKey) {
@@ -1066,6 +1160,10 @@ public final class JdbcRuntimeBindingRepository
         });
     }
 
+    // 【補足】起動時などの回復処理で、指定プロビジョナー種別の回復候補バインディングを最大 100 件返す。
+    // ただし運用者による手動回復操作（WORKSPACE_OPERATOR_RECOVERY）が未完了のものは除外し、
+    // 自動回復と手動回復が同じバインディングを同時に触らないようにする。
+    // テスト用の H2 データベースと MySQL では ID のバイナリ比較の書き方が違うため、h2 フラグで SQL を切り替える。
     @Override
     public List<RuntimeBindingRecord> findRecoveryCandidates(String kind, String afterBindingId, int limit) {
         BrokerValues.requireId(kind, "provisionerKind");
@@ -1128,6 +1226,14 @@ public final class JdbcRuntimeBindingRepository
         });
     }
 
+    // 【補足】バインディングの状態更新の中心となる比較交換（compare-and-set）。expected と DB の現在値が
+    // 同一（識別・バージョン・操作の所有者が一致し、操作リースが有効）なときだけ replacement で置き換え、
+    // バージョンを +1 する。一致しなければ null を返し、呼び出し元は再読込して判断し直す。
+    // 追加の安全条件:
+    //   - 終端状態のバインディングを再び有効状態に戻すことは禁止
+    //   - drain receipt 付きの更新では、Harness の後始末（CLEANUP）として許されることを確認
+    //   - LOST から DRAINING に進めるとき、実行中のツール実行が残っていれば拒否
+    //   - 有効 → 非有効に変わったら、スロットの active_binding_id を外す
     @Override
     public RuntimeBindingRecord compareAndSet(RuntimeBindingRecord expected,
             RuntimeBindingRecord replacement) {
@@ -1206,6 +1312,14 @@ public final class JdbcRuntimeBindingRepository
                 });
     }
 
+    // 【補足】claim / renew / releaseOperation はバインディングに対する「操作リース（operation lease）」の管理。
+    // 複数のサーバープロセスのうち 1 つだけがバインディングの状態遷移（プロビジョニング、ドレイン等）を
+    // 進められるよう、所有者（owner）と期限（lease until）を DB に書き込む分散ロックのような仕組み。
+    //   - claimOperation: 自分が既に有効なリースを持てばそのまま返す。他者の有効なリースがあれば null。
+    //     期限切れか未所有なら自分が取得し、operationGeneration を +1 する（古い所有者の書き込みを無効化）
+    //   - renewOperation: 自分のリースで世代が一致し、期限内なら期限を延長する（ハートビート）
+    //   - releaseOperation: 自分のリースなら所有者を外す
+    // 時刻は DB サーバーの時刻（controlTime）を使い、各サーバーの時計のずれの影響を受けないようにしている。
     @Override
     public RuntimeBindingRecord claimOperation(String bindingId,
             String owner, Duration leaseDuration) {
@@ -1305,6 +1419,9 @@ public final class JdbcRuntimeBindingRepository
                 });
     }
 
+    // 【補足】バインディング制御前のロック取得。自動コミット中（トランザクション外）では行ロックが即解放されて
+    // 意味がないので拒否する。session 隔離のバインディングだけがセッションルート（ma_session 行）を持つので、
+    // それ以外は何もしない。現在は常に null を返す（BindingControl による継続処理は廃止済み）。
     private BindingControl lockBindingControl(Connection connection, String bindingId, boolean lease)
             throws SQLException {
         if (connection.getAutoCommit()) {
@@ -1350,6 +1467,7 @@ public final class JdbcRuntimeBindingRepository
         return null;
     }
 
+    // 【補足】ロックなしでセッションルートの存在を確認する（ロック順序を決めるための事前確認）。
     private static boolean sessionRootExists(Connection connection, String tenantId, String sessionId)
             throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
@@ -1378,6 +1496,9 @@ public final class JdbcRuntimeBindingRepository
         }
     }
 
+    // 【補足】以下の requireControlBinding / controlTime / requireControlWrite / BindingControl は、旧 CSI プロファイル用の
+    // 「制御の継続（continuation）」を検証する仕組みの名残。lockBindingControl が常に null を返すようになったため、
+    // control == null の分岐（何もしない、または DB 時刻を返すだけ）が実際に使われる経路である。
     private static void requireControlBinding(
             BindingControl control, RuntimeBindingRecord current) {
         if (control == null) {
@@ -1433,6 +1554,8 @@ public final class JdbcRuntimeBindingRepository
 
     private record BindingControl(Connection connection, RuntimeBindingRecord original) {}
 
+    // 【補足】要求キーのスロット行がなければ作る（last_generation = 0、現役バインディングなし）。
+    // ON DUPLICATE KEY UPDATE request_id = request_id は「既にあれば何もしない」ための MySQL の定番の書き方。
     private static void ensureSlot(Connection connection, String requestKey,
             RuntimeProvisionRequest request) throws SQLException {
         RuntimeScope scope = request.getScope();
@@ -1458,6 +1581,8 @@ public final class JdbcRuntimeBindingRepository
         return selectSlot(connection, requestKey, forUpdate, 0);
     }
 
+    // 【補足】スロット行を読み、要求内容（スコープ・隔離キー等）・最終世代・現役バインディング ID を Slot にまとめる。
+    // setQueryTimeout(0) はタイムアウトなし。ロック待ちで長時間止まりうる経路では 10 秒などを指定する。
     private static Slot selectSlot(Connection connection, String requestKey,
             boolean forUpdate, int timeoutSeconds) throws SQLException {
         String sql = "SELECT tenant_id, workspace_id, "
@@ -1490,6 +1615,10 @@ public final class JdbcRuntimeBindingRepository
         return dataSource == source;
     }
 
+    // 【補足】ここから下の *ForRetirement / retire* は、呼び出し元が開始したトランザクションの接続を受け取って
+    // バインディングの退役（retirement）処理を行う API（自動コミット中の接続は拒否）。
+    // lockActiveForRetirement は、配置ドメイン → スロット → バインディングの順にロックし、expected が
+    // スロットの現役バインディングであることを確認して返す。
     public RuntimeBindingRecord lockActiveForRetirement(Connection connection,
             RuntimeBindingRecord expected) throws SQLException {
         if (connection == null || connection.getAutoCommit() || expected == null) {
@@ -1527,7 +1656,18 @@ public final class JdbcRuntimeBindingRepository
         throw new IllegalStateException("Resident retirement is no longer supported");
     }
 
-    /** 平台已证明实例终止后结清 external binding；历史记录可保留，活动执行不可退役。 */
+    // 【補足】sealForRetirement / releaseResidentForRetirement は廃止済みの退役方式で、呼ぶと常に例外になる。
+    // 【補足】外部ワークスペース（external workspace）の Runtime が、ストレージを取得（acquire）しないまま
+    // 外部プラットフォーム側で終了した場合の後始末。手順:
+    //   1. 現役バインディングをロックし、外部ワークスペース用・workspace 隔離・バージョン一致・ドレイン未要求・
+    //      操作リースなし・状態が PROVISIONING / RECOVERY_BLOCKED / READY であることを確認
+    //   2. 同じ世代の未終了の Runtime セッション・ツール実行が残っていないことを確認
+    //   3. ストレージの所有行（ma_storage_owner）が空か、このバインディング自身を指していることを確認し、所有を解除
+    //   4. バインディングを RELEASED（ドレイン要求済み、操作世代 +1）にし、スロットの現役指定を外す
+    /** 平台已证明实例终止后结清 external binding；历史记录可保留，活动执行不可退役。
+     * （プラットフォームがインスタンスの終了を証明した後に、外部（external）バインディングを清算する。
+     * 履歴レコードは残してよいが、実行中の処理がある場合は退役させられない。）
+     */
     public RuntimeBindingRecord retireUnacquiredExternal(Connection connection,
             RuntimeBindingRecord expected) throws SQLException {
         RuntimeBindingRecord current = lockActiveForRetirement(
@@ -1658,6 +1798,8 @@ public final class JdbcRuntimeBindingRepository
         return released;
     }
 
+    // 【補足】読み取り専用・REPEATABLE READ のトランザクション内で、ロックを取らずに一貫したスナップショットとして
+    // バインディングを読む。同じトランザクション中の他の読み取りと矛盾しない値を得るための API。
     public RuntimeBindingRecord findByIdInReadOnlySnapshot(Connection connection,
             String bindingId) throws SQLException {
         if (connection == null || connection.getAutoCommit() || !connection.isReadOnly()
@@ -1673,6 +1815,8 @@ public final class JdbcRuntimeBindingRepository
         return selectById(connection, bindingId, forUpdate, 0);
     }
 
+    // 【補足】ID でバインディングを 1 件読む基本メソッド。読み出した ID が引数と一致しない（照合順序の違いで
+    // 別の行が当たった）場合は異常として例外にする。
     RuntimeBindingRecord selectById(Connection connection,
             String bindingId, boolean forUpdate, int queryTimeoutSeconds) throws SQLException {
         String sql = "SELECT " + BINDING_COLUMNS
@@ -1695,6 +1839,10 @@ public final class JdbcRuntimeBindingRepository
         }
     }
 
+    // 【補足】テナント単位の「配置ドメイン」ロック。ma_tenant_guard にテナントの行を（なければ作って）FOR UPDATE で
+    // ロックすることで、同じテナント内の Runtime 配置・ストレージ登録などの処理をトランザクション単位で直列化する。
+    // 行がまだ無いと FOR UPDATE がギャップロックになり排他が不完全になるため、先に INSERT で行を確実に作っている。
+    // WorkspaceStorageKindGuard.lockDomain() など、managedagent 側からも static メソッドとして呼ばれる。
     public static void lockPlacementDomain(Connection connection, String tenantId)
             throws SQLException {
         lockPlacementDomain(connection, tenantId, 0);
@@ -1731,6 +1879,12 @@ public final class JdbcRuntimeBindingRepository
         }
     }
 
+    // 【補足】新しいバインディングを作る前に、同じテナントで同じストレージ・cwd・ワークスペースを使う古い配置が
+    // 「物理的な回復待ち」のまま残っていないかを確認する。残っていれば 409（runtime_placement_recovery_required）。
+    // 回復待ちとみなす状態: LOST / OPERATOR_RECOVERY / DRAINING、資源を確保した形跡のある FAILED、
+    // ローカルプロセス以外か Runtime 情報が残っている RECOVERY_BLOCKED。
+    // これがないと、古い Runtime がまだ同じディレクトリに書き込んでいる最中に新しい Runtime が同じ場所を使い始め、
+    // データが壊れる恐れがある。
     private void requireRecoverablePlacement(Connection connection, RuntimeProvisionRequest request)
             throws SQLException {
         RuntimeScope scope = request.getScope();
@@ -1767,6 +1921,7 @@ public final class JdbcRuntimeBindingRepository
         }
     }
 
+    // 【補足】37 列すべてをプレースホルダーで INSERT する（列順は BINDING_COLUMNS、値の設定は setBinding）。
     private void insertBinding(Connection connection,
             RuntimeBindingRecord record) throws SQLException {
         String sql = "INSERT INTO ma_runtime_binding (" + BINDING_COLUMNS
@@ -1777,6 +1932,8 @@ public final class JdbcRuntimeBindingRepository
         }
     }
 
+    // 【補足】バインディング行の可変列を UPDATE する。呼び出し側で事前に楽観的ロックの確認を済ませている前提で、
+    // ここでは更新件数が 1 件であることだけを確認する（0 件なら行が消えている）。
     private void updateBinding(Connection connection,
             RuntimeBindingRecord record) throws SQLException {
         updateBinding(connection, record, null, null);
@@ -1890,6 +2047,8 @@ public final class JdbcRuntimeBindingRepository
         statement.setString(37, record.getDrainReceipt() == null ? null : record.getDrainReceipt().toJson());
     }
 
+    // 【補足】プロビジョニング用シードを secretProtector で暗号化して 3 列（要求 ID・暗号文・鍵 ID）に設定する。
+    // 暗号化の「コンテキスト」にバインディング ID を含めるので、暗号文を別の行にコピーしても復号できない。
     private void setSeedColumns(PreparedStatement statement, int start,
             RuntimeBindingRecord record) throws SQLException {
         RuntimeProvisionSeed seed = record.getProvisionSeed();
@@ -1915,6 +2074,8 @@ public final class JdbcRuntimeBindingRepository
         }
     }
 
+    // 【補足】Runtime リースのトークン（Runtime への接続に使う認証情報）を暗号化する。シードがある場合は
+    // トークンをシードから導出できるので、別途保存しない（null を返す）。
     private ProtectedSecret protectLeaseToken(RuntimeBindingRecord record) {
         RuntimeLease lease = record.getLease();
         if (lease == null || record.getProvisionSeed() != null) {
@@ -1935,6 +2096,8 @@ public final class JdbcRuntimeBindingRepository
         statement.setString(start + 5, scope.getIsolationClass());
     }
 
+    // 【補足】DB の 1 行を RuntimeBindingRecord に変換する。保存されている request_id（要求キーのハッシュ）が
+    // 列の値から再計算したものと一致するかを確認し、改ざんや不整合を検出する。シードとリーストークンはここで復号する。
     private RuntimeBindingRecord mapBinding(ResultSet result)
             throws SQLException {
         RuntimeScope scope = mapScope(result);
@@ -1976,6 +2139,7 @@ public final class JdbcRuntimeBindingRepository
         return evidence == null ? null : evidence.toJson();
     }
 
+    // 【補足】シードの 3 列は「全部 NULL」か「全部あり」のどちらかでなければならない。中途半端なら破損として例外。
     private RuntimeProvisionSeed mapSeed(ResultSet result, String bindingId)
             throws SQLException {
         String provisionRequestId = result.getString(
@@ -2017,6 +2181,8 @@ public final class JdbcRuntimeBindingRepository
                 ((Number) version).intValue(), json);
     }
 
+    // 【補足】リース列（インスタンス ID・エンドポイント・リース ID・エポック）も全部 NULL か全部ありのどちらか。
+    // トークンはシードがあればシードから、なければ暗号化列を復号して得る（両方にあるのは不整合）。
     private RuntimeLease mapLease(ResultSet result,
             RuntimeProvisionSeed seed, String bindingId)
             throws SQLException {
@@ -2072,6 +2238,8 @@ public final class JdbcRuntimeBindingRepository
                 result.getString("isolation_class"));
     }
 
+    // 【補足】暗号化時の関連データ（コンテキスト文字列）。用途（シード / リーストークン）とバインディング ID を
+    // 含めることで、異なる用途・行の暗号文の取り違えや流用を復号時に検出できる。
     private static String seedContext(String bindingId) {
         return "runtime-provision-seed:"
                 + JdbcRepositorySupport.valueKey(bindingId);
@@ -2088,6 +2256,7 @@ public final class JdbcRuntimeBindingRepository
         }
     }
 
+    // 【補足】request_id はハッシュなので、スロットに保存された要求内容が本当に同じかを確認する（ハッシュ衝突検出）。
     private static void requireSlotIdentity(Slot slot,
             RuntimeProvisionRequest request) {
         if (!slot.request.equals(request)) {
@@ -2096,6 +2265,8 @@ public final class JdbcRuntimeBindingRepository
         }
     }
 
+    // 【補足】compareAndSet の引数検査。replacement は expected と同じ識別・操作所有・バージョンを持つ必要がある
+    // （バージョンの +1 は compareAndSet 側で行う）。
     private static void requireReplacement(RuntimeBindingRecord expected,
             RuntimeBindingRecord replacement) {
         if (expected == null || replacement == null
@@ -2108,6 +2279,8 @@ public final class JdbcRuntimeBindingRepository
         }
     }
 
+    // 【補足】ma_runtime_slot の 1 行。request は要求内容、lastGeneration はこれまでに作った最大世代、
+    // activeBindingId は現役バインディング（なければ null）。
     private static final class Slot {
         private final RuntimeProvisionRequest request;
         private final long lastGeneration;

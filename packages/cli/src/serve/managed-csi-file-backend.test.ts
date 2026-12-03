@@ -21,6 +21,18 @@ import { formatRecordArtifactReminder } from '@qwen-code/qwen-code-core/tools/ar
 import { isModifiableDeclarativeTool } from '@qwen-code/qwen-code-core/tools/modifiable-tool.js';
 import type { AnyDeclarativeTool } from '@qwen-code/qwen-code-core/tools/tools.js';
 
+// 【補足】このファイルの役割: managed-csi-file-backend.ts の ManagedCsiFileBackend（CSI マウント上で
+// AI ツール read_file / write_file / edit のファイル I/O と編集履歴のバックアップを「すり替え・改ざんに強く」
+// 行う実装）と、それを組み立てる managed-csi-file-composer.ts の composeManagedCsiFiles() の結合テスト。
+// 実際の一時ディレクトリ上で本物のファイル・inode・ファイルハンドルを使い、
+//   - パスを 1 段ずつディレクトリ FD（/proc/self/fd/<fd>/<name>）経由で開くこと
+//   - バックアップの差し替え・ハードリンク別名・途中失敗を検出して「故障状態」に入ること
+//   - 途中で失敗した書き込みが元のバイト列と inode を復元すること
+//   - 本物のツール実装を通しても、パス名ベースの同期 fs API（existsSync 等）を使わないこと
+// などを確認する。同じテスト群 cases() を「疑似 /proc マッピング版」と「Linux ネイティブ版」の 2 通りで実行する（ファイル末尾）。
+//
+// 【補足】native は fs.promises の元の関数を退避したもの。後で vi.spyOn(fs, 'open') 等で差し替えても、
+// テスト自身が本物の操作をしたいときはこちらを使う。signal は中断されない AbortSignal（既定値として渡すだけ）。
 const native = {
   open: fs.open,
   mkdir: fs.mkdir,
@@ -30,6 +42,9 @@ const native = {
 };
 const signal = new AbortController().signal;
 
+// 【補足】外から resolve できる Promise を作るヘルパー（Java の CompletableFuture に近い）。
+// 「処理をある地点で止めておき、テスト側の操作を挟んでから再開させる」並行性テストで使う。
+// let resolve!: の ! は「後で必ず代入される」と型チェッカーに伝える明確な代入アサーション。
 function deferred() {
   let resolve!: () => void;
   const promise = new Promise<void>((complete) => {
@@ -38,8 +53,23 @@ function deferred() {
   return { promise, resolve };
 }
 
+// 【補足】fixture(mapped) はテスト 1 件ぶんの環境を作って返す:
+//   1. 一時ディレクトリを作り、作業ルートとして O_DIRECTORY | O_NOFOLLOW で開く（root）。
+//   2. fs.open をスパイし、開いたハンドルとその実パス・要求パス（rawAddress）を opened に記録する。
+//      close もスパイして、テスト終了時に「全ハンドルがちょうど 1 回閉じられたか」を検査できるようにする。
+//   3. mapped=true なら process.platform を 'linux' に偽装し、/proc/self/fd/<fd>/... 形式のパスを
+//      記録済みの FD → 実パスの対応表で読み替える。これにより /proc が無い macOS でも
+//      Linux 向けのコードパスを走らせられる（ただし本物の /proc の意味論の検証ではない）。
+//   4. ManagedCsiMount の代わりのモック mount を作る。withVerifiedRoot は操作の前後でルートの inode が
+//      変わっていないかを確認し、本物の「検証済みルートの中でだけ操作する」契約を模倣する。
+//   5. onTestFinished で後始末: 生成したバックエンド/コンポジションを閉じ、ハンドルが漏れていないこと
+//      （close 1 回・以後の stat が EBADF）を確認し、モックと platform を元に戻して一時ディレクトリを消す。
+// 戻り値のヘルパー: file(name) は作業ルート配下のパス、backup(name) は履歴バックアップの保存先
+// （<root>/.qwen-csi-file-history/<owner>/<name>）、open() はバックエンド単体、compose() はツール一式を組み立てる。
 // This mapping fixture exercises real inodes and handles on Darwin. Only the
 // separately labelled Linux group exercises actual /proc/self/fd addressing.
+// （訳）このマッピング用フィクスチャは Darwin（macOS）上でも本物の inode とハンドルを使って動く。
+// 実際の /proc/self/fd によるアドレス解決を検証するのは、別ラベルの Linux 用グループだけである。
 async function fixture(mapped: boolean) {
   const directory = await fs.realpath(
     await fs.mkdtemp(path.join(os.tmpdir(), 'csi-file-backend-')),
@@ -74,6 +104,8 @@ async function fixture(mapped: boolean) {
       value: 'linux',
       configurable: true,
     });
+  // 【補足】/proc/self/fd/<fd>[/<相対パス>] を、その FD を開いたときの実パスに変換する。
+  // mapped でないとき、または該当しない形式のときは入力をそのまま返す。
   const address = (input: Parameters<typeof fs.lstat>[0]) => {
     if (!mapped || typeof input !== 'string') return input;
     const match = /^\/proc\/self\/fd\/(\d+)(?:\/(.*))?$/.exec(input);
@@ -82,6 +114,9 @@ async function fixture(mapped: boolean) {
     if (!parent) throw new Error('Fixture received an unknown fd.');
     return match[2] ? path.join(parent.address, match[2]) : parent.address;
   };
+  // 【補足】fs.open の差し替え。パスを読み替えて本物の open を呼び、FD と実パスを対応表に登録する。
+  // close 時には対応表から外す（FD 番号は再利用されるため、同じハンドルのときだけ消す）。
+  // onOpened が設定されていれば、テストが特定ファイルのハンドルに追加のモックを仕込めるよう通知する。
   vi.spyOn(fs, 'open').mockImplementation(async (file, flags, mode) => {
     const resolved = address(file);
     const handle = await native.open(resolved, flags, mode);
@@ -100,6 +135,7 @@ async function fixture(mapped: boolean) {
     onOpened?.(handle, String(file));
     return handle;
   });
+  // 【補足】lstat / mkdir / readdir / unlink も同じ読み替えを通す（本物の Linux なら /proc で解決される部分）。
   if (mapped) {
     vi.spyOn(fs, 'lstat').mockImplementation(((file, options) =>
       native.lstat(address(file), options)) as typeof fs.lstat);
@@ -143,6 +179,8 @@ async function fixture(mapped: boolean) {
       return closing;
     }),
   } as unknown as ManagedCsiMount;
+  // 【補足】onTestFinished は「このテストが終わったら実行する」後始末の登録（afterEach をテスト内から登録する感覚）。
+  // syncBuiltinESMExports は、CommonJS 側の fs に施したスパイを ESM の名前付き import 側へも同期/復元する Node の API。
   onTestFinished(async () => {
     try {
       await Promise.allSettled([
@@ -193,7 +231,11 @@ async function fixture(mapped: boolean) {
   };
 }
 
+// 【補足】mapped の値を変えて 2 回登録される共通テスト群。
 function cases(mapped: boolean) {
+  // 【補足】存在しないファイルの調査（inspect）は 'missing' を返すだけで、途中の親ディレクトリ 'missing' を作らないこと。
+  // また開かれたハンドルは「予約ディレクトリ .qwen-csi-file-history」と「所有者ディレクトリ」の 2 つだけで、
+  // どちらも /proc/self/fd/<親の fd>/<名前> の形で 1 段ずつ開かれていること（パス文字列で一気に辿らない）を確認する。
   it('creates one owner and inspects genuine absence without creating working parents', async () => {
     const owned = await fixture(mapped);
     const backend = await owned.open();
@@ -227,6 +269,9 @@ function cases(mapped: boolean) {
     ]);
   });
 
+  // 【補足】履歴の準備（prepare）で、UTF-16 風の生バイト列とパーミッション 0o640 を持つファイルのバックアップが
+  // 1 つ作られ、ダイジェスト・長さ・モードが記録される（＝pin）。内容が変わらないまま 2 回目の prepare をしても
+  // 新しいバックアップは作られず、同じバックアップを再利用する。rewind（巻き戻し）はこのプロファイルでは未対応で失敗する。
   it('retains raw original pins, permissions and unchanged backups across real history reuse', async () => {
     const owned = await fixture(mapped);
     const file = owned.file('raw');
@@ -262,6 +307,9 @@ function cases(mapped: boolean) {
     );
   });
 
+  // 【補足】書き込みは「元の inode を開いたハンドル経由」で行われ、ファイルが置き換わらない（inode 番号が同じ）。
+  // 新規ファイルでは足りない親ディレクトリを作成する。一方、スコープ外の従来 API（writeTextFile）や
+  // glob 検索（findFiles）は使えないよう明示的に拒否されることも確認する。
   it('writes through the scoped original inode and creates new parents exclusively', async () => {
     const owned = await fixture(mapped);
     const backend = await owned.open();
@@ -292,6 +340,12 @@ function cases(mapped: boolean) {
     expect(() => backend.findFiles('*', [owned.directory])).toThrow('glob');
   });
 
+  // 【補足】作成済みバックアップに対する外部からの改ざん 3 種:
+  //   replace: 別名へ退避して同じ内容の新ファイルを置く（inode が変わる）
+  //   change: 内容を書き換える
+  //   hardlink: 別名のハードリンクを作る（他の経路から書き換えられうる）
+  // いずれもバックアップを使おうとした時点で検出され、バックエンドが故障状態（blocked）になり、
+  // close も以後の読み取りも失敗する（フェイルクローズド）。黙って新しい状態を受け入れ直さない（repin しない）。
   it.each(['replace', 'change', 'hardlink'])(
     'refuses %s of an original backup without repinning',
     async (change) => {
@@ -315,6 +369,9 @@ function cases(mapped: boolean) {
     },
   );
 
+  // 【補足】作業ファイル同士の普通のハードリンクは許可されるが、バックアップファイルへのハードリンクを
+  // 作業ツリー側に作って読ませようとすると「別名（alias）」として拒否される。
+  // バックアップの中身がツール経由で読まれたり書き換えられたりするのを防ぐ。バックアップ自体は無傷のまま。
   it('denies original backup aliases before working bytes and allows ordinary hardlinks', async () => {
     const owned = await fixture(mapped);
     const backend = await owned.open();
@@ -338,6 +395,9 @@ function cases(mapped: boolean) {
     ).toBe('original');
   });
 
+  // 【補足】バックアップファイル（名前に '@v' を含む）への書き込みが 3 バイト書いたところで失敗するよう細工する。
+  // 途中まで書かれたバックアップ（'ori'）は削除されずに残り、取得済みの FD は閉じられ、
+  // バックエンドは故障状態となって以後の観測も失敗することを確認する。中途半端な状態を「正常」と報告しない。
   it('retains a failed partial backup and closes its acquired fd after the group fails', async () => {
     const owned = await fixture(mapped);
     const backend = await owned.open();
@@ -369,6 +429,9 @@ function cases(mapped: boolean) {
     await expect(backend.observeRetained()).rejects.toThrow();
   });
 
+  // 【補足】withMutation のコールバック内で await せずに開始した書き込み（void で投げっぱなし）も、
+  // withMutation の完了前に待ち合わせ（join）される。また、コールバックの外へ持ち出した write 関数を
+  // 後から呼んでも「利用不可」で拒否される（フェンス）。スコープ外からの書き込みを防ぐ仕組みの確認。
   it('joins a writer started without awaiting it and fences escaped writers', async () => {
     const owned = await fixture(mapped);
     const backend = await owned.open();
@@ -387,6 +450,12 @@ function cases(mapped: boolean) {
     expect(await fs.readFile(file, 'utf8')).toBe('joined');
   });
 
+  // 【補足】withWorkingFile のコールバック実行中に close() を呼んだ場合:
+  //   - close はコールバックの完了を待ってから実際に閉じる（途中でハンドルを奪わない）。
+  //   - 2 回目の close() は同じ Promise を返す（冪等）。
+  //   - close 開始後の新しい操作は 'unavailable' で拒否される。
+  //   - コールバック完了後に初めて各ハンドルが閉じられ、最終状態は pending 0・closed。
+  // deferred() で処理を途中で止めて、この順序を決定的に再現している。
   it('joins close behind the complete callback and closes retained handles once', async () => {
     const owned = await fixture(mapped);
     const backend = await owned.open();
@@ -419,6 +488,8 @@ function cases(mapped: boolean) {
     });
   });
 
+  // 【補足】シンボリックリンク・ディレクトリ・予約ディレクトリ配下のパスは「普通のファイルではない」として拒否する。
+  // ただしこれは要求単位のエラーであり、バックエンド全体は故障状態にならず、他のファイルは引き続き使える。
   it.each(['symlink', 'directory', 'reserved'])(
     'refuses %s paths without legacy fallback',
     async (kind) => {
@@ -441,6 +512,8 @@ function cases(mapped: boolean) {
     },
   );
 
+  // 【補足】ファイルが存在しない・親がファイル（ENOTDIR）といった普通のエラーも要求単位に留まり、
+  // バックエンドを止めない。ユーザーの入力ミスで作業全体が止まらないようにするための区別。
   it('keeps ordinary missing-file and non-directory-parent errors local to the request', async () => {
     const owned = await fixture(mapped);
     const backend = await owned.open();
@@ -463,6 +536,7 @@ function cases(mapped: boolean) {
     });
   });
 
+  // 【補足】一方、EIO（デバイスの I/O エラー）は本物の障害なので、バックエンドを故障状態にして新規受付を止める。
   it('closes admission after a genuine read I/O failure', async () => {
     const owned = await fixture(mapped);
     const backend = await owned.open();
@@ -481,6 +555,9 @@ function cases(mapped: boolean) {
     await expect(backend.close()).rejects.toThrow();
   });
 
+  // 【補足】同じパスを 3 回の prepare で追跡しても、ready() 時の作業ファイル検証（withWorkingFile）は
+  // パスごとに 1 回（'a' と 'new' の 2 回）で済むこと。また存在しない 'new' は「ファイル無し（null）」として
+  // 履歴に記録され、観測値の検証（readCsiFileHistoryObservation）も通ることを確認する。
   it('validates a repeated working path once across retained snapshots', async () => {
     const owned = await fixture(mapped);
     await fs.writeFile(owned.file('a'), 'unchanged');
@@ -505,6 +582,13 @@ function cases(mapped: boolean) {
     ).toBeNull();
   });
 
+  // 【補足】書き込みが途中で失敗したときの復元テスト。最初の write は 1 バイトだけ書いて止める細工をし、
+  //   abort: 中断シグナル（AbortSignal）で取り消し
+  //   enospc: 2 回目の write でディスク容量不足（ENOSPC）
+  //   enospc-with-abort: ENOSPC と中断が同時に発生
+  // どの場合も元のバイト列・inode・パーミッションが完全に復元されることを確認する。
+  // 利用者による中断（abort）は正常な取り消しなのでバックエンドは使い続けられるが、
+  // ENOSPC は環境の障害なので故障状態に入る、という扱いの違いも検証する。
   it.each(['abort', 'enospc', 'enospc-with-abort'])(
     'restores exact original bytes and inode after a partial %s write',
     async (failure) => {
@@ -565,6 +649,8 @@ function cases(mapped: boolean) {
     },
   );
 
+  // 【補足】所有者ディレクトリが既に（空で）存在する場合は、他者が先に作った可能性があるので open を拒否し、
+  // 既存ディレクトリには何も書き込まない。途中まで開いた予約ディレクトリの FD もリークしない（fixture の後始末で検査）。
   it('refuses an existing empty owner and closes a prefix acquired before owner bind fails', async () => {
     const owned = await fixture(mapped);
     await fs.mkdir(owned.file(`.qwen-csi-file-history/${owned.owner}`), {
@@ -576,6 +662,7 @@ function cases(mapped: boolean) {
     ).toEqual([]);
   });
 
+  // 【補足】予約ディレクトリを開いた直後の stat が失敗しても、そのハンドルが確実に 1 回閉じられること（FD リーク防止）。
   it('closes an acquired directory when its initial fstat fails', async () => {
     const owned = await fixture(mapped);
     owned.onOpened((handle, address) => {
@@ -589,6 +676,9 @@ function cases(mapped: boolean) {
     expect(owned.opened[0].close).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】read / write が要求より少ないバイト数（ここでは最大 2 バイト）しか処理しない「短い読み書き」でも、
+  // ループで繰り返して最後まで処理し、バックアップが途中で切れないこと。OS の read/write は
+  // 要求量より少なく返すことがあるため、この繰り返しが無いと黙ってデータが欠ける。
   it('joins short source reads and destination writes without truncating the backup', async () => {
     const owned = await fixture(mapped);
     const backend = await owned.open();
@@ -635,6 +725,12 @@ function cases(mapped: boolean) {
     );
   });
 
+  // 【補足】競合状態（race condition）のテスト:
+  //   1. バックアップ作成を開始し、バックアップファイルの stat で一時停止させる（opened / release で制御）。
+  //   2. その隙に、作成途中のバックアップへのハードリンク 'alias' を作業ツリーに作り、inspect を要求する。
+  //   3. inspect はバックアップ登録の完了を待たされ、すぐには決着しない（settled が false）。
+  //   4. 再開後、inspect はバックアップの別名として拒否され、作成側も失敗してバックエンドは故障状態になる。
+  // 「登録前の一瞬の隙」に別名が受け入れられないことを保証する。
   it('joins original backup registration before another operation admits an inode alias', async () => {
     const owned = await fixture(mapped);
     const backend = await owned.open();
@@ -675,6 +771,8 @@ function cases(mapped: boolean) {
     await expect(backend.close()).rejects.toThrow();
   });
 
+  // 【補足】バックアップの fsync（sync）が失敗した場合: ディスクへの永続化が保証できないので失敗扱いにし、
+  // 書いたバイト列は残したまま、バックエンドは故障状態となって観測（observeRetained）も拒否する。
   it('retains the original raw bytes after sync fails and refuses qualification', async () => {
     const owned = await fixture(mapped);
     const backend = await owned.open();
@@ -697,6 +795,8 @@ function cases(mapped: boolean) {
     await expect(backend.observeRetained()).rejects.toThrow();
   });
 
+  // 【補足】コールバック中に親ディレクトリを別名へ移動し、同じ名前で偽物の親とファイルを作り直す攻撃。
+  // 操作後の再検証で親の inode が変わったことを検出して失敗し、故障状態になる。元のファイルは移動先に無傷で残る。
   it('refuses a renamed parent after the complete callback', async () => {
     const owned = await fixture(mapped);
     const backend = await owned.open();
@@ -715,6 +815,8 @@ function cases(mapped: boolean) {
     );
   });
 
+  // 【補足】composeManagedCsiFiles に不正なプロファイル名を渡すと、マウントの検証（withVerifiedRoot）や
+  // ファイルを 1 つも開く前に 'identity' エラーで拒否されること（副作用前の早期拒否）。
   it('rejects a mismatched profile before any mount observation', async () => {
     const owned = await fixture(mapped);
     await expect(
@@ -730,6 +832,9 @@ function cases(mapped: boolean) {
     expect(owned.opened).toEqual([]);
   });
 
+  // 【補足】本物の write_file / edit ツールの「変更プレビュー」（getModifyContext: 現在の内容と提案後の内容を返す。
+  // 承認ダイアログで差分を見せるのに使われる）が、存在しないファイルに対して空文字を返し、
+  // プレビューのためだけに親ディレクトリを作ったりバックアップを残したりしないこと。
   it('previews actual Write/Edit without creating missing parents', async () => {
     const owned = await fixture(mapped);
     const composed = await owned.compose();
@@ -754,6 +859,8 @@ function cases(mapped: boolean) {
     expect((await composed.observe()).storage.retainedBackups).toEqual([]);
   });
 
+  // 【補足】UTF-16LE の BOM（先頭の 0xFF 0xFE）と CRLF 改行を持つファイルを本物の edit ツールで編集しても、
+  // エンコーディングと改行コードが保たれること。履歴バックアップには編集前の生バイト列がそのまま残ること。
   it('preserves actual UTF-16 BOM/CRLF edits and the original raw history bytes', async () => {
     const owned = await fixture(mapped);
     const file = owned.file('encoded.txt');
@@ -785,6 +892,9 @@ function cases(mapped: boolean) {
     ).toEqual(before);
   });
 
+  // 【補足】2 回目の prepare でバックアップの sync を失敗させたとき、履歴のメタデータ（state）は失敗前の状態に戻る。
+  // 一方でディスク上のバックアップファイル（成功分・途中分）は削除せず残す（leaves が 3 つ）。
+  // 1 回目のバックアップの中身も 'one' のまま無事で、バックエンドは故障状態となり close は失敗する。
   it('restores history metadata after failed preparation while keeping successful and partial originals', async () => {
     const owned = await fixture(mapped);
     await fs.writeFile(owned.file('a'), 'one');
@@ -824,8 +934,13 @@ function cases(mapped: boolean) {
     await expect(composed.close()).rejects.toThrow();
   });
 
+  // 【補足】QWEN_CODE_ENABLE_ARTIFACT 環境変数が空でも '1' でも、ツール結果に「成果物として記録した」という
+  // 案内文（formatRecordArtifactReminder）や artifacts が含まれないこと。実際には記録されないのに
+  // モデルへ記録済みと伝えると、モデルが誤った前提で動いてしまうため。vi.stubEnv は環境変数の一時差し替え。
   // The profile declares no record_artifact and the Worker forwards no
   // artifact metadata, so nothing records these files.
+  // （訳）このプロファイルは record_artifact ツールを宣言しておらず、ワーカーも成果物（artifact）の
+  // メタデータを転送しないので、これらのファイルを記録するものは何もない。
   it.each(['', '1'])(
     'does not claim an actual Write or Edit was recorded as an artifact (QWEN_CODE_ENABLE_ARTIFACT=%j)',
     async (flag) => {
@@ -859,6 +974,9 @@ function cases(mapped: boolean) {
     },
   );
 
+  // 【補足】チームメモリ（.qwen/team-memory/ 配下、チームで共有されるメモ）に GitHub トークン風の秘密情報
+  // （ghp_ + 36 文字）を書こうとすると、本物のツールの秘密情報ガードでツール構築時に拒否されること。
+  // 安全な内容は普通に書け、履歴バックアップは作られない（新規ファイルのため）。
   it('keeps the actual team-memory secret guard without private pathname discovery', async () => {
     const owned = await fixture(mapped);
     const composed = await owned.compose();
@@ -881,6 +999,12 @@ function cases(mapped: boolean) {
     expect((await composed.observe()).storage.retainedBackups).toEqual([]);
   });
 
+  // 【補足】本物の read_file / write_file / edit を、権限確認（getDefaultPermission が 'ask'）や確認詳細の取得も含めて
+  // 通常どおり実行する総合テスト。重要なのは最後の検査で、同期 fs API（existsSync / lstatSync / statSync /
+  // realpathSync / mkdirSync / readlinkSync）が作業ディレクトリ配下のパスで一度も呼ばれないこと。
+  // パス名ベースの API は検査と使用の間にすり替えられる（TOCTOU）おそれがあるため、すべてハンドル経由で
+  // 処理していることを保証する。冒頭でスパイが ESM の名前付き import 側にも効いていることを
+  // （existsSync / realpathSync を 1 回呼んで）確認してから、記録をクリアして本番の検査に入る。
   it('uses actual Read, Write and Edit with prepared history and no pathname mkdir or post-stat', async () => {
     const owned = await fixture(mapped);
     const composed = await owned.compose();
@@ -950,6 +1074,8 @@ function cases(mapped: boolean) {
   });
 }
 
+// 【補足】describe.runIf(条件) は条件が真のときだけ実行する。Windows 以外では /proc を読み替える疑似版を、
+// Linux では本物の /proc/self/fd を使うネイティブ版も実行する。どちらも本番の CSI ディスクでの適格性検証ではない。
 describe.runIf(process.platform !== 'win32')(
   'CSI backend mapped inode fixture (not Linux/CSI qualification)',
   () => {

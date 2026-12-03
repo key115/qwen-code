@@ -18,17 +18,27 @@
 //! ffmpeg はリンクしない。子プロセスのバックエンドが `find_ffmpeg` で
 //! 探すものと同じ、利用者が用意する実行ファイルをインストールする。
 
+// 【補足】このファイルの役割: MCP ツール `install_ffmpeg` の下請け。
+// - 呼び出し元: crates/cua-driver-core/src/recording_tools.rs の install_ffmpeg ツール。
+//   流れは (1) ffmpeg が既にあれば何もしない → (2) install_plan() で実行予定コマンドを作る →
+//   (3) confirm=true が無ければコマンドを提示するだけ → (4) confirm=true なら run_install() で実行。
+// - 利用者の確認なしに勝手にパッケージを入れないための 2 段階設計になっている。
+// - `#[cfg(target_os = "...")]` は Rust の条件付きコンパイル。ビルド対象 OS のブロックだけが
+//   バイナリに含まれる（Java には無い仕組みで、C の #ifdef に近い）。
+
 use std::process::Command;
 
 /// A resolved install action: a human-readable manager name + the argv to run.
 ///
 /// 特定済みのインストール操作。人が読めるパッケージマネージャーの名前と、実行するコマンドの引数列からなる。
+// 【補足】manager は利用者への表示用（例: "apt-get"）、argv は実際に起動するコマンドと引数の列。
 pub struct InstallPlan {
     pub manager: String,
     pub argv: Vec<String>,
 }
 
 impl InstallPlan {
+    // 【補足】確認メッセージに表示するため、argv を空白で連結したコマンド文字列を返す。
     pub fn display(&self) -> String {
         self.argv.join(" ")
     }
@@ -38,6 +48,8 @@ impl InstallPlan {
 ///
 /// `name` に対応する実行ファイルが PATH にあるか調べる。
 fn cmd_exists(name: &str) -> bool {
+    // 【補足】Windows は `where`、それ以外は sh の組み込み `command -v` で存在を確認する。
+    // 終了コードが 0 なら見つかったとみなし、起動自体に失敗した場合も false を返す。
     #[cfg(target_os = "windows")]
     let probe = Command::new("where").arg(name).output();
     #[cfg(not(target_os = "windows"))]
@@ -48,6 +60,7 @@ fn cmd_exists(name: &str) -> bool {
     probe.map(|o| o.status.success()).unwrap_or(false)
 }
 
+// 【補足】Linux でのみ使う、実行ユーザーが root（uid 0）かの判定。sudo を前置するかの判断に使う。
 #[cfg(target_os = "linux")]
 fn is_root() -> bool {
     // Avoid a libc dependency: ask `id -u`.
@@ -158,6 +171,12 @@ pub fn install_plan() -> Option<InstallPlan> {
 ///
 /// インストール計画を実行し、`(command_succeeded, combined_output_tail)` を返す。
 pub fn run_install(plan: &InstallPlan) -> anyhow::Result<(bool, String)> {
+    // 【補足】コマンドを同期的に実行し、終了まで待つ（呼び出し元は tokio::task::spawn_blocking で
+    // 別スレッドに逃がしてから呼ぶので、非同期ランタイムを止めない）。
+    // 標準出力と標準エラーを連結し、長ければ末尾 3,000 バイトだけを返す。
+    // `?` 演算子は Err を即座に呼び出し元へ返す糖衣構文（Java で例外を throws するのに近い）。
+    // 【注意】`&buf[buf.len() - 3000..]` はバイト位置で切るため、そこがマルチバイト文字の途中だと
+    // Rust では panic する可能性がある（【推測】出力はほぼ ASCII なので実害は少ないと想定）。
     let out = Command::new(&plan.argv[0])
         .args(&plan.argv[1..])
         .output()

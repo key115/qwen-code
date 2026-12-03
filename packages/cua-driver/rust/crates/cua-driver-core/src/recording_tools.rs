@@ -28,6 +28,15 @@
 //! （`cua-driver recording start| stop|status`）と動詞が揃い、
 //! 従来の `set_*` が設定の書き込みなのか分かりにくい問題も解消する。
 
+// 【補足】このファイルの役割: AI エージェント（MCP クライアント）や CLI から呼ばれる
+// 録画関連の「ツール」（Tool Calling で呼び出せる機能単位）を定義する。
+// 各ツールは `tool.rs` の `Tool` トレイト（Java のインターフェースに相当）を実装し、
+// `def()` でツール名・説明文・入力 JSON Schema を返し、`invoke()` で実処理を行う。
+// 実際の録画状態の管理は `recording.rs` の `RecordingSession` に委譲しており、
+// ここは「引数の検証 → RecordingSession の呼び出し → 結果テキストと構造化 JSON の整形」を担う。
+// 登録は `tool.rs` の `ToolRegistry::register_recording_tools()` が行う
+// （ここにある install_ffmpeg を含めて 5 個）。
+
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use async_trait::async_trait;
@@ -39,9 +48,14 @@ use crate::{
     tool::{Tool, ToolDef, ToolRegistry},
 };
 
+// 【補足】replay_trajectory ツールが「自分を登録しているレジストリ」を参照するための入れ物。
+// レジストリ → ツール → レジストリ と強参照（Arc）で循環すると参照カウントが 0 にならず
+// メモリが解放されないため、弱参照（Weak、Java の WeakReference に相当）で持つ。
+// レジストリ生成直後は空で、`tool.rs` の `ToolRegistry::init_self_weak()` が後から中身を設定する。
 pub type ReplayRegistrySlot = Arc<Mutex<Weak<ToolRegistry>>>;
 
 // ── start_recording ──────────────────────────────────────────────────────────
+// ── start_recording（録画を開始するツール） ──
 
 pub struct StartRecordingTool {
     session: Arc<RecordingSession>,
@@ -53,6 +67,9 @@ impl StartRecordingTool {
     }
 }
 
+// 【補足】ツール定義（ToolDef）は不変なので、初回の def() 呼び出し時に 1 回だけ作って
+// プロセス全体で共有する。`OnceLock` はスレッド安全な遅延初期化（Java の
+// ダブルチェックロッキングによるシングルトンに相当）。以下の *_DEF も同じ目的。
 static START_REC_DEF: OnceLock<ToolDef> = OnceLock::new();
 
 #[async_trait]
@@ -144,6 +161,9 @@ impl Tool for StartRecordingTool {
         // CLI recording commands without either key remain daemon-wide.
         // 名前付きライフサイクルが選択されなければ信頼済みの接続を使う。
         // どちらのキーもない CLI の録画コマンドは引き続きデーモン全体に作用する。
+        // 【補足】`_session_id` / `_transport_session_id` は利用者が渡す引数ではなく、
+        // デーモン（`server.rs` など）が呼び出し元の接続・セッションを識別するために注入する内部キー。
+        // owner が None のまま開始すると、どの接続の操作も記録する「デーモン全体」の録画になる。
         let owner = args
             .opt_str("_session_id")
             .or_else(|| args.opt_str("_transport_session_id"));
@@ -191,6 +211,7 @@ impl Tool for StartRecordingTool {
 }
 
 // ── stop_recording ───────────────────────────────────────────────────────────
+// ── stop_recording（録画を停止するツール） ──
 
 pub struct StopRecordingTool {
     session: Arc<RecordingSession>,
@@ -256,6 +277,7 @@ impl Tool for StopRecordingTool {
 }
 
 // ── get_recording_state ───────────────────────────────────────────────────────
+// ── get_recording_state（録画状態を返すツール） ──
 
 pub struct GetRecordingStateTool {
     session: Arc<RecordingSession>,
@@ -310,6 +332,7 @@ impl Tool for GetRecordingStateTool {
 }
 
 // ── replay_trajectory ─────────────────────────────────────────────────────────
+// ── replay_trajectory（記録した操作を再実行するツール） ──
 
 pub struct ReplayTrajectoryTool {
     registry: ReplayRegistrySlot,
@@ -368,6 +391,14 @@ impl Tool for ReplayTrajectoryTool {
         })
     }
 
+    // 【補足】再生の手順:
+    // 1. 引数 dir を取り出し、先頭の `~/` をホームディレクトリに展開する。
+    // 2. dir 直下の `turn-` で始まるディレクトリを集め、名前順（＝ターン番号順）に並べる。
+    // 3. 弱参照からレジストリを取り出す（未初期化ならエラー）。
+    // 4. 各ターンの action.json から tool 名と arguments を読み、`registry.invoke()` で
+    //    MCP/CLI と同じ経路でツールを再実行する。結果は turns 配列に積む。
+    // 5. 失敗時は stop_on_error が true なら中断、false なら続行。ターン間で delay_ms だけ待つ。
+    // 6. 試行数・成功数・失敗数・最初の失敗を、テキストと構造化 JSON で返す。
     async fn invoke(&self, args: Value) -> ToolResult {
         // Swift error wording 1:1.
         // Swift と同じエラー文を使う。
@@ -426,6 +457,8 @@ impl Tool for ReplayTrajectoryTool {
             ));
         }
 
+        // 【補足】`upgrade()` は Weak を一時的な強参照 Arc に変換する。レジストリが既に
+        // 破棄されているか init_self_weak() 前なら None になる。
         let registry = match self.registry.lock().unwrap().upgrade() {
             Some(r) => r,
             None => {
@@ -502,6 +535,8 @@ impl Tool for ReplayTrajectoryTool {
                 succeeded += 1;
             }
 
+            // 【補足】tokio::time::sleep は非同期の待機で、スレッドをブロックしない
+            // （JavaScript の `await new Promise(r => setTimeout(r, ms))` に近い）。
             if delay_ms > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
             }
@@ -532,8 +567,9 @@ impl Tool for ReplayTrajectoryTool {
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
-// ── 補助処理 ──
+// ── 補助となる処理 ──
 
+// 【補足】RecordingState を、各ツールの structuredContent（機械可読な結果 JSON）に変換する。
 fn recording_state_json(state: &RecordingState) -> Value {
     json!({
         // "recording" mirrors the Swift field name for parity.
@@ -557,6 +593,8 @@ fn recording_state_json(state: &RecordingState) -> Value {
     })
 }
 
+// 【補足】action.json から (ツール名, 引数 JSON) を取り出す。arguments が無ければ空オブジェクト `{}`。
+// 書き出し側は `recording.rs` の RecordingSession（ターン完了時に action.json を保存する）。
 fn parse_action_json(path: &std::path::Path) -> anyhow::Result<(String, Value)> {
     if !path.exists() {
         anyhow::bail!("Missing action.json");
@@ -588,6 +626,7 @@ fn parse_action_json(path: &std::path::Path) -> anyhow::Result<(String, Value)> 
 // 実行する。MCP 準拠のクライアントでも利用者の承認を求められるよう、
 // destructive と open_world を付ける。ffmpeg は別プロセスとして実行し、リンクはしない。
 
+// 【補足】フィールドを持たない構造体（unit struct）。状態が不要なのでこれで十分。
 pub struct InstallFfmpegTool;
 static INSTALL_FFMPEG_DEF: OnceLock<ToolDef> = OnceLock::new();
 
@@ -648,6 +687,10 @@ impl Tool for InstallFfmpegTool {
             }));
         }
 
+        // 【補足】パッケージマネージャーの実行は同期処理（終了まで待つ）なので、
+        // `spawn_blocking` で専用スレッドに逃がし、非同期ランタイム（tokio）のワーカーを止めない。
+        // 結果は二重の Result: 外側はスレッド実行自体の失敗（パニック等）、内側はインストール処理の失敗。
+        // 最後に PATH を再検索し、本当に ffmpeg が見つかったかで成否を判定する。
         let display = plan.display();
         let result =
             tokio::task::spawn_blocking(move || crate::ffmpeg_install::run_install(&plan)).await;

@@ -30,6 +30,14 @@ import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
+// 【補足】このファイルの役割: セッション（ワークスペース上のツール実行環境）をクローズ・廃止してよいかを判断するために、
+// そのセッションで行われたツール実行・MCP 操作・Shell 出力の公開などの「後始末」がすべて確定しているかを検証する。
+// 主な呼び出し元: JdbcWorkspaceLifecycleStore（クローズ操作の各段階で verifyExecutions / verifyPublications /
+// verifyEffects / verifyResources を呼ぶ）。
+// 検証に失敗すると WorkspaceLifecycleStore.blocked(...) 例外を投げ、クローズを保留させる（データの取りこぼし防止）。
+// 方針: 「少しでも確定・整合が確認できないものがあれば止める」。消えると取り返しがつかない実行記録や出力を守るため、
+// 疑わしい場合はすべて unsettled()（workspace_lifecycle_resources_unsettled）にする。
+// ツールプロファイル（WorkspaceToolProfiles）によって検証範囲が変わる: MCP / FILES は Shell 関連の検証を行わない。
 @Component
 public class WorkspaceProfileLifecycleVerifier {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -46,6 +54,7 @@ public class WorkspaceProfileLifecycleVerifier {
         this.results = results;
     }
 
+    // 【補足】セッションのツール実行がすべて確定（settled）しているか。ただし hold（保持型の dispatch: バックグラウンドプロセス等）は除く。
     void verifyExecutions(OperationRecord operation) {
         for (ToolExecutionRecord execution : executions(operation)) {
             if (!hold(execution) && !execution.isSettled()) {
@@ -54,6 +63,7 @@ public class WorkspaceProfileLifecycleVerifier {
         }
     }
 
+    // 【補足】実行の確定に加え、MCP の構成・操作記録がすべて終端状態で、参照するリソース（catalog/args/result）が読めることを確認。
     void verifyEffects(OperationRecord operation) {
         verifyExecutions(operation);
         for (String domain : List.of("mcp_configuration", "mcp_operation")) {
@@ -69,6 +79,8 @@ public class WorkspaceProfileLifecycleVerifier {
         }
     }
 
+    // 【補足】出力の公開（publicationId 付き）がある実行について、未実行なら未実行用の検証、
+    // 実行済み（dispatchGeneration > 0）でバックグラウンド実行でないものは、データストアで受領が確認できることを要求する。
     void verifyPublications(OperationRecord operation) {
         var backgroundCalls = backgroundCalls(operation);
         for (ToolExecutionRecord execution : executions(operation)) {
@@ -87,6 +99,7 @@ public class WorkspaceProfileLifecycleVerifier {
         }
     }
 
+    // 【補足】クローズ前の最終検証。MCP リソースの解放を確認し、プロファイルが Shell 系なら Shell 出力のリソースまで検証する。
     void verifyResources(OperationRecord operation, List<RuntimeBindingRecord> bindings, String profile) {
         verifyEffects(operation);
         verifyMcpResources(operation, bindings);
@@ -109,6 +122,9 @@ public class WorkspaceProfileLifecycleVerifier {
         verifyShellResources(operation);
     }
 
+    // 【補足】各 MCP 構成について、使っていたランタイムバインディングの世代が正しく、解放済みであるか
+    // （released でなければバインディングがドレイン（drain）済みの受領を持つこと）、
+    // ランタイムセッション行（ma_runtime_session）が RELEASED であることを確認する。
     private void verifyMcpResources(OperationRecord operation, List<RuntimeBindingRecord> bindings) {
         Map<String, RuntimeBindingRecord> originals = bindings.stream().collect(Collectors.toMap(
                 RuntimeBindingRecord::getBindingId, Function.identity()));
@@ -142,6 +158,13 @@ public class WorkspaceProfileLifecycleVerifier {
         }
     }
 
+    // 【補足】Shell 系プロファイルの検証。大きく 2 つ:
+    // 1) 各ツール実行（hold・バックグラウンドを除く）について、ツール結果投影の元（TOOL_RESULT_PROJECTION の Source）が
+    //    ちょうど 1 件あり、改ざんされていないこと。公開ありなら出力キャプチャ行が受領と一致すること。
+    //    公開なし（または未ディスパッチ）なら outcome とマニフェスト・実行状態の整合を確認する。
+    //    例外: 遅延ディスパッチでネイティブのインライン入力（read_file 等）として記録された実行は Source が無くてよい。
+    // 2) 子プロセス実行（child_run の shell）・監視（monitor_run）について、開始実行と ":process" 実行の対応、
+    //    終了コード/シグナルの一致、開始受領、出力マニフェストを検証する。
     private void verifyShellResources(OperationRecord operation) {
         Map<String, ToolExecutionRecord> executions = executions(operation).stream()
                 .collect(Collectors.toMap(ToolExecutionRecord::getExecutionCallId, Function.identity()));
@@ -295,6 +318,9 @@ public class WorkspaceProfileLifecycleVerifier {
         return calls;
     }
 
+    // 【補足】ma_resource に保存された managed-tool-input（ツール入力）から、組み込みツール（read_file / write_file / edit /
+    // glob / web_fetch / managed_mcp_call）の呼び出しを集め、「ランタイムセッション ID:sha256:入力ハッシュ」の集合を返す。
+    // これらは Shell 出力を持たないため、verifyShellResources() で Source が無くても許容する判定に使う。
     private Set<String> nativeInlineInputs(OperationRecord operation) {
         var inputs = new HashSet<String>();
         var refs = jdbc.queryForList("SELECT resource_id, kind, schema_version, byte_length, sha256"
@@ -320,16 +346,20 @@ public class WorkspaceProfileLifecycleVerifier {
         return inputs;
     }
 
+    // 【補足】runtime-broker 側のリポジトリから、このセッションのツール実行記録を取得する。
     private List<ToolExecutionRecord> executions(OperationRecord operation) {
         return jdbc.execute((ConnectionCallback<List<ToolExecutionRecord>>) connection ->
                 JdbcToolExecutionRepository.findHarnessExecutions(connection, operation.tenantId(), operation.sessionId()));
     }
 
+    // 【補足】確定済みで、実行されなかった（not_started、またはディスパッチ前に cancelled）ツール実行か。
     private static boolean notStarted(ToolExecutionRecord execution) {
         return execution.isSettled() && ("not_started".equals(execution.getExecutionStatus())
                 || "cancelled".equals(execution.getExecutionStatus()) && execution.getDispatchGeneration() == 0);
     }
 
+    // 【補足】未実行の公開について、出力キャプチャ行が NOT_STARTED / OPEN / 未隔離 / 終端リソースなしであり、
+    // binding のダイジェストと中身（テナント・セッション・呼び出し ID・バインディング・世代・要求ダイジェスト）が実行記録と一致すること。
     private void verifyNotStartedPublication(OperationRecord operation, ToolExecutionRecord execution) {
         var rows = jdbc.queryForList("SELECT state, producer_phase, terminal_resource_id, binding_json, binding_digest,"
                 + " CASE WHEN is_quarantined THEN 1 ELSE 0 END AS is_quarantined"
@@ -363,11 +393,13 @@ public class WorkspaceProfileLifecycleVerifier {
         }
     }
 
+    // 【補足】dispatchMode が保持型（ManagedHoldFamily に該当: 長時間動くプロセス等）の実行か。
     private static boolean hold(ToolExecutionRecord execution) {
         return ManagedHoldFamily.ofDispatchMode(
                 execution.getReference().get("dispatchMode")) != null;
     }
 
+    // 【補足】拡張レコード（MCP / child_run / monitor_run）の run が既知の終端状態であることを要求する。
     private static void known(JsonNode record) {
         JsonNode run = record.path("run");
         if (!List.of("settled", "failed", "cancelled").contains(run.path("state").asText())
@@ -376,6 +408,12 @@ public class WorkspaceProfileLifecycleVerifier {
         }
     }
 
+    // 【補足】出力キャプチャのマニフェストを読み、識別情報が実行記録と一致するか確認したうえで、
+    // stdout / stderr の各ストリームの本体を実際に読み直して長さと SHA-256 を再計算し、記録と一致するかを検証する。
+    // 本体は単一リソース（body.ref）か、ページ（pages → segments）に分割されている。ページの場合は
+    // 順序番号・オフセットの連続性と、封印（seal）レコードのセグメント数・長さ・ダイジェストも確認する。
+    // 最後に、各ストリームの状態から captureStatus（unavailable / complete / partial）を再計算して記録と照合する。
+    // 実行時プロトコル 3 の遅延ディスパッチでは引数ダイジェストの代わりに inputDigest を使う。
     private JsonNode verifyManifest(OperationRecord operation, JsonNode ref, ToolExecutionRecord execution) {
         JsonNode manifest = ToolPublicationContract.parseToolResult("manifest", read(operation, ref), 2 * 1024 * 1024);
         Object invocationDigest = execution.getReference().get("argsDigest");
@@ -465,6 +503,8 @@ public class WorkspaceProfileLifecycleVerifier {
         return readContent(operation, ref.path("resourceId").asText(), ref);
     }
 
+    // 【補足】ma_resource からインライン保存のバイト列を行ロック付きで読み、状態・バージョン・長さ・SHA-256 を検証する。
+    // expected（参照情報）があれば長さ・ダイジェスト・種類も照合、無ければ（セグメント/封印）種類が result-content であること。
     private byte[] readContent(OperationRecord operation, String id, JsonNode expected) {
         var rows = jdbc.queryForList("SELECT resource_id, kind, schema_version, byte_length, sha256, inline_bytes, storage_kind, state"
                 + " FROM ma_resource WHERE tenant_id = ? AND session_id = ?"
@@ -492,6 +532,7 @@ public class WorkspaceProfileLifecycleVerifier {
         return bytes;
     }
 
+    // 【補足】セグメント（または封印）のリソース ID を、[captureId, streamId, 順序番号 or "seal"] の JSON の SHA-256 で決定的に作る。
     private static String id(String capture, String stream, Object ordinal) {
         try {
             return ToolPublicationContract.sha256(JSON.writeValueAsBytes(List.of(capture, stream, ordinal)));

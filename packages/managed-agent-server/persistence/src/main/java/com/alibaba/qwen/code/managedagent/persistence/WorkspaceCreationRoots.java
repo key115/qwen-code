@@ -28,6 +28,15 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 
+// 【補足】このファイルの役割: API から「新規作成（created-）」「ローカルディレクトリ取り込み（imported-）」された
+// ワークスペースのストレージ（ディスク上のルートディレクトリ）を解決・作成するヘルパー。
+// - 新規作成: 設定 runtimeBroker.workspaceCreationRoot（base）配下に <base>/<テナントのハッシュ>/<receiptKey> を作る。
+// - 取り込み: 受付記録（ma_request_receipt の result_json = Details）に保存された localRoot をそのまま使う。
+// ストレージ ID（created-<64桁hex> / imported-<64桁hex>）の hex 部分は、ワークスペース作成要求の受付キー（receipt key）。
+// 主な利用元: WorkspaceCreationStore（作成処理）、WorkspaceStorageGuard（実行時のルート解決）、
+// ManagedStoreAssembly、JdbcManagedWorkspaceRegistry（details() で Details を検証して読む）。
+// セキュリティ上の要点: シンボリックリンクや別ディレクトリへの差し替えを防ぐため、パスが正規（toRealPath と一致）で
+// ディレクトリであること、起動時に記録した base の fileKey（inode 相当）が変わっていないことを毎回確認する。
 final class WorkspaceCreationRoots {
     static final String IMPORTED_PREFIX = "imported-";
     private final JdbcTemplate jdbc;
@@ -37,6 +46,9 @@ final class WorkspaceCreationRoots {
     private final WorkspaceLocalDirectories localDirectories;
     private static final ObjectMapper JSON = JsonMapper.builder().build();
 
+    // 【補足】設定を読み込み、作成ルート base を確定する。未設定なら機能無効（enabled() が false）。
+    // base が他のワークスペースマウント・状態ディレクトリ・作業ディレクトリと入れ子になっていたら起動時にエラーにする
+    // （他の領域のファイルを誤って新規ワークスペースとして扱わないため）。
     WorkspaceCreationRoots(JdbcTemplate jdbc, ManagedAgentSettings properties) {
         this.jdbc = jdbc;
         localDirectories = new WorkspaceLocalDirectories(properties);
@@ -77,6 +89,14 @@ final class WorkspaceCreationRoots {
         return root == null ? null : root.path();
     }
 
+    // 【補足】ストレージ ID から、そのワークスペースのルートディレクトリを解決する。
+    // 手順:
+    // 1) ID の形式チェック。形式外なら null（このクラスの管轄外）。
+    // 2) 受付記録（WORKSPACE_CREATE）を引き、テナント・スコープ・状態・受付キーの再計算値が一致するか検証。
+    //    pending=true なら作成途中（PENDING）も許す（作成処理の途中で使うため）。
+    // 3) result_json の Details を検証し、storageId / workspaceId が一致するか確認。
+    // 4) localRoot があればそのパス（取り込み）、無ければ base/<テナント>/<key>（新規作成）を返す。
+    // 不整合はすべて WorkspaceExecutionStore.unavailable()（利用不可エラー）にする。
     Root registration(String tenant, String storage, boolean pending) {
         if (storage == null || !storage.matches("(?:created|imported)-[a-f0-9]{64}")) {
             return null;
@@ -132,6 +152,8 @@ final class WorkspaceCreationRoots {
         }
     }
 
+    // 【補足】新規作成ワークスペースのディレクトリを（無ければ）作る。パーミッションは rwx------（所有者のみ）。
+    // 既に存在する場合も正規のディレクトリかを確認して再利用するので、作成処理を再試行しても安全（冪等）。
     Path prepare(String tenant, String receiptKey) {
         if (!enabled() || !receiptKey.matches("[a-f0-9]{64}")) {
             throw WorkspaceExecutionStore.unavailable();
@@ -156,10 +178,13 @@ final class WorkspaceCreationRoots {
         }
     }
 
+    // 【補足】imported-（ローカルディレクトリ取り込み）のストレージは、ユーザーの既存ディレクトリを共有して使う。
     static boolean sharedStorage(String storage) {
         return storage != null && storage.matches("imported-[a-f0-9]{64}");
     }
 
+    // 【補足】取り込みワークスペースは実ディレクトリにサーバーのメタデータを置けないため、状態ディレクトリ配下の
+    // imported-projects/<storage> を代わりのメタデータ置き場として返す（create=true なら作成）。
     Path importedMetadataDirectory(String storage, boolean create) {
         if (!sharedStorage(storage) || stateDirectory == null) {
             throw WorkspaceExecutionStore.unavailable();
@@ -181,6 +206,12 @@ final class WorkspaceCreationRoots {
         }
     }
 
+    // 【補足】受付記録の result_json を Details に変換し、組み合わせの妥当性を厳密に検証する。
+    // 許される組み合わせは 3 通り:
+    // - 新規作成: sourceWorkspaceId なし、storageId = created-<key>、localRoot なし、cwdRelative なし。
+    // - 取り込み: sourceWorkspaceId なし、storageId = imported-<key>、localRoot あり、cwdRelative は正規化済み。
+    // - 既存ワークスペースのサブディレクトリから作成: sourceWorkspaceId と sourceGeneration(>=1) と cwdRelative あり、localRoot なし。
+    // 表示名は 1〜128 文字で制御文字なし。localRoot は絶対・正規化済みパスで、hostId/device/inode/birthTime がそろっていること。
     static Details details(String resultJson, String receiptKey) {
         try {
             Details value = JSON.readValue(resultJson, Details.class);
@@ -225,6 +256,8 @@ final class WorkspaceCreationRoots {
         directoryKey(path);
     }
 
+    // 【補足】パスが絶対・正規（シンボリックリンクを含まない）・ディレクトリであることを確認し、
+    // ファイルシステム上の一意キー（fileKey: Unix ではデバイス + inode）を返す。差し替え検出に使う。
     private static Object directoryKey(Path root) throws IOException {
         var attributes = Files.readAttributes(root, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
         if (!root.isAbsolute() || !root.equals(root.toRealPath())
@@ -234,12 +267,16 @@ final class WorkspaceCreationRoots {
         return attributes.fileKey();
     }
 
+    // 【補足】どちらかがもう一方の配下（同一を含む）なら設定エラー。
     private static void rejectOverlap(Path left, Path right) {
         if (left.startsWith(right) || right.startsWith(left)) {
             throw new IllegalStateException("Workspace creation root must not overlap other roots or private state");
         }
     }
 
+    // 【補足】Root: 解決したルートパスと、取り込みの場合に期待するディスク上の識別情報（新規作成なら null）。
+    // Details: ma_request_receipt.result_json に JSON として保存されるワークスペース作成の詳細。
+    // 引数の少ない追加コンストラクタは、未使用項目を null で埋める便利コンストラクタ（Java の record でも定義可能）。
     record Root(Path path, StorageIdentityReader.Identity expectedIdentity) {}
 
     record Details(String workspaceId, String storageId, String displayName, String registrationId,

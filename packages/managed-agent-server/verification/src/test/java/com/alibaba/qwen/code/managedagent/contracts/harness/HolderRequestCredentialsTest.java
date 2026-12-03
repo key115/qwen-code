@@ -8,7 +8,18 @@ import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: HolderRequestCredentials（contracts/harness）の strip / restore を検証するテスト。
+// ハーネスへの要求本文に含まれる Session Store の書き手トークン（writerToken）は秘密情報なので、
+// HarnessRequestChannel が本文を DB に保存する前に strip() で取り除き、HarnessWorkPoll が配信するときに
+// restore() で再発行したトークンを埋め直す。DB にトークンが平文で残らないようにするための仕組み。
 class HolderRequestCredentialsTest {
+    // 【補足】次を検証する:
+    //   1. strip: writerToken だけが消え、同じオブジェクト内の leaseDurationMs や他のフィールドは残る。
+    //      小数 0.10 も 0.1 に変わらずそのまま（BigDecimal で精度を保つ）
+    //   2. restore: 供給関数（Supplier）が返した新しいトークンが writerToken として入る
+    //   3. Store 接続を含まない本文（別の JSON、配列、JSON でない文字列、空）は同一の byte[] がそのまま返り、
+    //      トークン発行関数も呼ばれない（呼ばれたら AssertionError）
+    //   4. null を渡すと null を返す
     @Test
     void removesAndReissuesOnlyTheStoreWriterTokenAndLeavesOtherBodiesByteForByte() throws Exception {
         byte[] body = ("{\"sessionId\":\"s\",\"managedSessionStore\":{\"writerToken\":\"qwt1_secret\","

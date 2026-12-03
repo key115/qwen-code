@@ -23,6 +23,15 @@ import {
   WORKSPACE_EXECUTION_PROFILE,
 } from './managed-workspace-activation.js';
 
+// 【補足】このファイルの役割: managed-csi-mount.ts（CSI ドライバーがマウントしたディスクの検証・監視）のテスト。
+// 2 つのグループに分かれる:
+// 1. 'ACK Disk mount profile': parseManagedCsiMount() に /proc/self/mountinfo 形式の文字列を渡し、
+//    「書き込み可能な ext4 の NVMe ディスク 1 本が、入れ子マウントなしで指定パスにある」場合だけ受理することを確認。
+// 2. 'mount lifetime ...': 本物の Linux/CSI 環境ではなく、一時ディレクトリ上の偽 mountinfo・偽シリアル番号ファイルと
+//    fs.open 等のモックで ManagedCsiMount の動作（FD の保持・すり替え検知・close の順序・FD リーク防止）を確認。
+//    テスト名の「not Linux/CSI qualification」は、本番環境での適格性検証ではないという断り書き。
+// 【補足】mountinfo の 1 行の形式: 「マウント ID 親 ID major:minor ルート マウント先 オプション - FS 種別 ソース 追加オプション」。
+// qualified は受理されるべき 1 行（/workspace に /dev/nvme2n1 の ext4 を rw でマウント）、parent はその親（/ の overlay）。
 const qualified =
   '2194 2176 259:8 / /workspace rw,relatime - ext4 /dev/nvme2n1 rw\n';
 const parent = '2176 2000 0:50 / / rw,relatime - overlay overlay rw\n';
@@ -32,6 +41,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+// 【補足】外から resolve できる Promise を作るヘルパー。非同期処理を任意の地点で止めて順序を制御するのに使う。
 function deferred() {
   let resolve!: () => void;
   const promise = new Promise<void>((complete) => {
@@ -40,6 +50,18 @@ function deferred() {
   return { promise, resolve };
 }
 
+// 【補足】Linux 以外（macOS 等）でも ManagedCsiMount を動かせるようにする偽環境を作るフィクスチャ。手順:
+// 1. 一時ディレクトリに root を作り、その dev 番号から Linux 形式の major:minor 文字列 device を計算する
+//    （dev のビット配置から major/minor を取り出す glibc の計算式と同じ）。
+// 2. 偽の mountinfo（root に device の ext4 がマウントされている 1 行）と偽のシリアル番号ファイルを書く。
+// 3. process.platform だけを 'linux' に見せかける Proxy で process を差し替える。
+// 4. fs.open をラップし、/proc/self/mountinfo と /sys/dev/block/<device>/device/serial を偽ファイルへ、
+//    /proc/self/fd/<n>/<name>（FD 基準の相対アクセス）を「その FD で開いたパス/<name>」へ読み替える（translate）。
+//    開いたハンドルはすべて handles に記録し、後で「FD が閉じられたか（fd === -1）」を検証できるようにする。
+//    heldMountinfoOpen を指定すると、その回数目の mountinfo オープンで entered を通知し release まで止める。
+// 5. fs.lstat / fs.access も同様に /proc/self/fd/... を読み替える。
+// 6. onTestFinished で mount.close と残ったハンドルの close、一時ディレクトリ削除を行う。
+// 戻り値の rootHandle は getter にしてあり、テスト中に後から開かれた root の FD も参照できる。
 async function observationFixture(heldMountinfoOpen?: number) {
   const temporary = await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-csi-join-'));
   const base = await fs.realpath(temporary);
@@ -134,6 +156,9 @@ async function observationFixture(heldMountinfoOpen?: number) {
 }
 
 describe('ACK Disk mount profile', () => {
+  // 【補足】正常系: 親の行と合わせても /workspace の行だけを選び、マウント ID・デバイス・ソースを返す。
+  // CSI ボリュームのハンドル等は推測しない。mountinfo では空白が '\040'（8 進エスケープ）で表されるため、
+  // '/work\040space' と '/work space' が対応付けられることも確認する。
   it('parses the retained ACK kernel observation without inferring a CSI handle', () => {
     expect(parseManagedCsiMount(parent + qualified, '/workspace')).toEqual({
       mountId: '2194',
@@ -148,6 +173,10 @@ describe('ACK Disk mount profile', () => {
     ).toEqual(parseManagedCsiMount(qualified, '/workspace'));
   });
 
+  // 【補足】拒否されるべき mountinfo の例（上から順に）: 読み取り専用マウント／読み取り専用の FS オプション／
+  // ext4 以外／パーティション（nvme2n1p1）／NVMe 以外のデバイス／サブディレクトリのバインドマウント／
+  // 不正なデバイス表記／不正なマウント ID／同じ行の重複（曖昧）／配下に入れ子マウントがある／別のマウント先／
+  // 不正なエスケープ（\777）／区切り ' - ' の欠落／余計なフィールド／対象の行が無い／NUL 文字混入。
   it.each([
     qualified.replace(' rw,relatime ', ' ro,relatime '),
     qualified.replace('nvme2n1 rw', 'nvme2n1 ro'),
@@ -174,6 +203,8 @@ describe('ACK Disk mount profile', () => {
     },
   );
 
+  // 【補足】マウントルートとして指定するパスは正規形の絶対パスでなければならない（'/' 自体、末尾スラッシュ、
+  // 連続スラッシュ、'..' や '.' を含むもの、相対パスは拒否）。表記揺れで別の場所を指す余地をなくすため。
   it.each([
     '/',
     '/workspace/',
@@ -185,11 +216,14 @@ describe('ACK Disk mount profile', () => {
     expect(() => parseManagedCsiMount(qualified, root)).toThrow(),
   );
 
+  // 【補足】ディスクのシリアル番号に改行やパス区切りが含まれていれば、コンストラクタの時点で拒否することを検証
+  // （/sys/... のパス組み立てに使うため、パス操作に悪用されないようにする）。
   it('rejects invalid serial input without opening a mount', () => {
     expect(() => new ManagedCsiMount('/workspace', 'serial\n')).toThrow();
     expect(() => new ManagedCsiMount('/workspace', '../serial')).toThrow();
   });
 
+  // 【補足】（Linux 以外で実行）サポート外のホストでは観測が失敗し、以後ずっと使用不可（フェンス）になることを検証。
   it.runIf(process.platform !== 'linux')(
     'permanently fences an unsupported host',
     async () => {
@@ -206,6 +240,11 @@ describe('ACK Disk mount profile', () => {
 describe.runIf(process.platform !== 'win32')(
   'mount lifetime with owned metadata fixtures (not Linux/CSI qualification)',
   () => {
+    // 【補足】最初の観測でルートの FD を開いた直後に stat が失敗した場合を検証する。
+    // - 観測は 'unavailable' で失敗し、マウントはフェンスされ、FD の close は 1 回試みられる。
+    // - close も失敗した場合（closeFails=true）は、mount.close() が stat と close 両方のエラーを含む
+    //   「cleanup failed」エラーで reject する（後片付けの失敗を握りつぶさず、別扱いで報告する）。
+    // - close が成功した場合は mount.close() が正常に終わり、全 FD が閉じられている。
     it.each([false, true])(
       'preserves initial root cleanup failure separately from acquisition refusal (close fails: %s)',
       async (closeFails) => {
@@ -241,6 +280,7 @@ describe.runIf(process.platform !== 'win32')(
           });
           expect((await owned.rootHandle!.stat()).isDirectory()).toBe(true);
           // This explicit test cleanup does not qualify product joining.
+          // （ここでの明示的な close はテストの後片付けであり、製品コードの待ち合わせ処理の検証ではない。）
           await owned.rootHandle!.close();
         } else {
           await expect(closing).resolves.toBeUndefined();
@@ -249,6 +289,9 @@ describe.runIf(process.platform !== 'win32')(
       },
     );
 
+    // 【補足】正常系: 観測結果（receipt）にルートの dev/ino が入り、再観測でも同じ結果になる。
+    // 開いたままの FD はルートの 1 つだけ（mountinfo やシリアルの FD は閉じている）。
+    // close は何度呼んでも同じ Promise で、ルート FD の close は 1 回だけ。close 後は rootDirectory が undefined。
     it('publishes the original receipt and closes each owned fd once', async () => {
       const owned = await observationFixture();
       const receipt = await owned.mount.observe();
@@ -268,6 +311,8 @@ describe.runIf(process.platform !== 'win32')(
       expect(await owned.mount.rootDirectory()).toBeUndefined();
     });
 
+    // 【補足】withVerifiedRoot のコールバックには観測時と同じルート FD と receipt が貸し出される。
+    // コールバックが普通の例外を投げても、その例外がそのまま返り、マウントは使用可能なまま FD も維持される。
     it('borrows the original descriptor and preserves it after ordinary callback failure', async () => {
       const owned = await observationFixture();
       await owned.mount.observe();
@@ -285,6 +330,15 @@ describe.runIf(process.platform !== 'win32')(
       expect(owned.rootHandle).toBe(original);
     });
 
+    // 【補足】セキュリティ上重要な結合テスト。同じディスク上に 2 セッションがあり、'root-session' の作業ディレクトリは
+    // ルート（'.'）、'sibling' は 'sub'。root-session から sibling 所有の 'sub/secret.txt' を読もうとする。手順:
+    // 1. managed-context-worker.ts のルートを実 HTTP サーバーで立て、両セッションのコンテキストを登録し、
+    //    root-session だけをアクティブ化する。
+    // 2. 対照実験（control）: 通常時も、他セッションの領域なので「作業ディレクトリ外」として拒否される。
+    // 3. 陽性対照（own）: 自分のファイル own.txt は読める（拒否が「何でも失敗する」せいではないことの確認）。
+    // 4. rootDirectory() が呼ばれた瞬間にシリアル番号を書き換え、実行の途中で CSI の同一性検証を失敗させる。
+    //    → マウントはフェンスされ、読み取りは同じエラーで拒否され、秘密の内容は応答に含まれない。
+    // つまり「マウントが信頼できなくなったとき、他セッションの所有範囲の判定が甘くなって読めてしまう」ことがない。
     it('keeps sibling reads refused when CSI identity fails inside an admitted call', async () => {
       const owned = await observationFixture();
       await fs.mkdir(path.join(owned.root, 'sub'));
@@ -400,6 +454,8 @@ describe.runIf(process.platform !== 'win32')(
       );
       // Positive control: the caller's own file reads fine, so a wholesale
       // execute-path failure cannot satisfy the refusal assertions.
+      // （陽性対照: 呼び出し元自身のファイルは問題なく読める。したがって、実行経路全体の失敗によって
+      // 拒否のアサーションがたまたま満たされる、ということはありえない。）
       const own = await read('own', 'own.txt');
       expect(own.result.executionStatus).toBe('success');
       expect(JSON.stringify(own)).toContain('own-content');
@@ -423,6 +479,13 @@ describe.runIf(process.platform !== 'win32')(
       // mount fences only inside the sibling's `resolve('a/b')` — the stale
       // `ownEstate` must not excuse the sibling that the fence made
       // unlocatable.
+      //
+      // 日本語
+      // `a` を作業ディレクトリとする呼び出し元が `a/b/secret.txt` を読もうとし、`a/b` は兄弟セッションが所有している。
+      // 所有権判定のコールバックがルートを読む時点ではルートはまだ分かっており、マウントがフェンスされるのは
+      // 兄弟セッションの `resolve('a/b')` の内部だけ。このとき、古い（フェンス前の）`ownEstate`（自分の所有範囲）の
+      // 情報を根拠に、フェンスによって位置を特定できなくなった兄弟セッションを「無関係」と見なして許してはならない。
+      // 【補足】上のテストとの違いは、フェンスするタイミングが「兄弟セッションの位置解決ループの中」である点。
       const owned = await observationFixture();
       await fs.mkdir(path.join(owned.root, 'a', 'b'), { recursive: true });
       await fs.writeFile(
@@ -537,6 +600,8 @@ describe.runIf(process.platform !== 'win32')(
       // Fence the mount at the instant the sibling loop resolves 'a/b'; the
       // caller's own resolve('a') and the callback's first rootDirectory()
       // still see the trusted serial.
+      // （兄弟セッションのループが 'a/b' を解決する瞬間にマウントをフェンスする。呼び出し元自身の resolve('a') と、
+      // コールバックの最初の rootDirectory() は、まだ信頼済みのシリアル番号を見る。）
       const nativeResolve = owned.mount.resolve.bind(owned.mount);
       vi.spyOn(owned.mount, 'resolve').mockImplementation(
         async (cwdRelative) => {
@@ -555,6 +620,11 @@ describe.runIf(process.platform !== 'win32')(
       expect(JSON.stringify(fenced)).not.toContain('sibling-secret');
     });
 
+    // 【補足】コールバック実行中に close した場合:
+    // - close 開始直後から、新しい借用（late）は呼ばれずに 'unavailable'、rootDirectory も undefined。
+    // - 実行中のコールバックが終わるまでルート FD は閉じない（コールバックはまだ FD を使っている）。
+    // - コールバックが値を返しても、close によりフェンスされた後なので結果は採用されず 'unavailable' になる。
+    // - コールバック完了後に FD が 1 回だけ閉じられ、全 FD が閉じた状態になる。
     it('joins the whole callback and rejects its result after close fences new borrows', async () => {
       const owned = await observationFixture();
       const entered = deferred();
@@ -593,6 +663,9 @@ describe.runIf(process.platform !== 'win32')(
       }
     });
 
+    // 【補足】コールバックの最中に、ルートディレクトリのすり替え／mountinfo のマウント ID 変化／
+    // シリアル番号の変化のいずれかが起きると、コールバック後の再検証で検知してフェンスすることを検証。
+    // コールバックの戻り値は採用されず、以後の観測も失敗し、close で全 FD が閉じられる。
     it.each(['root', 'mount', 'serial'])(
       'fences a %s replacement observed after the callback',
       async (replacement) => {
@@ -619,6 +692,10 @@ describe.runIf(process.platform !== 'win32')(
       },
     );
 
+    // 【補足】resolve(相対パス) が、ルート FD から 1 階層ずつ /proc/self/fd/<fd>/<名前> の形で辿る
+    // （パス名全体を一度に開かない）ことを、記録したアクセス先アドレスで検証する。途中の FD は閉じられ、
+    // 最後に残るのはルート FD だけ。存在しないパスは undefined を返すだけで、マウントはフェンスしない。
+    // 1 要素ずつ辿ることで、途中のディレクトリがシンボリックリンク等にすり替えられても検知できる。
     it('resolves canonical directories with a retained one-component walk', async () => {
       const owned = await observationFixture();
       await fs.mkdir(path.join(owned.root, 'a', 'b'), { recursive: true });
@@ -642,6 +719,9 @@ describe.runIf(process.platform !== 'win32')(
       expect(owned.mount.isAvailable).toBe(true);
     });
 
+    // 【補足】正規化されていない作業ディレクトリ指定（空文字・絶対パス・'..'・連続スラッシュ・'./' 始まり・
+    // 末尾スラッシュ・バックスラッシュ・NUL）は、ファイル I/O を一切行わずに undefined を返す
+    // （開いたハンドル数が増えない）。不正入力でマウント全体をフェンスはしない。
     it.each([
       '',
       '/outside',
@@ -662,6 +742,9 @@ describe.runIf(process.platform !== 'win32')(
       expect(await owned.mount.resolve('.')).toBe(owned.root);
     });
 
+    // 【補足】子ディレクトリの lstat（パス名側）と FD の stat の両方でデバイス番号がルートと違う
+    // （＝別ディスクがその場所にマウントされている）場合、resolve は undefined を返し、子の FD は閉じられる。
+    // Object.defineProperty で lstat 結果の dev だけを書き換えて別デバイスを模擬している。
     it('refuses a child whose named and descriptor devices both differ from the root', async () => {
       const owned = await observationFixture();
       await fs.mkdir(path.join(owned.root, 'foreign'));
@@ -695,6 +778,11 @@ describe.runIf(process.platform !== 'win32')(
       // decide here — only the descriptor-vs-named device comparison can.
       // Inode numbers are per-filesystem, so a foreign-device directory with
       // a colliding inode is exactly what this arm exists to refuse.
+      //
+      // 日本語
+      // パス名側の lstat はルートと同じデバイスのままなので、「ルートのデバイスと比べる」分岐ではここは判定できない。
+      // 判定できるのは「FD 側とパス名側のデバイスを比べる」比較だけである。inode 番号はファイルシステムごとに
+      // 独立しているため、別デバイス上で inode 番号がたまたま一致するディレクトリこそ、この分岐が拒否すべきものである。
       const owned = await observationFixture();
       await fs.mkdir(path.join(owned.root, 'foreign'));
       const descriptorStats = await fs.lstat(path.join(owned.root, 'foreign'), {
@@ -720,6 +808,8 @@ describe.runIf(process.platform !== 'win32')(
       ]);
     });
 
+    // 【補足】先頭要素がシンボリックリンク／末端要素がシンボリックリンク／末端が通常ファイル、の各場合に
+    // resolve が undefined を返し、途中で開いた FD をすべて閉じる（ルート FD だけが残る）ことを検証。
     it.each(['first-symlink', 'leaf-symlink', 'file'])(
       'refuses %s and releases every walked descriptor',
       async (kind) => {
@@ -745,6 +835,8 @@ describe.runIf(process.platform !== 'win32')(
       },
     );
 
+    // 【補足】子ディレクトリ 'a' の FD を開いた直後に、パス上の 'a' を別ディレクトリにすり替える競合を再現。
+    // 事後の lstat と FD の ino が食い違うので拒否し、FD を閉じる。マウント自体は使用可能なまま（ルートは無事なため）。
     it('refuses a child replaced after its descriptor was opened', async () => {
       const owned = await observationFixture();
       await fs.mkdir(path.join(owned.root, 'a'));
@@ -775,6 +867,11 @@ describe.runIf(process.platform !== 'win32')(
       // The in-walk descriptor check is the only guard for this
       // interleaving: the walk's lstat sees the original, open(2) gets the
       // replacement, and the post-walk lstat sees the restored original.
+      //
+      // 日本語
+      // この実行順序（インターリーブ）を防げるのは、辿る途中で行う FD の検査だけである: 辿る途中の lstat は元の
+      // ディレクトリを見て、open(2) はすり替え後のディレクトリを開き、辿り終えた後の lstat は元に戻された
+      // ディレクトリを見る。前後の lstat だけ比べると一致してしまうため、開いた FD 自体の確認が必要になる。
       const owned = await observationFixture();
       await fs.mkdir(path.join(owned.root, 'a'));
       let swapped = false;
@@ -817,6 +914,10 @@ describe.runIf(process.platform !== 'win32')(
       expect(owned.mount.isAvailable).toBe(true);
     });
 
+    // 【補足】'a/b' を辿る途中で 'b' の FD の close が失敗した場合:
+    // - FD を確実に閉じられたか分からないので、マウントをフェンスする（isAvailable が false）。
+    // - mount.close() は他の FD を閉じたうえで 'unavailable' で reject し、閉じられなかった FD（failed）だけが残る。
+    // 閉じ損ねた FD を「恒久的な阻害要因（permanent blocker）」として覚えておき、正常終了扱いにしない。
     it('joins other child closes and retains a failed close as a permanent blocker', async () => {
       const owned = await observationFixture();
       await fs.mkdir(path.join(owned.root, 'a', 'b'), { recursive: true });
@@ -845,9 +946,12 @@ describe.runIf(process.platform !== 'win32')(
       ]);
       expect(await owned.mount.rootDirectory()).toBeUndefined();
       // Cleanup of this deliberately failed owned handle is not product joining.
+      // （わざと失敗させたハンドルのここでの後片付けは、製品コードの待ち合わせ処理の検証ではない。）
       await failed!.close();
     });
 
+    // 【補足】子の FD の close とルート FD の close の両方が失敗した場合、mount.close() のエラー
+    // （AggregateError のように errors 配列を持つ）に、子の失敗（入れ子）とルートの失敗の両方が保持されることを検証。
     it('retains child and root failures when both descriptor closes reject', async () => {
       const owned = await observationFixture();
       await fs.mkdir(path.join(owned.root, 'child'));
@@ -877,6 +981,10 @@ describe.runIf(process.platform !== 'win32')(
       expect(owned.mount.isAvailable).toBe(false);
     });
 
+    // 【補足】初回の観測が 2 つ同時に走り、両方が mountinfo のオープンで止まっている間に close した場合:
+    // どちらが先に終わっても（first = 0 / 1 の 2 パターン）、close は両方の観測が終わるまで完了せず、
+    // 両方の観測は 'unavailable' で終わり、最終的に全 FD が閉じられることを検証。
+    // `void closing.then(...)` の void は「この Promise を意図的に待たない」ことを示す書き方（lint 対策）。
     it.each([0, 1])(
       'joins both initial observations when observation %s returns first',
       async (first) => {
@@ -932,6 +1040,10 @@ describe.runIf(process.platform !== 'win32')(
       },
     );
 
+    // 【補足】観測中の 1 回目（ルート FD を開く前）または 2 回目（ルート FD を開いた後）の mountinfo オープンで
+    // 止めた状態で close した場合を検証する。close は観測の完了を待ち、その間も新しい観測は即 'unavailable'。
+    // 2 回目のケースではルート FD が開いたまま有効であること、止めている mountinfo の FD もまだ開いていることを確認し、
+    // 観測を再開させると観測は失敗、close が完了して全 FD が閉じられる。
     it.each([1, 2])(
       'joins mountinfo open %s, including before the root fd exists',
       async (heldOpen) => {

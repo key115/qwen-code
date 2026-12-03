@@ -14,10 +14,18 @@ import java.io.IOException;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: api/TenantContextFilter のテスト。
+// このフィルターは公開 API のリクエストからテナント ID ヘッダー（TenantContextFilter.HEADER）を読み、形式を検証して
+// TenantContext（テナント ID + アクター ID）をリクエスト属性（ATTRIBUTE）に格納する。後続のコントローラーはこれを参照して
+// マルチテナントの分離（他テナントのデータに触れないこと）を行う。
+// アクター ID は、前段の認証フィルター（SignatureAuthFilter など）が設定した信頼できる Principal
+// （AuthenticatedTenantActor）からのみ採用し、そのテナントがヘッダーと一致する場合だけ受け入れる。
+// 不正なテナント → 400 invalid_tenant、Principal のテナント不一致や不正なアクター → 403 actor_scope_mismatch。
 class TenantContextFilterTest {
     private final TenantContextFilter filter = new TenantContextFilter(
             new ObjectMapper());
 
+    // 【補足】ヘッダーと Principal のテナントが一致すれば、TenantContext にテナントとアクターが入り、同じリクエストが後続に渡されることを検証する。
     @Test
     void acceptsOnlyMatchingTrustedPrincipal() throws Exception {
         MockHttpServletRequest request = request("tenant-a");
@@ -31,6 +39,8 @@ class TenantContextFilterTest {
         assertThat(chain.getRequest()).isSameAs(request);
     }
 
+    // 【補足】メールアドレス形式・1 文字・サロゲートペア文字（𝄞、UTF-16 で 2 単位）18 個（UTF-16 で 36 単位）といった
+    // 境界上のアクター ID が受け入れられることを検証する。下の拒否テスト（19 個）と対になっている。
     @Test
     void acceptsTrustedActorIdsAtTheUnicodeBoundary() throws Exception {
         for (String actorId : new String[] {"alice@example.com", "a",
@@ -48,6 +58,9 @@ class TenantContextFilterTest {
         }
     }
 
+    // 【補足】X-Qwen-Actor-Id ヘッダーや、テナント情報を持たない普通の Principal（ラムダで作った java.security.Principal）は
+    // アクターとして採用されないことを検証する。クライアントがヘッダーで任意のアクターを名乗れないようにするため。
+    // その結果 requireActorId() は actor_required 例外を投げる。
     @Test
     void doesNotAcceptAHeaderOrAnUnscopedPrincipalAsActor()
             throws ServletException, IOException {
@@ -63,6 +76,10 @@ class TenantContextFilterTest {
                         assertThat(error.getCode()).isEqualTo("actor_required"));
     }
 
+    // 【補足】次の場合に 403 actor_scope_mismatch で拒否し、後続に渡さないことを検証する:
+    //   - Principal のテナント（tenant-b）とヘッダーのテナント（tenant-a）が違う（テナントヘッダーの偽装）
+    //   - アクター ID に改行が含まれる（ログ偽装などの防止）
+    //   - アクター ID が長すぎる（𝄞 19 個 / 37 個）
     @Test
     void rejectsTenantHeaderSpoofingAndInvalidActorScope()
             throws ServletException, IOException {
@@ -83,6 +100,7 @@ class TenantContextFilterTest {
         }
     }
 
+    // 【補足】空白・スラッシュ・非 ASCII 文字を含む、または 37 文字以上のテナント ID を 400 invalid_tenant で拒否することを検証する。
     @Test
     void rejectsInvalidTenantHeaders() throws Exception {
         for (String tenant : new String[] {"tenant a", "tenant/a", "é",
@@ -96,6 +114,8 @@ class TenantContextFilterTest {
         }
     }
 
+    // 【補足】"/v1/agents" とその表記ゆれ（;jsessionid、;route=...、%61）もテナント必須の対象であること、
+    // 一方で "/v1/agentsx" のように前方一致するだけの無関係なパスは対象外であることを検証する。
     @Test
     void scopesTheBareAgentCollectionRoute() throws Exception {
         for (String path : new String[] {"/v1/agents",
@@ -157,6 +177,7 @@ class TenantContextFilterTest {
         assertThat(blocked.getRequest()).isNull();
     }
 
+    // 【補足】指定テナントのヘッダーを付けた公開 API（POST /v1/agents/sessions）リクエストを作る。
     private static MockHttpServletRequest request(String tenant) {
         MockHttpServletRequest request = new MockHttpServletRequest(
                 "POST", "/v1/agents/sessions");
@@ -164,6 +185,7 @@ class TenantContextFilterTest {
         return request;
     }
 
+    // 【補足】認証フィルターが設定する「信頼できる Principal」を匿名クラスで模擬する補助メソッド。
     private static AuthenticatedTenantActor actor(String tenant,
             String actorId) {
         return new AuthenticatedTenantActor() {

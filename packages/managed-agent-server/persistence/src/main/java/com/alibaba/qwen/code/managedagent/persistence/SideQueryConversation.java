@@ -15,12 +15,24 @@ import java.util.HashMap;
 import java.util.Objects;
 import java.util.Set;
 
+// 【補足】このファイルの役割: サイドクエリ（side query: メインの会話とは別に、会話履歴を前提に質問・要約する機能）が
+// 参照する「検証済みの会話履歴の先頭部分（Prefix）」の状態を管理するユーティリティ。
+// 状態は ma_session_record（domain/record_id = side_query_conversation, record_kind = CONVERSATION）の options_json に
+// JSON で保存し、ジャーナル（ma_session_journal_tx）を前回の続きから差分で読み進めて更新する（増分投影）。
+// 主な呼び出し元:
+// - ManagedSideQueryStore: capture() で Prefix を作る / state() で mainInputBoundary を読む。
+// - JdbcManagedUserMessageStore / AgentSessionAdmissions / ChildSessionAdmissions: mainInputAccepted() で入力数の境界を進める。
+// 保存する主な項目: journalRevision（どこまで読んだか）, lastCommitDigest（ハッシュチェーンの末尾）,
+// acceptedTurns（受付済みで未完了のターン → 実ユーザー入力か）, completedTurnSequence, completedUserTurnCount,
+// contentVersion（完了ターンを積み上げたハッシュ）, mainInputBoundary（メイン会話に受け付けた入力数）。
 final class SideQueryConversation {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String DOMAIN = "side_query_conversation";
 
     private SideQueryConversation() {}
 
+    // 【補足】メイン会話への入力が 1 件受け付けられたときに呼ばれる。状態がまだ無ければ何もしない（初回 capture 時に数え直すため）。
+    // 既に境界があれば +1、無ければ DB 上のターン数＋キュー中のメッセージ数から初期化する。
     static void mainInputAccepted(JdbcTemplate jdbc, String tenant, String session) {
         ObjectNode state = state(jdbc, tenant, session);
         if (state.isEmpty()) {
@@ -31,6 +43,8 @@ final class SideQueryConversation {
         save(jdbc, tenant, session, state);
     }
 
+    // 【補足】状態 JSON を FOR UPDATE（行ロック）付きで読む。呼び出し側のトランザクション内で読み→更新を直列化するため。
+    // 行が無ければ空の ObjectNode、壊れていれば 409 side_query_history_unavailable を投げる。
     static ObjectNode state(JdbcTemplate jdbc, String tenant, String session) {
         var rows = jdbc.query("SELECT options_json FROM ma_session_record WHERE tenant_id=? AND session_id=?"
                         + " AND domain=? AND record_id=? AND record_kind='CONVERSATION' FOR UPDATE",
@@ -45,6 +59,18 @@ final class SideQueryConversation {
         }
     }
 
+    // 【補足】ジャーナルの revision までを検証しながら読み、サイドクエリが使ってよい履歴の範囲（Prefix）を返す。
+    // 手順:
+    // 1) mainInputBoundary が無ければ初期化して保存。
+    // 2) 前回読んだ位置 projected を取り出す。保存状態が不完全なら 0 から読み直す。revision より先なら不整合。
+    // 3) projected != revision なら、ジャーナルを 32 件ずつ読み、各トランザクションについて
+    //    - revision が連番か、SHA-256 が一致するか、previous_commit_digest が前のコミットと繋がるか（ハッシュチェーン）を検証。
+    //    - 本体が無い（パックに移動済み）なら JdbcJournalPacks から復元。累計がモデル要求上限を超えたら打ち切り。
+    //    - 各行の JSON イベントのうち input.accepted でターンを記録し、turn.settled（completed）で完了数とバージョンを更新。
+    //      source が web_shell / cli / user / channel のものだけを「実ユーザー入力」として数える。
+    // 4) 最後のコミットが digest と一致することを確認し、状態を保存。
+    // 5) 保存した状態から Prefix を組み立てて返す。
+    // 検証に失敗した場合はすべて corrupt()（409）にし、改ざん・欠落した履歴をサイドクエリに渡さない。
     static Prefix capture(JdbcTemplate jdbc, String tenant, String session,
             long revision, long sequence, String digest, JdbcJournalPacks packs) {
         ObjectNode state = state(jdbc, tenant, session);
@@ -127,6 +153,7 @@ final class SideQueryConversation {
                         if ("input.accepted".equals(event.path("kind").asText())) {
                             accepted.put(turn, Set.of("web_shell", "cli", "user", "channel")
                                     .contains(payload.path("source").asText()));
+                            // 【補足】未完了ターンが異常に溜まることへの上限（状態 JSON の肥大化防止）。
                             if (accepted.size() > 128) {
                                 throw corrupt();
                             }
@@ -161,6 +188,7 @@ final class SideQueryConversation {
                 state.path("completedUserTurnCount").asLong(), state.path("mainInputBoundary").asLong());
     }
 
+    // 【補足】UPDATE を試み、行が無ければ INSERT する（簡易的な upsert）。revision は楽観的な更新回数のカウンター。
     private static void save(JdbcTemplate jdbc, String tenant, String session, ObjectNode state) {
         int updated = jdbc.update("UPDATE ma_session_record SET options_json=?, revision=revision+1"
                 + " WHERE tenant_id=? AND session_id=? AND domain=? AND record_id=? AND record_kind='CONVERSATION'",
@@ -174,6 +202,7 @@ final class SideQueryConversation {
         }
     }
 
+    // 【補足】これまでに受け付けたメイン入力の数 = 開始済みターン数 + まだターンに割り当てられていない待機メッセージ数。
     private static long admittedInputs(JdbcTemplate jdbc, String tenant, String session) {
         Long turns = jdbc.queryForObject("SELECT COUNT(*) FROM ma_turn WHERE tenant_id=? AND session_id=?",
                 Long.class, tenant, session);
@@ -187,6 +216,7 @@ final class SideQueryConversation {
                 "Verified original conversation history is unavailable.");
     }
 
+    // 【補足】完了ターンが 0 件のときの contentVersion の初期値（空配列のハッシュ）。
     private static String emptyVersion() {
         return ManagedSchemaKeys.key("side-query-content/1", "[]");
     }

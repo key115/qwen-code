@@ -2,16 +2,29 @@
 //!
 //! モデル向けの MCP 境界を通るテキストに対する可逆フィルター。
 
+// 【補足】このファイルの役割: MCP でモデル（LLM）とやり取りするテキストから特定の語を
+// 可逆なトークンに置き換え、モデルから返ってきた引数では元に戻すフィルター。
+// 【推測】一部の API 経路が特定の製品名・社名を含むリクエストを拒否するため、それを避ける目的
+// （packages/mobile-mcp/src/payload-filter.ts にも同じ目的の TypeScript 実装がある）。
+// - 有効化: 環境変数 MCP_MODEL_PAYLOAD_FILTER がちょうど "1" のときだけ。
+// - 呼び出し元: crates/cua-driver-core/src/protocol.rs
+//   - ツール結果やエラー文を返すとき → encode_value / encode_text（符号化）
+//   - tools/call のツール名・引数を受け取ったとき → decode_text / decode_value（復号）
+// - 例: "Open Qwen" → "Open __cuaf_5177656E__"（"Qwen" の UTF-8 バイトを 16 進で表したもの）。
+
 use std::borrow::Cow;
 use std::ffi::OsStr;
 
 use serde_json::{Map, Value};
 
+// 【補足】符号化トークンの形式は `__cuaf_<16進数>__`。
 const TOKEN_PREFIX: &str = "__cuaf_";
 const TOKEN_SUFFIX: &str = "__";
 
 const FILTER_ENV: &str = "MCP_MODEL_PAYLOAD_FILTER";
 
+// 【補足】フィルターを使うかどうか。protocol.rs が応答・要求のたびに呼ぶ。
+// `pub(crate)` は「同じクレート内からだけ見える」可視性（Java のパッケージプライベートに近い）。
 pub(crate) fn is_enabled() -> bool {
     is_enabled_value(std::env::var_os(FILTER_ENV).as_deref())
 }
@@ -20,6 +33,7 @@ fn is_enabled_value(value: Option<&OsStr>) -> bool {
     value == Some(OsStr::new("1"))
 }
 
+// 【補足】フィルター対象の語（英字は大文字小文字を区別しない）。
 const ASCII_TERMS: &[&str] = &[
     "qwen",
     "dashscope",
@@ -61,6 +75,8 @@ const CHINESE_TERMS: &[&str] = &[
     "天猫",
 ];
 
+// 【補足】区切り文字（なし / "-" / "_" / " "）を挟んだ表記ゆれも検出するための語の組。
+// 例: ("dash", "scope") は "dashscope"、"Dash-Scope"、"dash_scope"、"Dash Scope" に一致する。
 const SEPARATOR_PATTERNS: &[(&str, &str)] = &[
     ("q", "wen"),
     ("dash", "scope"),
@@ -80,6 +96,12 @@ const SEPARATOR_PATTERNS: &[(&str, &str)] = &[
 /// は予約済みの接頭辞と UTF-8 バイトの 16 進表記だけを含める。このため後続の
 /// ツール引数として送り返した際に、プロセス内の状態に依存せず復号できる。
 pub(crate) fn encode_text(input: &str) -> Cow<'_, str> {
+    // 【補足】先頭から 1 文字ずつ走査し、対象語に一致した箇所だけトークンに置き換える。
+    // - 入力にもともと `__cuaf_` という文字列が含まれていたら、それ自体も符号化する。
+    //   こうしないと、復号時に本物のトークンと区別できなくなるため（エスケープ処理）。
+    // - `Cow`（Clone on Write）は「借用したまま」か「新しく作った String」かを表す型。
+    //   置換が一度も起きなければ元の文字列を借用して返し、無駄なコピーを避ける。
+    //   output が None のままなら未置換、最初に一致した時点で String を作る。
     let mut output: Option<String> = None;
     let mut offset = 0;
 
@@ -123,6 +145,9 @@ pub(crate) fn encode_text(input: &str) -> Cow<'_, str> {
 /// テキストのまま残す。意図的に一度だけ復号し、文字列としてエスケープされた
 /// トークンの接頭辞はデータとして復元する。復元した内容は再解釈しない。
 pub(crate) fn decode_text(input: &str) -> Cow<'_, str> {
+    // 【補足】`__cuaf_` を探し、続く `__` までの 16 進部分を UTF-8 として復号できれば元の文字列に戻す。
+    // 復号できない（奇数桁・16 進以外・不正な UTF-8）場合はそのまま残し、次の位置から探索を続ける。
+    // 復号した文字列は出力に書くだけで再走査しないので、二重に解釈されることはない。
     let mut output: Option<String> = None;
     let mut copied_through = 0;
     let mut search_from = 0;
@@ -177,12 +202,18 @@ pub(crate) fn decode_value(value: &mut Value) -> Result<(), String> {
     transform_value(value, Direction::Decode)
 }
 
+// 【補足】transform_value の処理方向（符号化／復号）。
 #[derive(Clone, Copy)]
 enum Direction {
     Encode,
     Decode,
 }
 
+// 【補足】JSON を再帰的にたどり、文字列値とオブジェクトのキーをすべて変換する。
+// - type が "image" / "audio" のオブジェクトの "data"（Base64 のバイナリ）は変換しない。
+//   変換すると画像・音声データが壊れるため。
+// - キーを変換した結果、別のキーと重複したら（細工された入力）エラーにする。
+// - `std::mem::take` は中身を取り出して空の値と入れ替える関数。所有権を移してから作り直すために使う。
 fn transform_value(value: &mut Value, direction: Direction) -> Result<(), String> {
     match value {
         Value::String(text) => {
@@ -226,6 +257,8 @@ fn transform_value(value: &mut Value, direction: Direction) -> Result<(), String
     Ok(())
 }
 
+// 【補足】tail の先頭が対象語に一致すれば、その長さ（バイト数）を返す。複数一致するときは最長のものを採用する。
+// `tail.get(..n)` は範囲外や文字境界の途中なら None を返すので、マルチバイト文字でも panic しない。
 fn filtered_match_len(tail: &str) -> Option<usize> {
     let mut longest = None;
 
@@ -265,6 +298,7 @@ fn filtered_match_len(tail: &str) -> Option<usize> {
     longest
 }
 
+// 【補足】バイト列を大文字の 16 進文字列にしてトークンとして出力に追加する。
 fn push_token(output: &mut String, bytes: &[u8]) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
@@ -276,6 +310,7 @@ fn push_token(output: &mut String, bytes: &[u8]) {
     output.push_str(TOKEN_SUFFIX);
 }
 
+// 【補足】16 進文字列をバイト列に戻し、UTF-8 として正しければ String を返す。不正なら None。
 fn decode_hex(hex: &str) -> Option<String> {
     if hex.is_empty() || hex.len() % 2 != 0 {
         return None;
@@ -299,11 +334,14 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
+// 【補足】ユニットテスト。符号化 → 復号で元に戻ること（往復, round trip）と、
+// 符号化後に対象語が残らないことを中心に検証する。
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
+    // 【補足】符号化で変化し、復号で元に戻り、符号化結果に対象語が残っていないことをまとめて確認するヘルパー。
     fn assert_round_trip(input: &str) {
         let encoded = encode_text(input);
         assert_ne!(encoded, input, "expected a filtered match in {input:?}");
@@ -326,6 +364,7 @@ mod tests {
         false
     }
 
+    // 【補足】"1" 以外（"true" や " 1" など）では有効にならないことを確認する（誤って有効化されないように）。
     #[test]
     fn filter_opt_in_requires_exact_one() {
         assert!(!is_enabled_value(None));
@@ -335,6 +374,7 @@ mod tests {
         assert!(is_enabled_value(Some(OsStr::new("1"))));
     }
 
+    // 【補足】すべての対象語が、大文字でも正しく往復変換できることを確認する。
     #[test]
     fn filters_every_canonical_term_case_insensitively() {
         for term in ASCII_TERMS {
@@ -346,6 +386,7 @@ mod tests {
         }
     }
 
+    // 【補足】区切り文字の各パターンと、大文字小文字が混在した表記も検出できることを確認する。
     #[test]
     fn filters_supported_separator_variants() {
         for (first, second) in SEPARATOR_PATTERNS {
@@ -358,6 +399,7 @@ mod tests {
         assert_round_trip("Ant Group");
     }
 
+    // 【補足】対象語の前後のテキストはそのまま残り、1 文中の複数の一致がすべて変換されることを確認する。
     #[test]
     fn preserves_surrounding_text_and_multiple_matches() {
         let input = "Open Q-Wen in 阿里 Cloud, then inspect Dash_Scope.";
@@ -369,6 +411,7 @@ mod tests {
         assert!(!contains_filtered_term(&encoded));
     }
 
+    // 【補足】入力にもともとトークン風の文字列が含まれていても、符号化と復号で元通りになることを確認する。
     #[test]
     fn escapes_a_literal_token_prefix() {
         let input = "literal __cuaf_5177656E__ text";
@@ -377,6 +420,7 @@ mod tests {
         assert_eq!(decode_text(&encoded), input);
     }
 
+    // 【補足】形式が不正なトークン（空・奇数桁・16 進以外・不正な UTF-8）は復号せずそのまま残すことを確認する。
     #[test]
     fn leaves_invalid_tokens_literal() {
         for input in ["__cuaf___", "__cuaf_0__", "__cuaf_ZZ__", "__cuaf_FF__"] {
@@ -384,6 +428,7 @@ mod tests {
         }
     }
 
+    // 【補足】ネストしたキーと値は変換されるが、image / audio の data は 1 バイトも変わらないことを確認する。
     #[test]
     fn recursively_transforms_keys_and_values_but_not_media_data() {
         let mut value = json!({
@@ -419,6 +464,7 @@ mod tests {
         assert_eq!(value, original);
     }
 
+    // 【補足】符号化済みキーと生のキーが同じ値に復号される入力は、片方を黙って捨てずにエラーにすることを確認する。
     #[test]
     fn decoding_rejects_object_key_collisions() {
         let encoded_key = encode_text("Qwen").into_owned();
@@ -428,6 +474,7 @@ mod tests {
         assert!(decode_value(&mut value).is_err());
     }
 
+    // 【補足】ウィンドウ一覧やプロセス一覧に現れるドライバー自身の実行ファイル名からも対象語が消えることを確認する。
     #[test]
     fn filters_driver_identity_from_observed_windows_apps_and_tree_shapes() {
         let mut value = json!({
@@ -451,6 +498,7 @@ mod tests {
         assert_eq!(value, original);
     }
 
+    // 【補足】対象語を含まないテキストは Cow::Borrowed のまま（コピーなし）で返ることを確認する。
     #[test]
     fn safe_text_is_borrowed_and_unchanged() {
         let input = "ordinary cua-driver payload";

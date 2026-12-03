@@ -1,3 +1,15 @@
+// 【補足】このファイルの役割: postCompactAttachments.ts（会話圧縮＝compaction 後の新しい履歴を
+// 組み立てるモジュール）の単体テスト。圧縮後の履歴は「要約 → 了解応答 → 直近ファイル内容・画像などの
+// 添付」という形になり（呼び出し元: chatCompressionService.ts）、ここでは次の関数を検証する:
+//   - extractRecentFilePaths: 履歴から直近に触ったファイルパスを新しい順に抽出（拒否された呼び出しは除外）
+//   - extractRecentImages / countToolResponseImages: 履歴中の画像の抽出・数え上げ
+//   - readFileSizeAdaptive / buildFileRestorationBlocks: ファイルを埋め込むか参照だけにするかの判定と組み立て
+//   - buildImageRestorationBlock / composePostCompactHistory / postProcessSummary: 圧縮後履歴全体の組み立て
+// 圧縮後の履歴は次の API 呼び出しにそのまま送られるため、role の交互性（user/model が交互）や
+// functionCall と functionResponse の対応が崩れると API が 400 エラーを返す。また、権限で拒否された
+// ファイルやワークスペース外のファイルを勝手に読み込まないことはセキュリティ上重要。
+// 注意: このファイルは describe ブロックごとに途中で import 文を書いている（ESM では import は
+// 位置に関係なくファイル先頭に巻き上げられて評価されるので、動作上は先頭に書いたのと同じ）。
 import { buildCompactionTranscriptHint } from './compaction-transcript-hint.js';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import type { Content } from '@google/genai';
@@ -6,6 +18,7 @@ import { ToolNames } from '../tools/tool-names.js';
 import { detectTurnInterruption } from '../core/turn-interruption.js';
 import { getStartupContextLength } from '../core/environmentContext.js';
 
+// 【補足】テスト用ヘルパー: read_file / write_file ツールの呼び出し（model ロールの functionCall）を作る。
 function fileReadCall(path: string): Content {
   return {
     role: 'model',
@@ -35,6 +48,7 @@ function fileWriteCall(path: string): Content {
 }
 
 describe('extractRecentFilePaths', () => {
+  // 【補足】新しく触ったファイルほど先頭に来る（読み込みと書き込みの両方が対象）。
   it('returns the most recently-touched file paths first', () => {
     const history: Content[] = [
       fileReadCall('/a.ts'),
@@ -52,7 +66,7 @@ describe('extractRecentFilePaths', () => {
     const history: Content[] = [
       fileReadCall('/a.ts'),
       fileReadCall('/b.ts'),
-      fileWriteCall('/a.ts'), // a.ts is now most recent
+      fileWriteCall('/a.ts'), // a.ts is now most recent （これで a.ts が最新になる）
     ];
     expect(extractRecentFilePaths(history, 5)).toEqual(['/a.ts', '/b.ts']);
   });
@@ -72,6 +86,7 @@ describe('extractRecentFilePaths', () => {
     expect(extractRecentFilePaths(history, 5)).toEqual([]);
   });
 
+  // 【補足】file_path 引数を持たないツール（web_fetch など）は対象外。
   it('ignores tool calls without a file_path argument', () => {
     const history: Content[] = [
       {
@@ -125,6 +140,12 @@ describe('extractRecentFilePaths', () => {
     // forward and filled the cap with the FIRST 5, dropping the
     // last-listed file. The cap-of-5 winner set must include the
     // LAST 5 (newest) parts when overflow happens.
+    //
+    // 日本語
+    // 退行（regression）: 実セッションの E2E で発見された。6 つの ReadFile を並列に呼ぶモデルは、
+    // 6 つの functionCall part を 1 つの model コンテンツにまとめて入れる。以前の実装は part を
+    // 前から順に走査して上限 5 件を「最初の 5 件」で埋めてしまい、最後に並んだファイルを落としていた。
+    // 上限を超えた場合、上限 5 件に残るのは「最後の 5 件」（最新）でなければならない。
     const history: Content[] = [
       {
         role: 'model',
@@ -152,6 +173,7 @@ describe('extractRecentFilePaths', () => {
     ];
     const paths = extractRecentFilePaths(history, 5);
     // Last 5 parts win, returned in newest-first order.
+    // 最後の 5 件が残り、新しい順で返される。
     expect(paths).toEqual(['/p6.ts', '/p5.ts', '/p4.ts', '/p3.ts', '/p2.ts']);
     expect(paths).not.toContain('/p1.ts');
   });
@@ -161,6 +183,12 @@ describe('extractRecentFilePaths', () => {
     // functionResponse. Restoring that path would read the file off disk
     // during compaction, bypassing the denial. The successful read is kept;
     // the denied one is dropped.
+    //
+    // 日本語
+    // 拒否された read_file は、その functionCall が履歴に残り、エラーの functionResponse が付く。
+    // そのパスを復元すると、圧縮中にディスクからファイルを読み込むことになり、拒否を迂回してしまう。
+    // 成功した読み込みは残し、拒否されたものは捨てる。
+    // 【補足】id で functionCall と functionResponse を対応付け、response.error があれば失敗と判定している。
     const history: Content[] = [
       {
         role: 'model',
@@ -206,6 +234,9 @@ describe('extractRecentFilePaths', () => {
     expect(paths).not.toContain('/ws/.env');
   });
 
+  // 【補足】ToolNames.TOOL_CALL は、別のツールを名前と引数で間接的に呼び出す「ブリッジ」ツール。
+  // その内側のツール名（大文字小文字違いも含む）がファイル系なら内側の file_path を抽出し、
+  // 成否は外側の呼び出し ID（outer-call）の結果で判定することを確認。
   it.each(['read_file', 'write_file', 'edit', 'replace', 'Read_File'])(
     'restores a successful bridged %s path using the outer call id',
     (name) => {
@@ -244,6 +275,8 @@ describe('extractRecentFilePaths', () => {
     },
   );
 
+  // 【補足】ブリッジ経由の呼び出しが失敗・キャンセル・未完了（結果がまだ無い = undefined）の場合は
+  // パスを復元しない。未完了の呼び出しは権限確認待ちかもしれないので、安全側に倒している。
   it.each(['Permission denied', 'Cancelled', 'Execution failed', undefined])(
     'does not restore an unsuccessful or unfinished bridge (%s)',
     (error) => {
@@ -288,6 +321,7 @@ import {
   extractRecentImages,
 } from './postCompactAttachments.js';
 
+// 【補足】テスト用ヘルパー: スクリーンショットを撮る MCP ツールの呼び出し（model ロールの functionCall）を作る。
 function modelCallScreenshot(app: string): Content {
   return {
     role: 'model',
@@ -307,6 +341,14 @@ function modelCallScreenshot(app: string): Content {
 // top-level sibling. (The earlier top-level-sibling fixture never occurs
 // in production and masked a bug where extractRecentImages found zero
 // screenshots.)
+//
+// 日本語
+// coreToolScheduler.convertToFunctionResponse が実際に作る形を再現している: 画像は
+// functionResponse.parts の内側に入れ子で入っており、トップレベルの兄弟 part ではない。
+// （以前のトップレベル兄弟形式のテストデータは本番では起こり得ず、extractRecentImages が
+// スクリーンショットを 1 枚も見つけられないバグを覆い隠していた。）
+// 【補足】`as unknown as NonNullable<...>` は、SDK の型定義に parts が無いため型チェックを
+// 回避する強制キャスト。NonNullable<T> は T から null/undefined を除いた型。
 function userToolResultWithImage(mimeType: string, data: string): Content {
   return {
     role: 'user',
@@ -324,6 +366,8 @@ function userToolResultWithImage(mimeType: string, data: string): Content {
   };
 }
 
+// 【補足】extractRecentImages: 履歴から直近 N 枚の画像を古い順に取り出す。直前の functionCall を
+// 「どのツールで撮ったか」のメタ情報として付ける。
 describe('extractRecentImages', () => {
   it('returns the last N images in chronological order (oldest first)', () => {
     const history: Content[] = [
@@ -365,9 +409,10 @@ describe('extractRecentImages', () => {
     expect(result).toHaveLength(1);
     expect(result[0].sourceToolName).toBe('mcp__node-repl__node_repl');
     expect(result[0].sourceToolArgs).toEqual({ app: 'Safari' });
-    expect(result[0].turnIndex).toBe(1); // user+fr is at index 1
+    expect(result[0].turnIndex).toBe(1); // user+fr is at index 1 （ツール結果の user エントリはインデックス 1）
   });
 
+  // 【補足】ユーザーが貼り付けた画像（トップレベルの inlineData）も対象。この場合ツール名は付かない。
   it('also picks up images from user-paste (no preceding model+fc)', () => {
     const history: Content[] = [
       {
@@ -384,6 +429,7 @@ describe('extractRecentImages', () => {
     expect(result[0].part.inlineData?.data).toBe('pastedimage');
   });
 
+  // 【補足】PDF など画像以外の inlineData は対象外。
   it('ignores non-image inlineData', () => {
     const history: Content[] = [
       {
@@ -400,6 +446,8 @@ describe('extractRecentImages', () => {
     // No top-level inlineData anywhere — the image lives ONLY inside
     // functionResponse.parts, exactly as convertToFunctionResponse emits.
     // The pre-fix extractRecentImages returned [] here.
+    // トップレベルの inlineData はどこにも無い ― 画像は functionResponse.parts の内側にだけあり、
+    // convertToFunctionResponse が出力する形そのもの。修正前の extractRecentImages はここで [] を返していた。
     const history: Content[] = [
       modelCallScreenshot('Safari'),
       userToolResultWithImage('image/png', 'nestedshot'),
@@ -430,6 +478,9 @@ describe('extractRecentImages', () => {
   });
 });
 
+// 【補足】countToolResponseImages: ツール結果の内側（functionResponse.parts）にある画像だけを数える。
+// スクリーンショットが溜まりすぎたら圧縮を発動する判定（スクリーンショット・トリガー）に使われるため、
+// ユーザー貼り付け画像は数えない。
 describe('countToolResponseImages', () => {
   it('counts only images nested in functionResponse.parts', () => {
     const history: Content[] = [
@@ -486,6 +537,9 @@ import { mkdtempSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+// 【補足】readFileSizeAdaptive: ファイルを読み、結果を次のいずれかに分類する:
+//   embed（全文を埋め込む）/ reference（大きすぎるのでパスだけ示す）/ missing（存在しない）/ binary（バイナリ）
+// 実ファイルを使うため、テストごとに一時ディレクトリを作って後で削除している。
 describe('readFileSizeAdaptive', () => {
   let tmpDir: string;
 
@@ -510,6 +564,7 @@ describe('readFileSizeAdaptive', () => {
   it('returns kind=reference when file exceeds the size cap', async () => {
     const path = join(tmpDir, 'big.txt');
     // 5000 tokens × 4 chars = 20000 chars cap; write 30000 chars to exceed
+    // 上限は 5000 トークン × 4 文字 = 20000 文字。30000 文字書き込んで上限を超えさせる
     writeFileSync(path, 'x'.repeat(30_000), 'utf-8');
     const result = await readFileSizeAdaptive(path, 5_000);
     expect(result.kind).toBe('reference');
@@ -524,7 +579,7 @@ describe('readFileSizeAdaptive', () => {
   it('returns kind=binary when content has too many non-printable bytes', async () => {
     const path = join(tmpDir, 'bin.dat');
     const buf = Buffer.alloc(100);
-    for (let i = 0; i < 100; i++) buf[i] = i % 32; // mostly control bytes
+    for (let i = 0; i < 100; i++) buf[i] = i % 32; // mostly control bytes （ほぼ制御文字のバイト）
     writeFileSync(path, buf);
     const result = await readFileSizeAdaptive(path, 5_000);
     expect(result.kind).toBe('binary');
@@ -536,6 +591,11 @@ describe('readFileSizeAdaptive', () => {
     // 10000 chars. With maxTokens=5000 (20000 char cap), this should
     // embed cleanly. If the implementation counted bytes, it would
     // wrongly classify as 'reference'.
+    //
+    // 日本語
+    // 中国語 10000 文字 = 約 30000 バイト（1 文字 3 バイト）だが、文字数は 10000。
+    // maxTokens=5000（上限 20000 文字）ならそのまま埋め込まれるはず。実装がバイト数で数えていたら、
+    // 誤って 'reference' に分類してしまう。
     const cjkText = '中'.repeat(10_000);
     writeFileSync(path, cjkText, 'utf-8');
     const result = await readFileSizeAdaptive(path, 5_000);
@@ -552,9 +612,16 @@ describe('readFileSizeAdaptive', () => {
     // WITHOUT reading; without the pre-check the file would be read and
     // binary-detected as 'binary'. Asserting 'reference' (not 'binary')
     // proves the pre-check fired and no full read happened.
+    //
+    // 日本語
+    // maxTokens=10 → 上限 40 文字 → 160 バイトのしきい値。表示不能なバイトを 4KB 書き込む。
+    // stat による事前チェックは、読み込まずに 'reference' を返さなければならない。事前チェックが無いと
+    // ファイルが読み込まれ、バイナリ判定で 'binary' になってしまう。'binary' ではなく 'reference' を
+    // 期待することで、事前チェックが働き全体の読み込みが行われなかったことを証明している。
+    // 【補足】巨大ファイルを丸ごとメモリに読み込んでメモリ不足（OOM）になるのを防ぐためのチェック。
     const path = join(tmpDir, 'huge.bin');
     const buf = Buffer.alloc(4096);
-    for (let i = 0; i < buf.length; i++) buf[i] = i % 32; // control bytes
+    for (let i = 0; i < buf.length; i++) buf[i] = i % 32; // control bytes （制御文字のバイト）
     writeFileSync(path, buf);
     const result = await readFileSizeAdaptive(path, 10);
     expect(result.kind).toBe('reference');
@@ -563,6 +630,9 @@ describe('readFileSizeAdaptive', () => {
 
 import { buildFileRestorationBlocks } from './postCompactAttachments.js';
 
+// 【補足】buildFileRestorationBlocks: ファイルパスの一覧から、圧縮後履歴に入れる添付ブロックを作る。
+// 小さいファイルは 1 ファイルずつ全文埋め込みのブロック、大きいファイルはまとめて 1 つの
+// 「参照のみ（reference only）」ブロックにして、必要なら read_file で読み直すよう指示する。
 describe('buildFileRestorationBlocks', () => {
   let tmpDir: string;
   beforeEach(() => {
@@ -591,6 +661,9 @@ describe('buildFileRestorationBlocks', () => {
     expect(text).toContain(big2);
     expect(text).toContain('reference only');
     // Must instruct the model on how to view the actual content.
+    // 実際の内容を見る方法（read_file を使う）をモデルに指示していなければならない。
+    // 【補足】後半では composePostCompactHistory 経由でも組み立て、起動時コンテキスト（要約〜添付）の
+    // 長さが 4 エントリと数えられることを確認している。
     expect(text).toMatch(/use.*read_file|call.*read_file/i);
     const compacted = await composePostCompactHistory(
       [fileReadCall(big1), fileReadCall(big2)],
@@ -626,6 +699,7 @@ describe('buildFileRestorationBlocks', () => {
     expect(allText).not.toMatch(/reference only/i);
   });
 
+  // 【補足】存在しないファイルはエラーにせず黙って飛ばす（圧縮中に削除されたファイルなど）。
   it('skips missing files silently', async () => {
     const blocks = await buildFileRestorationBlocks([
       join(tmpDir, 'does-not-exist.txt'),
@@ -641,6 +715,14 @@ describe('buildFileRestorationBlocks', () => {
     // Create 11 files at exactly the per-file cap (20_000 chars each).
     // Total embeddable content = 220_000 chars; budget fits exactly 10
     // (200_000 chars). The 11th must downgrade from embed to reference.
+    //
+    // 日本語
+    // POST_COMPACT_TOKEN_BUDGET（50_000）× CHARS_PER_TOKEN（4）= 全体で 200_000 文字の予算。
+    // POST_COMPACT_MAX_TOKENS_PER_FILE（5_000）× CHARS_PER_TOKEN（4）= 1 ファイルあたり 20_000 文字の上限。
+    //
+    // ちょうど 1 ファイルの上限（各 20_000 文字）のファイルを 11 個作る。
+    // 埋め込み可能な内容の合計 = 220_000 文字。予算にはちょうど 10 個（200_000 文字）が収まる。
+    // 11 個目は埋め込みから参照に格下げされなければならない。
     const files: string[] = [];
     for (let i = 0; i < 11; i++) {
       const p = join(tmpDir, `f${i}.txt`);
@@ -654,6 +736,7 @@ describe('buildFileRestorationBlocks', () => {
     const blocks = await buildFileRestorationBlocks(files);
 
     // The reference block must exist and must mention the 11th file.
+    // 参照ブロックが存在し、11 個目のファイルに言及していなければならない。
     const referenceBlock = blocks.find((b) =>
       (b.parts?.[0] as { text?: string }).text?.includes('reference only'),
     );
@@ -663,6 +746,7 @@ describe('buildFileRestorationBlocks', () => {
     );
 
     // The first 10 files must be embedded (each as its own user message).
+    // 最初の 10 ファイルは埋め込まれていなければならない（それぞれ独立した user メッセージとして）。
     for (let i = 0; i < 10; i++) {
       const ch = String.fromCharCode('a'.charCodeAt(0) + i);
       const expectedSlice = ch.repeat(20_000);
@@ -677,11 +761,15 @@ describe('buildFileRestorationBlocks', () => {
 
     // The 11th file must NOT be embedded — it should only appear in the
     // reference block. Verify it does not show up in any embed block.
+    // 11 個目のファイルは埋め込まれてはならない ― 参照ブロックにだけ現れるべき。
+    // どの埋め込みブロックにも現れないことを確認する。
     const ch11 = String.fromCharCode('a'.charCodeAt(0) + 10);
     const embed11 = blocks.find((b) => {
       const text = (b.parts?.[0] as { text?: string }).text ?? '';
       // The reference block contains the path, not the content. An embed
       // block would contain a long run of the file's content characters.
+      // 参照ブロックに含まれるのはパスであって内容ではない。埋め込みブロックなら
+      // ファイル内容の文字が長く連続して含まれるはず。
       return text.includes(ch11.repeat(20_000));
     });
     expect(embed11).toBeUndefined();
@@ -691,6 +779,9 @@ describe('buildFileRestorationBlocks', () => {
     const path = join(tmpDir, 'with-backticks.md');
     // File whose content contains a triple-backtick run — would close
     // a 3-backtick fence prematurely with the old implementation.
+    // 内容にバッククォート 3 連続を含むファイル ― 古い実装では 3 連続のフェンス（```）が
+    // 途中で閉じられてしまっていた。
+    // 【補足】Markdown のコードフェンスは、内容中の最長のバッククォート連続より長くしないと正しく囲めない。
     const content =
       '# Heading\n\nSome text\n```ts\nconst x = 1;\n```\n\nMore text.';
     writeFileSync(path, content);
@@ -699,8 +790,10 @@ describe('buildFileRestorationBlocks', () => {
     expect(blocks).toHaveLength(1);
     const text = (blocks[0].parts?.[0] as { text: string }).text;
     // The fence must be 4+ backticks long since content has a 3-backtick run.
+    // 内容に 3 連続があるので、フェンスは 4 個以上のバッククォートでなければならない。
     expect(text).toMatch(/````\n.*const x = 1;.*\n````/s);
     // The file content (including the inner ```ts) appears intact.
+    // ファイル内容（内側の ```ts を含む）がそのまま現れる。
     expect(text).toContain('```ts\nconst x = 1;\n```');
     expect(text).toContain('More text.');
   });
@@ -720,11 +813,24 @@ describe('buildFileRestorationBlocks', () => {
     // easily inject \n into a real path, we assert the behavior of the
     // helper directly via an indirect test: confirm a known-normal path
     // renders without modification.
+    //
+    // 日本語
+    // ディスク上に存在するが、（添付テキスト中の）文字列表現はサニタイズされるべきパスを作りたい。
+    // 実ファイル名に改行を入れるのは難しいので、タブを含むパスを使う ― これも除去対象。
+    // 実際のファイルは読まない（参照ブロックのパスだけをテストする）。
+    // 実ファイルでの小細工なしにこれを行うため、ヘルパーを間接的にテストする:
+    // 文字列に \n を含む存在しないパスを渡すと、readFileSizeAdaptive で 'missing' に分類され黙って飛ばされる ―
+    // ただし、パスが参照扱いになるほど大きい（＝存在する）場合はサニタイズされて表示されるはず。
+    // 実ファイルシステムへの依存を避けるため、通常の名前の実ファイルの参照出力を確認し、
+    // 表示が `sanitizePathForDisplay` を通ることを確かめる。実パスに \n を入れるのは難しいので、
+    // 間接テストとしてヘルパーの挙動を確認する: 既知の普通のパスが変更されずに表示されることを確かめる。
+    // 【注意: 実装との差異】コメントでは「タブを含むパスを使う」とあるが、実際のテストは普通のパスが
+    // 変わらないことだけを確認しており、制御文字の除去そのものは検証していない。
     const normal = join(tmpDir, 'normal-file.ts');
-    writeFileSync(normal, 'x'.repeat(30_000)); // force reference branch
+    writeFileSync(normal, 'x'.repeat(30_000)); // force reference branch （参照扱いの分岐に入れる）
     const blocks = await buildFileRestorationBlocks([normal]);
     const refText = (blocks[0].parts?.[0] as { text: string }).text;
-    expect(refText).toContain(normal); // sanitization is identity for clean paths
+    expect(refText).toContain(normal); // sanitization is identity for clean paths （普通のパスならサニタイズしても変わらない）
   });
 });
 
@@ -733,6 +839,8 @@ import {
   type ExtractedImage,
 } from './postCompactAttachments.js';
 
+// 【補足】buildImageRestorationBlock: 抽出した画像を、説明ヘッダー（何ターン目にどのツールで得たか）+
+// 画像 part 群からなる 1 つの user メッセージにまとめる。画像が無ければ null。
 describe('buildImageRestorationBlock', () => {
   it('returns null when no images are provided', () => {
     expect(buildImageRestorationBlock([])).toBeNull();
@@ -756,7 +864,7 @@ describe('buildImageRestorationBlock', () => {
     const block = buildImageRestorationBlock(images);
     expect(block).not.toBeNull();
     expect(block!.role).toBe('user');
-    expect(block!.parts).toHaveLength(3); // 1 text header + 2 images
+    expect(block!.parts).toHaveLength(3); // 1 text header + 2 images （テキストのヘッダー 1 つ + 画像 2 つ）
 
     const header = (block!.parts![0] as { text: string }).text;
     expect(header).toContain('Recent visual snapshots');
@@ -780,7 +888,7 @@ describe('buildImageRestorationBlock', () => {
     const block = buildImageRestorationBlock(images);
     const header = (block!.parts![0] as { text: string }).text;
     expect(header).toContain('turn 3');
-    expect(header).toContain('user-provided'); // labeled instead of tool name
+    expect(header).toContain('user-provided'); // labeled instead of tool name （ツール名の代わりにこのラベルが付く）
   });
 });
 
@@ -789,6 +897,9 @@ import {
   postProcessSummary,
 } from './postCompactAttachments.js';
 
+// 【補足】composePostCompactHistory: 要約テキストと元の履歴から、圧縮後の新しい履歴全体を組み立てる
+// 中心的な関数。役割の交互性、末尾の未応答 functionCall の保持、ワークスペース外ファイルの除外、
+// 中断（AbortSignal）への対応、要約の後処理などを検証する。
 describe('composePostCompactHistory', () => {
   let tmpDir: string;
   beforeEach(() => {
@@ -798,6 +909,8 @@ describe('composePostCompactHistory', () => {
     rmSync(tmpDir, { recursive: true, force: true });
   });
 
+  // 【補足】復元したファイル内容と画像が 3 番目の user エントリに入り、detectTurnInterruption で
+  // 「中断されたターン」と誤判定されない（＝完結した形になっている）ことを確認。
   it('keeps restored file and image context in a completed summary turn', async () => {
     const path = join(tmpDir, 'context.txt');
     writeFileSync(path, 'Restored file contents.');
@@ -820,6 +933,7 @@ describe('composePostCompactHistory', () => {
     expect(detectTurnInterruption(result)).toEqual({ kind: 'none' });
   });
 
+  // 【補足】添付するものが無ければ [要約(user), 了解(model)] の 2 エントリだけになる。
   it('returns summary + ack only when history has no files or images', async () => {
     const history: Content[] = [
       { role: 'user', parts: [{ text: 'hi' }] },
@@ -881,6 +995,7 @@ describe('composePostCompactHistory', () => {
     const result = await composePostCompactHistory(history, 'SUM');
 
     // Section markers we expect, in order:
+    // 期待するセクションの目印（この順に並ぶこと）:
     const flatText = result
       .flatMap((c) => c.parts ?? [])
       .map((p) => (p as { text?: string }).text ?? '')
@@ -901,6 +1016,7 @@ describe('composePostCompactHistory', () => {
     const history: Content[] = [{ role: 'user', parts: [{ text: 'do x' }] }];
     const result = await composePostCompactHistory(history, 'SUM');
     // First two entries must be user (summary), then model (ack).
+    // 最初の 2 エントリは user（要約）、次に model（了解応答）でなければならない。
     expect(result[0].role).toBe('user');
     expect(result[1].role).toBe('model');
     expect((result[1].parts?.[0] as { text: string }).text).toMatch(
@@ -913,6 +1029,11 @@ describe('composePostCompactHistory', () => {
     // as its own user Content, producing consecutive user roles which
     // violates llm-chat.test.ts:6289 strict-alternation assertion and
     // is rejected by Gemini API with "consecutive same-role content".
+    //
+    // 日本語
+    // 退行: 以前の実装はファイル復元ブロックを 1 つずつ別の user コンテンツとして追加しており、
+    // user ロールが連続していた。これは llm-chat.test.ts:6289 の厳密な交互性のアサーションに違反し、
+    // Gemini API にも "consecutive same-role content"（同じロールの連続）として拒否される。
     const small = join(tmpDir, 'a.ts');
     writeFileSync(small, 'export const a = 1;');
     const small2 = join(tmpDir, 'b.ts');
@@ -937,6 +1058,7 @@ describe('composePostCompactHistory', () => {
 
     const result = await composePostCompactHistory(history, 'SUM');
     // Strict alternation: no two adjacent entries share a role.
+    // 厳密な交互性: 隣り合うエントリが同じロールであってはならない。
     for (let i = 1; i < result.length; i++) {
       expect(result[i].role).not.toBe(result[i - 1].role);
     }
@@ -949,6 +1071,12 @@ describe('composePostCompactHistory', () => {
     // matching call. The full-history rewrite dropped the entire
     // history including that call, producing user+functionResponse
     // with no preceding model+functionCall → API 400.
+    //
+    // 日本語
+    // 退行: 古い分割点方式のフォールバックは、末尾の model+functionCall を明示的に残していた。
+    // そうすることで、未送信の functionResponse（sendMessageStream の pendingUserMessage にあるもの）が
+    // 対応する呼び出しを持てた。履歴全体を書き換える方式ではその呼び出しも含めて履歴全体を捨ててしまい、
+    // 直前に model+functionCall の無い user+functionResponse ができて API が 400 を返していた。
     const history: Content[] = [
       { role: 'user', parts: [{ text: 'use the tool' }] },
       {
@@ -966,16 +1094,21 @@ describe('composePostCompactHistory', () => {
     const result = await composePostCompactHistory(history, 'SUM');
     // SOMEWHERE in the output the trailing functionCall must survive
     // so that a pending functionResponse has its match.
+    // 出力のどこかに末尾の functionCall が残っていなければならない。
+    // そうすれば保留中の functionResponse が対応相手を持てる。
     const hasTrailingFuncCall = result.some(
       (c) => c.role === 'model' && c.parts?.some((p) => !!p.functionCall),
     );
     expect(hasTrailingFuncCall).toBe(true);
     // And strict alternation must still hold.
+    // そして厳密な交互性も保たれていなければならない。
     for (let i = 1; i < result.length; i++) {
       expect(result[i].role).not.toBe(result[i - 1].role);
     }
     // The very last entry must be the model funcCall (so the next
     // appended user+functionResponse pairs with it).
+    // 最後のエントリは model の functionCall でなければならない
+    // （次に追加される user+functionResponse がそれと対になるように）。
     const last = result[result.length - 1];
     expect(last.role).toBe('model');
     expect(last.parts?.some((p) => !!p.functionCall)).toBe(true);
@@ -989,6 +1122,13 @@ describe('composePostCompactHistory', () => {
     // (no trailing fc). This is the common production case — auto-compaction
     // mid-tool-loop after the agent read files AND has an in-flight call —
     // and a model→model adjacency here is a 400 from the provider.
+    //
+    // 日本語
+    // 最も複雑な分岐: postAckParts.length > 0 かつ末尾に model+functionCall があり、
+    // [user(要約), model(了解), user(添付), model(fc)] を生成する。先の末尾 fc のテストは 2 エントリに
+    // まとめる分岐（添付なし）を、上限系のテストは 3 エントリの形（末尾 fc なし）を通る。
+    // これは本番で最もよくあるケース ― エージェントがファイルを読み、かつ実行中の呼び出しがある状態で
+    // ツールループの途中に自動圧縮が走る ― であり、ここで model→model の隣接があるとプロバイダーから 400 が返る。
     const realFile = join(tmpDir, 'real.ts');
     writeFileSync(realFile, 'export const x = 1;');
     const history: Content[] = [
@@ -1022,6 +1162,8 @@ describe('composePostCompactHistory', () => {
     expect(last.parts?.some((p) => !!p.functionCall)).toBe(true);
     // The embedded file attachment is present, confirming postAckParts > 0
     // (i.e. we really took the 4-entry branch, not the 2-entry fold).
+    // 埋め込みファイルの添付が存在することで postAckParts > 0 を確認する
+    // （つまり 2 エントリにまとめる分岐ではなく、本当に 4 エントリの分岐を通ったこと）。
     const allText = result
       .flatMap((c) => c.parts ?? [])
       .map((p) => (p as { text?: string }).text ?? '')
@@ -1034,9 +1176,14 @@ describe('composePostCompactHistory', () => {
     // including model attempts at /etc/passwd that the permission
     // system already denied. readFileSizeAdaptive would happily read
     // those off disk. Filter at the composer with a workspace boundary.
+    //
+    // 日本語
+    // セキュリティ: extractRecentFilePaths は、権限システムが既に拒否した /etc/passwd へのモデルの試みも含めて、
+    // すべての functionCall のパスを集める。readFileSizeAdaptive はそれらを平気でディスクから読んでしまう。
+    // そこで組み立て側（composer）でワークスペースの境界によるフィルタをかける。
     const inside = join(tmpDir, 'inside.ts');
     writeFileSync(inside, 'export const inside = true;');
-    const outside = '/etc/hosts'; // exists on every system; outside tmpDir
+    const outside = '/etc/hosts'; // exists on every system; outside tmpDir （どのシステムにも存在し、tmpDir の外にある）
 
     const history: Content[] = [
       {
@@ -1067,11 +1214,16 @@ describe('composePostCompactHistory', () => {
     // Security: a symlink LIVING in the workspace but pointing OUTSIDE
     // (e.g. workspace/.env -> ~/.ssh/id_rsa) passes a lexical boundary
     // check but must be rejected — realpath resolution catches it.
+    //
+    // 日本語
+    // セキュリティ: ワークスペース「内に置かれた」が外を指すシンボリックリンク
+    // （例: workspace/.env -> ~/.ssh/id_rsa）は、文字列上の境界チェックは通ってしまうが拒否されなければならない
+    // ― realpath（実体パス）の解決でこれを検出する。
     const outsideDir = mkdtempSync(join(tmpdir(), 'pca-outside-'));
     const secret = join(outsideDir, 'secret.txt');
     writeFileSync(secret, 'TOP_SECRET_CONTENT');
     const link = join(tmpDir, 'innocent.ts');
-    symlinkSync(secret, link); // workspace/innocent.ts -> outsideDir/secret.txt
+    symlinkSync(secret, link); // workspace/innocent.ts -> outsideDir/secret.txt （ワークスペース内のリンクが外の秘密ファイルを指す）
 
     const history: Content[] = [
       {
@@ -1089,10 +1241,13 @@ describe('composePostCompactHistory', () => {
       .map((p) => (p as { text?: string }).text ?? '')
       .join('\n');
     // Lexical resolve would embed the secret; realpath rejects the link.
+    // 文字列上の解決だけなら秘密の内容が埋め込まれてしまう。realpath でリンクを拒否する。
     expect(allText).not.toContain('TOP_SECRET_CONTENT');
     rmSync(outsideDir, { recursive: true, force: true });
   });
 
+  // 【補足】圧縮がキャンセルされた（AbortSignal が中断済み）場合、ファイルを読み込んで埋め込まないことを確認。
+  // キャンセル後に無駄な I/O をしない・ユーザーの中断を尊重するため。
   it('honors AbortSignal — does not invoke file reads after abort (Finding 5)', async () => {
     const small = join(tmpDir, 'small.ts');
     writeFileSync(small, 'tiny');
@@ -1115,6 +1270,11 @@ describe('composePostCompactHistory', () => {
     // empty restoration (no file content embedded), depending on where
     // the signal check fires. The contract: NEVER embed file content
     // after abort.
+    //
+    // 日本語
+    // AbortError（または類似の例外）で reject されるはず ― readFileSizeAdaptive がシグナルを監視していなければならない。
+    // シグナルのチェックがどこで発火するかによって、reject されるか、何も復元しない正常な結果になるかの
+    // どちらも許容する。守るべき約束は: 中断後には決してファイル内容を埋め込まないこと。
     let result: Content[] = [];
     let threw = false;
     try {
@@ -1131,10 +1291,14 @@ describe('composePostCompactHistory', () => {
         .join('\n');
       // Aborted before reading: file path / content must not appear in
       // an embed block. (A bare reference is fine — that's just the path.)
+      // 読み込み前に中断された: ファイルのパス/内容が埋め込みブロックに現れてはならない。
+      // （単なる参照は問題ない ― それはパスだけなので。）
       expect(allText).not.toContain('tiny');
     }
   });
 
+  // 【補足】要約を生成するモデルは <analysis>（思考の下書き）と <state_snapshot>（本体の要約）を出力する。
+  // 下書きは次のエージェントのコンテキストに不要なので、履歴に入れる前に除去することを確認。
   it('strips the <analysis> block from the raw summary before placing it in newHistory', async () => {
     const history: Content[] = [{ role: 'user', parts: [{ text: 'do x' }] }];
     const raw =
@@ -1155,6 +1319,7 @@ describe('composePostCompactHistory', () => {
     );
     const summaryText = (result[0].parts?.[0] as { text: string }).text;
     // Trailer instructs the resuming agent not to greet / recap.
+    // 末尾の追記（trailer）は、再開するエージェントに挨拶や振り返りをしないよう指示する。
     expect(summaryText).toMatch(/resume.*prior task|continue from/i);
     expect(summaryText).toMatch(
       /do not acknowledge|do not re-introduce|do not greet/i,
@@ -1213,6 +1378,11 @@ describe('composePostCompactHistory', () => {
     // so the single retained file is two.ts; one.ts is dropped. Assert on
     // embedded CONTENT, not the path — the path can also surface in image
     // attribution metadata, which isn't what this cap controls.
+    //
+    // 日本語
+    // 1 つのモデルターン内の並列呼び出し: 最後のもの（two.ts）が最新なので、残る 1 ファイルは two.ts で、
+    // one.ts は落とされる。パスではなく埋め込まれた「内容」で確認する ― パスは画像の出所メタ情報にも
+    // 現れうるが、それはこの上限が制御する対象ではないため。
     expect(allText).toContain('export const two = 2;');
     expect(allText).not.toContain('export const one = 1;');
   });
@@ -1248,6 +1418,7 @@ describe('composePostCompactHistory', () => {
       maxImages: 0,
     });
     // Only [summary(user), ack(model)] — no attachment Content appended.
+    // [要約(user), 了解(model)] だけ ― 添付のコンテンツは追加されない。
     expect(result).toHaveLength(2);
     expect(result[0].role).toBe('user');
     expect(result[1].role).toBe('model');
@@ -1259,6 +1430,12 @@ describe('composePostCompactHistory', () => {
     // images as TOP-LEVEL parts, so countToolResponseImages() on its output
     // must be 0 — otherwise a freshly compacted history could immediately
     // re-trigger compaction. Locks in the no-loop invariant.
+    //
+    // 日本語
+    // スクリーンショット・トリガーは functionResponse.parts の内側にある画像だけを数える。
+    // composePostCompactHistory は残った画像をトップレベルの part として埋め込み直すので、その出力に対する
+    // countToolResponseImages() は 0 でなければならない ― そうでないと、圧縮したばかりの履歴が
+    // すぐにまた圧縮を発動しうる。無限ループしないという不変条件をここで固定している。
     const history: Content[] = [
       modelCallScreenshot('Safari'),
       userToolResultWithImage('image/png', 'a'),
@@ -1271,12 +1448,19 @@ describe('composePostCompactHistory', () => {
     const restoredImages = result
       .flatMap((c) => c.parts ?? [])
       .filter((p) => (p as { inlineData?: unknown }).inlineData);
-    expect(restoredImages.length).toBeGreaterThan(0); // images survived...
-    expect(countToolResponseImages(result)).toBe(0); // ...but top-level, uncounted
+    expect(restoredImages.length).toBeGreaterThan(0); // images survived... （画像は残っている…）
+    expect(countToolResponseImages(result)).toBe(0); // ...but top-level, uncounted （…が、トップレベルなので数えられない）
   });
 });
 
+// 【補足】postProcessSummary: モデルが生成した要約の後処理。<analysis> ブロックの除去、
+// トランスクリプト（元の会話記録ファイル）の場所を示すヒント行の差し替え、
+// 「前のタスクを再開せよ」という末尾の追記（trailer）の付加を行う。
 describe('postProcessSummary', () => {
+  // 【補足】要約にモデルが書き写した古いヒント行は取り除き、新しいヒント行を 1 行だけ入れる。
+  // パスに含まれる引用符・改行・XML 風タグ・特殊な改行文字（U+0085, U+2028）・BIDI 制御文字（U+202E 等）は
+  // エスケープ/除去され、JSON として正しく復元できることを確認（プロンプトインジェクション対策）。
+  // ヒントを渡さない場合は、古いヒントを除去するだけになることも確認している。
   it('replaces copied hints and keeps the path on one exact, escaped line before the trailer', () => {
     const stale = buildCompactionTranscriptHint('/old/session.jsonl');
     const directory = '/new/space "quote"\n<line>\u0085\u2028\u202e\u2066';
@@ -1330,12 +1514,19 @@ describe('postProcessSummary', () => {
     // which re-injected the entire <analysis> block when strip left
     // an empty result. The whole point of the strip is to keep the
     // scratchpad out of the next agent's context.
+    //
+    // 日本語
+    // 退行: 以前の実装は、除去した結果が空になると `rawSummary.trim()` にフォールバックしていたため、
+    // <analysis> ブロック全体を再注入していた。除去の目的はそもそも、下書き（scratchpad）を
+    // 次のエージェントのコンテキストに入れないことにある。
     const raw = '<analysis>nothing else</analysis>';
     const out = postProcessSummary(raw);
     expect(out).not.toContain('<analysis>');
     expect(out).not.toContain('nothing else');
     // Trailer must still be appended so the resuming agent gets clear
     // continuation guidance even when the summary body is missing.
+    // 要約本体が無い場合でも、再開するエージェントが明確な継続の指示を受け取れるよう、
+    // 末尾の追記は必ず付けなければならない。
     expect(out).toMatch(/resume.*prior task/i);
   });
 
@@ -1344,6 +1535,12 @@ describe('postProcessSummary', () => {
     // The closed-tag regex misses → stripped non-empty → no fallback.
     // The unclosed-tag fallback regex must catch this case so the
     // <analysis> body never leaks into history.
+    //
+    // 日本語
+    // 異常系: モデルが <analysis> タグを出力したまま閉じない。
+    // 閉じタグ付きの正規表現にはマッチしない → 除去結果が空でない → フォールバックしない。
+    // 閉じタグ無し用のフォールバック正規表現がこのケースを捕まえ、<analysis> の中身が
+    // 履歴に漏れないようにしなければならない。
     const raw = '<analysis>still thinking about the answer';
     const out = postProcessSummary(raw);
     expect(out).not.toContain('<analysis>');
@@ -1352,6 +1549,8 @@ describe('postProcessSummary', () => {
   });
 });
 
+// 【補足】プランモード（計画だけ立てて変更は実行しないモード）中に圧縮された場合、そのことを
+// 圧縮後の履歴でもモデルに思い出させるリマインダーが入ることを検証する。
 describe('composePostCompactHistory — plan-mode reminder', () => {
   it('injects a plan-mode reminder when planModeActive is true', async () => {
     const history: Content[] = [
@@ -1370,6 +1569,8 @@ describe('composePostCompactHistory — plan-mode reminder', () => {
     // Tool names must come from the ToolNames constant source, not stale
     // string literals — assert the actual current names appear so a rename
     // that updates ToolNames keeps this reminder in sync.
+    // ツール名は古い文字列リテラルではなく ToolNames 定数から取らなければならない ― 実際の現在の名前が
+    // 現れることを確認し、ToolNames を更新するリネームでこのリマインダーも同期され続けるようにする。
     expect(flat).toContain(ToolNames.WRITE_FILE);
     expect(flat).toContain(ToolNames.EDIT);
     expect(flat).toContain(ToolNames.SHELL);
@@ -1391,6 +1592,9 @@ describe('composePostCompactHistory — plan-mode reminder', () => {
   });
 });
 
+// 【補足】実行中/一時停止中のサブエージェント（バックグラウンドタスク）の一覧を <background-tasks>
+// ブロックとして圧縮後の履歴に入れる機能の検証。圧縮で「どのサブエージェントが動いているか」を
+// モデルが忘れないようにするため。件数・長さの上限や XML エスケープ（注入対策）も確認する。
 describe('composePostCompactHistory — subagent snapshot', () => {
   it('renders a <background-tasks> block listing running and paused tasks', async () => {
     const history: Content[] = [
@@ -1447,6 +1651,7 @@ describe('composePostCompactHistory — subagent snapshot', () => {
     }
   });
 
+  // 【補足】長すぎる説明は 200 文字程度で '…' を付けて切り詰められる。
   it('truncates very long descriptions to keep the snapshot bounded', async () => {
     const history: Content[] = [
       { role: 'user', parts: [{ text: 'u' }] },
@@ -1499,11 +1704,14 @@ describe('composePostCompactHistory — subagent snapshot', () => {
     // The agent-a bullet must stay on a single line — splitting it across
     // newlines would let "second line" read as a sibling list item or
     // worse, get parsed as a stray paragraph between two `- [..]` rows.
+    // agent-a の箇条書きは 1 行に収まっていなければならない ― 改行で分割されると "second line" が
+    // 兄弟の箇条書き項目として読まれたり、さらに悪いと 2 つの `- [..]` 行の間の迷子の段落として解釈されたりする。
     expect(flat).toMatch(
       /- \[running] agent-a: first line second line third with tabs/,
     );
     // agent-b should still appear directly after — not orphaned by an
     // unintended newline in agent-a's payload.
+    // agent-b はその直後に現れるべき ― agent-a の内容に含まれた意図しない改行で孤立してはならない。
     expect(flat).toMatch(/agent-a:[^\n]*\n- \[paused] agent-b: next task/);
   });
 
@@ -1529,6 +1737,8 @@ describe('composePostCompactHistory — subagent snapshot', () => {
     // The literal `</background-tasks>` payload from the description must
     // not appear unescaped — that would let an adversarial subagent
     // description close our wrapper tag and inject arbitrary XML.
+    // 説明に含まれるリテラルの `</background-tasks>` がエスケープされずに現れてはならない ―
+    // そうなると悪意のあるサブエージェントの説明でラッパーのタグを閉じ、任意の XML を注入できてしまう。
     const closes = flat.match(/<\/background-tasks>/g) ?? [];
     expect(closes.length).toBe(1);
     expect(flat).toContain('&lt;/background-tasks&gt;');
@@ -1539,6 +1749,8 @@ describe('composePostCompactHistory — subagent snapshot', () => {
     // Ids derive from a user-configurable subagentConfig.name, so a `<`/`&`
     // there must be escaped too — escaping only the description would still
     // let the id close the wrapper or forge markup.
+    // ID はユーザーが設定可能な subagentConfig.name から作られるので、そこにある `<`/`&` もエスケープしなければ
+    // ならない ― 説明だけをエスケープしても、ID でラッパーを閉じたりマークアップを偽造したりできてしまう。
     const history: Content[] = [
       { role: 'user', parts: [{ text: 'u' }] },
       { role: 'model', parts: [{ text: 'm' }] },
@@ -1558,6 +1770,7 @@ describe('composePostCompactHistory — subagent snapshot', () => {
       .map((p) => (p as { text?: string }).text ?? '')
       .join('\n');
     // Only our own wrapper close-tag may appear unescaped.
+    // エスケープされずに現れてよいのは、自分たちのラッパーの閉じタグだけ。
     const closes = flat.match(/<\/background-tasks>/g) ?? [];
     expect(closes.length).toBe(1);
     expect(flat).toContain('agent&lt;/background-tasks&gt;&amp;&lt;inject&gt;');
@@ -1569,6 +1782,7 @@ describe('composePostCompactHistory — subagent snapshot', () => {
       { role: 'model', parts: [{ text: 'm' }] },
     ];
     // Build 35 tasks; cap is 30, so 5 should overflow into the trailing line.
+    // 35 個のタスクを作る。上限は 30 なので、5 個があふれて末尾の行（"and 5 older tasks not shown"）に回るはず。
     const subs = Array.from({ length: 35 }, (_, i) => ({
       id: `agent-${i}`,
       description: `task ${i}`,
@@ -1583,6 +1797,7 @@ describe('composePostCompactHistory — subagent snapshot', () => {
       .map((p) => (p as { text?: string }).text ?? '')
       .join('\n');
     // Newest 30 retained (agent-5 .. agent-34); oldest 5 dropped (agent-0..4).
+    // 新しい 30 個が残り（agent-5 〜 agent-34）、古い 5 個が落とされる（agent-0〜4）。
     expect(flat).toContain('agent-34');
     expect(flat).toContain('agent-5');
     expect(flat).not.toMatch(/\bagent-0\b/);
@@ -1590,6 +1805,7 @@ describe('composePostCompactHistory — subagent snapshot', () => {
     expect(flat).toMatch(/and 5 older tasks not shown/);
   });
 
+  // 【補足】あふれが 1 個のときは複数形ではなく単数形 "task" を使う。
   it('uses singular "task" in the overflow line when exactly one is hidden', async () => {
     const history: Content[] = [
       { role: 'user', parts: [{ text: 'u' }] },
@@ -1611,6 +1827,7 @@ describe('composePostCompactHistory — subagent snapshot', () => {
     expect(flat).toMatch(/and 1 older task not shown/);
   });
 
+  // 【補足】サブエージェントは開始時刻の古い順に並ぶ。
   it('sorts subagents by startTime ascending', async () => {
     const history: Content[] = [
       { role: 'user', parts: [{ text: 'u' }] },

@@ -30,11 +30,22 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: ManagedAgentProperties（server の config パッケージ。qwen.managed-agent.* の設定を
+// まとめて受け取る @ConfigurationProperties クラス）の単体テスト。大きく分けて次を検証する:
+//   1. 設定値のバインド（application.yml の既定値・環境変数による上書き・Duration の単位など）
+//   2. 起動時検証 validateWorkspaceFiles() / validateForPreflight(): 矛盾した設定や範囲外の値なら
+//      IllegalStateException で起動を止める（後から実行時に黙って失敗するのを防ぐ「フェイルファスト」）
+//   3. ドキュメント（README）や @Scheduled の設定キーと、実際のプロパティ定義との整合性（リフレクションで走査）
+// ApplicationContextRunner で小さな Spring コンテキストを起動して実際のバインドを確かめるテストと、
+// new ManagedAgentProperties() に直接値を入れて検証メソッドを呼ぶテストが混在している。
 public class ManagedAgentPropertiesTest {
     private static final String DURABLE_KEY = "qwen.managed-agent.runtime-broker.durable-local-process";
     private static final String TRUSTED_KEY =
             "qwen.managed-agent.runtime-broker.trusted-local-reboot-recovery";
 
+    // 【補足】action-parking（承認待ちのアクションを保留して後で再開する機能）は、再開に使う wake-dispatch が
+    // 無効だと保留したまま二度と起きない。そのため両方が有効でなければ起動時に拒否する。
+    // MockEnvironment は Spring の Environment（設定値の取得元）をテスト用に差し替えるもの。
     @Test
     void actionParkingRequiresWakeDispatchAtStartup() {
         var environment = new org.springframework.mock.env.MockEnvironment()
@@ -49,6 +60,11 @@ public class ManagedAgentPropertiesTest {
         assertThatCode(properties::validateWorkspaceFiles).doesNotThrowAnyException();
     }
 
+    // 【補足】実際の Spring バインドの確認:
+    // - service-user の前後の空白は除去、リスト（model-catalog[0]）や入れ子（harness.load-timeout）もバインドされる
+    // - load-timeout=12 は秒、scan-delay=1200 はミリ秒として解釈される（フィールドごとの既定単位の違い）
+    // - harness-credentials-applied / harness-broker-url は内部状態なので、設定ファイルから書き換えられない
+    //   （外部から偽の値を注入されないこと）
     @Test
     void generatedAccessorsKeepNestedBindingAndInternalStatePrivate() {
         new ApplicationContextRunner()
@@ -79,6 +95,10 @@ public class ManagedAgentPropertiesTest {
                 });
     }
 
+    // 【補足】手書きの getter/setter の振る舞いを確認する:
+    // - null や空白の正規化（service-user は空文字、内部リスナーの空白アドレスは 127.0.0.1）
+    // - model-catalog・allowed-actors は防御的コピー（渡したリストを後で clear しても影響しない）
+    // - workspace-mounts は渡したリストをそのまま共有し、ssh.nodes は別インスタンスにコピーする
     @Test
     void customAccessorsKeepNormalizationCopiesAndSharedCollections() {
         var properties = new ManagedAgentProperties();
@@ -108,6 +128,9 @@ public class ManagedAgentPropertiesTest {
         assertThat(properties.getRuntimeBroker().getSsh().getNodes()).isNotSameAs(nodes).isEmpty();
     }
 
+    // 【補足】ワークスペースファイル機能 + ランタイムブローカーの組み合わせでは、新規のローカル取り込みや
+    // マウントが無くても、検証済みワークスペース復旧（verified-workspace-recovery）が有効なら起動できる
+    // （過去に取り込んだものを解決できるため）。それも無効だと使えるファイル源が無いので拒否する。
     @Test
     public void verifiedFileRuntimeCanResolvePersistedImportsWithNewImportsDisabled() {
         ManagedAgentProperties properties = new ManagedAgentProperties();
@@ -138,6 +161,8 @@ public class ManagedAgentPropertiesTest {
         assertThatCode(properties::validateWorkspaceFiles).doesNotThrowAnyException();
     }
 
+    // 【補足】client-files の relay-url を明示しなくても、内部リスナーのポート（4170）があれば
+    // http://127.0.0.1:4170 を自動的に導出して起動できる。
     @Test
     void clientFilesRelayUrlDerivesFromTheInternalListener() {
         var properties = new ManagedAgentProperties();
@@ -180,6 +205,10 @@ public class ManagedAgentPropertiesTest {
         assertThatCode(properties::validateWorkspaceFiles).doesNotThrowAnyException();
     }
 
+    // 【補足】preflight（起動前チェック、validateForPreflight()）の順序の確認。外部ランタイム（external-scratch）を
+    // 選んだ場合の検証は、Harness 認証情報ファイルを読み込んだ「後」の値で行う必要がある。
+    // ファイル内の能力ダイジェストが大文字（SHA256:AAA...）なら外部ランタイム側の形式チェックで拒否、
+    // 小文字なら通る。読み込み前に検証すると、ダイジェストが空のまま判定してしまう。
     @Test
     void preflightValidatesTheSelectedProviderAfterLoadingHarnessCredentials(@TempDir Path directory) throws Exception {
         for (String digest : List.of("SHA256:" + "A".repeat(64), "sha256:" + "a".repeat(64))) {
@@ -207,6 +236,8 @@ public class ManagedAgentPropertiesTest {
         }
     }
 
+    // 【補足】同梱 application.yml の durable-local-process / trusted-local-reboot-recovery が
+    // 「環境変数、無ければ true」と書かれていること、そしてその記述を実際にバインドすると true になることを確認する。
     @Test
     public void applicationYmlBindsTheDurableAndTrustedDefaults() throws java.io.IOException {
         var values = applicationYmlValues();
@@ -232,6 +263,9 @@ public class ManagedAgentPropertiesTest {
                 });
     }
 
+    // 【補足】ドキュメントに書いた環境変数名で既定値を上書きできることの確認。実行環境の本物の環境変数をコピーし、
+    // 対象の 2 つだけ false に差し替えた Map で Spring の systemEnvironment プロパティソースを置き換えてから起動する
+    // （テスト実行マシンの環境変数に左右されないようにするため）。
     @Test
     public void theDocumentedEnvNamesOverrideTheYmlDefaults() throws java.io.IOException {
         var values = applicationYmlValues();
@@ -300,6 +334,8 @@ public class ManagedAgentPropertiesTest {
                 });
     }
 
+    // 【補足】クラスパス上の application.yml を Spring の YAML ローダーで読み、プレースホルダー（${...}）を
+    // 解決しない生の値のまま「キー → 値」の Map にして返すヘルパー。
     private static java.util.Map<String, Object> applicationYmlValues() throws java.io.IOException {
         var loaded = new org.springframework.boot.env.YamlPropertySourceLoader().load(
                 "application.yml",
@@ -332,6 +368,9 @@ public class ManagedAgentPropertiesTest {
                     "Automation.lateTolerance",
                     "Automation.lookback");
 
+    // 【補足】ManagedAgentProperties とその入れ子クラスをリフレクションで幅優先にたどり、Duration 型の全フィールドに
+    // @DurationUnit（単位なしの数値をどの単位で解釈するか）が付いていて、その値が表（DAYS / MILLIS / SECONDS）と
+    // 一致することを確認する。新しいフィールドを足したときの付け忘れを自動で検出するための網羅テスト。
     @Test
     public void everyDurationFieldDeclaresABindingUnit() {
         // A unit-less numeric override binds as milliseconds unless the
@@ -404,6 +443,15 @@ public class ManagedAgentPropertiesTest {
         // PT33H20M and still pass the 1s floor, so this arm goes red if
         // the field flips. Every value here differs from its field
         // default, so a property that silently stops binding goes red too.
+        //
+        // 日本語
+        // @DurationUnit が無いと 120 は PT0.12S（120 ミリ秒）としてバインドされ、20 秒ごとに更新する 120ms の
+        // リースでは二重実行を招く。v3 の結果ウィンドウはドキュメントに記載した例で、30 分のつもりで古い
+        // ミリ秒形式のまま書いた 1800000 は PT500H になってしまうため、単位の接尾辞は必須である。
+        // Auth.allowedDrift は意図的に MILLIS を宣言している: 接尾辞なしの上書きは引き続きミリ秒として
+        // バインドされ、120000 は PT2M になる。SECONDS に変わると署名の再送（リプレイ）許容幅が PT33H20M に
+        // 広がっても 1 秒の下限検査は通ってしまうので、フィールドの単位が変わればこの部分が失敗するようにしている。
+        // ここで使う値はどれもフィールドの既定値と異なるので、プロパティが黙ってバインドされなくなった場合も失敗する。
         new ApplicationContextRunner()
                 .withPropertyValues(
                         "qwen.managed-agent.dispatch.lease-duration=120",
@@ -432,6 +480,12 @@ public class ManagedAgentPropertiesTest {
                 });
     }
 
+    // 【補足】秒単位の設定にミリ秒のつもりの値を書いたと思われる場合の起動時警告・拒否を確認する。
+    // OutputCaptureExtension は標準出力/ログをキャプチャして CapturedOutput として検査できるようにする JUnit 拡張。
+    // 1. 既定値なら警告なし、turn-deadline=1800000 なら警告（設定キー名を含む）
+    // 2. approval-timeout の古い値は 24 時間の上限を超えるので起動失敗。メッセージで「300s と書け」と単位規約を示す
+    // 3. 既定値の無い公開タイムアウトも、書き方（接尾辞なしの大きな数）で警告
+    // 4. 逆方向（分のつもりの 30 → 30 秒）も警告
     @Test
     @ExtendWith(OutputCaptureExtension.class)
     public void
@@ -524,6 +578,7 @@ public class ManagedAgentPropertiesTest {
                 });
     }
 
+    // 【補足】警告の判定は値の大きさではなく「書き方」（接尾辞なしの数値か、2s のように単位付きか）が主であることの確認。
     @Test
     @ExtendWith(OutputCaptureExtension.class)
     public void
@@ -564,6 +619,7 @@ public class ManagedAgentPropertiesTest {
                 });
     }
 
+    // 【補足】0 秒（PT0S）は「毎回再検証する」という意味のある正規の設定なので、単位の警告を出さないことを確認する。
     @Test
     @ExtendWith(OutputCaptureExtension.class)
     public void aZeroOverrideStaysOutsideTheSweep(
@@ -599,6 +655,10 @@ public class ManagedAgentPropertiesTest {
         assertThat(output).doesNotContain("read-grant-recheck-interval");
     }
 
+    // 【補足】ここからの数テストは、定期実行処理（@Scheduled や設定値で登録するタスク）の周期設定を検査する。
+    // @Scheduled(fixedDelayString = "${key:既定値}") は「前回終了から指定時間後に再実行」を設定値で指定する
+    // Spring の注釈で、単位なしの数値は timeUnit()（既定ミリ秒）で解釈される。schedulesOn() ヘルパーで
+    // クラスのメソッドに付いた @Scheduled を集めて、プレースホルダー・スケジューラー名・単位を確認する。
     @Test
     public void materializeIntervalDrivesTheScheduledCadence() throws java.io.IOException {
         // The typed field is the cadence's only driving source:
@@ -674,6 +734,8 @@ public class ManagedAgentPropertiesTest {
         });
     }
 
+    // 【補足】WakeRecovery（中断された wake を拾い直す定期処理）の @Scheduled が、既定 2s のプレースホルダー・
+    // 専用スケジューラー wakeRecoveryScheduler・ミリ秒単位の 3 点セットで宣言されていることを確認する。
     @Test
     public void theWakeRecoveryScanUsesItsDedicatedSchedulerAndMillisecondCadence() {
         assertThat(schedulesOn(WakeRecovery.class, "wake-recovery.scan-delay"))
@@ -810,6 +872,10 @@ public class ManagedAgentPropertiesTest {
                 .containsExactlyInAnyOrderElementsOf(millisKeys);
     }
 
+    // 【補足】以下は README / @Scheduled 照合テスト用のヘルパー群。
+    // moduleClasses(): 各モジュールの代表クラス（marker）から、そのクラスを含むクラスパス要素（ビルド出力
+    // ディレクトリまたは jar）を特定し、中の .class をすべて列挙して Class オブジェクトにする。
+    // Class.forName(..., false, ...) の false は「初期化（static 初期化子の実行）をしない」指定で、副作用を避ける。
     private static List<Class<?>> moduleClasses() throws Exception {
         var classes = new java.util.ArrayList<Class<?>>();
         for (Class<?> marker : List.of(ManagedAgentProperties.class,
@@ -915,6 +981,8 @@ public class ManagedAgentPropertiesTest {
         }
     }
 
+    // 【補足】isNestedInProperties(): ManagedAgentProperties の（何段階か内側の）入れ子クラスかを判定する。
+    // kebab(): Java のフィールド名（camelCase）を設定キーの kebab-case に変換する（例: scanDelay → scan-delay）。
     private static boolean isNestedInProperties(Class<?> candidate) {
         for (Class<?> enclosing = candidate.getEnclosingClass();
                 enclosing != null;
@@ -956,6 +1024,9 @@ public class ManagedAgentPropertiesTest {
                 .replaceAll("\\s+", " ");
     }
 
+    // 【補足】README の特定の文（開始フレーズ〜終了フレーズの範囲）から、バッククォートで囲まれた設定キーを抜き出す。
+    // readmeNamedCadences() は「プレースホルダーだけで指定する周期」の一覧、readmeNamedMillisSettings() は
+    // 「ミリ秒で解釈される設定」の一覧を取り出す。開始・終了が見つからなければ assertThat で失敗させる。
     private static java.util.Set<String> readmeNamedCadences()
             throws java.io.IOException {
         var text = readmeText();
@@ -1016,6 +1087,7 @@ public class ManagedAgentPropertiesTest {
                 .toList();
     }
 
+    // 【補足】一度削除した設定項目（利用者のいない設定）が再び追加されていないことをリフレクションで確認する回帰テスト。
     @Test
     public void droppedConfigSurfacesStayDropped() {
         // The kubernetes* and cliEntry blocks had no consumer; they come
@@ -1041,6 +1113,12 @@ public class ManagedAgentPropertiesTest {
                 .noneMatch(field -> field.getName().equals("cliEntry"));
     }
 
+    // 【補足】SSH ランタイム（リモートマシンで Harness を動かす構成）のノード一覧のバインドと検証:
+    // 1. ノード設定がリスト形式（nodes[0].xxx）で読み込まれ、access に列挙した tenant/actor だけを許可（admits）する
+    // 2. ssh.enabled=false（新規受付の停止）にしてもノード設定は保持され、起動できる
+    // 3. 子ワークスペースに対応した OS・ファイル名エンコーディングなら、ローカルのワークスペースマウントとの併用も可。
+    //    ただし durable-local-process=false との組み合わせは起動失敗
+    // 4. SSH 構成で child-workspaces を有効、またはワークスペースファイルを無効にすると起動失敗
     @Test
     public void
             sshCatalogBindsAndRetainsExistingRuntimeConfigurationWhenNewAdmissionIsDisabled() {
@@ -1089,6 +1167,10 @@ public class ManagedAgentPropertiesTest {
         }
     }
 
+    // 【補足】validateWorkspaceFiles() は手で呼ぶだけでなく、Spring がプロパティ Bean を初期化したときにも自動で
+    // 走ることの確認（不正な組み合わせならコンテキスト起動自体が失敗する）。
+    // isolation-class=workspace（ワークスペース単位でプロセスを共有）ではワークスペースファイル機能を使えない、
+    // Harness を有効にするならセッションストアも必須、という 2 つのルールを見る。
     @Test
     public void validatesWorkspaceFilesWhenSpringInitializesTheProperties() {
         ApplicationContextRunner context = new ApplicationContextRunner()
@@ -1122,6 +1204,11 @@ public class ManagedAgentPropertiesTest {
                         .hasRootCauseMessage("Hosted Harness requires the Managed Session Store"));
     }
 
+    // 【補足】公開子エージェント（public child agents: セッションから子エージェントを起動する機能）の受付条件
+    // admitsPublicChildAgents() の確認。設定 workspace-child-agents-enabled は既定で true だが、実際に受け付けるのは
+    // 次をすべて満たすときだけ（どれか 1 つ欠けると false）:
+    // ワークスペースシェルが有効 / 子エージェント設定が有効 / durable-local-process / セッション単位の分離 /
+    // provisioner が local-process 系（static は不可）。既定値だけでは対応していない実行形態を有効化しない。
     @Test
     public void publicChildrenDefaultOnWithoutEnablingUnsupportedRuntimeProfiles() {
         var properties = new ManagedAgentProperties();
@@ -1143,6 +1230,9 @@ public class ManagedAgentPropertiesTest {
         assertThat(properties.admitsPublicChildAgents()).isFalse();
     }
 
+    // 【補足】SSH 実行（provisioner=ssh-process）の場合の公開子エージェント受付条件: ノードが 1 つ以上設定され、
+    // isolation-class と bound-session-isolation-class の両方が session であること。durable-local-process は関係しない。
+    // external-scratch（外部ランタイム）では受け付けない。
     @Test
     public void publicChildrenAdmitAnSshBrokerWithNodesAndSessionIsolation() {
         var properties = new ManagedAgentProperties();
@@ -1172,6 +1262,9 @@ public class ManagedAgentPropertiesTest {
         assertThat(properties.admitsPublicChildAgents()).isFalse();
     }
 
+    // 【補足】application.yml の workspace-child-agents-enabled は「環境変数、無ければ true」。環境変数を
+    // 未設定 / false にした 2 通りで起動し、バインド結果が true / false になることを確認する。
+    // どちらの場合もシェル等が無効なので admitsPublicChildAgents() は false のまま。
     @Test
     public void publicChildEnvironmentOverrideDisablesTheShippedDefault() throws Exception {
         String key = "qwen.managed-agent.harness.workspace-child-agents-enabled";
@@ -1200,6 +1293,11 @@ public class ManagedAgentPropertiesTest {
         }
     }
 
+    // 【補足】ワークスペースシェル（エージェントがシェルコマンドを実行する機能）は既定で無効。有効化するには:
+    // - 承認モードが「利用者に確認する」もの（default / auto-edit。大文字小文字は無視）であること。
+    //   yolo（確認なしで実行）・plan・空・未知の値は起動失敗
+    // - Harness・ワークスペースファイル・セッションストア・ランタイムブローカーがすべて有効で、
+    //   セッション単位の分離かつ static 以外の provisioner であること
     @Test
     public void shellAdmissionIsDefaultOffAndRequiresAnAskingModeAndFiles() throws Exception {
         String key = "qwen.managed-agent.harness.workspace-shell-enabled";
@@ -1239,6 +1337,9 @@ public class ManagedAgentPropertiesTest {
         assertThatThrownBy(missing::validateWorkspaceFiles).isInstanceOf(IllegalStateException.class);
     }
 
+    // 【補足】bound-session-isolation-class（セッションに割り当てるランタイムの分離単位）の検証:
+    // 既定は session。workspace は durable な local-process ブローカーで、子ワークスペースが無効な場合だけ許可
+    // （ただし external-workspace プロバイダーなら durable でなくても可）。session / workspace 以外の値は拒否。
     @Test
     public void
             boundSessionIsolationDefaultsToSessionAndWorkspaceRequiresADurableLocalBrokerWithoutChildren() {
@@ -1285,6 +1386,8 @@ public class ManagedAgentPropertiesTest {
         assertThatCode(externalWorkspace::validateWorkspaceFiles).doesNotThrowAnyException();
     }
 
+    // 【補足】session-create-warm（セッション作成時にランタイムを事前起動しておく設定）は既定で無効。
+    // 有効にできるのは workspace 分離のときだけで、session 分離や SSH ノードとの併用は拒否する。
     @Test
     public void sessionCreateWarmDefaultsOffAndRequiresWorkspaceIsolationWithoutSshNodes() {
         ManagedAgentProperties plain = new ManagedAgentProperties();
@@ -1309,11 +1412,16 @@ public class ManagedAgentPropertiesTest {
                 .hasMessageContaining("Session-create warm");
     }
 
+    // 【補足】ApplicationContextRunner に載せる最小構成。@EnableConfigurationProperties で ManagedAgentProperties を
+    // Bean として登録し、qwen.managed-agent.* の設定値をバインドさせるだけのクラス。
     @Configuration(proxyBeanMethods = false)
     @EnableConfigurationProperties(
             ManagedAgentProperties.class)
     public static class PropertiesConfiguration {}
 
+    // 【補足】読み取り権限の再確認間隔（read-grant-recheck-interval / read-revalidation-interval）の Java 側既定値（5 秒）と、
+    // 同梱 application.yml の値が一致することを確認する。QWEN_MANAGED_AGENT_* の環境変数を取り除いた環境で
+    // yml を実際にバインドし、実行マシンの環境に左右されないようにしている。
     @Test
     public void relaxationDefaultsMatchTheShippedConfiguration() throws Exception {
         ManagedAgentProperties properties = new ManagedAgentProperties();
@@ -1368,6 +1476,9 @@ public class ManagedAgentPropertiesTest {
                 });
     }
 
+    // 【補足】ワークスペースファイル機能を有効にできる「完全な構成」から、項目を 1 つずつ壊して必ず拒否されることを確認する。
+    // invalid は「プロパティを 1 か所だけ変更する関数」のリスト（Consumer<T> は値を受け取って何も返さない関数型
+    // インターフェース。p -> ... はラムダ式）。各ループで正常構成を作って通ることを確かめてから、1 か所壊して検証する。
     @Test
     public void fileAdmissionRequiresTheCompleteTrustedLocalDeployment() {
         assertThatCode(() -> new ManagedAgentProperties().validateWorkspaceFiles()).doesNotThrowAnyException();
@@ -1399,6 +1510,8 @@ public class ManagedAgentPropertiesTest {
         }
     }
 
+    // 【補足】自動化（automation: 定期実行・/loop など）の調整値が同梱 application.yml から既定値どおりにバインドされること、
+    // 環境変数（QWEN_MANAGED_AGENT_AUTOMATION_ENABLED）と設定キーのどちらでも無効化できることを確認する。
     @Test
     public void automationTunablesBindFromTheShippedConfiguration() throws Exception {
         assertThat(new ManagedAgentProperties().getAutomation().isEnabled())
@@ -1471,6 +1584,8 @@ public class ManagedAgentPropertiesTest {
         }
     }
 
+    // 【補足】自動化が有効な間は、件数・並列数・スレッド数・各時間が 0 以下なら起動時に拒否する
+    // （0 だとスキャンが回らない・無限ループになるなど、黙って機能が壊れるため）。
     @Test
     public void automationTunablesRefuseNonPositiveValuesAtStartup() {
         List<Consumer<ManagedAgentProperties>> invalid = List.of(
@@ -1524,6 +1639,12 @@ public class ManagedAgentPropertiesTest {
         }
     }
 
+    // 【補足】子ワークスペース（子エージェント用に親ワークスペースを複製した作業領域。git を使って作成・マージする）の検証:
+    // 1. 既定は無効、git 操作のタイムアウト既定は 2 分
+    // 2. 有効化には、マウントを持つ durable な local-process ブローカー（セッション単位分離）が必要
+    //    （対応 OS かつ UTF-8 ファイル名の環境でなければ、構成が揃っていても拒否）
+    // 3. git タイムアウトは 1 秒以上・上限以下（30ms・999ms・2 時間は拒否）
+    // 4. 対応 OS は Linux / macOS で Windows は不可、ファイル名エンコーディングは UTF-8 のみ
     @Test
     public void childWorkspacesAreOffByDefaultAndNeedTheMountingBroker() {
         assertThat(new ManagedAgentProperties().getRuntimeBroker().isChildWorkspacesEnabled()).isFalse();

@@ -31,8 +31,18 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.Semaphore;
 
+// 【補足】このファイルの役割: ワークスペース内のファイル検索（query）と、小さなテキストファイルの読み取り（read）を
+// 提供するストア。Web UI の「ファイル参照（@ でファイルを選ぶ等）」のための API が使う。
+// 主な呼び出し元: server の WorkspaceFileController、WorkspaceFileUploadStore（scope() / readScope() を流用）。
+// 実際のファイルアクセスはこのプロセスでは行わず、ストレージ種別に応じて委譲する:
+// - LOCAL: LocalWorkspaceFiles 経由で Node.js のワーカー（runtimeBroker.workerEntry）を起動して読む。
+// - SSH_LOCAL: SshWorkspaceFiles 経由でリモートノード上で読む。
+// 一貫性の仕組み: 「スコープのリビジョン（scopeRevision）」を、利用者・コンテキスト・ストレージ行・所有者行などの
+// ハッシュで作り、読み取りの前後で一致するか確認する。違えば 409 workspace_file_scope_changed（選び直してもらう）。
 @Component
 public class WorkspaceFileStore {
+    // 【補足】LocalWorkspaceFiles / WorktreeFiles はコンストラクタではなくセッター注入（@Autowired メソッド）で受け取る。
+    // 【推測】Bean 間の循環依存を避けるため、または後から差し替えられるようにするため。
     private LocalWorkspaceFiles localFiles;
     @Autowired
     public void configureLocalFiles(LocalWorkspaceFiles value) { localFiles = value; }
@@ -49,6 +59,8 @@ public class WorkspaceFileStore {
     private final TransactionTemplate transaction;
     private final TransactionTemplate readTransaction;
     private final ObjectMapper mapper;
+    // 【補足】同時に実行できるファイルアクセスを 4 件に制限する（ワーカープロセス起動などの負荷を抑える）。
+    // 空きが無いときは待たずに 503 workspace_files_busy を返す（tryAcquire）。
     private final Semaphore reads = new Semaphore(4);
 
     public WorkspaceFileStore(JdbcManagedWorkspaceRegistry registry, WorkspaceStorageGuard guard,
@@ -65,6 +77,8 @@ public class WorkspaceFileStore {
         this.mapper = mapper;
     }
 
+    // 【補足】API のレスポンス型。Entry: 検索結果 1 件（kind は file / directory）。QueryResult: 検索結果一覧。
+    // FileResult: 読み取ったテキストファイル。maxUploadBytes は null のとき JSON に出力しない（@JsonInclude NON_NULL）。
     public record Entry(String path, String name, String kind) {
     }
 
@@ -77,6 +91,8 @@ public class WorkspaceFileStore {
             String text, int byteLength, String sha256) {
     }
 
+    // 【補足】ファイルの場所の指定方法。「セッション ID だけ」または「ワークスペース ID + 作業ディレクトリ」のどちらか一方。
+    // `public Locator { ... }` は record のコンパクトコンストラクタ（引数の検証・正規化を書ける。代入は自動）。
     public record Locator(String sessionId, String workspaceId, String cwdRelative) {
         public Locator {
             if (sessionId != null) {
@@ -97,6 +113,8 @@ public class WorkspaceFileStore {
         return query(tenant, actor, new Locator(null, workspace, cwd), directory, query, revision);
     }
 
+    // 【補足】ディレクトリ内のファイル検索。ワーカーの応答を検証し、50 件以内で path/name/kind が妥当な場合だけ返す。
+    // maxUploadBytes はワーカーの申告がサーバーの上限定数と一致する場合のみ返す（アップロード可能かの目安）。
     public QueryResult query(String tenant, String actor, Locator locator,
             String directory, String query, String revision) {
         Map<String, Object> request = Map.of("protocolVersion", 1, "operation", "query",
@@ -121,6 +139,7 @@ public class WorkspaceFileStore {
         return read(tenant, actor, new Locator(null, workspace, cwd), path, revision);
     }
 
+    // 【補足】テキストファイルを読む。空・24KB 超・NUL 文字を含む（バイナリの疑い）・パス不一致・SHA-256 不一致なら利用不可。
     public FileResult read(String tenant, String actor, Locator locator, String path, String revision) {
         var result = exchange(tenant, actor, locator, revision,
                 Map.of("protocolVersion", 1, "operation", "read", "path", path));
@@ -139,12 +158,21 @@ public class WorkspaceFileStore {
         }
     }
 
+    // 【補足】Scope: 解決済みのファイルアクセス範囲（バインディング、ストレージ種別、リビジョン、セッションの worktree 範囲など）。
+    // Exchange: ワーカーとのやり取りの結果（リビジョンと files 部分）。
     record Scope(ContextBinding binding, String kind, String revision, Map<String, Object> sessionFileScope, Long mountRevision) {
     }
 
     private record Exchange(String revision, Map<String, Object> files) {
     }
 
+    // 【補足】ファイル操作の共通処理。手順:
+    // 1) readScope() で範囲を解決し、呼び出し側が期待するリビジョンと一致するか確認（古い画面からの要求を拒否）。
+    // 2) セマフォで同時実行数を制限。
+    // 3) ストレージ種別ごとに委譲。LOCAL の場合はルートの識別情報（device/inode）を付けてワーカーに要求し、
+    //    実行後にルートが差し替わっていないか再確認する。
+    // 4) 再度スコープを解決し、実行中にリビジョンが変わっていないか確認。
+    // 5) 応答のプロトコルバージョンを確認して files 部分を Map に変換して返す。
     private Exchange exchange(String tenant, String actor, Locator locator,
             String expectedRevision, Map<String, Object> files) {
         Scope before = readScope(tenant, actor, locator);
@@ -200,6 +228,7 @@ public class WorkspaceFileStore {
         return scope(tenant, actor, new Locator(null, workspace, cwd));
     }
 
+    // 【補足】scope(): 書き込み用（行ロック付き）。readScope(): 読み取り用（REPEATABLE READ、ロックなし）。
     Scope scope(String tenant, String actor, Locator locator) {
         return Objects.requireNonNull(transaction.execute(status -> resolveScope(tenant, actor, locator, true)));
     }
@@ -209,6 +238,11 @@ public class WorkspaceFileStore {
         return Objects.requireNonNull(readTransaction.execute(status -> resolveScope(tenant, actor, locator, false)));
     }
 
+    // 【補足】Locator からバインディング（ワークスペース・ストレージ・作業ディレクトリ）を解決し、Scope を作る。
+    // セッション指定の場合は、セッション専用の worktree（.qwen-managed-worktrees/<id>）の範囲内に作業ディレクトリが
+    // あることと、その worktree ディレクトリの device/inode を sessionFileScope として渡し、ワーカー側でも範囲外アクセスを防ぐ。
+    // ストレージがフェンス中（fence_operation_id あり: 保守操作中）なら利用不可。
+    // revision は関係する DB 行をまとめて SHA-256 したもので、どれかが変われば値が変わる。
     private Scope resolveScope(String tenant, String actor, Locator locator, boolean lock) {
         ContextBinding binding = locator.sessionId() == null
                 ? workspaceBinding(tenant, actor, locator, lock)
@@ -267,6 +301,8 @@ public class WorkspaceFileStore {
                 : registry.resolveForRead(tenant, actor, selection)).binding();
     }
 
+    // 【補足】セッションからバインディングを解決する。削除済みでないこと、owner_only セッションなら所有者本人であること、
+    // ワークスペースへの作成権限、ワークスペースが ACTIVE で世代・ストレージが一致すること、SSH ノードへのアクセス権を確認。
     private ContextBinding sessionBinding(String tenant, String actor, String sessionId, boolean lock) {
         var bindings = jdbc.query("SELECT * FROM ma_session WHERE tenant_id = ? AND session_id = ?"
                         + " AND status <> 'DELETED' AND (owner_only = 0 OR COALESCE(owner_actor_key, creator_actor_key) = ?)"

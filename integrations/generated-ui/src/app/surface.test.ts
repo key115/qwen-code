@@ -7,6 +7,18 @@
 import { describe, expect, it, vi } from 'vitest';
 import { VIEW_BASE_STYLE, ViewSurface } from './surface.js';
 
+// 【補足】このファイルの役割: surface.ts の ViewSurface（生成 HTML/CSS を表示する iframe「描画面」）の単体テスト。
+// DOM は jsdom（先頭の @vitest-environment 指定）で用意する。主な検証観点:
+//   1. iframe の高さ調整 fit()（80〜3600 px、幅が変わらない resize では測り直さない）
+//   2. ホストのテーマ（色・フォントの CSS 変数）の取り込みと、不正な値の拒否
+//   3. 生成 HTML のサニタイズ（script・外部リソース・イベント属性の除去）と ID/入力数/サイズの検証
+//   4. パッチ適用 apply() の「全か無か」（途中で失敗したら何も変えない）と、ユーザーの新しい入力を守る superseded 判定
+//   5. 停止後は操作もパッチも受け付けないこと
+// 呼び出し元の実装は controller.ts（apply / inputs）と main.ts（mount / setHostStyle）。
+
+// 【補足】テスト用の組み立て関数。jsdom 上に iframe を作り、本物の ViewSurface に生成 HTML を attach() する
+// （mount() は srcdoc の読み込みを待つので、テストでは iframe の文書へ直接描画する attach() を使う）。
+// onEvent（ユーザー操作の通知）と onError（入力上限超過などの通知）はスパイで受ける。
 function harness(html: string) {
   const frame = document.createElement('iframe');
   document.body.replaceChildren(frame);
@@ -19,9 +31,12 @@ function harness(html: string) {
 }
 
 describe('view height', () => {
+  // 【補足】高さ = body の高さ + 上下マージン（12px × 2）+ 枠線ぶん 2px を、80〜3600 px に収める。
+  // 例: 300 → 326、40 → 66 だが下限で 80、5000 → 上限で 3600。パッチ適用後にも自動で再調整されることを確認する。
   it('grows and shrinks with its content within the bounds', () => {
     const h = harness('<p id="out">Ready</p>');
     // jsdom lays out nothing; give the frame the width a browser would.
+    // （jsdom はレイアウト計算をしないので、ブラウザ同様の幅をフレームに与える）
     Object.defineProperty(h.frame, 'clientWidth', { value: 600 });
     const body = h.content.body;
     body.style.margin = '12px';
@@ -39,7 +54,11 @@ describe('view height', () => {
   });
 });
 
+// 【補足】body{min-height:100vh} のように「フレームの高さに合わせて伸びる」内容で、高さ調整が
+// 無限ループ（高さを書く → resize → 測ると更に高い → …）にならないことの検証。
 describe('view height with viewport-sized content', () => {
+  // 【補足】fit() はいったん最小高さ 80px にしてから測るので 80 + 24 + 2 = 106px。自分が高さを書いたことによる
+  // resize（幅は不変）では測り直さず（measured は 1 のまま）、幅が変わったときだけ測り直す。
   it('does not grow the frame on its own resize', () => {
     const h = harness('<p id="out">Ready</p>');
     let width = 600;
@@ -47,6 +66,7 @@ describe('view height with viewport-sized content', () => {
     const body = h.content.body;
     body.style.margin = '12px';
     // Like body{min-height:100vh}: the body is as tall as the frame.
+    // （body{min-height:100vh} と同様に、body の高さがフレームの高さと同じになる状況を模す）
     let measured = 0;
     body.getBoundingClientRect = () => {
       measured++;
@@ -55,11 +75,13 @@ describe('view height with viewport-sized content', () => {
     h.surface.fit();
     expect(h.frame.style.height).toBe('106px');
     // Writing the height resizes the frame; that resize is not measured.
+    // （高さを書き込むとフレームが resize するが、その resize では測り直さない）
     h.content.defaultView!.dispatchEvent(new Event('resize'));
     h.content.defaultView!.dispatchEvent(new Event('resize'));
     expect(h.frame.style.height).toBe('106px');
     expect(measured).toBe(1);
     // A width change reflows the content, so it is measured again.
+    // （幅が変わると内容の折り返しが変わるので、もう一度測る）
     body.getBoundingClientRect = () => ({ height: 300 }) as DOMRect;
     width = 400;
     h.content.defaultView!.dispatchEvent(new Event('resize'));
@@ -69,11 +91,17 @@ describe('view height with viewport-sized content', () => {
   it('contains child margins in the measured body', () => {
     // A first child's margin would otherwise collapse through the body and
     // escape its measured height.
+    //
+    // 日本語
+    // （display:flow-root が無いと）最初の子要素のマージンが body を突き抜けて相殺（margin collapse）され、
+    // 測った body の高さに含まれなくなってしまう。
     expect(VIEW_BASE_STYLE).toContain('body{margin:12px;display:flow-root;');
   });
 });
 
 describe('view height before layout', () => {
+  // 【補足】幅 0 や hidden のフレームを測ると 1 文字ずつ改行されて巨大な高さになるので、測らない（高さは未設定のまま）。
+  // 表示可能になってから測ると正しく調整される。
   it('does not measure a hidden or zero-width frame', () => {
     const h = harness('<p id="out">Ready</p>');
     h.content.body.getBoundingClientRect = () => ({ height: 5000 }) as DOMRect;
@@ -90,7 +118,10 @@ describe('view height before layout', () => {
   });
 });
 
+// 【補足】ホスト（Qwen Code の画面）のテーマを iframe 内の文書へ反映する setHostStyle() の検証。
 describe('host theme in the view document', () => {
+  // 【補足】初期は color-scheme: light dark。テーマ指定で dark / light に固定し、標準の CSS 変数をルート要素へコピーする。
+  // 新しいテーマで渡されなかった変数（--color-border-primary）は消える（前回の値を引きずらない）。
   it('pins the color scheme and copies standard style variables', () => {
     const h = harness('<p id="out">Ready</p>');
     const root = h.content.documentElement;
@@ -122,6 +153,8 @@ describe('host theme in the view document', () => {
     expect(root.style.getPropertyValue('--color-border-primary')).toBe('');
   });
 
+  // 【補足】CSS インジェクション対策。';' や '}' で宣言の外へ抜け出せる値（url() で外部へ通信する等）や、
+  // 標準外の変数名・通常のプロパティ名（color）は無視し、正しい値の標準変数だけを反映する。
   it('ignores non-standard names and values that could escape a declaration', () => {
     const h = harness('<p id="out">Ready</p>');
     h.surface.setHostStyle({
@@ -143,6 +176,7 @@ describe('host theme in the view document', () => {
     );
   });
 
+  // 【補足】ホストのテーマ情報は iframe の描画より先に届くことがあるので、保持しておいて attach 時に適用する。
   it('applies a theme received before the view mounts', () => {
     const frame = document.createElement('iframe');
     document.body.replaceChildren(frame);
@@ -160,7 +194,11 @@ describe('host theme in the view document', () => {
   });
 });
 
+// 【補足】生成 HTML の表示・検証・パッチ適用に関する検証群。
 describe('generated markup display', () => {
+  // 【補足】'submit'・'body'・'getElementById' のような DOM のプロパティ名と同じ ID でも正しく扱えること。
+  // HTML では form 要素や name 属性が document のプロパティを上書きする（DOM clobbering）ことがあるため、
+  // form は除去され、document.body / createElement などが要素に置き換わっていないことも確認する。
   it('preserves valid common IDs without exposing named DOM properties to the renderer', () => {
     const ids = [
       'reset',
@@ -194,6 +232,9 @@ describe('generated markup display', () => {
     expect(typeof h.content.querySelectorAll).toBe('function');
   });
 
+  // 【補足】サニタイズ（DOMPurify）の確認。初期 HTML でも html パッチでも、script・iframe・リンク・画像・form・
+  // SVG の foreignObject/use、oninput などのイベント属性、href/src/formaction が取り除かれること。
+  // 生成コンテンツが外部と通信したり親ページのスクリプトを実行したりできないようにするため。
   it('removes active content, external sources and handler attributes in initial and updated markup', () => {
     const h = harness(
       '<div id="view"><script>parent.pwned=1</script><input id="rate" value="3" oninput="parent.pwned=1">' +
@@ -219,6 +260,8 @@ describe('generated markup display', () => {
     expect(h.content.querySelector('script,[onclick]')).toBeNull();
   });
 
+  // 【補足】iframe 内のイベントを onEvent へ通知する（イベント委譲）。input では現在の値を、
+  // ボタン内の span をクリックしてもボタンの ID を通知する。text パッチは HTML として解釈されず文字列のまま表示される。
   it('delegates current input state and nested button clicks without invoking host actions', () => {
     const h = harness(
       '<input id="rate" value="3"><input id="enabled" type="checkbox" checked><button id="go"><span>Calculate</span></button><output id="out"></output>',
@@ -251,6 +294,8 @@ describe('generated markup display', () => {
     expect(h.content.querySelector('script')).toBeNull();
   });
 
+  // 【補足】入力値の上限 2048 文字を maxlength で強制する。宣言済みで 2048 以下ならそのまま、
+  // 未宣言・2048 超・不正値（-1）は 2048 に設定。パッチ適用後も維持されること。
   it('keeps a declared maxlength and bounds undeclared controls at 2048', () => {
     const h = harness(
       '<input id="tight" maxlength="5"><input id="loose"><input id="wide" maxlength="5000"><textarea id="notes" maxlength="200"></textarea><input id="zero" maxlength="0"><textarea id="invalid" maxlength="-1"></textarea><output id="out"></output>',
@@ -277,6 +322,8 @@ describe('generated markup display', () => {
     expect(lengths()).toEqual(expected);
   });
 
+  // 【補足】ラジオボタンのグループ（同じ name）で、HTML に書かれた checked が反映され、クリックで排他的に切り替わること。
+  // パッチ適用（試し適用用の別文書を経由する）でも選択状態が崩れず、動的に追加したグループも独立して動くこと。
   it('renders the checked radio the markup declares', () => {
     const h = harness(
       '<input type="radio" name="plan" id="plan-a" value="a"><input type="radio" name="plan" id="plan-b" value="b" checked><input id="alone" type="radio" name="solo" checked><div id="dynamic"></div><output id="out"></output>',
@@ -304,6 +351,9 @@ describe('generated markup display', () => {
     expect(h.surface.inputs()['plan-a'].checked).toBe(true);
   });
 
+  // 【補足】apply() の戻り値 inputs は、ブラウザが正規化した後の実際の値（数値入力に 'invalid' → ''、
+  // range の 500 → max の 100、存在しない選択肢 → ''）で、同じバッチで作った入力も含む。
+  // 戻り値はコピーなので、後で画面の値が変わっても変わらない。要素を消せば inputs からも消える。
   it('returns live normalized values, including controls created by the batch', () => {
     const h = harness(
       '<input id="number" type="number" value="3"><input id="range" type="range" min="0" max="100" value="20"><select id="choice"><option value="a">A</option></select><input id="plan-a" type="radio" name="plan" checked><input id="plan-b" type="radio" name="plan"><div id="dynamic"></div>',
@@ -350,6 +400,9 @@ describe('generated markup display', () => {
     });
   });
 
+  // 【補足】superseded 判定の確認。第 2 引数 before は「要求送信時の入力値」。その後ユーザーがチェックを入れたのに、
+  // 古いバッチが親要素ごと checkbox を作り直す（チェックが外れる）なら、text パッチも含めて丸ごと破棄する。
+  // checkbox は同じ DOM ノードのまま、out も 'Original' のまま。
   it('keeps a newer checkbox edit and all outputs when old markup would replace it', () => {
     const h = harness(
       '<div id="controls"><input id="enabled" type="checkbox"></div><output id="out">Original</output>',
@@ -377,6 +430,7 @@ describe('generated markup display', () => {
     expect(h.content.getElementById('out')?.textContent).toBe('Original');
   });
 
+  // 【補足】逆に、古いバッチでもユーザーが変えた入力に影響しなければ適用される。
   it('applies an old batch when it preserves newer control values', () => {
     const h = harness(
       '<input id="rate" value="3"><div id="out">Original</div>',
@@ -395,6 +449,8 @@ describe('generated markup display', () => {
     expect(h.content.getElementById('out')?.textContent).toBe('Updated');
   });
 
+  // 【補足】不正なパッチ（存在しない ID）を含むバッチは、superseded 判定より先にエラーとして拒否される
+  // （不正な応答を「古いだけ」として静かに捨てないため）。画面は一切変わらない。
   it('rejects an invalid batch before treating its value update as superseded', () => {
     const h = harness(
       '<input id="rate" value="3"><output id="out">Original</output>',
@@ -415,6 +471,8 @@ describe('generated markup display', () => {
     expect(h.surface.inputs()['rate'].value).toBe('7');
   });
 
+  // 【補足】描画時の検証: ID の重複、未対応の入力（file、複数選択 select）、ID の無い入力、要素数 512 超、
+  // 2048 文字超の入力値はすべて拒否する。
   it('rejects duplicate IDs, unsupported controls and excessive markup or input data', () => {
     expect(() => harness('<div id="same"></div><input id="same">')).toThrow(
       /unique/,
@@ -436,6 +494,7 @@ describe('generated markup display', () => {
     expect(() => h.surface.inputs()).toThrow(/too long/);
   });
 
+  // 【補足】ID の無いボタンのクリックは、ID を持つ最も近い祖先（actions）のクリックとして通知する。
   it('delegates an ID-less button click to its identified container', () => {
     const h = harness(
       '<div id="actions"><button><span>Go</span></button></div>',
@@ -451,6 +510,8 @@ describe('generated markup display', () => {
     });
   });
 
+  // 【補足】text / textarea / number / select の各入力で、ちょうど 2048 文字は許可、2049 文字は拒否する境界値テスト。
+  // number は '0.000…1' の形で長い有効な数値を作る。
   it.each([
     ['text', (value: string) => `<input id="field" value="${value}">`, 'x'],
     [
@@ -477,6 +538,7 @@ describe('generated markup display', () => {
     expect(() => harness(markup(value(2049)))).toThrow(/too long/);
   });
 
+  // 【補足】選択されていない option の値も検証する（後で選ばれると上限を超えるため）。
   it('rejects oversized values in unselected options', () => {
     expect(() =>
       harness(
@@ -485,6 +547,7 @@ describe('generated markup display', () => {
     ).toThrow(/too long/);
   });
 
+  // 【補足】個々の値は上限内でも、全入力の合計（'界' 650 文字 × 9 個 ≒ 17,550 バイト）が 16,000 バイトを超えたら拒否する。
   it('rejects combined input snapshots over the byte budget', () => {
     expect(() =>
       harness(
@@ -493,6 +556,10 @@ describe('generated markup display', () => {
     ).toThrow(/input limit/);
   });
 
+  // 【補足】バッチの最後の html パッチが不正（ID 重複・不正 ID・未対応入力・入力数 65・長すぎる数値）なら、
+  // 先に並んでいる value / text パッチも含めてバッチ全体を適用しない（全か無か）。
+  // ユーザーが入れた値（7）と DOM ノードはそのまま、イベント通知も引き続き動き、onError も呼ばれない
+  // （エラーは apply の例外として呼び出し元の controller.ts に返る）。
   it.each([
     ['duplicate ID', '<div id="view">Duplicate</div>', /unique/],
     ['invalid ID', '<div id="1bad"></div>', /unique/],
@@ -535,6 +602,7 @@ describe('generated markup display', () => {
     },
   );
 
+  // 【補足】textarea への text パッチは初期値（既定テキスト）を変えるので、2048 文字超は拒否。同じバッチの他のパッチも適用しない。
   it('rejects oversized text on a textarea without corrupting live input state', () => {
     const h = harness(
       '<textarea id="notes">Original</textarea><output id="out">Original</output>',
@@ -549,6 +617,8 @@ describe('generated markup display', () => {
     expect(h.content.getElementById('out')?.textContent).toBe('Original');
   });
 
+  // 【補足】text パッチは DOM 標準の textContent をそのまま使う。select に適用すると option がすべて消えて値は ''、
+  // number 入力に適用しても値（3）は変わらない。出力要素のクリックも通常どおり通知される。
   it('uses native text content without replacing a control value', () => {
     const h = harness(
       '<select id="opts"><option value="a">A</option></select><input id="num" type="number" value="3"><output id="out"></output>',
@@ -569,6 +639,8 @@ describe('generated markup display', () => {
     expect(h.onError).not.toHaveBeenCalled();
   });
 
+  // 【補足】ユーザーが編集済みの textarea は、text パッチで既定テキストを変えても現在の値（'User typed'）を保つ。
+  // 値は変わらないので、既定テキストが 3000 文字でも上限違反にならない。
   it('preserves edited textarea values when replacing their default text', () => {
     const h = harness('<textarea id="notes">Initial</textarea>');
     const notes = h.content.getElementById('notes') as HTMLTextAreaElement;
@@ -581,6 +653,8 @@ describe('generated markup display', () => {
     expect(h.surface.inputs()['notes'].value).toBe('User typed');
   });
 
+  // 【補足】試し適用用の複製に select の現在の選択（短い 'b'）を正しく写すこと。写さないと先頭の長い option
+  // （2000 文字）が選ばれた扱いになり、合計サイズを誤って超過と判定してしまう。
   it('validates the live option selection projected into a batch', () => {
     const h = harness(
       `<select id="s"><option value="${'y'.repeat(2000)}">Long</option><option value="b">B</option></select>` +
@@ -599,6 +673,7 @@ describe('generated markup display', () => {
     expect(h.content.getElementById('out')?.textContent).toBe('ok');
   });
 
+  // 【補足】逆に現在の選択が長い option なら、合計サイズが上限を超えるのでバッチ全体を拒否する。
   it('rejects a whole batch when its live selection exceeds the input budget', () => {
     const h = harness(
       `<select id="s"><option value="a">A</option><option value="${'y'.repeat(2000)}">Long</option></select>` +
@@ -623,6 +698,8 @@ describe('generated markup display', () => {
     expect(h.content.getElementById('other')?.textContent).toBe('Original');
   });
 
+  // 【補足】何も選ばれていない select（selectedIndex = -1）は、複製時に先頭 option が自動選択されないようにする
+  // （値は '' として数え、2048 文字の先頭 option ぶんを合計サイズに加算しない）。
   it('projects an unselected dropdown without charging its first option', () => {
     const h = harness(
       `<select id="s"><option value="${'y'.repeat(2048)}">Long</option></select>` +
@@ -646,6 +723,8 @@ describe('generated markup display', () => {
     expect(h.onError).not.toHaveBeenCalled();
   });
 
+  // 【補足】ユーザーの入力で合計サイズが上限を超えた場合、イベントは通知せず onError で知らせる
+  // （controller.ts 側でカードをエラー終端させる）。
   it('reports an over-limit live snapshot through the error channel', () => {
     const h = harness(
       Array.from(
@@ -666,6 +745,8 @@ describe('generated markup display', () => {
     expect(h.onEvent).not.toHaveBeenCalled();
   });
 
+  // 【補足】value 属性の無い option は表示テキストが値になるので、その text パッチも 2048 文字上限で検証する。
+  // 一方、通常の出力要素への長いテキストや、select の中身の作り直し・空にする操作は許可される。
   it('validates implicit option values while allowing ordinary label and dropdown updates', () => {
     const h = harness(
       '<select id="choices"><option id="first">First</option></select><p id="out"></p>',
@@ -693,6 +774,8 @@ describe('generated markup display', () => {
     expect(h.surface.inputs()['choices'].value).toBe('');
   });
 
+  // 【補足】通常のパッチ適用で、入力中の値・チェック・選択・フォーカスが失われず、DOM ノードも同一のまま。
+  // （ノードを作り直すと、入力中のカーソルや選択が消えてしまう）
   it('retains live control values, selected options and focus after a valid batch', () => {
     const h = harness(
       '<input id="rate" value="3"><input id="check" type="checkbox"><textarea id="notes">Initial</textarea><select id="choice"><option value="a">A</option><option value="b">B</option></select><output id="out"></output>',
@@ -719,6 +802,8 @@ describe('generated markup display', () => {
     expect(h.content.getElementById('out')?.textContent).toBe('Updated');
   });
 
+  // 【補足】同じバッチ内で html パッチが作った要素に、後続の value / text パッチを適用できること。
+  // また table の tbody などの構造がサニタイズで崩れないこと。
   it('updates elements created earlier in a valid batch and preserves table wrappers', () => {
     const h = harness('<div id="view"></div>');
     const outcome = h.surface.apply([
@@ -741,6 +826,8 @@ describe('generated markup display', () => {
     ).toBe('14');
   });
 
+  // 【補足】body の外（head）の要素は更新できない、1 バッチ 65 パッチ以上は拒否、
+  // 複数回の適用で要素が積み上がって 512 個を超える場合も拒否する。
   it('rejects updates outside the generated body, oversized batches and accumulated node growth', () => {
     const h = harness('<div id="view"></div><div id="other"></div>');
     h.content.head.id = 'outside';
@@ -767,6 +854,7 @@ describe('generated markup display', () => {
     expect(h.content.getElementById('other')?.childElementCount).toBe(0);
   });
 
+  // 【補足】stop() 後はクリックを通知せず、apply は 'stopped' を返して何も変えず、body は inert（操作不可）になる。
   it('stops interaction and ignores updates after cancellation', () => {
     const h = harness(
       '<button id="go">Go</button><output id="out">Initial</output>',
@@ -783,6 +871,7 @@ describe('generated markup display', () => {
     expect(h.content.body.inert).toBe(true);
   });
 
+  // 【補足】描画前に停止された場合も、存在しない文書に触れずに 'stopped' を返す。
   it('returns stopped without accessing content before a frame is attached', () => {
     const frame = document.createElement('iframe');
     const surface = new ViewSurface(frame, vi.fn(), vi.fn());
@@ -792,6 +881,9 @@ describe('generated markup display', () => {
     ).toEqual({ kind: 'stopped' });
   });
 
+  // 【補足】mount() が作る iframe の安全設定: sandbox は allow-same-origin のみ（スクリプト実行不可）、
+  // srcdoc の CSP で default-src / script-src を 'none'、リファラーを送らない。
+  // 描画完了前に stop() すると mount の Promise は 'View stopped.' で拒否される。
   it('mounts a script-disabled frame with an independent restrictive CSP', async () => {
     const frame = document.createElement('iframe');
     document.body.replaceChildren(frame);

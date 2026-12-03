@@ -26,7 +26,21 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 
+// 【補足】このファイルの役割: RuntimeRetentionConfiguration（server/.../config/RuntimeRetentionConfiguration.java）の
+// Spring Boot 配線を検証するテスト。
+// RuntimeRetentionJob は、古くなったランタイム（runtime broker の binding / session / tool execution）の
+// レコードを一定期間（max-age）経過後に定期削除する保持期間（retention）ジョブ。
+// 検証観点は次の 3 つ:
+//   1. runtime-broker.enabled と retention.enabled の両方が true のときだけ Bean が作られること
+//   2. application.yml の既定値と環境変数（QWEN_MANAGED_AGENT_RUNTIME_RETENTION_*）による上書きが正しく効くこと
+//   3. 不正な設定値や、JDBC 実装でない/別 DataSource のリポジトリを渡した場合に起動失敗すること
+// ApplicationContextRunner は Spring Boot のテスト用ユーティリティで、本物のアプリ全体を起動せずに
+// 指定した @Configuration だけで軽量な ApplicationContext を組み立てて検証できる。
 class RuntimeRetentionConfigurationTest {
+    // 【補足】テスト共通の ApplicationContextRunner を組み立てる。
+    // H2 インメモリ DB（MODE=MySQL で MySQL 互換モード）を DataSource とし、
+    // 本番と同じ JDBC 実装のリポジトリ 3 種と、スケジューラ生成用の ThreadPoolTaskSchedulerBuilder を登録する。
+    // AesGcmSecretProtector はシークレット暗号化用だが、ここではダミーの鍵（32 バイトのゼロ配列）で十分。
     private ApplicationContextRunner context() {
         JdbcDataSource source = new JdbcDataSource();
         source.setURL("jdbc:h2:mem:retention-config;MODE=MySQL");
@@ -40,6 +54,9 @@ class RuntimeRetentionConfigurationTest {
                 .withBean(ThreadPoolTaskSchedulerBuilder.class, ThreadPoolTaskSchedulerBuilder::new);
     }
 
+    // 【補足】ジョブとそのスケジューラ Bean は「broker 有効」かつ「retention 有効」の両方が揃ったときだけ作られることを検証する。
+    // 片方だけ true のケース（ループで 2 通り）では作られない。誤って片方の設定だけで削除ジョブが
+    // 動き出すと、ランタイム情報が意図せず消えるため、二重の有効化（opt-in）を保証している。
     @Test
     void requiresBothBrokerAndRetentionEnablement() {
         context().run(context -> assertThat(context).doesNotHaveBean(RuntimeRetentionJob.class)
@@ -55,6 +72,15 @@ class RuntimeRetentionConfigurationTest {
                         .hasBean("runtimeRetentionScheduler"));
     }
 
+    // 【補足】同梱の application.yml に書かれた既定値と、ドキュメント化された環境変数での上書きを検証する。
+    // 手順:
+    //   1. クラスパス上の application.yml を読み、retention 配下のキーだけを抜き出す（4 件・各既定値のプレースホルダ）
+    //   2. 実行マシンの本物の環境変数に QWEN_MANAGED_AGENT_RUNTIME_RETENTION_* があるとテストが不安定になるため、
+    //      systemEnvironment プロパティソースをそれらを除いたコピーに差し替える
+    //   3. 抜き出した YAML 値を最後尾のプロパティソースとして追加し、既定値（無効・30 日・100 件・1 分）を確認
+    //   4. 環境変数名のプロパティで上書きし、値が反映されることを確認
+    //   5. 単位なしの数値の解釈を確認: scan-delay の "30" はミリ秒、max-age の "30" は日として扱われる
+    //   6. 1ms 未満（ナノ秒指定）の max-age は "at least 1ms" で起動失敗すること
     @Test
     void bindsShippedYamlDefaultsAndDocumentedEnvironmentOverrides() throws Exception {
         var yaml = new org.springframework.boot.env.YamlPropertySourceLoader().load("application.yml",
@@ -116,6 +142,9 @@ class RuntimeRetentionConfigurationTest {
         }
     }
 
+    // 【補足】0 以下の期間、1ns のような細かすぎる scan-delay、範囲外の batch-size（0 や 1001）など
+    // 不正な保持設定では ApplicationContext の起動自体が失敗することを検証する（設定ミスを起動時に検出するため）。
+    // @ParameterizedTest + @ValueSource は JUnit 5 の機能で、列挙した値ごとに同じテストを繰り返し実行する。
     @ParameterizedTest
     @ValueSource(strings = {"max-age=0s", "max-age=-1d", "scan-delay=0s", "scan-delay=-1s",
             "scan-delay=1ns", "batch-size=0", "batch-size=1001"})
@@ -124,6 +153,9 @@ class RuntimeRetentionConfigurationTest {
                 .run(ctx -> assertThat(ctx).hasFailed());
     }
 
+    // 【補足】保持ジョブは 3 種のリポジトリを 1 つの DataSource 上で SQL により直接削除するため、
+    // 「JDBC 実装でない独自（モック）リポジトリ（custom-*）」や「別の DataSource を使う JDBC リポジトリ（foreign-*）」
+    // が混ざっていると正しく削除できない。そのような組み合わせを Bean 生成メソッドが例外で拒否することを検証する。
     @ParameterizedTest
     @ValueSource(strings = {"custom-binding", "custom-session", "custom-execution",
             "foreign-binding", "foreign-session", "foreign-execution"})
@@ -142,6 +174,7 @@ class RuntimeRetentionConfigurationTest {
                 .hasMessage("Runtime retention requires native JDBC repositories on one DataSource");
     }
 
+    // 【補足】テスト用の最小構成。ManagedAgentProperties（qwen.managed-agent.* 設定）をバインドさせるためだけの設定クラス。
     @Configuration(proxyBeanMethods = false)
     @EnableConfigurationProperties(ManagedAgentProperties.class)
     static class Properties { }

@@ -11,9 +11,17 @@ import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
+// 【補足】このファイルの役割: macOS ホストの「同一性（identity）」を OS コマンドで調べるユーティリティ。
+// - machineId(): ハードウェア UUID（ioreg の IOPlatformUUID）。ホストが同じマシンかの判定に使う。
+// - bootId(): 起動ごとに変わる UUID（sysctl kern.bootsessionuuid）。再起動の有無を判定するのに使う。
+// - volumeUuid()/fileIdentity()/birthTime(): ボリュームやファイルが「すり替わっていないか」を確かめる識別子。
+// 主な呼び出し元: runtime-local の LocalRuntimeStore.java（ホスト識別）、
+// server の maintenance/WorkspaceIdentityReattestationMain.java（ワークスペース識別の再確認）。
+// Linux では /etc/machine-id 等で同じことができるが、macOS には相当するファイルがないためコマンドを使う。
 public final class MacOsHostIdentity {
     private static final int MAX_BYTES = 64 * 1024;
     private static final Pattern PLATFORM_UUID = Pattern.compile("\"IOPlatformUUID\"\\s*=\\s*\"([^\"]+)\"");
+    // 【補足】ハードウェア UUID は変わらないので、一度取得したら static にキャッシュする（machineId() は synchronized）。
     private static String machineId;
 
     private MacOsHostIdentity() {}
@@ -33,6 +41,9 @@ public final class MacOsHostIdentity {
         return parseBirthTime(read("/usr/bin/stat", "-f", "%d|%i|%.9FB", "--", root.toString()), device, inode);
     }
 
+    // 【補足】path が載っているボリュームの UUID を diskutil で取得する。
+    // 取得の前後でファイル属性（デバイス番号・inode・作成時刻）と正規パスを比較し、
+    // 調べている途中でパスが別のものに差し替えられていないか（TOCTOU: 検査と使用の間の競合）を検出する。
     public static String volumeUuid(Path path) throws IOException {
         var before = Files.readAttributes(path, "unix:dev,ino,creationTime", LinkOption.NOFOLLOW_LINKS);
         if (!path.isAbsolute() || !path.equals(path.toRealPath())) {
@@ -50,6 +61,8 @@ public final class MacOsHostIdentity {
         return value;
     }
 
+    // 【補足】ファイルの識別子を "macos-volume/1:<ボリューム UUID>:<inode>:<作成時刻>" 形式で返す。
+    // シンボリックリンクは拒否する（リンク先が後から変わり得るため識別子として信用できない）。
     public static String fileIdentity(Path path) throws IOException {
         var before = Files.readAttributes(path, "unix:dev,ino,creationTime,isSymbolicLink", LinkOption.NOFOLLOW_LINKS);
         if (Boolean.TRUE.equals(before.get("isSymbolicLink"))) {
@@ -71,6 +84,8 @@ public final class MacOsHostIdentity {
         return uuid(plistString(output, "VolumeUUID")).replace("-", "").toLowerCase(Locale.ROOT);
     }
 
+    // 【補足】diskutil の plist（XML）出力から key に対応する文字列を正規表現で取り出す。
+    // 見つからない場合も、複数見つかって曖昧な場合も失敗にする（誤った値を採用しないため）。
     private static String plistString(String output, String key) throws IOException {
         var matcher = Pattern.compile("<key>" + key + "</key>\\s*<string>([^<]+)</string>").matcher(output);
         if (!matcher.find()) {
@@ -83,6 +98,8 @@ public final class MacOsHostIdentity {
         return value;
     }
 
+    // 【補足】stat の出力 "デバイス|inode|秒.ナノ秒" を検証し、作成時刻（birth time）を ISO-8601 文字列で返す。
+    // 期待するデバイス・inode と一致しない場合は、対象が入れ替わったとみなして失敗にする。
     static String parseBirthTime(String output, String device, String inode) throws IOException {
         String[] fields = output.split("\\|", -1);
         if (fields.length != 3 || !device.equals(fields[0]) || !inode.equals(fields[1])
@@ -113,6 +130,7 @@ public final class MacOsHostIdentity {
         return value;
     }
 
+    // 【補足】UUID 形式かを検証する。すべて 0 の UUID は「取得できなかった」ことを示す値なので拒否する。
     private static String uuid(String value) throws IOException {
         if (!value.matches("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
                 || "00000000-0000-0000-0000-000000000000".equals(value)) {
@@ -121,6 +139,9 @@ public final class MacOsHostIdentity {
         return value;
     }
 
+    // 【補足】コマンドを実行して stdout を文字列で返す。
+    // LC_ALL=C でロケールを固定し、出力形式が言語設定で変わらないようにする。
+    // 5 秒で打ち切り、64 KiB を超える出力は拒否する。finally で必ずプロセスを終了させる。
     static String read(String... command) throws IOException {
         ProcessBuilder builder = new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.DISCARD);
         builder.environment().put("LC_ALL", "C");

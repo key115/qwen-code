@@ -20,6 +20,17 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.function.Function;
 
+// 【補足】このファイルの役割: Session ジャーナルへの書き込み前に行う「認可（authorization）」処理をまとめたクラス。
+// JdbcManagedSessionStore が生成し、authorizeLifecycle / authorizeOrdinary / approvalSelection を委譲する
+// （HTTP 入口は server の ManagedSessionStoreController）。JournalCommit からも authorizeNewLifecycleDispatch が呼ばれる。
+// 用語:
+//   - ライフサイクル（lifecycle）操作: Session の CLOSE / ARCHIVE / DELETE など、Session 全体の状態を変える操作。
+//     ma_operation の操作 ID（RuntimeLifecycleAuthority）を権限証明として持つ。
+//   - 通常（ordinary）操作: ターン実行中のツール結果記録など、日常的な書き込み。
+//   - ライター（writer）: Session ジャーナルへ書き込める唯一の実行主体。writerId + 世代 + トークンで識別し、
+//     古い世代のライターからの書き込みを拒否する（フェンシング fencing）。
+// 【補足】ロックは「（ライフサイクル経路のみ）配置 → テナント → Session ルート → ヘッド」の順で取る。
+// 他の書き込み経路と「ルート → ヘッド」の順序を揃えることで、デッドロックを避けている。
 final class JournalLifecycleAuthorization {
     private final JournalFencing fencing;
     private final JournalStoreRows storeRows;
@@ -48,6 +59,14 @@ final class JournalLifecycleAuthorization {
     void authorizeLifecycle(String tenantId, String sessionId, String writerToken,
             ManagedSessionStoreModels.AuthorizeLifecycleRequest request,
             RuntimeLifecycleAuthority authority) {
+        // 【補足】ライフサイクル操作の認可。手順:
+        //   1. スコープ・資格情報を検証し、配置ロックとテナントの公開ロックを（時間制限付きで）取得する。
+        //   2. Session ルート行を確保し、配置（どのワーカーで動いているか）とライターの一致を確認する。
+        //   3. ma_session 行を FOR UPDATE でロックし、操作 ID（authority）がこの Session の処理権を持つか確認する。
+        //   4. request.kind 指定あり → ma_operation の操作種別と一致するか確認。
+        //      指定なし → Session ヘッドが DRAINING（停止に向けた排出中）でなければ拒否（フックが未確定）。
+        //   5. ヘッド行をロックし、ライターの世代・トークンが現在のものか確認する。
+        //      kind なしの場合は ACTIVE/SEALED 状態に限り、トークンハッシュを定数時間比較（secureEquals）する。
         JournalStoreRows.validateScope(tenantId, request.workspaceId(), sessionId);
         fencing.requireCredential(tenantId, request.workspaceId(), sessionId,
                 writerToken);
@@ -113,9 +132,16 @@ final class JournalLifecycleAuthorization {
         // を読む前に Session ルートをロックし、他のすべての書き込み経路と同じ順序を守る。
         ToolPublicationRetentionStore.lockSessionRoot(jdbc, tenantId, sessionId);
         fencing.requirePlacement(tenantId, request.workspaceId(), sessionId, writerToken, request.writerId(), false);
+        // 【補足】旧方式の Close（legacy-close）が進行中の場合だけ、通常受け入れ判定（ドレイン中なら拒否）を免除する。
         if (!"legacy-close".equals(request.kind()) || !JdbcWorkspaceLifecycleStore.legacyClose(jdbc, tenantId, sessionId)) {
             fencing.requireOrdinaryAdmission(tenantId, sessionId);
         }
+        // 【補足】設定インストールの扱い:
+        //   - kind が "configuration:<操作UUID>" の場合: 未決着の設定操作があっても、それを始めた本人の操作
+        //     （パッケージ設定で operationId が一致）だけは続行を許す。それ以外は 409。
+        //   - それ以外の通常操作: 未決着の設定操作があれば 409（ManagedConfigStore.requireOpen）。
+        // 【注意】Java の演算子優先順位で && が || より先に結合するので、条件は
+        //   「UUID でない」 または （「未決着あり」 かつ 「本人の操作ではない」） と読む。
         if (request.kind() != null && request.kind().startsWith("configuration:")) {
             String operation = request.kind().substring("configuration:".length());
             JsonNode current = ManagedMcpSettings.find(jdbc, tenantId, sessionId);
@@ -131,6 +157,11 @@ final class JournalLifecycleAuthorization {
         fencing.requireWriter(head, request.writerId(), request.writerGeneration(), writerToken, storeRows.databaseNow(), true);
     }
 
+    // 【補足】ランタイムがツール実行の承認モード（approval mode）と権限ルールを問い合わせるための処理。
+    // 通常認可を通したうえで ma_session 行を読み、{mode, revision, permissionRules?} を返す。
+    // 承認選択の対象外の Session（ワークスペースなし、エージェント定義と ID の組み合わせが不正、
+    // ツールプロファイルが承認選択に対応しない等）では null を返す（= 承認選択を使わない）。
+    // revision は JavaScript の安全な整数範囲（2^53-1）内であることも確認する。
     Map<String, Object> approvalSelection(String tenantId, String sessionId, String writerToken,
             ManagedSessionStoreModels.AuthorizeLifecycleRequest request) {
         if (request.kind() != null) {
@@ -186,6 +217,11 @@ final class JournalLifecycleAuthorization {
     void authorizeNewLifecycleDispatch(String tenantId, String sessionId,
             RuntimeLifecycleAuthority authority,
             byte[] recordBytes, Function<String, StoredResource> reader) {
+        // 【補足】JournalCommit のコミット処理から呼ばれる。コミットするレコードに「新しいライフサイクル処理の
+        // 開始（dispatch）」が含まれる場合に限り、ワークスペース実行ストア側でもその操作が認可されているかを確認する。
+        // v2 = 操作がライフサイクルプロトコル v2 で記録されているか。resourcePhase = v2 でリソース処理段階の処理権を持つか。
+        // ランタイムブローカーの 409 拒否は Managed Agent 側の 409 例外に変換し、workspace_unavailable は
+        // 「認可が取り消された」として扱う。
         boolean v2 = authority != null && jdbc.queryForObject(
                                         "SELECT lifecycle_protocol_version FROM ma_operation WHERE"
                                             + " operation_kind IN ('CLOSE', 'ARCHIVE', 'DELETE')"

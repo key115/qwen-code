@@ -38,6 +38,19 @@
 //! 同じ構成。専用のレジストリを設けず、プラットフォームからフックを差し
 //! 込める。コアからプラットフォームのクレートへの逆向きの依存を作らない。
 
+// 【補足】このファイルの役割: cua-driver（デスクトップ操作エージェント用ドライバー）における
+// 「セッション」のライフサイクル（開始・実行中・アイドル・終了・復活）をプロセス全体で一元管理する。
+// - 生存中のセッション: LIFECYCLE_RECORDS（所有者・TTL・実行中の呼び出し数）と SESSION_ACTIVITY（最終操作時刻）
+// - 終了済みセッション: ENDED_SESSIONS（「墓標（tombstone）」。同じ ID の再利用や復活の可否を判断する）
+// - 終了時の後始末: SESSION_END_HOOKS（プラットフォームが登録するクリーンアップ関数）と
+//   SESSION_CLEANUP_PROGRESS（どのフックが成功／失敗したかの進捗。失敗分だけ再試行できる）
+// - テレメトリ: SessionObserver（cua-driver/src/telemetry.rs が登録）へ件数・区分だけを通知する
+// 主な呼び出し元: cua-driver-core/src/tool.rs（ツール呼び出しのディスパッチ）、session_tools.rs
+// （start_session / end_session ツール）、cua-driver/src/sdk_adapter.rs、cua-driver-sdk/src/runtime.rs。
+// 【補足】Rust の `static X: OnceLock<Mutex<HashMap<..>>>` は Java の
+// 「遅延初期化される static final な ConcurrentHashMap」に近い。Mutex は lock() でガードを得て、
+// ガードがスコープを抜けると自動でロック解放される（try-with-resources 相当）。
+
 use std::collections::{HashMap, HashSet};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -47,17 +60,27 @@ use std::time::{Duration, Instant};
 
 use cua_driver_contract::{CaptureScope, EscalationReason};
 
+// 【補足】無操作のセッションをアイドル回収（evict_idle）で終了させるまでの既定時間（5 分）。
+// セッションごとに idle_ttl が指定されていればそちらが優先される。
 pub const DEFAULT_SESSION_IDLE_TTL: Duration = Duration::from_secs(5 * 60);
 
+// 【補足】終了フック／復活フックの関数型。`Arc<dyn Fn ... + Send + Sync>` は
+// 「スレッド間で共有できる関数オブジェクトへの参照カウント付きポインタ」で、
+// Java の `Function<String, ...>` をスレッド安全に共有するイメージ。
+// 終了フックは Result を返し、失敗するとそのフックだけ後で再試行される（retry_session_cleanup）。
 type SessionEndHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 type SessionReviveHook = Arc<dyn Fn(&str) + Send + Sync>;
 
+// 【補足】後始末に失敗したフックの名前とエラー内容。SessionCleanupReport の一部として
+// end_session ツールなどの呼び出し元へ返され、利用者に再試行を促すのに使われる。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionCleanupFailure {
     pub hook: String,
     pub error: String,
 }
 
+// 【補足】後始末の結果。complete=全フック成功済み、in_progress=別スレッドが実行中、
+// failures=直近の実行で失敗したフック一覧。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionCleanupReport {
     pub complete: bool,
@@ -71,6 +94,9 @@ struct RegisteredSessionEndHook {
     callback: SessionEndHook,
 }
 
+// 【補足】1 セッション分の後始末の進捗。終了時点で登録されていたフックを hooks にスナップショット
+// しておき、成功したフック ID を completed に貯める。running は同時に 2 スレッドが同じ後始末を
+// 実行しないためのフラグ（二重実行防止）。全フックが completed になったらエントリごと削除される。
 struct SessionCleanupProgress {
     hooks: Vec<(u64, RegisteredSessionEndHook)>,
     completed: HashSet<u64>,
@@ -78,6 +104,12 @@ struct SessionCleanupProgress {
     running: bool,
 }
 
+// 【補足】以下の enum 群はテレメトリ用の「固定の区分」。自由文字列ではなく列挙値に限定することで、
+// 個人情報や生の値が外部へ漏れないようにしている。
+// SessionDeclaration: start_session で明示的に開始したか、最初の操作で暗黙に開始したか。
+// SessionEndReason: 明示終了／アイドルタイムアウト／プロセス終了／不明。
+// CaptureModality: 画面取得がウィンドウ単位かデスクトップ全体か。
+// SessionTransport: CLI／デーモン直結／MCP(stdio)／MCP(HTTP) のどの通信経路か。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionDeclaration {
     StartSession,
@@ -122,6 +154,9 @@ pub enum SessionClientKind {
     TypescriptSdk,
 }
 
+// 【補足】所有者文字列（owner_transport。接続ごとに発行される ID）に含まれる目印
+// （":http-" / ":mcp-" / ":cli-"）から通信経路と入口の区分を推定する。どれにも当たらなければ
+// デーモン直結（SDK など）とみなす。session_tools.rs や tool.rs から呼ばれる。
 pub fn infer_transport_metadata(owner: &str) -> (SessionTransport, SessionClientKind) {
     if owner.contains(":http-") {
         (SessionTransport::McpHttp, SessionClientKind::Mcp)
@@ -134,6 +169,8 @@ pub fn infer_transport_metadata(owner: &str) -> (SessionTransport, SessionClient
     }
 }
 
+// 【補足】セッション開始時に SessionObserver::on_session_started へ渡す観測値。revived は
+// 終了済み（墓標あり）の ID を start_session で再開したかどうか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionStartObservation {
     pub declaration: SessionDeclaration,
@@ -143,6 +180,8 @@ pub struct SessionStartObservation {
     pub capture_scope: CaptureScope,
 }
 
+// 【補足】呼び出し元（sdk_adapter.rs など）が既に把握しているセッション状態を
+// begin_tool_call_with_state に渡すための値。渡されなければこのモジュールのグローバル状態を参照する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionObservationState {
     pub ended: bool,
@@ -189,6 +228,8 @@ pub fn bounded_cursor_outcome(
     motion_customized: bool,
     active_cursor_count: usize,
 ) -> CursorOutcomeObservation {
+    // 【補足】例: theme_id が None / 空白 / "cua.default" → Default、それ以外の任意文字列 → Custom。
+    // observed=false（カーソル項目が見つからない）の場合は他のフラグもすべて false に倒す。
     let theme = if !observed {
         CursorThemeCategory::Unknown
     } else {
@@ -239,6 +280,10 @@ pub trait SessionObserver: Send + Sync + 'static {
     );
 }
 
+// 【補足】プロセス全体のグローバル登録先。
+// - SESSION_OBSERVER: テレメトリ通知先。OnceLock なので一度しか設定できない（2 回目は失敗）。
+// - CURSOR_OUTCOME_READERS / RECORDING_STATE_READERS: プラットフォーム側が登録する「状態の読み取り関数」。
+//   キーは登録 ID（u64）で、NEXT_*_ID の AtomicU64 で採番する（Java の AtomicLong.getAndIncrement 相当）。
 static SESSION_OBSERVER: OnceLock<Arc<dyn SessionObserver>> = OnceLock::new();
 type CursorOutcomeReader = Arc<dyn Fn(&str) -> CursorOutcomeObservation + Send + Sync>;
 static CURSOR_OUTCOME_READERS: OnceLock<Mutex<HashMap<u64, CursorOutcomeReader>>> = OnceLock::new();
@@ -248,6 +293,8 @@ static RECORDING_STATE_READERS: OnceLock<Mutex<HashMap<u64, RecordingStateReader
     OnceLock::new();
 static NEXT_RECORDING_STATE_READER_ID: AtomicU64 = AtomicU64::new(1);
 
+// 【補足】テレメトリの通知先を登録する（cua-driver/src/telemetry.rs から呼ばれる）。
+// 既に登録済みなら false を返し、上書きはしない。
 pub fn set_session_observer(observer: Arc<dyn SessionObserver>) -> bool {
     SESSION_OBSERVER.set(observer).is_ok()
 }
@@ -268,6 +315,10 @@ pub fn set_cursor_outcome_reader(reader: CursorOutcomeReader) -> bool {
     true
 }
 
+// 【補足】set_cursor_outcome_reader は固定キー 0 に登録（プロセス終了まで残る）するのに対し、
+// こちらは新しい ID で登録し、戻り値の Registration が破棄（drop）されると自動で登録解除される。
+// Rust の Drop は Java の AutoCloseable#close がスコープ終了時に必ず呼ばれるイメージ（RAII）。
+// SDK ランタイムのように生成・破棄を繰り返す利用者が、古い読み取り関数を残さないために使う。
 pub fn register_scoped_cursor_outcome_reader(
     reader: CursorOutcomeReader,
 ) -> CursorOutcomeReaderRegistration {
@@ -292,6 +343,7 @@ impl Drop for CursorOutcomeReaderRegistration {
     }
 }
 
+// 【補足】録画中かどうかを返す読み取り関数を登録する。仕組みは上のカーソル用と同じ（drop で解除）。
 pub fn register_scoped_recording_state_reader(
     reader: RecordingStateReader,
 ) -> RecordingStateReaderRegistration {
@@ -316,6 +368,8 @@ impl Drop for RecordingStateReaderRegistration {
     }
 }
 
+// 【補足】登録済みの読み取り関数のどれか 1 つでも「このセッションのカーソルが見えている」と
+// 答えれば true。何も登録されていなければ false。recording_active も同じ考え方で録画状態を返す。
 pub fn cursor_visible(session_id: &str) -> bool {
     CURSOR_OUTCOME_READERS
         .get()
@@ -357,6 +411,8 @@ pub struct SessionToolContext {
 }
 
 impl SessionToolContext {
+    // 【補足】ツール呼び出しの完了時に呼ぶ。`self`（所有権ごと）を受け取るので 1 回しか呼べず、
+    // 呼んだ後はコンテキストが消費される（生のセッション ID もここで破棄される）。
     pub fn complete(self, outcome: &crate::server::ToolCompletionObservation) {
         if let Some(observer) = SESSION_OBSERVER.get() {
             observer.on_tool_completed(
@@ -371,6 +427,8 @@ impl SessionToolContext {
     }
 }
 
+// 【補足】終了フック・後始末の進捗・復活フックのグローバル登録表。
+// アクセスは下の hooks() / cleanup_progress() / revive_hooks() 経由で行う。
 static SESSION_END_HOOKS: OnceLock<Mutex<HashMap<u64, RegisteredSessionEndHook>>> = OnceLock::new();
 static NEXT_SESSION_END_HOOK_ID: AtomicU64 = AtomicU64::new(1);
 static SESSION_CLEANUP_PROGRESS: OnceLock<Mutex<HashMap<String, SessionCleanupProgress>>> =
@@ -389,6 +447,12 @@ static NEXT_SESSION_REVIVE_HOOK_ID: AtomicU64 = AtomicU64::new(1);
 /// 際はアイドル回収を使う。`"default"` や空の ID は追跡しない。
 static SESSION_ACTIVITY: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 
+// 【補足】生存中セッション 1 件分の管理情報（キーは内部のランタイム ID）。
+// - public_label: 利用者が start_session で付けた公開名（暗黙セッションなら None）
+// - implicit: 明示的な start_session なしに最初の操作で自動作成されたか
+// - owner_transport: このセッションを所有する接続の ID。別接続からの操作は拒否される
+// - in_flight: 実行中のディスパッチ数。0 でない間はアイドル回収・終了処理を保留する
+// - pending_end: 実行中に終了要求が来た場合の保留理由。最後のディスパッチ完了時に終了を完了させる
 #[derive(Debug, Clone)]
 struct LifecycleRecord {
     public_label: Option<String>,
@@ -415,6 +479,8 @@ fn lifecycle_records() -> &'static Mutex<HashMap<String, LifecycleRecord>> {
     LIFECYCLE_RECORDS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+// 【補足】セッション一覧表示（list_sessions 系のツール）向けの読み取り専用スナップショット。
+// started_for=開始からの経過時間、idle=最終操作からの経過時間、expires_in=アイドル回収までの残り時間。
 #[derive(Debug, Clone)]
 pub struct LifecycleSessionSnapshot {
     pub runtime_id: String,
@@ -444,6 +510,10 @@ pub struct SessionDispatchGuard {
 
 impl Drop for SessionDispatchGuard {
     fn drop(&mut self) {
+        // 【補足】処理の流れ:
+        // 1. in_flight を 1 減らし、最終操作時刻を「今」に更新する（長い操作直後に即回収されないように）。
+        // 2. 実行中の呼び出しが 0 になり、かつ保留中の終了要求があれば取り出す。
+        // 3. ロックを外してから finish_session_end を呼ぶ（フック内で再ロックしてもデッドロックしないため）。
         let pending = {
             let mut records = lifecycle_records().lock().unwrap();
             let Some(record) = records.get_mut(&self.session_id) else {
@@ -464,6 +534,11 @@ impl Drop for SessionDispatchGuard {
     }
 }
 
+// 【補足】セッションを必要とするツール呼び出しを実行する直前に呼ぶ入口
+// （cua-driver-core/src/tool.rs から呼ばれる）。成功すると SessionDispatchGuard を返し、
+// ガードが生きている間はそのセッションがアイドル回収されない。
+// _with_ttl 版は信頼済みホストがアイドル TTL を上書きする場合に使う。
+// エラー時は利用者向けの固定メッセージ（&'static str）を返す。
 #[allow(clippy::too_many_arguments)]
 pub fn begin_session_dispatch(
     session_id: &str,
@@ -519,6 +594,14 @@ fn begin_session_dispatch_inner(
         return Err("session has ended");
     }
     let now = Instant::now();
+    // 【補足】処理の流れ:
+    // 1. ID が終了済み（墓標あり）なら、「暗黙セッション・公開名なし・同じ所有者・アイドル終了」の
+    //    場合に限って再作成（recreated）を許す。それ以外は "session has ended" で拒否。
+    // 2. 前回の後始末が未完了なら、ロックを外して retry_session_cleanup を試し、成功したらループし直す
+    //    （失敗なら利用者に再試行を求める）。ロックを持ったままフックを呼ぶとデッドロックし得るため。
+    // 3. LifecycleRecord を取得または作成し、所有者違い・終了処理中なら拒否する。
+    // 4. in_flight を増やし、墓標を消す。ロック順序は ended_sessions → lifecycle_records で統一している。
+    // 5. 最終操作時刻を更新し、再作成ならプラットフォームの復活フックを呼ぶ。
     let recreated = loop {
         // Match termination's lock order and recheck after cleanup: a transport
         // close or explicit end racing that work must stay terminal.
@@ -584,6 +667,9 @@ fn begin_session_dispatch_inner(
     })
 }
 
+// 【補足】ディスパッチのガードを取らずに、セッションを「生存中」として登録・更新する。
+// begin_session_dispatch と違い、墓標（終了済み）のチェックや in_flight の加算は行わない。
+// 既に別の所有者のレコードがあれば拒否する。
 #[allow(clippy::too_many_arguments)]
 pub fn activate_session(
     session_id: &str,
@@ -687,6 +773,11 @@ fn activate_session_inner(
 /// 再利用した公開ラベルを取得できる隙間を作らない。
 /// 遷移前に後始末を完了し、一貫したロック順序のも
 /// とで削除印の解除と有効な所有者への紐付けを行う。
+// 【補足】start_session ツール（session_tools.rs）から呼ばれる。セッションを有効化し、
+// 終了済みの ID であれば同じ所有者に限り復活させる。戻り値の bool は「復活したか」。
+// 墓標の owner が None（所有者不明）の場合は、所有者 ID とセッション ID が一致するときだけ許可する。
+// 前回の後始末が残っていれば先に再試行し、完了しない限り復活させない
+// （古い状態が残ったまま同じ ID を再利用するのを防ぐ）。
 #[allow(clippy::too_many_arguments)]
 pub fn activate_or_revive_session_for_owner(
     session_id: &str,
@@ -761,6 +852,8 @@ pub fn activate_or_revive_session_for_owner(
     }
 }
 
+// 【補足】所有者が一致する生存中セッションのスナップショットを返す。所有者違いは None
+// （他の接続のセッションの存在を明かさない）。ttl はセッション固有 TTL が無いときの既定値。
 pub fn session_snapshot(
     session_id: &str,
     owner_transport: &str,
@@ -786,6 +879,8 @@ pub fn session_snapshot(
     })
 }
 
+// 【補足】生存中レコードまたは墓標のどちらかで、所有者が一致すれば true。
+// end_session_for_owner はこれで所有者を確認してから終了するので、他接続のセッションは終了できない。
 fn session_owner_matches(session_id: &str, owner_transport: &str) -> bool {
     if lifecycle_records()
         .lock()
@@ -817,6 +912,8 @@ pub fn end_session_for_owner(session_id: &str, owner_transport: &str) -> bool {
     true
 }
 
+// 【補足】指定した所有者のセッションを開始時刻順（同時刻なら ID 順）に並べて返す。
+// _with_prefix 版は所有者ではなくランタイム ID の接頭辞（SDK ランタイム単位）で絞り込む。
 pub fn list_session_snapshots(
     owner_transport: &str,
     ttl: Duration,
@@ -871,6 +968,9 @@ pub fn list_session_snapshots_with_prefix(
         .collect()
 }
 
+// 【補足】接続（所有者）が切断されたときに、その接続のセッションをまとめて終了する
+// （cua-driver/src/sdk_adapter.rs から呼ばれる）。生存中のものに加え、アイドル終了で
+// 「次の呼び出しで再作成できる」状態の墓標も対象にし、再作成の可能性を断つ。戻り値は対象件数。
 pub fn end_sessions_for_owner(owner_transport: &str, reason: SessionEndReason) -> usize {
     let mut ids = lifecycle_records()
         .lock()
@@ -904,6 +1004,7 @@ fn activity() -> &'static Mutex<HashMap<String, Instant>> {
 /// Whether `id` is a real, trackable session id (not the anonymous fallback).
 ///
 /// `id` が、匿名の代替値ではなく、追跡可能な実際のセッション ID かどうか。
+// 【補足】空文字列と "default" は「匿名（セッション指定なし）」扱いで、ライフサイクル管理の対象外。
 fn is_trackable(id: &str) -> bool {
     !id.is_empty() && id != "default"
 }
@@ -915,6 +1016,12 @@ fn is_trackable(id: &str) -> bool {
 /// 公開引数 `session` を呼び出し元が指定した既知のツール呼び出し
 /// について、情報を限定した観測を始める。予約済みの `_session_id` への
 /// フォールバックや匿名の識別情報は対象外とする。
+// 【補足】ツール呼び出しの開始をテレメトリに記録する入口（cua-driver/src/sdk_adapter.rs など）。
+// 引数 JSON の "session" または "_session_id" からセッション ID を取り出し、
+// 1. 未知のツール・匿名セッション・終了済みセッション（start_session 以外）なら None（記録しない）
+// 2. end_session 以外なら on_session_started を通知（観測側で初回かどうかを判定する）
+// 3. Observer が登録されていれば、完了時に complete() を呼ぶための SessionToolContext を返す
+// 戻り値 Option は Java の Optional に相当し、`?` 演算子は None なら即 return None する。
 pub fn begin_tool_call(
     tool_name: &str,
     args: &serde_json::Value,
@@ -1007,6 +1114,10 @@ pub fn begin_tool_call_with_state(
     })
 }
 
+// 【補足】ツールの引数から画面取得の対象範囲を推定する。優先順位:
+// 1. target.kind（"window" / "desktop"）  2. scope  3. pid や window_id があればウィンドウ単位
+// 4. ツール名から既定を決める（get_window_state → Window、get_desktop_state など → Desktop）
+// 判定できなければ None（テレメトリ上は「画面取得なし」）。
 fn capture_modality_for(tool_name: &str, args: &serde_json::Value) -> Option<CaptureModality> {
     if let Some(kind) = args
         .get("target")
@@ -1058,12 +1169,19 @@ fn capture_modality_for(tool_name: &str, args: &serde_json::Value) -> Option<Cap
 /// オーバーレイの削除と記録の停止は厳密に一度だけ行うため
 /// である。デーモンの存続中、終了セッションにつき短い文字列を
 /// 一つ保持する。これを回収する仕組みは後続作業としている。
+// 【補足】owner は終了させた接続の ID（古い墓標では None）、recreate_after_idle は
+// 「アイドル終了した暗黙セッションなので、所有者の次の呼び出しで再作成してよい」印。
+// 明示終了や取り消しが後から来るとこの印は false に落とされ、再作成できなくなる。
+// 【注意: 実装との差異】上の英語コメントは「回収は後続作業」としているが、現在は
+// revive_session* による削除や forget_ended_sessions_with_prefix（ランタイム破棄時）で墓標が消える経路がある。
 struct EndedSession {
     owner: Option<String>,
     recreate_after_idle: bool,
 }
 
 impl EndedSession {
+    // 【補足】次の呼び出しで自動再作成してよいか。アイドル終了の暗黙セッションで、
+    // セッション ID が所有者 ID そのもの（接続ごとの既定セッション）かつ所有者一致の場合だけ true。
     fn recreates_for(&self, session_id: &str, owner_transport: &str) -> bool {
         self.recreate_after_idle
             && session_id == owner_transport
@@ -1085,6 +1203,7 @@ static ENDED_SESSIONS: OnceLock<Mutex<HashMap<String, EndedSession>>> = OnceLock
 /// 以降の同一世代のディスパッチをすべて拒否する。
 static SUSPENDED_RUNTIME_SCOPES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
+// 【補足】以下の小さな関数群は、各グローバル表を初回アクセス時に初期化して返すアクセサ。
 fn hooks() -> &'static Mutex<HashMap<u64, RegisteredSessionEndHook>> {
     SESSION_END_HOOKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -1114,6 +1233,8 @@ fn suspended_runtime_scopes() -> &'static Mutex<HashSet<String>> {
 ///
 /// 内部構造を公開しないスコープは Cua 内部で
 /// 生成する。公開ツールの引数からは受け付けない。
+// 【補足】tool.rs や cua-driver/src/sdk_adapter.rs の「全取り消し（revoke-all）」処理から呼ばれ、
+// 以降のディスパッチは is_runtime_scope_suspended で拒否される。戻り値は新規に登録したら true。
 pub fn suspend_runtime_scope(runtime_scope: &str) -> bool {
     suspended_runtime_scopes()
         .lock()
@@ -1138,6 +1259,10 @@ pub fn forget_suspended_runtime_scope(runtime_scope: &str) -> bool {
         .remove(runtime_scope)
 }
 
+// 【補足】内部のランタイム ID から利用者向けの公開ラベルを取り出す。内部 ID は
+// "__cua_runtime_<32 桁の 16 進スコープ>:<公開ラベル>" の形をしている。
+// 例: "__cua_runtime_0123...cdef:my-task" → "my-task"。形式が合わなければ入力をそのまま返す。
+// テレメトリやエラーメッセージに内部のスコープ値を出さないために使う（tool.rs, session_tools.rs など）。
 pub(crate) fn public_session_label(session_id: &str) -> &str {
     let Some(rest) = session_id.strip_prefix("__cua_runtime_") else {
         return session_id;
@@ -1165,6 +1290,8 @@ pub(crate) fn public_session_label(session_id: &str) -> &str {
 /// 起動時に一度登録する。冪等性と未知の ID の扱いはフックが
 /// 担う。`session_end` はプロキシ終了ごとに一度通知するが、
 /// 未登録の ID の削除を求められても何もしないようにする。
+// 【補足】std::mem::forget でガードを「破棄しないまま捨てる」ため Drop が走らず、
+// フックはプロセス終了まで登録されたままになる（起動時に一度だけ登録するプラットフォーム向け）。
 pub fn register_session_end_hook(hook: impl Fn(&str) + Send + Sync + 'static) {
     std::mem::forget(register_scoped_session_end_hook(hook));
 }
@@ -1194,6 +1321,7 @@ pub fn register_scoped_fallible_session_end_hook(
     name: impl Into<String>,
     hook: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
 ) -> SessionEndHookRegistration {
+    // 【補足】ID は単調増加。後始末ではこの ID 順にフックを実行するので、登録順が実行順になる。
     let id = NEXT_SESSION_END_HOOK_ID.fetch_add(1, Ordering::Relaxed);
     hooks().lock().unwrap().insert(
         id,
@@ -1268,6 +1396,9 @@ pub fn fire_session_revive(session_id: &str) {
 /// 保持するため、競合する終了処理は再開の後に並ぶ。終了処理の
 /// 後で遅れた通知がオーバーレイを復活させることはない。
 pub fn fire_session_revive_for_owner(session_id: &str, owner_transport: &str) -> bool {
+    // 【補足】まずフック一覧を複製してから、墓標のロック（ended）を取り、
+    // 「墓標が無い・同じ所有者の生存中レコードがある・終了保留中でない」を確認してから通知する。
+    // ended のロックは関数の最後まで保持され、通知中に終了処理が割り込めない。
     let registered = revive_hooks()
         .lock()
         .unwrap()
@@ -1318,6 +1449,10 @@ pub fn fire_session_end(session_id: &str) -> bool {
     fire_session_end_for_owner(session_id, None)
 }
 
+// 【補足】墓標を立て（初回のみ true）、続けて未完了の終了フックを実行する。
+// 【注意: 実装との差異】fire_session_end の英語コメントは「2 回目以降は何もしない」とあるが、
+// 実際は 2 回目以降も retry_session_cleanup を呼ぶため、前回失敗したフックだけは再実行される
+// （成功済みフックは再実行されないので、カーソル削除などが二重に行われることはない）。
 fn fire_session_end_for_owner(session_id: &str, owner_transport: Option<&str>) -> bool {
     let first_fire = mark_session_ended(session_id, owner_transport, SessionEndReason::Unknown);
     let _ = retry_session_cleanup(session_id);
@@ -1340,6 +1475,12 @@ fn mark_session_ended(
     owner_transport: Option<&str>,
     reason: SessionEndReason,
 ) -> bool {
+    // 【補足】処理の流れ:
+    // 1. 最終操作時刻と生存中レコードを取り除く（以後アイドル回収・一覧の対象外）。
+    // 2. アイドル終了かつ「暗黙セッション・ID＝所有者 ID」なら再作成可能（recreate_after_idle）とする。
+    // 3. 既に墓標があれば（2 回目以降の終了）、アイドル以外の理由なら再作成可能の印を消して false。
+    // 4. 初回なら、キャプチャ範囲の設定を消し、この時点の終了フック一覧を ID 順に
+    //    SessionCleanupProgress へ記録してから墓標を立てて true。フック本体はここでは実行しない。
     activity().lock().unwrap().remove(session_id);
     let mut ended = ended_sessions().lock().unwrap();
     let record = lifecycle_records().lock().unwrap().remove(session_id);
@@ -1391,6 +1532,12 @@ fn mark_session_ended(
 /// を再試行する。パニックは構造化された失敗に変換し、終了処理の
 /// 状態を失わず、後続の明示的な終了要求で再試行できるようにする。
 pub fn retry_session_cleanup(session_id: &str) -> SessionCleanupReport {
+    // 【補足】処理の流れ:
+    // 1. ロック下で進捗を確認。進捗が無ければ「完了済み」、他スレッドが実行中なら in_progress を返す。
+    //    そうでなければ running=true にして、未完了フックの一覧だけを取り出す。
+    // 2. ロックを外した状態で各フックを実行する（フックが重い処理や別ロックを取ってもよいように）。
+    //    catch_unwind でパニック（Java の未チェック例外に相当）を捕まえ、失敗として記録する。
+    // 3. 再びロックを取り、成功分を completed に加え、全フック成功なら進捗エントリを削除する。
     let work = {
         let mut all = cleanup_progress().lock().unwrap();
         let Some(progress) = all.get_mut(session_id) else {
@@ -1491,6 +1638,8 @@ pub fn session_cleanup_status(session_id: &str) -> SessionCleanupReport {
 /// 追跡中の全セッションを取り消す。ローカル運用者の
 /// 制御経路からは認可の付与なしに呼べるようにしている。
 /// 取り消しでは既存の権限を減らすことしかできないためである。
+// 【補足】生存中のセッションに加えて、アイドル終了で再作成可能な墓標も対象にする。
+// end_session（明示終了）を通すことで再作成可能の印が消え、取り消し後に同じ ID が自動復活しない。
 pub fn revoke_all_sessions() -> usize {
     let mut sessions: Vec<String> = activity().lock().unwrap().keys().cloned().collect();
     sessions.extend(
@@ -1608,6 +1757,8 @@ pub fn revive_session(session_id: &str) -> bool {
     if !is_trackable(session_id) {
         return false;
     }
+    // 【補足】後始末が残っている間は復活させない。ロックを外して再試行し、完了したらループの先頭で
+    // 墓標の状態を確認し直す（再試行中に他スレッドが状態を変えている可能性があるため）。
     loop {
         let mut ended = ended_sessions().lock().unwrap();
         if !ended.contains_key(session_id) {
@@ -1723,6 +1874,9 @@ pub fn end_session(session_id: &str) {
     end_session_with_reason(session_id, SessionEndReason::Explicit);
 }
 
+// 【補足】実行中のディスパッチ（in_flight > 0）があれば、終了理由を pending_end に記録して保留し、
+// 最後の SessionDispatchGuard が drop されたときに終了を完了させる。実行中でなければ即時に終了する。
+// これにより、操作の途中でカーソル削除や録画停止のフックが走ることを防ぐ。
 fn end_session_with_reason(session_id: &str, reason: SessionEndReason) {
     if !is_trackable(session_id) {
         return;
@@ -1743,6 +1897,12 @@ fn end_session_with_reason(session_id: &str, reason: SessionEndReason) {
     finish_session_end(session_id, reason);
 }
 
+// 【補足】終了の本処理。
+// 1. mark_session_ended で墓標を立てる。
+// 2. フックがカーソル項目を消す前に、登録順でカーソル状態を読み取る（observed=true の最初の結果を
+//    採用し、無ければ最初の未観測結果を代わりに使う）。
+// 3. 終了フックを実行する。
+// 4. 初回の終了だけ、公開ラベルに変換した ID でテレメトリへ on_session_ended を通知する。
 fn finish_session_end(session_id: &str, reason: SessionEndReason) {
     let first_fire = mark_session_ended(session_id, None, reason);
     let mut cursor_readers = CURSOR_OUTCOME_READERS

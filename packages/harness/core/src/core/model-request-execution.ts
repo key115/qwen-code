@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: モデル（LLM）への 1 回のリクエストを実際に実行する中核処理。
+// - streamProviderRequest(): Provider にストリーミング推論を依頼し、受け取ったイベントを
+//   QueryEvent 形式に変換して yield する。成功・中断・失敗の計測（診断・観測イベント）も行う。
+// - buildModelPrompt(): システムプロンプト・会話履歴・ツール定義から Provider 向けのプロンプトを組み立てる。
+// 呼び出し元: packages/harness/core/src/event-bus/llm/inference-round.ts（メインのエージェントループ）、
+// ./single-request-fork.ts（1 回だけのフォーク）。
 import { recordScopedInputTokens } from '../usage/conversation-metering.js';
 import type { Config } from '../config/config.js';
 import {
@@ -61,6 +67,8 @@ import {
 } from './model-response-to-query-event.js';
 import { classifyStopFailureError } from './stream-errors.js';
 
+// 【補足】クエリの発生元（querySource）から、ルーティング用の taskId を決める。
+// 現状はプロンプト提案（prompt_suggestion）だけを 'agent_summary' に割り当て、それ以外は undefined。
 export function taskIdForQuerySource(
   querySource: string | undefined,
 ): string | undefined {
@@ -70,7 +78,7 @@ export function taskIdForQuerySource(
   return undefined;
 }
 
-/** Request observation context shared by the agent loop and single-request forks. */
+/** Request observation context shared by the agent loop and single-request forks. （エージェントループと単発フォークで共通に使う、リクエスト観測用の文脈） */
 interface ModelRequestExecutionContext {
   readonly onMainPromptTokenCount?: (inputTokens: number) => void;
   readonly diagnostic?: ModelRequestDiagnostic & {
@@ -86,6 +94,28 @@ interface ModelRequestExecutionContext {
  *   - AssistantBlockEvent immediately before each content_block_stop frame
  *
  * Returns the complete response or an interrupted response snapshot.
+ *
+ * 日本語
+ * Provider へのリクエスト 1 回を非同期ジェネレーター（async generator）として実行する。
+ *
+ * yield するもの:
+ *   - SSE（Server-Sent Events）の各フレームに対する StreamEvent
+ *   - 各 content_block_stop フレームの直前に AssistantBlockEvent
+ *
+ * 完了した応答、または中断された応答のスナップショットを return する。
+ *
+ * 【補足】処理の流れ:
+ * 1. 観測（observation）の購読を設定する。Provider 自身が試行ごとの観測を出すならそれに任せ、
+ *    出さない Provider には最後に「開始／終了」の 1 組を代わりに発行する（observeFallback）。
+ * 2. sessionIdContext.run() でセッション ID を固定して provider.inference() を呼ぶ。
+ *    cacheKey が未指定ならセッション ID をプロンプトキャッシュのキーに使う。
+ * 3. convertModelResponse() で応答を QueryEvent に変換しながら yield する（最初のイベント時刻 = TTFT 計測用）。
+ * 4. 正常終了: 停止理由（stopReason）が無ければエラー。使用量を記録し、診断コールバックを呼んで
+ *    { kind: 'complete' } を返す。
+ * 5. 例外: 単発フォークや、まだ何も確定出力していなければそのまま再送出。
+ *    既にテキストやツール呼び出しを利用者に渡していた場合は、捨てずに { kind: 'interrupted' } を返し、
+ *    中断の種類（abort / refusal / transport＝再開可能な通信断 / terminal）を付ける。
+ * 6. finally: 利用側が途中で読むのをやめた場合はストリームを解放し、観測の購読を解除する。
  */
 export async function* streamProviderRequest(
   config: Config | undefined,
@@ -123,6 +153,7 @@ export async function* streamProviderRequest(
     observationObserver = diagnostic?.onObservation;
   } catch {
     // Optional diagnostic access must not prevent inference.
+    // 任意の診断情報へのアクセスが、推論を妨げてはならない。
   }
   let providerObservedAttempts = false;
   const observer = observationObserver;
@@ -137,6 +168,9 @@ export async function* streamProviderRequest(
   // Providers with their own attempt observations own the complete sequence.
   // Others get one logical pair after their result is known, using the actual
   // start timestamp. No observation data is added to the inference request.
+  // 試行ごとの観測を自前で出す Provider は、その一連の記録全体に責任を持つ。
+  // それ以外の Provider には、結果が分かった後に、実際の開始時刻を使って論理的な 1 組（開始／終了）を発行する。
+  // 推論リクエスト自体に観測用のデータは一切追加しない。
   const observeFallback = (
     status: 'success' | 'error' | 'abort',
     message?: ModelMessage,
@@ -196,6 +230,7 @@ export async function* streamProviderRequest(
       });
     } catch {
       // Fallback diagnostics never own a Provider result or cancellation.
+      // 代替の診断処理が、Provider の結果や中断に影響を与えることは決してない（例外は握りつぶす）。
     }
   };
   const delivery = createModelResponseDelivery();
@@ -214,6 +249,7 @@ export async function* streamProviderRequest(
       });
     } catch {
       // Observability callbacks must never affect the model request path.
+      // 可観測性（observability）用のコールバックが、モデルリクエストの処理経路に影響してはならない。
     }
   };
   let response: ModelStreamResponse | undefined;
@@ -231,6 +267,8 @@ export async function* streamProviderRequest(
         ? { ...request, cacheKey: sessionId }
         : request;
     // 以本次请求绑定会话，避免后台或子请求继承外层会话身份。
+    // （このリクエストにセッションを紐付け、バックグラウンド処理や子リクエストが外側のセッション識別を引き継がないようにする）
+    // 【補足】SINGLE_REQUEST_FORK を持つリクエストは中断シグナルと応答取得を競争させ、中断時にすぐ抜けられるようにする。
     const pendingResponse = sessionIdContext.run(sessionId ?? '', () =>
       provider.inference(inferenceRequest),
     );
@@ -271,6 +309,7 @@ export async function* streamProviderRequest(
       });
     } catch {
       // Observability callbacks must never affect the model request path.
+      // 可観測性用のコールバックが、モデルリクエストの処理経路に影響してはならない。
     }
     finish(stopReason);
     observeFallback('success', message);
@@ -287,8 +326,10 @@ export async function* streamProviderRequest(
       error,
     );
     // Single-request forks never expose partial output or recover an interrupted turn.
+    // 単発フォークは、途中までの出力を公開したり、中断されたターンを復旧したりしない。
     if (SINGLE_REQUEST_FORK in request) throw error;
     // Committed output (visible text, delivered tools) must not be dropped.
+    // 確定済みの出力（ユーザーに見えたテキスト、渡し済みのツール呼び出し）は捨ててはならない。
     if (!response || !delivery.committedOutput) throw error;
     const message = await response.partial;
     const delivered = getDeliveredModelMessage(message, delivery);
@@ -318,6 +359,9 @@ export async function* streamProviderRequest(
     };
   } finally {
     // The consumer stopped early: release the provider stream.
+    // 利用側が途中で読むのをやめた場合: Provider のストリームを解放する。
+    // 【補足】for await を break したときなどは settled が false のままここに来る。events.return() で
+    // 内側のジェネレーターを終わらせ、HTTP 接続などのリソースを確実に閉じる。
     try {
       if (!settled) {
         try {
@@ -332,7 +376,12 @@ export async function* streamProviderRequest(
   }
 }
 
-/** 使用标准对话和工具声明准备 prompt，不装配协议或业务上下文。 */
+/** 使用标准对话和工具声明准备 prompt，不装配协议或业务上下文。 （標準形式の会話とツール宣言からプロンプトを準備する。プロトコルや業務の文脈は組み込まない）
+ * 【補足】手順:
+ * 1. convertMessages() で会話を Provider 形式に変換する（画像対応可否・最大画像数を考慮）。
+ * 2. reasoning.preserve === false なら、過去のアシスタント発言から thinking ブロックを取り除く。
+ * 3. 空でないシステムプロンプトブロックを、ブロック形式（キャッシュ区切りを保てる）か 1 本のテキストにして先頭に置く。
+ * 4. ツールと toolChoice は指定があるときだけ付ける。 */
 export function buildModelPrompt(
   selected: ModelSelection,
   {

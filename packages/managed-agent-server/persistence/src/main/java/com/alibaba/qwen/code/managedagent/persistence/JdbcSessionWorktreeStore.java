@@ -31,6 +31,16 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 
+// 【補足】このファイルの役割: Session 専用の Git worktree（ワークスペースのリポジトリから切り出した作業ツリー）の
+// 状態を DB（ma_session_worktree + ma_operation の SESSION_WORKTREE 操作）で管理する SessionWorktreeStore の JDBC 実装。
+// 状態遷移の概略: PREPARING（作成待ち）→ READY（使用可）→ REMOVING（削除待ち）→ REMOVED
+//                 途中で FAILED / BLOCKED（保守停止が未確認・識別情報の不一致など）になり得る。
+// 主な利用元:
+//   - control-plane の SessionWorktreeService: バックグラウンドワーカーとして due() → claim() → 実ファイル操作 →
+//     complete() / defer() / retry() を回す（ma_operation のリース = claim_owner / claim_until で排他）。
+//   - AgentSessionAdmissions: Session 作成時に admit() で worktree 作成を予約する。
+//   - server の SessionWorktreeController: 一覧（list）・取得（get）・削除依頼（cleanup）の API。
+// 実ファイル操作（git worktree add / 検証）は WorktreeFiles（setter 注入）が担い、このクラスは DB 側の整合を担う。
 @Repository
 public class JdbcSessionWorktreeStore
         implements SessionWorktreeStore {
@@ -47,6 +57,7 @@ public class JdbcSessionWorktreeStore
     private final TransactionTemplate readTransaction;
     private final JdbcManagedWorkspaceRegistry registry;
     private final WorkspaceStorageGuard guard;
+    // 【補足】resumeStopped() が前回どこまで走査したか（worktree_id のカーソル）。20 件ずつ巡回するために保持する。
     private String resumeAfter = "";
 
     @Autowired
@@ -65,6 +76,9 @@ public class JdbcSessionWorktreeStore
         this.guard = guard;
     }
 
+    // 【補足】worktree の元になるワークスペース（バインディング・実ディレクトリ・ストレージ識別ダイジェスト）を解決する。
+    // 新しいトランザクションから呼ぶことを強制し、REPEATABLE READ で 2 回読んで結果が一致することを確認する
+    // （読み取り中に登録や配置が変わっていたら worktree_source_changed で拒否）。
     public SourceLocation source(String tenant, String actor, WorkspaceSelection selection) {
         WorkspaceStorageKindGuard.requireFreshTransaction();
         SourceLocation before = readSource(tenant, actor, selection);
@@ -82,6 +96,7 @@ public class JdbcSessionWorktreeStore
         });
     }
 
+    // 【補足】読めないワークスペースは存在自体を隠して 404、読めるが作成権限が無ければ 403。
     public void authorizeOptions(String tenant, String actor, String workspace) {
         var access = registry.accessOf(tenant, actor, workspace);
         if (!access.canRead()) {
@@ -101,6 +116,10 @@ public class JdbcSessionWorktreeStore
         return descriptor(worktreeFiles, jdbc, tenant, session);
     }
 
+    // 【補足】Session 作成トランザクション内で worktree 作成を予約する。計画（Plan）作成時から元ワークスペースの
+    // ルートやストレージ識別情報が変わっていないことを（今度はロック付きで）再確認し、
+    // ma_session_worktree 行（PREPARING）と、ワーカーが拾う SESSION_WORKTREE 操作を作る。
+    // 実ディレクトリはここでは作らない（後で SessionWorktreeService のワーカーが作る）。
     public void admit(String tenant, String actor, String session, Plan plan, ResolvedBinding source) {
         plan.target(source);
         if (!tenant.equals(plan.tenantId()) || !guard.verifiedRoot(source.binding()).toString().equals(plan.root())) {
@@ -131,6 +150,9 @@ public class JdbcSessionWorktreeStore
         return verifiedDescriptor(worktreeFiles, jdbc, row);
     }
 
+    // 【補足】API に返す worktree の説明（Descriptor）を作る。READY の場合は実ディレクトリを検証し、
+    // 現在のブランチ名を添える。検証に失敗したら（外部から消された・差し替えられた等）行を BLOCKED にして
+    // blocked の説明を返す。
     private static Descriptor verifiedDescriptor(WorktreeFiles worktreeFiles, JdbcTemplate jdbc, Row row) {
         if (row != null && "READY".equals(row.state())) {
             try {
@@ -144,6 +166,8 @@ public class JdbcSessionWorktreeStore
         return row == null ? null : row.descriptor();
     }
 
+    // 【補足】isReady / requireReady: worktree を持たない Session は常に「準備完了」扱い。持つ場合は ready のときだけ真。
+    // requireCwd: ツール実行の作業ディレクトリ（cwd）が worktree の外に出ていないかを検査する。
     public static boolean isReady(WorktreeFiles worktreeFiles, JdbcTemplate jdbc, String tenant, String session) {
         Descriptor descriptor = descriptor(worktreeFiles, jdbc, tenant, session);
         return descriptor == null || "ready".equals(descriptor.state());
@@ -187,6 +211,11 @@ public class JdbcSessionWorktreeStore
         return rows.isEmpty() ? null : rows.getFirst();
     }
 
+    // 【補足】API からの worktree 取得。可視性のルール:
+    //   - ワークスペースを読めること（write = true なら作成権限も必要）
+    //   - 紐づく Session が共有 Session か、本人専用（owner_only）なら本人のものであること
+    //   - write = true（削除など）の場合は、worktree の作成者本人であること
+    // どれかを満たさなければ存在を隠して 404 にする。
     public Row get(String tenant, String actor, String workspace, String id, boolean write) {
         var access = registry.accessOf(tenant, actor, workspace);
         if (!access.canRead() || write && !access.canCreate()) {
@@ -219,6 +248,7 @@ public class JdbcSessionWorktreeStore
         return rows.stream().map(row -> descriptions.get(row.sessionId())).toList();
     }
 
+    // 【補足】ワーカー向け: 実行可能時刻を過ぎ、誰もリースを持っていない（または期限切れの）作成・削除待ちを最大 20 件。
     public List<Row> due() {
         long now = System.currentTimeMillis();
         return jdbc.query(SELECT + " WHERE w.state IN ('PREPARING', 'REMOVING') AND o.delivery_state = 'PENDING'"
@@ -226,6 +256,8 @@ public class JdbcSessionWorktreeStore
                 JdbcSessionWorktreeStore::row, now, now);
     }
 
+    // 【補足】worktree の準備に失敗（FAILED/BLOCKED）したのに、最初のターンが受理済みのまま未送信で残っている
+    // Session を探す。SessionWorktreeService がこれらのターンを失敗として片付けるのに使う【推測】。
     public List<String[]> failedInitialSessions() {
         return jdbc.query("SELECT DISTINCT w.tenant_id, w.session_id, w.failure_code FROM ma_session_worktree w"
                 + " JOIN ma_turn t ON t.tenant_id = w.tenant_id AND t.session_id = w.session_id"
@@ -233,6 +265,12 @@ public class JdbcSessionWorktreeStore
                 (result, index) -> new String[] {result.getString("tenant_id"), result.getString("session_id"), result.getString("failure_code")});
     }
 
+    // 【補足】ワーカーが作業を引き受ける（リース取得）。手順:
+    //   1. テナント単位のドメインロックを取り、操作行がまだ PENDING かつリース切れであることを FOR UPDATE で確認。
+    //   2. 対象ストレージがこの操作で保守（maintenance）中なのに保持者が残っていれば、停止が確認できないので
+    //      BLOCKED（maintenance_stop_unverified）にして引き受けない（resumeStopped() が後で再開させる）。
+    //   3. リース所有者・期限を設定し、世代（claim_generation）を 1 進める。成功したら最新行を返す。
+    // 引き受けられなかった場合は null を返す（別ワーカーが先に取った等）。
     public Row claim(Row row, String owner, long leaseMillis) {
         return transaction.execute(status -> {
             WorkspaceStorageKindGuard.lockDomain(jdbc, row.tenantId());
@@ -259,6 +297,8 @@ public class JdbcSessionWorktreeStore
         });
     }
 
+    // 【補足】renew: 長い作業中にリース期限を延長する（所有者・世代が一致し、まだ期限内のときだけ）。
+    // complete: リースを確認したうえで worktree 行と操作行を最終状態にし、リースを解放する。
     public boolean renew(Row row, String owner, long leaseMillis) {
         return jdbc.update("UPDATE ma_operation SET claim_until = ? WHERE operation_ref = ? AND claim_owner = ?"
                         + " AND claim_generation = ? AND claim_until > ?", System.currentTimeMillis() + leaseMillis,
@@ -288,6 +328,8 @@ public class JdbcSessionWorktreeStore
         defer(row, owner, error, true);
     }
 
+    // 【補足】作業を後回しにしてリースを手放す。defer（一時的な待ち）は 1 秒後に再実行、
+    // retry（失敗）は試行回数を増やし指数バックオフ（1 秒 × 2^試行回数、上限 60 秒）で再実行する。
     private void defer(Row row, String owner, String error, boolean failure) {
         transaction.executeWithoutResult(status -> {
             if (lockClaim(row, owner)) {
@@ -301,6 +343,10 @@ public class JdbcSessionWorktreeStore
         });
     }
 
+    // 【補足】保守停止が未確認で BLOCKED になった worktree を、停止が確認できたものから再開させる。
+    // worktree_id 順に 20 件ずつ巡回し（resumeAfter カーソル）、各行について別トランザクションで
+    // 最新状態を読み直し、状態・操作・世代が変わっていなければ元の段階（PREPARING / REMOVING）へ戻す。
+    // operationId = worktreeId なら作成操作、異なれば削除操作（cleanup() で別 ID を発行するため）。
     public void resumeStopped() {
         List<Row> candidates = jdbc.query(SELECT + " WHERE w.state = 'BLOCKED' AND w.failure_code = 'maintenance_stop_unverified'"
                 + " AND w.worktree_id > ? ORDER BY w.worktree_id LIMIT 20", JdbcSessionWorktreeStore::row, resumeAfter);
@@ -334,6 +380,9 @@ public class JdbcSessionWorktreeStore
                 row.operationId()).isEmpty();
     }
 
+    // 【補足】worktree の削除依頼（API）。冪等キー（idempotencyKey）から決定的な操作 ID を作る
+    // （UUID.nameUUIDFromBytes = 名前ベースの UUID v3）ので、同じ依頼の再送は同じ操作として扱われ二重登録されない。
+    // READY / FAILED で、削除を妨げる要因（cleanupBlocker）が無い場合だけ REMOVING に遷移させる。
     public Row cleanup(String tenant, String actor, String workspace, String id, String idempotencyKey) {
         if (idempotencyKey == null || idempotencyKey.isBlank() || idempotencyKey.length() > 512) {
             throw SessionWorktreeStore.error("invalid_idempotency_key");
@@ -362,6 +411,9 @@ public class JdbcSessionWorktreeStore
         });
     }
 
+    // 【補足】削除してはいけない理由をエラーコードで返す（無ければ null）:
+    // 作成権限なし / Session がまだ終了していない / ランタイムが使用中 / 子ワークスペースが進行中 /
+    // アップロードや子 Session の開始・終了操作が未完了。
     public String cleanupBlocker(Row row) {
         if (!registry.accessOf(row.tenantId(), row.actor(), row.workspaceId()).canCreate()) {
             return "worktree_forbidden";
@@ -390,6 +442,8 @@ public class JdbcSessionWorktreeStore
         return null;
     }
 
+    // 【補足】自分（owner + 世代）がまだ有効なリースを持っているかを FOR UPDATE で確認する。
+    // リースを失った古いワーカーが結果を書き込むのを防ぐ（フェンシング）。
     private boolean lockClaim(Row row, String owner) {
         return !jdbc.queryForList("SELECT 1 FROM ma_operation WHERE operation_ref = ? AND claim_owner = ?"
                         + " AND claim_generation = ? AND claim_until > ? FOR UPDATE", Integer.class,
@@ -399,6 +453,8 @@ public class JdbcSessionWorktreeStore
     private static long blockIdentity(JdbcTemplate jdbc, Row row, String code) {
         // The refused caller may roll back its own admission transaction.
         // 拒否された呼び出し元は、自身の受け入れトランザクションをロールバックする場合がある。
+        // 【補足】そのため PROPAGATION_REQUIRES_NEW（独立した新しいトランザクション）で BLOCKED への更新を
+        // 確定させ、呼び出し元がロールバックしても BLOCKED 状態が残るようにしている。
         var update = new TransactionTemplate(new DataSourceTransactionManager(
                 Objects.requireNonNull(jdbc.getDataSource())));
         update.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
@@ -410,6 +466,9 @@ public class JdbcSessionWorktreeStore
         }));
     }
 
+    // 【補足】ストレージのエイリアス行と物理所有者行の主要な版数（登録・マウント・フェンス操作）を JSON 化し
+    // SHA-256 を取った「ストレージ識別ダイジェスト」。計画時と受け入れ時で比較し、間にストレージの
+    // 再登録や再マウントがあったことを検出する。
     private String storageIdentity(ContextBinding binding, boolean lock) {
         var alias = jdbc.queryForList("SELECT physical_id, registration_revision, mount_revision, fence_operation_id"
                         + " FROM ma_storage WHERE tenant_id = ? AND storage_id = ?" + (lock ? " FOR UPDATE" : ""),

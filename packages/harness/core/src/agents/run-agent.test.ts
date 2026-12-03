@@ -1357,7 +1357,12 @@ describe('runAgent', () => {
     );
   });
 
+  // 【補足】runSubagent() が onEvent で流すクエリイベント（request_start / stream_event / assistant_block / API エラー / user）を、
+  // 呼び出し元の onQueryEvent コールバックへ 1 件も漏らさず転送し、しかも各イベントごとに
+  // 「onQueryEvent → 進捗トラッカー(handleQueryEvent)」の順で処理すること。
+  // order 配列に呼び出し順を記録して比較している。`satisfies QueryEvent[]` は「型チェックはするが変数の型は推論結果のまま残す」TS の構文。
   it('forwards every query event before updating the progress tracker', async () => {
+    // （テストデータ内の中国語は「正在分析」=分析中、「请求失败」=リクエスト失敗、「继续」=続けて、の意味。非 ASCII 文字でも壊れず転送されることも兼ねる）
     const events = [
       { type: 'request_start' },
       {
@@ -1426,6 +1431,11 @@ describe('runAgent', () => {
     );
   });
 
+  // 【補足】タスクレジストリへメッセージを追記する際（appendMessage の第 3 引数）に、
+  // 「まだ結果（tool_result）が返っていない tool_use の ID 一覧」がイベントごとに正しく増減すること。
+  //   tool-1 の tool_use → ['tool-1']、tool-2 の tool_use → ['tool-1','tool-2']、
+  //   tool-1 の tool_result → ['tool-2']、無関係な system イベント → ['tool-2'] のまま。
+  // UI はこの一覧で「実行中のツール」を表示する【推測】。
   it('updates unresolved tool IDs incrementally for each transcript event', async () => {
     const appendMessage = vi.fn();
     vi.mocked(runSubagent).mockImplementationOnce(async (params) => {
@@ -1502,6 +1512,10 @@ describe('runAgent', () => {
     ]);
   });
 
+  // 【補足】チーム機能のメンバー（in_process_teammate）として動くサブエージェントの場合、
+  // タスクのライフサイクルイベント（task_started など）は SDK へ送るが、内部の会話フレーム
+  // （user / assistant / stream_event）は SDK イベントとして外へ流さないこと。
+  // 流してしまうと SDK 利用者側で親の会話とチームメイトの内部会話が混ざってしまう。
   it('keeps teammate sidechain frames internal while emitting task lifecycle events', async () => {
     vi.mocked(runSubagent).mockImplementationOnce(async (params) => {
       params.onEvent?.({
@@ -1566,6 +1580,12 @@ describe('runAgent', () => {
     ).toBe(false);
   });
 
+  // 【補足】最大ターン数（既定 150）に達して終了した場合の結果形式:
+  //   - terminateReason=MAX_TURNS と terminationDetails.maxTurns=150 が構造化データとして返る
+  //   - 親 LLM へ返す llmContent には「Reached the maximum turn limit (150).」と途中結果（Partial result:）が含まれる
+  //   - isError は付けない（途中結果は有用なのでエラー扱いにはしない）
+  //   - 一方 SDK の task_notification は status: 'failed' として通知される
+  // 親 LLM が「続きを依頼する」など次の行動を判断できるようにするのが目的。
   it('returns actionable structured details when a subagent reaches maxTurns', async () => {
     vi.mocked(runSubagent).mockResolvedValueOnce({
       textContent: 'partial result',
@@ -1642,6 +1662,8 @@ describe('runAgent', () => {
     });
   });
 
+  // 【補足】セッション永続化が無効（一時セッション）のときは、メタデータ書き込み・タスクレコード更新/完了を一切行わないこと。
+  // getSessionPersistence() の問い合わせが 1 回だけであることも確認する（結果をキャッシュして使い回す）。
   it('does not access task records when session persistence is disabled', async () => {
     vi.mocked(runSubagent).mockResolvedValueOnce({
       textContent: 'done',
@@ -1674,6 +1696,7 @@ describe('runAgent', () => {
     expect(completeAgentTaskRecord).not.toHaveBeenCalled();
   });
 
+  // 【補足】永続化無効のサブエージェントが例外で失敗した場合も、エラー処理の経路でタスクレコードに触れないこと。
   it('does not access task records after a temporary subagent fails', async () => {
     vi.mocked(runSubagent).mockRejectedValueOnce(new Error('subagent failed'));
 
@@ -1700,6 +1723,9 @@ describe('runAgent', () => {
     expect(completeAgentTaskRecord).not.toHaveBeenCalled();
   });
 
+  // 【補足】サブエージェントのメタデータ（writeSubagentMetadata）に、親側でこのサブエージェントを起動した
+  // Agent ツール呼び出しの tool_use ID を toolUseId というキー名で保存すること（parentToolUseId という名前では保存しない）。
+  // 後で親の会話のどのツール呼び出しに対応するサイドチェーンかを紐付けるために使う。
   it('writes the parent Agent tool_use id into subagent metadata', async () => {
     const usage = {
       input_tokens: 1,
@@ -1769,8 +1795,16 @@ describe('runAgent', () => {
     { persistence: false, pendingLayout: false },
     { persistence: true, pendingLayout: true },
   ])(
+    // 【補足】git 情報（リポジトリ構成やブランチ名）の取得が終わらなくても、サブエージェントのクエリ（runSubagent）を先に開始すること。
+    // 起動を git の応答待ちでブロックしないための設計。実行終了時には取得処理に AbortSignal で中断を伝え（signal.aborted が true）、
+    // その後に遅れて届いた結果は無視する（readGitHead をもう呼ばない、メタデータを余計に書かない）。
+    // %j はパラメータをテスト名に JSON で埋め込む vitest の書式。
+    // 【補足】resolve 関数を外に取り出しておき、テスト側の好きなタイミングで Promise を完了させる手法（保留中の非同期処理の再現）。
+    // `!` は「後で必ず代入される」と TS に伝える definite assignment assertion。
     'starts query while metadata is pending and ignores late results (%j)',
     async ({ persistence, pendingLayout }) => {
+      // 【補足】resolve 関数を外に取り出しておき、テスト側の好きなタイミングで Promise を完了させる手法（保留中の非同期処理の再現）。
+      // `!` は「後で必ず代入される」と TS に伝える definite assignment assertion。
       let resolveGit!: (value: Awaited<ReturnType<typeof readGitHead>>) => void;
       const pendingGit = new Promise<Awaited<ReturnType<typeof readGitHead>>>(
         (resolve) => {
@@ -1841,6 +1875,10 @@ describe('runAgent', () => {
   );
 
   it.each([false, true])(
+    // 【補足】実行中に観測できた git ブランチ名は、2 回目のメタデータ書き込みで gitBranchObservation として追記されること。
+    // 1 回目（起動時）の書き込みには含まれず、worktreeBranch（worktree 隔離時のブランチ）とは別項目として扱われる。
+    // writeFails=true ではこの追記が失敗しても、タスク結果（GOAL）は変わらないことを確認する（付随情報の失敗で本処理を失敗させない）。
+    // 終了後に届いた 'late-branch' は無視される。
     'records branch observations without changing task outcome (write failure=%s)',
     async (writeFails) => {
       let resolveGit!: (value: Awaited<ReturnType<typeof readGitHead>>) => void;
@@ -1916,6 +1954,10 @@ describe('runAgent', () => {
     },
   );
 
+  // 【補足】git 情報が取得できない（readGitHead が null）環境でもクエリを開始でき、ブランチ名は undefined で記録されること。
+  // 加えて起動処理の各段階（transcript_writer → transcript_metadata → task_record → registries → system_prompt → request）
+  // について、runLogger に startup.start と startup.finish（durationMs 付き）が順に出力され、最後に startup.ready が出ることを確認する。
+  // 起動が遅いときにどの段階で時間がかかったかをログから特定できるようにするための計測。
   it('starts the query with unavailable Git metadata and reports startup stages', async () => {
     const logs = vi.spyOn(runLogger, 'log');
     vi.mocked(runSubagent).mockResolvedValueOnce({
@@ -1992,6 +2034,9 @@ describe('runAgent', () => {
     }
   });
 
+  // 【補足】メタデータ書き込みが権限エラー（EPERM）で失敗した場合は、トランスクリプト無しで実行を継続すること。
+  // 結果の transcriptPath は undefined になり、タスクレジストリの outputPath も undefined に更新される
+  // （存在しない出力ファイルを UI が参照しないように）。taskRegistry.update の第 1 引数 'a-agent-1' は agentId から作られるタスク ID【推測】。
   it('continues without a transcript when subagent persistence is denied', async () => {
     const updateTask = vi.fn();
     vi.mocked(writeSubagentMetadata).mockRejectedValueOnce(
@@ -2046,6 +2091,9 @@ describe('runAgent', () => {
     });
   });
 
+  // 【補足】一方、権限以外のエラー（EIO: 入出力エラー）は握りつぶさずに例外として呼び出し元へ伝えること。
+  // サブエージェントは起動されず、stage=transcript_metadata の startup.failed 警告ログが出る。
+  // 権限エラーは「保存先を使えない環境」として許容できるが、EIO はディスク障害などの本当の異常なので隠さない、という区別。
   it('surfaces non-permission transcript failures', async () => {
     const warn = vi.spyOn(runLogger, 'warn');
     vi.mocked(writeSubagentMetadata).mockRejectedValueOnce(
@@ -2079,6 +2127,8 @@ describe('runAgent', () => {
     warn.mockRestore();
   });
 
+  // 【補足】メタデータが EPERM で失敗してトランスクリプトを閉じる（close）際に、close が EIO で失敗した場合は、
+  // EPERM ではなく close の EIO エラーそのものが投げられること（後片付け中の本当の障害を見逃さない）。
   it('surfaces a non-permission close failure after metadata access is denied', async () => {
     const closeError = Object.assign(new Error('input/output error'), {
       code: 'EIO',
@@ -2113,6 +2163,12 @@ describe('runAgent', () => {
   });
 
   it.each(['same-model', 'different-model', 'no-snapshot'] as const)(
+    // 【補足】親が直近のリクエストで使ったモデル選択情報（parentSelection: モデル＋推論強度 reasoningEffort など）は、
+    // 子が親と「同じモデル」を使う場合に限って runSubagent() へ渡すこと。
+    //   - same-model: 渡す（親と同じ設定で動かせる）
+    //   - different-model: 渡さない（別モデルに親の設定を流用すると不整合になる）
+    //   - no-snapshot: スナップショットが無いので渡さない
+    // 旧来の modelResolution というプロパティ名では渡さないことも確認する。
     'passes the captured parent selection to ordinary subagents only for the same model (%s)',
     async (mode) => {
       vi.mocked(runSubagent).mockResolvedValueOnce({
@@ -2163,6 +2219,8 @@ describe('runAgent', () => {
     },
   );
 
+  // 【補足】呼び出し時の modelOverride（ワークフローで指定されたモデル別名など）は、加工せずそのまま runSubagent() と
+  // システムプロンプト構築（buildSubagentSystemPrompt）に渡されること。cwdOverride は添付情報の作業ディレクトリ（attachmentCtx.cwd）になる。
   it('passes modelOverride to runSubagent as-is', async () => {
     vi.mocked(runSubagent).mockResolvedValueOnce({
       textContent: 'done',
@@ -2213,6 +2271,11 @@ describe('runAgent', () => {
     );
   });
 
+  // 【補足】ユーザーからの依頼文（prompt）と、システム側が自動生成する文脈メッセージ（contextMessages）を混ぜないこと。
+  // contextMessages は次の 3 件で、すべて isMeta=true（モデルには見せるが UI 上は「ユーザー発言」として扱わない合成メッセージ）:
+  //   1. プロジェクトの指示メモリ（AGENTS.md 等由来の 'project instructions'）
+  //   2. セッションメモリ（'session instructions'）
+  //   3. 作業ディレクトリ <working_directory>/subagent-workdir</working_directory>
   it('keeps the launching task separate from synthetic subagent context', async () => {
     vi.mocked(runSubagent).mockResolvedValueOnce({
       textContent: 'done',
@@ -2263,6 +2326,10 @@ describe('runAgent', () => {
     ).toBe(true);
   });
 
+  // 【補足】指示メモリ（AGENTS.md 等）を省くかどうかは、エージェント名（'Explore' のような予約名）ではなく
+  // 定義の omitAgentsMd フラグで判断すること。
+  // 'Explore' という名前でもフラグが無ければ 3 件の文脈メッセージが付き、omitAgentsMd: true なら作業ディレクトリの 1 件だけになる。
+  // 名前で判定するとユーザーが同名のカスタムエージェントを作ったときに誤動作するため。
   it('omits instruction memory by definition flag rather than reserved agent name', async () => {
     vi.mocked(runSubagent).mockResolvedValue({
       textContent: 'done',
@@ -2325,6 +2392,9 @@ describe('runAgent', () => {
     });
   });
 
+  // 【補足】子のツールに Agent ツール（さらにサブエージェントを起動するツール）が含まれていても、
+  // runAgent() が子の定義に基づいて「起動を許可するエージェント種別」を上書き設定（setAllowedAgentTypes）しないこと。
+  // 呼び出し元側で設定された許可リストをそのまま保つ（子が自分の権限を広げられないようにする）。
   it('keeps the caller Agent allowlist instead of applying the child definition allowlist', async () => {
     const setAllowedAgentTypes = vi.fn();
     vi.mocked(buildSubagentRegistries).mockResolvedValueOnce({
@@ -2364,6 +2434,13 @@ describe('runAgent', () => {
   });
 
   it.each(['pre', 'post'] as const)(
+    // 【補足】エージェント定義の skills で事前読み込みするスキル（ここでは 'review'）は、推論開始前に Skill ツール呼び出しとして
+    // 実行され、その前後で PreToolUse / PostToolUse フックが走る。そのフックが応答待ちで止まっているときに親が中断（abort）したら、
+    //   1. フックには親と同じ AbortSignal が渡されている
+    //   2. 中断で runAgent() が速やかに終了する（500ms 以内）
+    //   3. 推論（runSubagent）は開始されない
+    // ことを検証する。pre/post の両段階で確認する。
+    // entered / blocked は「フックに入った」「フックを止めておく」を表す手動制御の Promise。
     'cancels preloaded Skill %s hooks with the parent before starting inference',
     async (stage) => {
       const context = createContext(false);
@@ -2447,6 +2524,13 @@ describe('runAgent', () => {
   );
 
   it.each([false, true])(
+    // 【補足】スキル事前読み込み時のフックに渡す「帰属情報（attribution）」の検証。親から渡された parentBusinessInfo の id
+    // （'preload-parent'）が businessId として PostToolUse / PostToolUseFailure フックへ渡り、activationSource は 'agent_preload'
+    // （エージェント定義による事前読み込み）と記録されること。課金・監査で「どの親の操作が起こしたスキル実行か」を追跡するため。
+    //   - 成功時: フックは pre → post の順。スキル本文は <skill-name> タグ付きの isMeta メッセージ 1 件として子へ渡り、
+    //     依頼文（prompt）とは別になる。スキルのディレクトリをワークスペースへ追加することはしない。
+    //   - 失敗時（failure=true、prepareSkillBody が例外）: pre → failure の順で、failure_stage: 'preparation' が記録され、runAgent() は例外で終わる。
+    // args[7] / args[9] などはフック関数の位置引数のインデックス（フック API の引数が多いため位置で取り出している）。
     'runtime hook businessId: preloads skills with the explicit parent attribution failure=%s',
     async (failure) => {
       if (!failure)
@@ -2597,6 +2681,14 @@ describe('runAgent', () => {
     { childTools: ['Read', 'Skill'], guideAllowed: true, showsGuide: true },
     { childTools: ['Read', 'Skill'], guideAllowed: false, showsGuide: false },
   ])(
+    // 【補足】ワークフロー（スクリプトで定義された手順）をスキルとして事前読み込みする場合の検証。
+    // 「workflow-authoring スキルを先に読み込め」という案内文（guideHint）は、
+    //   - 子が Skill ツールを持っている（案内に従ってスキルを読み込める）
+    //   - かつ、そのスキルがセッションの許可リストで使用可能
+    // の両方を満たすときだけ表示すること。従えない案内を出すとモデルが失敗する呼び出しを試みてしまうため。
+    // prepareSkillBody には「子が実際に使えるツール名一覧」（toolNames: childTools）が渡ることも確認する。
+    // ここでは vi.importActual で本物の prepareSkillBody を使い、実際の案内文生成を通している。
+    // $childTools / $guideAllowed はパラメータオブジェクトのプロパティをテスト名に埋め込む vitest の書式。
     'preloaded Workflow respects child tools $childTools and guide eligibility $guideAllowed',
     async ({ childTools, guideAllowed, showsGuide }) => {
       const actual = await vi.importActual<
@@ -2701,6 +2793,10 @@ describe('runAgent', () => {
     },
   );
 
+  // 【補足】スキル本文中のシェル埋め込み（!`printf ...` 形式。読み込み時にコマンドを実行して結果を差し込む機能）は、
+  // 子エージェントに課された制約（ここでは Bash を 'git:*' に限定する bashCommandClamp）で権限チェックされること。
+  // permissionMode が 'yolo'（全自動許可）でも制約は優先され、'permission denied' で失敗し、推論は開始されない。
+  // これが無いと、スキル経由で子の権限制限をすり抜けて任意コマンドを実行できてしまう（セキュリティ上重要）。
   it('checks a preloaded Skill shell against the resolved child constraints before inference', async () => {
     const actual = await vi.importActual<
       typeof import('../skills/inlineSkillActivation.js')
@@ -2769,6 +2865,7 @@ describe('runAgent', () => {
     expect(runSubagent).not.toHaveBeenCalled();
   });
 
+  // 【補足】定義の skills に書かれていても、無効化（disabled: true）されたスキルは事前読み込みしないこと（本文準備も呼ばない）。
   it('does not preload a disabled configured skill', async () => {
     vi.mocked(runSubagent).mockResolvedValueOnce({
       textContent: 'done',
@@ -2810,6 +2907,9 @@ describe('runAgent', () => {
     expect(prepareSkillBody).not.toHaveBeenCalled();
   });
 
+  // 【補足】結果の集計値の検証: totalTokens は input(10)+output(5)+キャッシュ作成(2)+キャッシュ読込(3)=20、
+  // toolCalls はトランスクリプト中の tool_use の数（1）。親への使用量報告や UI 表示に使われる。
+  // workflow-agent の internalExecutionOwner など多数の引数を渡しているのは、それらが集計に影響しないことも兼ねて確認するため【推測】。
   it('returns aggregate token and tool call usage from the subagent transcript', async () => {
     const usage = {
       input_tokens: 10,
@@ -2909,6 +3009,15 @@ describe('runAgent', () => {
       [false, true].map((isForkPath) => ({ ...testCase, isForkPath })),
     ),
   )(
+    // 【補足】サブエージェントがエラー終了（terminal.reason='error'）した場合、その失敗が最後まで正しく伝わることを、
+    // 通常パス/fork パス × API エラー印あり/なし の 4 通りで検証する（flatMap で組み合わせを生成）。
+    //   1. runAgent() の結果: terminateReason=ERROR、toolResult.isError=true（error フィールドではなく内容としてのエラー）
+    //   2. apiError はメッセージに isApiErrorMessage 印があるときだけ設定される（プロバイダー障害と他の失敗を区別するため）
+    //   3. 進捗トラッカーへ 'error' 状態が通知される
+    //   4. その toolResult を Agent ツールの実行結果として LocalToolCallExecutor（ツール実行基盤）に通すと、
+    //      成功フック（PostToolUse）ではなく失敗フック（PostToolUseFailure）が 1 回だけ呼ばれる
+    //   5. 最終的に LLM へ返る tool_result は is_error: true で、内容は「Agent did not complete its task (ERROR). ...」になる
+    // つまり「runAgent の結果 → ツール実行基盤 → フック → モデルへの投影（projection）」の全経路で失敗が失われないことを確認している。
     'preserves terminal failures through hooks and model projection (API: $markedAsApiError, fork: $isForkPath)',
     async ({ markedAsApiError, expectedApiError, isForkPath }) => {
       const modelContent =
@@ -3051,6 +3160,10 @@ describe('runAgent', () => {
     },
   );
 
+  // 【補足】実行時間の上限（maxTimeMinutes）超過によるタイムアウトの検証。AbortSignal.timeout() を spy で差し替えて
+  // 任意のタイミングでタイムアウトを発生させ、runSubagent() が AbortError を投げた場合に、
+  // 単なる例外ではなく terminateReason=TIMEOUT の「意味のある失敗」として結果を返すこと（isError と 'Agent timed out.'、
+  // 途中出力ファイルの outputPath 付き）、および進捗に 'error' が通知されることを確認する。
   it('marks timeouts as semantic failures and reports error progress', async () => {
     const timeout = new AbortController();
     const timeoutSpy = vi
@@ -3099,6 +3212,8 @@ describe('runAgent', () => {
     }
   });
 
+  // 【補足】エラー終了時でも、それまでにサブエージェントが書いた途中報告（partialReport）を捨てず、
+  // 「Error: <エラー内容>」の後ろに続けて親 LLM へ返すこと。途中までの調査結果を親が活用できるようにするため。
   it('includes a terminal error alongside an existing partial report', async () => {
     const partialReport =
       'Found relevant files: src/a.ts. Still need to inspect callers.';
@@ -3143,6 +3258,10 @@ describe('runAgent', () => {
   });
 
   it.each([true, false])(
+    // 【補足】fork パスのモデル指定の扱い。タスクレジストリに当該エージェント（resolvedModel 付き）が登録済みなら、
+    // runForkedAgent() へは model を渡さない（undefined）。未登録なら resolvedModel（'child-model'）を渡す。
+    // 【推測】登録済みの場合はフォーク側がレジストリのモデルを参照するため、二重指定を避けている。
+    // いずれの場合も parentSelection（親のモデル選択情報）は渡さない。
     'uses the registered fork model without forwarding it (registered=%s)',
     async (registered) => {
       const context = createContext(false);
@@ -3196,6 +3315,13 @@ describe('runAgent', () => {
     },
   );
 
+  // 【補足】fork は親の会話履歴（forkContextMessages）を文脈として受け取るが、それを子のサイドチェーン・トランスクリプトへ
+  // 初期メッセージとして書き込まないこと（initialTranscriptMessages が undefined）。書くと親履歴がファイルに重複保存されてしまう。
+  // 併せて fork に渡す各パラメータを確認する:
+  //   - prompt は fork 指示用にラップされた文（'wrapped fork directive: ...'）
+  //   - maxTurns は fork の既定値 200、agentType は定義名、customContext はそのまま
+  //   - attachmentCtx は子用（isMainAgent: false、作業ディレクトリは現在の cwd）
+  //   - runWithAgentContext() で「このエージェントの中で実行中」という文脈を設定してから実行する
   it('does not persist parent conversation history into fork sidechain transcripts', async () => {
     const tracker = {
       recentActivity: [],
@@ -3252,6 +3378,15 @@ describe('runAgent', () => {
   });
 
   it.each([true, false])(
+    // 【補足】fork はプロンプトキャッシュ（同じ先頭部分を再利用して API コストと遅延を減らす仕組み）を効かせるため、
+    // 親の「キャッシュ安全なスナップショット」（getCacheSafeQuerySnapshot。直近リクエスト時点の状態）をそのまま使う必要がある。
+    // このテストは以下を検証する:
+    //   1. モデル・システムプロンプト・会話文脈・生成パラメータ（temperature 等）・コンテキストウィンドウはスナップショットの値を渡す
+    //   2. 環境情報/git 状態の添付（contextAttachmentMessages）も、後から変わった現在値（'/late' や 'later unseen ...'）ではなくスナップショット時点のもの
+    //   3. ファイル読み取り状態（fileReadState）は、スナップショット時点で親が見たもの（/tmp/visible.txt）だけを、
+    //      コピーして渡す（後で読んだ /tmp/late.txt は含めない。同じオブジェクトを共有しない）
+    //   4. 子の Agent ツールには問い合わせ元（query source）として 'fork-query' を設定する
+    // hasSnapshotReads=false はスナップショットに読み取り状態・添付が無い古い形式のケース。
     'passes cache-safe model, reads and environment to forks (snapshot has baselines=%s)',
     async (hasSnapshotReads) => {
       const setQuerySource = vi.fn();
@@ -3352,6 +3487,7 @@ describe('runAgent', () => {
       await runAgent({
         // isForkPath 只会配 FORK_AGENT，而它带 pinToParentModel——复用 parent 的
         // 模型解析结果正是以此为前提。
+        // （訳）isForkPath は FORK_AGENT とだけ組み合わされ、FORK_AGENT は pinToParentModel を持つ。親のモデル解決結果を再利用できるのは、まさにこれが前提だからである。
         definition: { ...createDefinition(), pinToParentModel: true },
         context,
         agentArgs: { query: 'inspect files' },
@@ -3402,6 +3538,9 @@ describe('runAgent', () => {
     },
   );
 
+  // 【補足】fork が親と異なるモデル（'different-model'）で動く場合は、親のキャッシュ用スナップショット（別モデル向けに作られたもの）は使えない。
+  // 代わりに現在の親会話履歴から対象モデル向けに文脈を作り直し（buildForkContextMessages に targetModel を渡す）、
+  // 添付の基準（baseline）も同じ履歴側のもの（parentBaseline）と組にすること。スナップショット側の基準と混ぜると文脈が食い違う。
   it('pairs a cross-model fork projection with that runtime history context baseline', async () => {
     const parentBaseline = createAttachmentMessage(
       new SessionContextAttachment({
@@ -3457,6 +3596,10 @@ describe('runAgent', () => {
     );
   });
 
+  // 【補足】fork パスでは、呼び出し時の modelOverride（'explicit-model-alias'）を無視し、親のスナップショットのモデル
+  // （'policy-direct-model'）と親のモデル選択情報（parentSelection）を使うこと。
+  // さらに SubagentStart フックの中で親のメインモデルが 'gateway/new-model' に切り替わっても、fork には影響しない
+  // （fork は起動時点の親と同じ条件で動く。途中の切り替えに引きずられるとプロンプトキャッシュが効かず、文脈とモデルも食い違う）。
   it('ignores an explicit model override and keeps the parent model for forks', async () => {
     const context = {
       ...createContext(),
@@ -3485,6 +3628,7 @@ describe('runAgent', () => {
 
     await runAgent({
       // FORK_AGENT carries pinToParentModel; the fork path always runs it.
+      // FORK_AGENT は pinToParentModel を持ち、fork パスは常にそれを実行する（だからここでも pinToParentModel: true を付ける）。
       definition: { ...createDefinition(), pinToParentModel: true },
       context,
       agentArgs: { query: 'inspect files' },
@@ -3516,6 +3660,9 @@ describe('runAgent', () => {
     );
   });
 
+  // 【補足】サブエージェントが中断（terminal.reason='abort'。ここではツール実行がユーザーに拒否され REJECT_MESSAGE が返った状況）で
+  // 終了した場合、runAgent() は AbortError で reject し、進捗は 'cancelled'、タスクレコードは status: 'cancelled'
+  // （'Operation cancelled by user'）で完了扱いになること。中断を「エラー」ではなく「キャンセル」として区別して記録する。
   it('treats an abort terminal as a cancelled subagent result', async () => {
     const controller = new AbortController();
     const usage = {
@@ -3604,6 +3751,8 @@ describe('runAgent', () => {
     );
   });
 
+  // 【補足】結果が正常終了（end_turn）に見えても、その時点で中断シグナル（AbortSignal）が既に aborted なら、キャンセル扱いにすること。
+  // 中断と完了がほぼ同時に起きた競合時に、ユーザーが止めたはずのタスクが「完了」と記録されるのを防ぐ。
   it('treats a completed-looking result as cancelled when the signal is already aborted', async () => {
     const controller = new AbortController();
     const usage = {
@@ -3687,6 +3836,12 @@ describe('runAgent', () => {
     );
   });
 
+  // 【補足】SDK へ送る進捗イベントの検証:
+  //   - task_started は 1 回だけで、子が使えるツール一覧（Read, Bash）を含む
+  //   - task_progress は tool_use 1 回につき 1 件（同じ応答のテキストブロックや tool_result では増えない）
+  //   - 進捗には直近の操作説明（'Reading package.json'）、最後のツール名、エージェント種別、
+  //     累積の使用量（total_tokens=10+5=15、tool_uses=1、経過時間）が入る
+  // SDK 利用者（IDE 連携など）がサブエージェントの進み具合をリアルタイム表示するための情報。
   it('emits one task_progress per tool_use with cumulative usage', async () => {
     vi.mocked(runSubagent).mockImplementationOnce(async (params) => {
       const usage = {
@@ -3847,6 +4002,9 @@ describe('runAgent', () => {
     });
   });
 
+  // 【補足】fork の実行ループが onCompleted コールバックで報告した実際のモデルリクエスト ID・クレジットを runAgent() が受け取れること。
+  // 【注意: 実装との差異】テスト名は「リクエスト ID を報告する」ことの検証を示すが、このテストには expect が無く、
+  // 実際には「onCompleted が呼ばれても runAgent() が例外なく完了すること」しか確認していない。
   it('reports actual model request IDs from the fork query loop', async () => {
     mockRunForkedAgent.mockImplementationOnce(async (params: unknown) => {
       const onCompleted = (
@@ -3898,6 +4056,13 @@ describe('runAgent', () => {
   });
 
   it.each(['stopTask', 'parentAbort'] as const)(
+    // 【補足】テスト名の訳: 「子タスクの取り消しでは終了状態を一度だけ通知する: %s」。
+    // 子タスクを (a) stopTask()（タスク停止 API）で止める場合と (b) 親の AbortController で中断する場合の両方で、
+    //   1. runAgent() は AbortError で終わる
+    //   2. SDK の終了通知 task_notification は status: 'stopped' でちょうど 1 件だけ出る（二重通知しない）
+    //   3. 停止済みタスクへの 2 回目の stopTask() は 'not_running' エラーになる
+    // ことを確認する。終了通知が二重に出ると、SDK 利用者側で同じタスクの完了を 2 回処理してしまう。
+    // ExecutionLifecycleService.createExecution() は、停止要求を AbortController へ橋渡しする実行単位をテスト用に作っている。
     '取消子任务只交付一次终态：%s',
     async (cancelVia) => {
       const taskRegistry = new TaskRegistry();
@@ -3987,6 +4152,8 @@ describe('runAgent', () => {
     },
   );
 
+  // 【補足】emitSdkTaskNotification: false を指定すると、task_started などの付随イベントは出しつつ、
+  // 終了通知 task_notification だけを抑止できること。呼び出し元が独自に終了通知を出す場合（ワークフロー等）に二重通知を避けるため【推測】。
   it('can suppress terminal task_notification while keeping task side events enabled', async () => {
     vi.mocked(runSubagent).mockResolvedValueOnce({
       textContent: 'done',
@@ -4044,6 +4211,9 @@ describe('runAgent', () => {
     ).toBe(false);
   });
 
+  // 【補足】子のツール呼び出しがエラーで完了したとき、buildSubagentRegistries() に渡されたコールバック onCompletedToolCall 経由で
+  // 進捗トラッカーの表示（updateToolDisplay）が更新されること。説明文はフルパス '/project/xxx.txt' ではなく
+  // プロジェクト相対に正規化した 'xxx.txt' になる。runAgent() が登録したコールバックを mock.calls から取り出して直接呼んでいる。
   it('uses normalized request metadata for errored completed tool display', async () => {
     vi.mocked(runSubagent).mockResolvedValueOnce({
       textContent: 'done',

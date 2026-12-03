@@ -12,6 +12,11 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 
+// 【補足】このファイルの役割: 「ローカルディレクトリの取り込み」機能で、利用者が指定したサーバー上のディレクトリが
+// 取り込み可能か検証し、一覧表示用のディレクトリ一覧を作るヘルパー。
+// 主な利用元: WorkspaceCreationStore（取り込み作成・ディレクトリ一覧）、WorkspaceCreationRoots（取り込みルートの確認）。
+// 安全のため、サーバーの非公開領域（状態ディレクトリ stateDirectory、作成ルート workspaceCreationRoot）の中や、
+// それらを含む親ディレクトリは選べないようにしている（privateRoots）。
 final class WorkspaceLocalDirectories {
     private final List<Path> privateRoots;
 
@@ -25,6 +30,9 @@ final class WorkspaceLocalDirectories {
         }
     }
 
+    // 【補足】指定パスを検証して実パス（toRealPath）を返す。条件: 絶対パス、シンボリックリンクでない、制御文字なし、
+    // 読み取り・実行可能なディレクトリ、パス中に予約名（.git / .qwen-child-workspaces）を含まない、非公開領域の外。
+    // 満たさなければ 400 invalid_local_directory。
     Path project(String value) {
         try {
             Path requested = Path.of(value);
@@ -48,6 +56,10 @@ final class WorkspaceLocalDirectories {
         }
     }
 
+    // 【補足】取り込んだプロジェクトに対するストレージのルートを決める。既定はプロジェクトの親ディレクトリ。
+    // 祖先に .git を持つディレクトリ（Git リポジトリ）があれば、最も外側のリポジトリの親ディレクトリをルートにする。
+    // 例: /home/u/repo/.git があり /home/u/repo/sub を取り込むと、ルートは /home/u（cwdRelative は repo/sub）。
+    // 【推測】リポジトリ全体と、その横に作られる子ワークスペース等を同じストレージで扱うため。
     Path root(Path project) {
         Path root = project.getParent();
         for (Path ancestor = project; ancestor != null; ancestor = ancestor.getParent()) {
@@ -62,10 +74,13 @@ final class WorkspaceLocalDirectories {
         return root;
     }
 
+    // 【補足】ストレージのルートとして使う場合は、非公開領域の中だけでなく、非公開領域を含む親も拒否する。
     void requireStorageRoot(Path root) {
         requirePublic(root, true);
     }
 
+    // 【補足】指定ディレクトリ（空ならホームディレクトリ）直下の、取り込み可能なサブディレクトリ一覧を返す。
+    // 最大 1024 エントリを走査し、表示は 100 件まで（超えたら truncated=true）。
     WorkspaceCreationStore.DirectoryPage directories(String value) {
         Path directory = project(value.isBlank() ? System.getProperty("user.home") : value);
         List<WorkspaceCreationStore.Directory> children = new ArrayList<>();
@@ -99,6 +114,7 @@ final class WorkspaceLocalDirectories {
         return new WorkspaceCreationStore.DirectoryPage(directory.toString(), ".", children, truncated);
     }
 
+    // 【補足】path が非公開領域の配下なら拒否。importing=true のときは、path が非公開領域を含む（親である）場合も拒否する。
     private void requirePublic(Path path, boolean importing) {
         for (Path configured : privateRoots) {
             try {

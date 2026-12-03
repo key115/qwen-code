@@ -11,6 +11,19 @@ import type { GeneratedDocument } from '../contracts.js';
 import type { CaptureResult, ViewState, ViewStateHost } from './controller.js';
 import type { UiEffect } from './runtime-contract.js';
 
+// 【補足】このファイルの役割: main.ts（MCP App のエントリポイント。カードの外枠 UI・ホストとの通信・
+// 「分析を続ける」送信・状態保存・コピー/ダウンロードを担当）の結合テスト。DOM は jsdom で、
+// 実際の src/app/index.html を読み込んでから main.ts を import して起動する。
+// モックの方針:
+//   - @modelcontextprotocol/ext-apps の App（ホストとの通信クライアント）は偽物 bridge に置き換え、
+//     sendMessage / updateModelContext / request / downloadFile の呼ばれ方を検証する
+//   - ViewSurface / ViewController は本物を継承したサブクラスに差し替え、main.ts が渡したコールバック
+//     （onStatus・onDocument・onEvent・stateHost・onEffect）を presentation に横取りして、テストから直接呼べるようにする
+//   - captureSnapshot() だけはテストが返り値を決められるようにする
+//   - Worker は undefined にして、生成 JS は実行しない（外枠の振る舞いだけを検証する）
+
+// 【補足】vi.hoisted() は vi.mock() のファクトリより先に評価されるので、ファクトリ内から参照する共有オブジェクトを
+// ここで作る（vi.mock は import より前に巻き上げられるため、通常の const は未初期化で参照できない）。
 const presentation = vi.hoisted(() => ({
   onStatus: undefined as ((state: ViewState) => void) | undefined,
   onDocument: undefined as ((document: GeneratedDocument) => void) | undefined,
@@ -26,6 +39,7 @@ const presentation = vi.hoisted(() => ({
       }) => void)
     | undefined,
 }));
+// 【補足】ViewSurface の第 2 引数（ユーザー操作の通知コールバック）を横取りし、テストから「ユーザーが操作した」ことを再現できるようにする。
 vi.mock('./surface.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./surface.js')>();
   return {
@@ -38,6 +52,8 @@ vi.mock('./surface.js', async (importOriginal) => {
     },
   };
 });
+// 【補足】ViewController のコンストラクター引数（main.ts が渡すコールバック群）を横取りし、
+// captureSnapshot() の結果をテスト側で自由に決められるようにする。
 vi.mock('./controller.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./controller.js')>();
   return {
@@ -59,6 +75,9 @@ vi.mock('./controller.js', async (importOriginal) => {
   };
 });
 
+// 【補足】ホスト通信クライアント（App）の偽物。addEventListener で登録されたハンドラーは events に保存し、
+// テストから bridge.events.get('toolresult')!(...) のように呼んでホストからのイベントを再現する。
+// onteardown（ホストによる App 破棄）のハンドラーも保存する。
 const bridge = vi.hoisted(() => ({
   events: new Map<string, (value?: unknown) => void>(),
   connect: vi.fn(),
@@ -95,6 +114,7 @@ const input = {
   css: '',
   javascript: '',
 };
+// 【補足】DOM 参照のヘルパーと、ViewController からの状態通知を模す present()（既定は ready・表示可能）。
 const text = (id: string) => document.getElementById(id)!.textContent;
 const frame = () => document.getElementById('view') as HTMLIFrameElement;
 const stop = () => document.getElementById('stop') as HTMLButtonElement;
@@ -107,6 +127,9 @@ function present(state: Partial<ViewState>) {
   });
 }
 
+// 【補足】毎回 main.ts を新しく import し直す（モジュールレベルの状態をリセットするため vi.resetModules()）。
+// 既定のホストは Web Shell（qwen-code-web-shell）でメッセージ送信に対応、モデルコンテキスト更新は非対応、
+// captureSnapshot は 'not-ready'。Worker を undefined にして生成 JS の実行を止める。
 beforeEach(async () => {
   vi.resetModules();
   vi.clearAllMocks();
@@ -141,6 +164,8 @@ const capture = (value = '8'): Extract<CaptureResult, { ok: true }> => ({
   },
   rejectedEvents: 0,
 });
+// 【補足】ready(): ドキュメント受信を通知し、captureSnapshot が「状態通知 → value '8' のスナップショット」を返すようにして ready 状態にする。
+// deferred(): テストから解決/拒否のタイミングを制御できる Promise（sendMessage の応答待ちを再現する）。
 function ready() {
   presentation.onDocument!(parseToolResult(createShowResult(input)));
   presentation.capture.mockImplementation(() => {
@@ -159,6 +184,7 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
+// 【補足】ホストのコンテキスト（ロケールなど）を変えて App を起動し直す。teardown → モジュール再読み込み → 接続完了待ち。
 async function reconnect(context: Record<string, unknown>) {
   await bridge.onteardown!();
   vi.resetModules();
@@ -176,7 +202,9 @@ const interact = () =>
     checked: false,
   });
 
+// 【補足】「チャットを続けるだけで、変更した値が次のメッセージに添付される」機能（updateModelContext）の検証。
 describe('keep chatting with the applied values', () => {
+  // 【補足】モデルコンテキスト更新（updateModelContext）に対応したホストとして App を起動し直す。
   async function withContextHost() {
     await bridge.onteardown!();
     vi.resetModules();
@@ -189,6 +217,8 @@ describe('keep chatting with the applied values', () => {
     await Promise.resolve();
   }
 
+  // 【補足】ユーザーが操作した後の状態通知で、デバウンス（800 ms）後に 'context' モードの本文が送られること。
+  // 同じ値のままなら再送しないことも確認する（実時間で 1.2 秒待つ）。
   it('offers the applied values as model context after the user changes them', async () => {
     await withContextHost();
     ready();
@@ -204,11 +234,13 @@ describe('keep chatting with the applied values', () => {
     expect(request.content[0].text).toContain('attached to their message');
     expect(request.content[0].text).toContain('"value": "8"');
     // The capture it made publishes again; unchanged values are not resent.
+    // （取得処理自体が状態通知を再度発行するが、値が変わっていないので再送されない）
     present({});
     await new Promise((resolve) => setTimeout(resolve, 1200));
     expect(bridge.updateModelContext).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】ユーザーが一度も操作していなければ、初期値をコンテキストとして送らない（会話に不要な情報を足さない）。
   it('does not offer context before the user interacts', async () => {
     await withContextHost();
     ready();
@@ -217,6 +249,7 @@ describe('keep chatting with the applied values', () => {
     expect(bridge.updateModelContext).not.toHaveBeenCalled();
   });
 
+  // 【補足】非対応ホストでは送らず、説明文にも「チャットを続けて」の案内を出さない。
   it('does not offer context to hosts without model context support', async () => {
     ready();
     interact();
@@ -227,7 +260,9 @@ describe('keep chatting with the applied values', () => {
   });
 });
 
+// 【補足】カードの外枠（タイトル・状態表示・ボタン等）の表示と多言語化の検証。
 describe('card frame', () => {
+  // 【補足】ホストのロケールが zh-CN なら外枠の文言を簡体字中国語にし、html 要素の lang も設定する。
   it('uses the host locale for its own text', async () => {
     await reconnect({ locale: 'zh-CN' });
     expect(text('title')).toBe('交互视图');
@@ -239,6 +274,7 @@ describe('card frame', () => {
     expect(document.documentElement.lang).toBe('zh-CN');
   });
 
+  // 【補足】hostcontextchanged イベントで、起動後でも言語を切り替える。
   it('switches language when the host context changes', async () => {
     ready();
     expect(text('stop')).toBe('Stop');
@@ -248,6 +284,8 @@ describe('card frame', () => {
     expect(text('status')).toBe('已应用最新更新');
   });
 
+  // 【補足】App 自身のエラー文（時間制限超過など）は翻訳するが、生成コード由来のスクリプトエラーはそのまま表示する
+  // （モデルに修正を依頼するとき原文が必要なため）。
   it('localizes the frame’s own failures but not the document’s', async () => {
     await reconnect({ locale: 'zh-CN' });
     ready();
@@ -269,6 +307,7 @@ describe('card frame', () => {
     );
   });
 
+  // 【補足】ビュー表示前に停止した場合はオーバーレイではなく注意文で「開き直せば再開できる」と案内する。
   it('says how to start again when stopped before the view appeared', () => {
     present({ phase: 'stopped', viewAvailable: false });
     expect(document.getElementById('stopped')!.hidden).toBe(true);
@@ -276,6 +315,7 @@ describe('card frame', () => {
     expect(text('notice')).toBe('Reopen the view to start it again.');
   });
 
+  // 【補足】表示済みのビューを停止したら、入力がまだ動くように見えないよう停止オーバーレイを重ねる。
   it('overlays a stopped view instead of leaving its controls looking live', () => {
     ready();
     present({ phase: 'stopped', viewAvailable: true });
@@ -283,6 +323,7 @@ describe('card frame', () => {
     expect(text('stopped-title')).toBe('This view is stopped.');
   });
 
+  // 【補足】要約の折りたたみ/展開ボタン。展開中に幅が広がって折りたたんでも収まるようになったら、ボタン自体を隠す。
   it('toggles the collapsed summary', () => {
     ready();
     const toggle = document.getElementById(
@@ -295,6 +336,7 @@ describe('card frame', () => {
     expect(toggle.getAttribute('aria-expanded')).toBe('true');
     expect(toggle.textContent).toBe('Show less');
     // Widened while expanded: the collapsed summary now fits.
+    // （展開中に幅が広がり、折りたたんだ状態でも要約が収まるようになった状況を模す）
     Object.defineProperty(summary, 'scrollHeight', { value: 39 });
     Object.defineProperty(summary, 'clientHeight', { value: 39 });
     toggle.click();
@@ -303,7 +345,10 @@ describe('card frame', () => {
   });
 });
 
+// 【補足】ホスト（Web Shell）ではユーザーが送信前にメッセージをレビューする。そのレビュー結果
+// （_meta の 'qwen-code/message-review'）に応じた表示の検証。
 describe('review outcomes reported by the host', () => {
+  // 【補足】キャンセル・期限切れ・失敗は「送られていない」ことが確定しているので、元のボタンに戻して再試行可能にする。
   it.each([
     ['cancelled', 'Not sent.'],
     ['expired', 'The review timed out. Nothing was sent.'],
@@ -325,6 +370,8 @@ describe('review outcomes reported by the host', () => {
     },
   );
 
+  // 【補足】1 回目が「受理されたか確認できない」結果だった後、2 回目がキャンセルされても、
+  // 「前の要求がまだ処理中かもしれない」警告と「セッションを確認してから再レビュー」ボタンは残す（二重送信の注意を消さない）。
   it('keeps an earlier attempt’s warning when a retry is not sent', async () => {
     bridge.sendMessage.mockResolvedValueOnce({ isError: true });
     ready();
@@ -349,6 +396,7 @@ describe('review outcomes reported by the host', () => {
     );
   });
 
+  // 【補足】ホストが理由（'qwen-code/message-error'）を返した場合は「送られていません。」に続けて表示する。
   it('shows why the host did not send the values', async () => {
     bridge.sendMessage.mockResolvedValue({
       isError: true,
@@ -368,6 +416,7 @@ describe('review outcomes reported by the host', () => {
     expect(continuation().disabled).toBe(false);
   });
 
+  // 【補足】未知の結果（送信後の不明な状態）は、送られた可能性があるので「確認できない」警告として扱う。
   it('keeps the unconfirmed warning for outcomes after dispatch', async () => {
     bridge.sendMessage.mockResolvedValue({
       isError: true,
@@ -384,10 +433,14 @@ describe('review outcomes reported by the host', () => {
   });
 });
 
+// 【補足】ビューがエラーになったとき「アシスタントにこのビューの修正を依頼」ボタンでセッションへエラーを送る機能の検証。
 describe('ask the session to fix a failed view', () => {
   const error =
     "Script error: ReferenceError: 'total' is not defined (line 3, column 7).";
 
+  // 【補足】エラー時はボタンが「修正を依頼」に変わるが、クリックされるまで送らない。連打しても送信は 1 回だけ、
+  // パラメーターの取得（capture）も行わない。本文にはタイトル・エラー文・再表示に使うツール名 generated_ui_show が入る。
+  // 受理後もボタンは無効のまま（同じエラーで重複依頼しない）。
   it('offers the error for review and sends it only on explicit activation', async () => {
     const pending = deferred();
     bridge.sendMessage.mockReturnValue(pending.promise);
@@ -414,6 +467,7 @@ describe('ask the session to fix a failed view', () => {
     expect(continuation().disabled).toBe(true);
   });
 
+  // 【補足】受理を確認できなかった場合は、セッションを確認したうえで再レビューできるようボタンを有効に戻す。
   it('lets the user review again after an unconfirmed request', async () => {
     bridge.sendMessage.mockResolvedValue({ isError: true });
     ready();
@@ -427,6 +481,7 @@ describe('ask the session to fix a failed view', () => {
     expect(continuation().disabled).toBe(false);
   });
 
+  // 【補足】ホストやブラウザ側の問題（生成コードのせいではない）は、モデルに直させても意味がないので修正依頼を出さない。
   it.each([
     'The interactive host is unavailable. Use the summary.',
     'This browser cannot run the view. Use the summary.',
@@ -438,6 +493,7 @@ describe('ask the session to fix a failed view', () => {
     expect(bridge.sendMessage).not.toHaveBeenCalled();
   });
 
+  // 【補足】Web Shell 以外のホスト（送信前レビューが無い）では修正依頼を出さない。ユーザーの確認なしにメッセージを送らないため。
   it('does not offer a fix without message review', async () => {
     await bridge.onteardown!();
     vi.resetModules();
@@ -449,7 +505,14 @@ describe('ask the session to fix a failed view', () => {
   });
 });
 
+// 【補足】「現在のパラメーターで分析を続ける」ボタン（continueWithParameters）の検証。
 describe('continue analysis from the trusted App', () => {
+  // 【補足】主な確認点:
+  //   1. クリックされるまで capture しない。連打（click() と合成 MouseEvent）しても capture・送信は 1 回だけ
+  //   2. 送信本文はユーザーロールのテキスト 1 件で、値とタイトルを含むが要約（モデル自身が書いた文）は含まない
+  //   3. タイムアウト 210 秒、中断シグナル付き
+  //   4. 送信後に値が変わっても、送ったメッセージ本文は変わらない（凍結）。応答待ちの間ボタンは無効
+  //   5. 受理されたら「受理済み、まだ実行中かもしれない」と表示し、再びクリックすると新しい値（12）で送れる
   it('captures only on explicit activation, freezes text and locks repeated activation', async () => {
     const pending = deferred();
     bridge.sendMessage.mockReturnValue(pending.promise);
@@ -489,6 +552,7 @@ describe('continue analysis from the trusted App', () => {
     );
   });
 
+  // 【補足】ready 以外の状態ではボタンが無効で、クリックしても capture も送信もしない。
   it.each([
     'waiting',
     'starting',
@@ -504,6 +568,8 @@ describe('continue analysis from the trusted App', () => {
     expect(bridge.sendMessage).not.toHaveBeenCalled();
   });
 
+  // 【補足】ボタン表示は ready でも、クリック時の capture で実はまだ送れない（dirty / busy / not-ready）と分かった場合は、
+  // 送らずに「パラメーターの準備ができていない」と表示する（表示の状態を信用せずクリック時に再確認する）。
   it.each(['dirty', 'busy', 'not-ready'] as const)(
     'rechecks %s when a ready button is stale',
     (reason) => {
@@ -515,6 +581,7 @@ describe('continue analysis from the trusted App', () => {
     },
   );
 
+  // 【補足】本文が 16 KiB を超える場合は、ホストへ送る前（RPC 前）に拒否して理由を表示し、ボタンは有効のまま。
   it('rejects an oversized complete message before RPC', () => {
     ready();
     const large = {
@@ -536,6 +603,8 @@ describe('continue analysis from the trusted App', () => {
     expect(continuation().disabled).toBe(false);
   });
 
+  // 【補足】isError の結果や通信エラー（reject）で受理を確認できなかった場合は、二重送信の可能性を警告し、
+  // 状態通知だけでは自動再送しない。ユーザーが明示的にもう一度クリックしたときに新しい値で再送する。
   it.each(['result', 'rejection'] as const)(
     'requires an explicit fresh review after an unconfirmed %s',
     async (kind) => {
@@ -563,6 +632,9 @@ describe('continue analysis from the trusted App', () => {
     },
   );
 
+  // 【補足】送信の応答待ち中にカードが終端（停止ボタン・エラー・ツール取り消し・ページ離脱・ホストによる破棄）したら、
+  // AbortSignal で待ちを打ち切り、「（中断しても）送信済みの要求は取り消されない」と表示する。
+  // その後に遅れて成功応答が来ても表示を変えず、ボタンは無効のまま。
   it.each(['stop', 'error', 'toolcancelled', 'pagehide', 'teardown'])(
     'aborts waiting and ignores late success after %s',
     async (reason) => {
@@ -589,6 +661,7 @@ describe('continue analysis from the trusted App', () => {
     },
   );
 
+  // 【補足】capture の最中に同期的にエラー状態が通知された場合でも送信せず、「送信済み」と誤表示しないこと（再入の考慮）。
   it('handles a terminal status published synchronously during capture', () => {
     ready();
     presentation.capture.mockImplementation(() => {
@@ -604,6 +677,7 @@ describe('continue analysis from the trusted App', () => {
     expect(text('continuation-status')).not.toContain('already sent');
   });
 
+  // 【補足】受理された後にカードを停止しても「受理済み」の表示は残す（停止で送信が取り消されたように見せない）。
   it('preserves accepted semantics when the card subsequently stops', async () => {
     ready();
     continuation().click();
@@ -615,6 +689,8 @@ describe('continue analysis from the trusted App', () => {
     expect(continuation().disabled).toBe(true);
   });
 
+  // 【補足】ホスト接続中・Web Shell 以外のホスト・テキスト送信非対応のホストでは、ビューの操作や停止はできるが、
+  // 「分析を続ける」は無効で送信しない。
   it.each(['connecting', 'other-host', 'no-text'])(
     'keeps local interaction available but does not send with %s',
     async (mode) => {
@@ -636,6 +712,8 @@ describe('continue analysis from the trusted App', () => {
     },
   );
 
+  // 【補足】状態通知のたびに同じ送信状態のテキストを書き直さない（MutationObserver で DOM 変更が 0 件であることを確認）。
+  // aria-live 領域が書き換わるとスクリーンリーダーが毎回読み上げてしまうため。
   it('does not announce unchanged continuation status on every view update', () => {
     bridge.sendMessage.mockReturnValue(deferred().promise);
     ready();
@@ -652,6 +730,7 @@ describe('continue analysis from the trusted App', () => {
     observer.disconnect();
   });
 });
+// 【補足】各テスト後に App を破棄し、pagehide を発火して進行中の処理を止め、グローバルのスタブと DOM を元に戻す。
 afterEach(async () => {
   await bridge.onteardown?.();
   globalThis.dispatchEvent(new Event('pagehide'));
@@ -659,7 +738,10 @@ afterEach(async () => {
   document.body.replaceChildren();
 });
 
+// 【補足】ホストから届いたツール結果（toolresult）の表示に関する検証。
 describe('generated view result presentation', () => {
+  // 【補足】structuredContent のタイトル・要約が、検証済みドキュメントの識別情報と一致しない（中継で改ざんされた可能性）場合は
+  // 表示せず、プレースホルダーのままエラーを表示する。検証されていない文言をカードに出さないため。
   it('does not present an identity-mismatched relay title or summary', () => {
     const result = createShowResult(input);
     result.structuredContent = {
@@ -673,6 +755,7 @@ describe('generated view result presentation', () => {
     expect(text('status')).toContain('does not match its identity');
   });
 
+  // 【補足】_meta（検証用のドキュメント本体）が無い結果は不正として扱い、生の要約も表示しない。
   it('does not present a raw summary when the snapshot is missing', () => {
     const result = createShowResult(input);
     delete result._meta;
@@ -682,6 +765,7 @@ describe('generated view result presentation', () => {
     expect(text('status')).toContain('Invalid or unsupported');
   });
 
+  // 【補足】停止・取り消し・ページ離脱・破棄の後に遅れてツール結果が届いても、表示を始めない。
   it.each(['stop', 'toolcancelled', 'pagehide', 'teardown'])(
     'ignores late presentation after %s',
     async (reason) => {
@@ -699,6 +783,8 @@ describe('generated view result presentation', () => {
     },
   );
 
+  // 【補足】Worker が使えない（このテストでは undefined）ブラウザでも、検証済みのタイトルと要約は表示し、
+  // 状態表示で「このブラウザではビューを実行できない」と伝える（要約だけでも情報は得られる）。
   it('retains verified text when the browser cannot start the runtime', async () => {
     bridge.events.get('toolresult')!(createShowResult(input));
     expect(text('title')).toBe(input.title);
@@ -709,7 +795,9 @@ describe('generated view result presentation', () => {
   });
 });
 
+// 【補足】ViewState（phase / lastUpdate / rejectedEvents）に応じた状態表示・注意文・iframe 表示の検証。
 describe('generated view interaction feedback', () => {
+  // 【補足】starting では iframe を隠して aria-busy、running では表示したまま aria-busy、ready で aria-busy を解除する。
   it('shows an available view while its queued work is still running', () => {
     present({ phase: 'starting', viewAvailable: false });
     expect(frame().hidden).toBe(true);
@@ -727,12 +815,14 @@ describe('generated view interaction feedback', () => {
     expect(text('status')).toBe('Latest update applied');
   });
 
+  // 【補足】dirty は「パラメーターが変わったのでビュー内で適用して」と表示し、「適用済み」とは言わない。
   it('explains unapplied parameters without presenting dirty as applied', () => {
     present({ phase: 'dirty' });
     expect(document.getElementById('status')!.dataset['state']).toBe('dirty');
     expect(text('status')).toContain('Parameters changed');
     expect(text('status')).not.toContain('applied');
     // The one-line status keeps its full text available as the title.
+    // （1 行に収まらない状態表示でも、title 属性で全文を確認できるようにしている）
     expect(document.getElementById('status')!.title).toBe(text('status'));
     expect(frame().hidden).toBe(false);
     expect(frame().getAttribute('aria-busy')).toBe('false');
@@ -741,6 +831,7 @@ describe('generated view interaction feedback', () => {
   it.each([
     ['superseded', 'An older update was skipped. Your newer inputs were kept.'],
     ['outdated', 'The displayed update may still use earlier parameters.'],
+    // 【補足】lastUpdate が superseded（古い更新を破棄した）/ outdated（古い値で更新した）なら対応する注意文を出す。
   ] as const)('shows the %s update notice', (lastUpdate, message) => {
     present({ phase: 'dirty', lastUpdate });
     expect(text('notice')).toBe(message);
@@ -748,6 +839,8 @@ describe('generated view interaction feedback', () => {
     expect(text('status')).toContain('Parameters changed');
   });
 
+  // 【補足】キュー満杯で拒否された操作がある（rejectedEvents > 0）なら、ready になっても「もう一度操作して」の注意文を残す。
+  // superseded の注意文は最新の更新が適用されたら消える。
   it('keeps rejected-interaction feedback when subsequent work becomes ready', () => {
     present({
       phase: 'running',
@@ -765,6 +858,7 @@ describe('generated view interaction feedback', () => {
     expect(document.getElementById('notice')!.hidden).toBe(false);
   });
 
+  // 【補足】停止・エラーでは停止ボタンを無効化し、操作に関する古い注意文を消して、状態表示に停止/エラー文を出す。
   it.each(['stopped', 'error'] as const)(
     'disables Stop and clears old interaction notices on %s',
     (phase) => {
@@ -792,6 +886,8 @@ describe('generated view interaction feedback', () => {
     },
   );
 
+  // 【補足】status / notice は aria-live="polite"（変化をスクリーンリーダーが読み上げる領域）なので、
+  // 表示文言が同じなら（rejectedEvents が 1→2 でも文言は同じ）DOM を書き換えないこと。
   it('does not rewrite live-region text when the rendered messages are unchanged', () => {
     const state = {
       phase: 'running',
@@ -816,11 +912,15 @@ describe('generated view interaction feedback', () => {
   });
 });
 
+// 【補足】ビュー状態の保存/読み込み（main.ts の stateHost。ホストへの独自リクエスト
+// qwen-code/generated-ui-state/load・save で実装）の検証。STATE はホストがこの拡張に対応していることを示す capability。
 describe('saved view state', () => {
   const STATE = { experimental: { 'qwen-code/generated-ui-state': {} } };
   const shown = () => parseToolResult(createShowResult(input));
   const methods = () => bridge.request.mock.calls.map(([request]) => request);
 
+  // 【補足】読み込みのタイムアウトは 35 秒（STATE_LOAD_TIMEOUT_MS）なので、16 秒後の応答でも復元できること。
+  // 偽タイマー（useFakeTimers）で時間を進め、request に渡された timeout を使って擬似的なタイムアウトも再現している。
   it('restores state when the host responds after 15 seconds', async () => {
     vi.useFakeTimers();
     try {
@@ -847,6 +947,8 @@ describe('saved view state', () => {
     }
   });
 
+  // 【補足】load は JSON 文字列に変換して返し、save は JSON を解析した値をホストに送る。
+  // ホストが保存できる場合、「ページを更新すると未保存の変更は失われる」注意文は保存した時点で取り下げる。
   it('loads through the host and then sends each state to it', async () => {
     bridge.getHostCapabilities.mockReturnValue(STATE);
     bridge.request.mockResolvedValueOnce({ value: { items: [1] } });
@@ -868,6 +970,7 @@ describe('saved view state', () => {
     );
     presentation.stateHost!.save('{"items":[1,2]}');
     // The host reports what is kept, so the page-local notice is withdrawn.
+    // （保存される内容はホスト側が示すので、ページ内の注意文は取り下げる）
     expect(document.getElementById('local-notice')!.hidden).toBe(true);
     expect(methods()).toEqual([
       { method: 'qwen-code/generated-ui-state/load', params: {} },
@@ -889,6 +992,8 @@ describe('saved view state', () => {
       },
     ],
   ])(
+    // 【補足】ホストが状態保存に非対応、または cardId を持たない古い形式の結果では、null で開始し保存もしない
+    // （cardId が無いとどのカードの状態か区別できないため）。
     'starts without state and saves nothing when %s',
     async (_name, capabilities, document) => {
       bridge.getHostCapabilities.mockReturnValue(capabilities);
@@ -910,6 +1015,8 @@ describe('saved view state', () => {
       () =>
         bridge.request.mockResolvedValueOnce({ value: 'x'.repeat(16 * 1024) }),
     ],
+    // 【補足】読み込みが失敗（ホストのエラー、16 KiB 超）した場合は以後保存しない。
+    // 【推測】保存すると、読めなかった既存の状態を上書きして失ってしまうため（main.ts では load 成功時だけ canSaveState が立つ）。
   ])('does not save after a load where %s', async (_name, arrange) => {
     bridge.getHostCapabilities.mockReturnValue(STATE);
     arrange();
@@ -919,6 +1026,7 @@ describe('saved view state', () => {
   });
 });
 
+// 【補足】ViewController から渡された effect（コピー/ダウンロード）を、ホストの機能で実行する処理の検証。
 describe('copy and download from a click', () => {
   const copy: UiEffect = { kind: 'copy', text: 'Total: 12.30' };
   const download: UiEffect = {
@@ -929,6 +1037,8 @@ describe('copy and download from a click', () => {
   };
   const notice = () => document.getElementById('notice')!;
 
+  // 【補足】コピーは独自リクエスト qwen-code/generated-ui-copy/write、ダウンロードは標準の downloadFile で
+  // file:/// URI（ファイル名は URL エンコード、拡張子 .csv を付与）として依頼する。
   it('asks the host to perform each effect it offers', async () => {
     bridge.getHostCapabilities.mockReturnValue({
       downloadFile: {},
@@ -960,6 +1070,8 @@ describe('copy and download from a click', () => {
     expect(notice().hidden).toBe(true);
   });
 
+  // 【補足】ファイル名の拡張子は MIME タイプに合わせる。'run.bat' は text/plain なので '.txt' を付ける
+  // （【推測】実行ファイルとして扱われないようにするため）。'notes.MD' は大文字小文字を区別せず .md と判定し、そのまま使う。
   it('gives every downloaded name the extension of its type', () => {
     bridge.getHostCapabilities.mockReturnValue({ downloadFile: {} });
     ready();
@@ -979,6 +1091,7 @@ describe('copy and download from a click', () => {
     ).toEqual(['file:///run.bat.txt', 'file:///notes.MD']);
   });
 
+  // 【補足】対になっていないサロゲート（\uD83D 単独）は encodeURIComponent が例外を投げるので、置換文字 U+FFFD にしてからエンコードする。
   it('encodes a download name containing an unpaired surrogate', () => {
     bridge.getHostCapabilities.mockReturnValue({ downloadFile: {} });
     ready();
@@ -997,6 +1110,7 @@ describe('copy and download from a click', () => {
     });
   });
 
+  // 【補足】ホストが対応していない effect（ここではコピー）は実行せず、注意文で伝える。対応している effect の実行で注意文は消える。
   it('says so when the host cannot copy or download', () => {
     bridge.getHostCapabilities.mockReturnValue({ downloadFile: {} });
     ready();
@@ -1009,6 +1123,7 @@ describe('copy and download from a click', () => {
     expect(notice().hidden).toBe(true);
   });
 
+  // 【補足】effectDropped（値が変わったので古い effect を破棄した）なら、もう一度クリックするよう案内する。
   it('says a dropped effect needs another click', () => {
     ready();
     present({ effectDropped: true });

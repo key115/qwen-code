@@ -10,12 +10,24 @@ import {
   type ViewSpecV1,
 } from './view-spec.js';
 
+// 【補足】このファイルの役割: view-spec.ts の viewSpecSchema（zod スキーマ）のテスト。
+// ViewSpec は「テスト失敗レポートをどんな画面構成で表示するか」を AI エージェント等が
+// 指定する JSON で、summary / status-counts / failure-list / evidence / hypothesis-groups の
+// 5 種類のセクションだけを許す「限定されたカタログ（bounded catalog）」になっている。
+// 任意 HTML・URL・コマンド等を入れられると UI 側で危険なので、スキーマで厳しく弾く。
+// app-contract.ts / report-query.ts がこのスキーマで外部入力を検証する。
+// ここでは「許すべきもの」「拒否すべきもの」「サイズ上限の境界値」「正規化された直列化順」を確認する。
+
+// 【補足】テスト用の共通データ。reportId は 'r1_' + 64 桁の16進風文字列という正規の形式。
+// `as const` はリテラル型として固定する TypeScript 構文（Java の final より強く、値の型自体が 'failure-list' 等になる）。
+
 const reportId = `r1_${'a'.repeat(64)}`;
 const list = {
   kind: 'failure-list',
   groupBy: 'file',
   columns: ['path', 'title', 'status', 'duration'],
 } as const;
+// 【補足】5 種類すべてのセクションを含む妥当な ViewSpec を毎回新しく作る（テスト間で破壊的変更が漏れないように関数にしている）。
 function view(): ViewSpecV1 {
   return {
     schemaVersion: 1,
@@ -40,6 +52,8 @@ function view(): ViewSpecV1 {
 }
 
 describe('bounded view catalog', () => {
+  // 【補足】正常系: セクション順の入れ替え、列順の入れ替え、同じ失敗 ID を複数の仮説グループが参照すること
+  // （仮説は排他的でなくてよい）がすべて許可されることを確認する。
   it('allows all five sections, reordered columns and overlapping hypotheses', () => {
     const value = view();
     value.sections.reverse();
@@ -61,6 +75,11 @@ describe('bounded view catalog', () => {
     ).toMatchObject({ sections: [{ columns: ['duration', 'title'] }] });
   });
 
+  // 【補足】異常系の表駆動テスト（it.each）。妥当な view() に変更を上書きし、すべて拒否されることを確認する。
+  // 例: 未知バージョン、不正な reportId、未知キー（url / command / html）、空セクション、
+  // failure-list が無い構成、同種セクションの重複、空・重複・未知の列、未知の groupBy、
+  // 512 文字超のフィルタ、形式不正の失敗 ID（'f00' のような先頭ゼロ）、空の仮説グループ。
+  // 【補足】'%j' はテスト名に引数を JSON で埋め込む vitest の書式指定。
   it.each([
     { schemaVersion: 2 },
     { reportId: 'not-a-report' },
@@ -83,6 +102,8 @@ describe('bounded view catalog', () => {
     );
   });
 
+  // 【補足】仮説グループ単体の異常系: 空/空白のみ/長すぎるラベル、空/長すぎる仮説文、
+  // 空・重複・他レポート参照の failureIds、未知のキー（certainty）をすべて拒否する。
   it.each([
     { label: '' },
     { label: ' ' },
@@ -116,6 +137,9 @@ describe('bounded view catalog', () => {
     ).toBe(false);
   });
 
+  // 【補足】参照数の上限（MAX_VIEW_REFERENCES = 128）が全グループ合計で数えられることを確認する。
+  // 8 グループ × 16 件 = 128 件は OK、1 件足すと NG。重複 ID も別々に数える。
+  // 最後の push はグループ数を 9 にして MAX_HYPOTHESIS_GROUPS（8）超過で拒否されることを見ている。
   it('bounds references across groups, including overlapping IDs', () => {
     const groups = Array.from({ length: 8 }, () => ({
       label: 'Hypothesis',
@@ -135,6 +159,9 @@ describe('bounded view catalog', () => {
     expect(viewSpecSchema.safeParse(value).success).toBe(false);
   });
 
+  // 【補足】全体サイズ上限（MAX_VIEW_CHARS = 8000 文字）が「JSON に直列化した後の文字数」で
+  // 判定されることを境界値で確認する。'"' は JSON 化すると '\"' の 2 文字になるので、
+  // 仮説文の一部を '"' に置き換えてちょうど 8000 文字に調整 → OK、さらに 1 文字分増やす → NG。
   it('counts JSON escaping at the exact serialized character boundary', () => {
     const groups = Array.from({ length: 8 }, () => ({
       label: 'x'.repeat(120),
@@ -160,6 +187,9 @@ describe('bounded view catalog', () => {
     expect(viewSpecSchema.safeParse(value).success).toBe(false);
   });
 
+  // 【補足】parse の結果はキー順がスキーマ定義順に正規化される（zod が新しいオブジェクトを作るため）。
+  // 入力のキー順が逆でも同じ JSON 文字列になること、ただしセクションの並び順自体は変えないことを確認する。
+  // 正規化された直列化が必要なのは、サイズ判定や比較を入力のキー順に左右させないため【推測】。
   it('uses schema key order for canonical serialization without reordering sections', () => {
     const expected = viewSpecSchema.parse(view());
     const reordered = {

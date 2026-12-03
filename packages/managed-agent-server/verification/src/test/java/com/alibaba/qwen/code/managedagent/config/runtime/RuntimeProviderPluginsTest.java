@@ -35,6 +35,16 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 
+// 【補足】このファイルの役割: ランタイムプロバイダー（local-process / external-scratch / ssh-process / static など、
+// エージェントの実行環境を起動する実装）が「プラグイン」として本当に取り外し可能であることを検証するテスト。
+// プロバイダーは RuntimeProviderFactory の実装を ServiceLoader（META-INF/services による実装発見）で読み込む方式で、
+// RuntimeProviderRegistry が種別名 → ファクトリーの対応を管理する。
+// 検証のポイント:
+//   1. 組み込みプロバイダーの JAR/クラスをクラスパスから外しても、アプリ本体は動き、外したものだけ
+//      "Runtime provider is not installed" になる（本体がプロバイダーの具象クラスに直接依存していない）
+//   2. contracts だけに依存して別途コンパイルした独立 JAR（テスト用 fixture）を後から足すだけで、
+//      設定・プリフライト診断・Broker のライフサイクル（生成/close）に参加できる
+// 隔離した ClassLoader で読み込んだクラスはテスト本体の型と別物になるため、多くの呼び出しをリフレクションで行っている。
 class RuntimeProviderPluginsTest {
     private static final String FACTORY = "com.alibaba.qwen.code.runtimebroker.spi.RuntimeProviderFactory";
     private static final String REGISTRY = RuntimeProviderRegistry.class.getName();
@@ -43,6 +53,13 @@ class RuntimeProviderPluginsTest {
     static Path directory;
     private static Path plugin;
 
+    // 【補足】全テストの前に 1 回だけ、独立したプラグイン JAR を実行時にビルドする。
+    // 手順:
+    //   1. src/test/runtime-provider 配下の Java ソース（example.FixtureProvider / UnselectedProvider）を、
+    //      JDK 内蔵コンパイラ（javax.tools.ToolProvider）で contracts モジュールのクラスだけをクラスパスにしてコンパイル
+    //      （＝本体の内部実装に依存せず SPI だけで書けることの証明）
+    //   2. 生成クラスを fixture-provider.jar に詰める
+    //   3. META-INF/services/<RuntimeProviderFactory> に 2 つの実装クラス名を書き、ServiceLoader から発見できるようにする
     @BeforeAll
     static void buildIndependentPlugin() throws Exception {
         Path classes = Files.createDirectory(directory.resolve("classes"));
@@ -66,6 +83,13 @@ class RuntimeProviderPluginsTest {
         }
     }
 
+    // 【補足】組み込みプロバイダーの有無の組み合わせ（none / 各単体 / local+ssh / full / fixture）ごとに、
+    // そのプロバイダーだけを含む隔離 ClassLoader を作って検証する。各組み合わせで:
+    //   1. 含まれない種別は実装クラスが ClassNotFoundException、registry.require() が "not installed" で失敗。含まれる種別は取得できる
+    //   2. Broker 無効の既定設定なら validateRuntimeProvider() もワークスペースのプリフライト検査も
+    //      プロバイダー不要で通る（"Runtime Broker disabled" と報告される）
+    //   3. local / external / fixture の単体構成では、実際にファクトリーから provider を create → close でき、
+    //      状態ディレクトリ（uncreated-state）を生成時に勝手に作らないこと
     @Test
     void builtinProvidersAreTrulyOptionalOnTheApplicationClasspath() throws Exception {
         for (String selected : List.of("none", "local", "external", "ssh", "static", "local,ssh", "full", "fixture")) {
@@ -138,6 +162,12 @@ class RuntimeProviderPluginsTest {
         }
     }
 
+    // 【補足】独立 JAR のプロバイダー（種別 "fixture-http"）を通常のクラスパスに足したとき、本体の仕組みにそのまま乗ることを検証する:
+    //   1. provider-options.endpoint のような任意のプロバイダー固有オプションが Map として設定にバインドされる
+    //   2. プリフライト（起動前診断 ManagedAgentPreflight）でワークスペース検査は「ローカルディレクトリ不要」となり、
+    //      プロバイダー独自の診断項目（fixture-diagnostic, WARN）が結果に含まれる
+    //   3. EmbeddedRuntimeBroker の生成でプロバイダーが 1 回 create され、Broker の close で 1 回 close される
+    //      （FixtureProvider の static カウンタ created/closed で確認）
     @Test
     void independentJarSuppliesOptionsPreflightAndBrokerLifecycle() throws Exception {
         try (var loader = new URLClassLoader(new URL[]{plugin.toUri().toURL()}, getClass().getClassLoader())) {
@@ -174,6 +204,8 @@ class RuntimeProviderPluginsTest {
         }
     }
 
+    // 【補足】テストごとに一意な H2 インメモリ DB（DB_CLOSE_DELAY=-1 で接続が切れても DB を保持）にスキーマを作り、
+    // 本物の JDBC リポジトリで EmbeddedRuntimeBroker を組み立てるヘルパー。AgentStateStore はモック。
     private static EmbeddedRuntimeBroker broker(ManagedAgentProperties settings) {
         var source = new JdbcDataSource();
         source.setURL("jdbc:h2:mem:plugins-" + UUID.randomUUID()
@@ -184,6 +216,12 @@ class RuntimeProviderPluginsTest {
                 new JdbcRuntimeSessionRepository(source), new JdbcToolExecutionRepository(source));
     }
 
+    // 【補足】selected で指定したプロバイダーだけを含む隔離 ClassLoader を作る。
+    // テスト実行時のクラスパス（surefire.test.class.path）から、
+    //   - test-classes（テスト側のクラス）
+    //   - 選ばれていない種別の runtime-<kind>/target/classes や qwen-managed-agent-runtime-<kind>-*.jar
+    // を除外し、"fixture" のときは独立 JAR を追加する。親はプラットフォームローダーにして、
+    // アプリケーションのクラスパスから漏れて見えないようにしている。
     private static URLClassLoader isolated(String selected) throws Exception {
         var urls = new ArrayList<URL>();
         for (String entry : System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"))
@@ -202,10 +240,13 @@ class RuntimeProviderPluginsTest {
         return new URLClassLoader(urls.toArray(URL[]::new), ClassLoader.getPlatformClassLoader());
     }
 
+    // 【補足】隔離ローダー側のオブジェクトの setter（set + name）をリフレクションで呼ぶヘルパー。引数は boolean か String のみ想定。
     private static void set(Object target, String name, Object value) throws Exception {
         target.getClass().getMethod("set" + name, value instanceof Boolean ? boolean.class : String.class).invoke(target, value);
     }
 
+    // 【補足】スレッドのコンテキスト ClassLoader を一時的に差し替えて action を実行し、finally で必ず元に戻す。
+    // ServiceLoader などはコンテキストローダーを参照するため、隔離ローダーでの発見を再現するのに必要。
     private static void withContextLoader(ClassLoader loader, CheckedAction action) throws Exception {
         Thread thread = Thread.currentThread();
         ClassLoader previous = thread.getContextClassLoader();
@@ -217,6 +258,7 @@ class RuntimeProviderPluginsTest {
         }
     }
 
+    // 【補足】検査例外（checked exception）を投げられる Runnable 相当の関数型インターフェース。
     private interface CheckedAction {
         void run() throws Exception;
     }

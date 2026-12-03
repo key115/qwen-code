@@ -7,8 +7,32 @@ use serde_json::{json, Value};
 use crate::protocol::{Content, ToolResult};
 use crate::tool::{DispatchSessionIdentity, Tool, ToolDef, ToolRegistry};
 
+// 【補足】このファイルの役割:
+// 「Computer Use」形式の高水準 API（アプリ名で操作対象を指定し、get_app で取得した短い要素 ID で
+// クリック等を行う）を、ドライバー既存の低水準ネイティブツール（list_apps, list_windows,
+// get_window_state, click など、pid / window_id / element_token を直接指定するもの）へ変換する層。
+// 呼び出し元: crates/cua-driver-core/src/tool.rs の ToolRegistry。enable_computer_use() で
+// ComputerUseRuntime を作り、ツール呼び出しが「アプリ向け呼び出し」と判定されると
+// ComputerUseRuntime::invoke() に回す。
+// 主な処理の流れ（アプリ指定の場合、invoke_inner()）:
+// 1. 引数をツール仕様（JSON Schema）で検証する（validate）。
+// 2. list_apps でアプリ一覧を取り、"app" 指定に一致するアプリを 1 つに絞る（resolve_app）。
+// 3. セッション×アプリごとの状態（AppState）を取り出し、対象ウィンドウを選ぶ。
+// 4. 観測系（get_app / get_ax_state / get_screenshot 等）なら get_window_state を呼び、
+//    ネイティブ要素番号を短い連番 ID に振り直して表示し、ID → element_token の対応を保存する。
+// 5. 操作系（click 等）なら、ID から token を引いてネイティブツールを呼ぶ（act）。
+// scope:"desktop" の場合は desktop() で画面全体のスクリーンショット座標を実座標へ変換して操作する。
+// エラーはすべて computer_use_error 形式（code / reason / sent）で返す。sent は
+// 「OS へ入力を送ってしまったか」を表し、エージェントが再試行してよいかの判断材料になる。
+
+// 【補足】モデル（LLM）へ渡す画像 1 枚の上限サイズ（4MB）。これを超える PNG は JPEG に再圧縮する。
 const MAX_MODEL_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 
+// 【補足】Computer Use 用ツールのうち、そのプラットフォームにネイティブ実装が無いものを
+// ツール一覧に載せるための「プレースホルダー」。tool.rs の enable_computer_use() で登録される。
+// 実際のアプリ向け呼び出しは ComputerUseRuntime が処理するので、この invoke() に直接
+// 到達した場合は unsupported_on_platform を返す。`struct Entry(ToolDef)` はフィールド 1 つの
+// タプル構造体で、`self.0` で中身にアクセスする。
 pub(crate) struct Entry(ToolDef);
 
 impl Entry {
@@ -39,6 +63,12 @@ impl Tool for Entry {
     }
 }
 
+// 【補足】Computer Use の状態を保持するランタイム。
+// - apps: (セッション識別, アプリ識別子) → AppState。別セッション（トランスポート）同士で
+//   要素 ID が混ざらないようにセッション単位で分ける。
+// - desktops: セッション → 最後に取得したデスクトップのスクリーンショットの寸法（DesktopFrame）。
+// 外側の std::sync::Mutex は HashMap の出し入れだけに使い、各エントリは tokio::sync::Mutex
+// （await を挟んで保持できる非同期ロック）で包む。同じアプリへの操作が並行しても順番に処理される。
 #[derive(Default)]
 pub(crate) struct ComputerUseRuntime {
     apps: Mutex<HashMap<(DispatchSessionIdentity, String), Arc<tokio::sync::Mutex<AppState>>>>,
@@ -46,6 +76,11 @@ pub(crate) struct ComputerUseRuntime {
         Mutex<HashMap<DispatchSessionIdentity, Arc<tokio::sync::Mutex<Option<DesktopFrame>>>>>,
 }
 
+// 【補足】デスクトップのスクリーンショットの寸法情報。
+// - image: スクリーンショット画像のピクセル幅・高さ（例: Retina なら 2000x1000）。
+// - screen: OS の画面座標系の幅・高さ（例: 1000x500 ポイント）。
+// - scale: 表示倍率（例: 2.0）。
+// エージェントは画像上の座標で指示するので、map() で画面座標に換算する。
 #[derive(Clone, Copy)]
 struct DesktopFrame {
     image: [f64; 2],
@@ -74,6 +109,9 @@ impl DesktopFrame {
             .all(|n| n.is_finite() && *n > 0.0);
         valid.then_some(frame)
     }
+    // 【補足】input 内の x/y（キー名は引数で指定。drag なら from_x/from_y 等）を、画像座標から
+    // 画面座標へ書き換える。例: image 幅 2000・screen 幅 1000 なら x=1500 → 750。
+    // 画像の範囲外（負数や幅以上）の座標は invalid_arguments で拒否する。
     fn map(&self, input: &mut Value, x: &str, y: &str) -> Result<(), ToolResult> {
         for (axis, key) in [x, y].into_iter().enumerate() {
             let value = input[key]
@@ -92,6 +130,14 @@ impl DesktopFrame {
     }
 }
 
+// 【補足】セッション×アプリごとの観測状態。
+// - window: 現在の対象ウィンドウ (pid, window_id)。変わったら invalidate() で状態を捨てる。
+// - revision / lineage: 前回のアクセシビリティ観測のリビジョン ID と系統 ID。差分取得に使う。
+// - ids: ネイティブ要素番号 → エージェントに見せる短い連番 ID。
+// - next_id: 次に払い出す ID。
+// - tokens: 連番 ID → element_token（ネイティブ側で要素を特定するトークン）。
+// - screenshot: 現在のウィンドウのスクリーンショットを観測済みか（座標指定操作の前提条件）。
+// - last_action: 最後に操作した時刻。直後の観測で画面が落ち着くのを待つために使う。
 #[derive(Default)]
 struct AppState {
     window: Option<(u64, u64)>,
@@ -120,6 +166,13 @@ fn text(result: &ToolResult) -> String {
         .join("\n")
 }
 
+// 【補足】ネイティブツールの結果をチェックし、エラーなら Computer Use 形式のエラーに変換する。
+// 1. エラーでなければ Ok でそのまま返す。
+// 2. エラーコードを structured_content の code / refusal.code から取り、無ければメッセージ中の
+//    "コード:" 文字列から推定し、それも無ければ operation_failed とする。
+// 3. 要素トークンの失効系コードはまとめて element_stale に置き換える（再観測を促す）。
+// 4. sent（入力を送ったか）は、明示値があればそれを使い、無ければ「変更系の操作で、かつ送信前に
+//    拒否されたエラーではない」場合に true とみなす（不確実なときは送ったと仮定する安全側の判断）。
 fn checked(result: ToolResult, mutating: bool) -> Result<ToolResult, ToolResult> {
     if result.is_error != Some(true) {
         return Ok(result);
@@ -167,6 +220,9 @@ fn checked(result: ToolResult, mutating: bool) -> Result<ToolResult, ToolResult>
     ))
 }
 
+// 【補足】解決済みの pid / window_id を引数に加えた上でポリシー（crate::policy）による
+// ツール呼び出しの許可判定を行う。アプリ名指定のままでは対象プロセスが分からないため、
+// 解決後の具体的な対象でポリシーを評価する。
 fn authorize_app(
     name: &str,
     args: &Value,
@@ -184,6 +240,13 @@ fn authorize_app(
         .map_err(|reason| error("permission_denied", reason.to_string(), false))
 }
 
+// 【補足】ネイティブ呼び出しの前に、契約（cua_driver_contract）のツール仕様で引数を検証する。
+// 主なチェック:
+// - get_state 以外は「app 指定」か「scope:desktop」のどちらか一方だけ（key_down/key_up は desktop 必須）。
+// - desktop では element 指定は不可（座標のみ）。
+// - required フィールドの存在、未知フィールドの拒否、型・最小/最大値・enum・最小長/最小要素数。
+// - element と x/y の同時指定は不可。
+// ここで弾けばネイティブ側へ何も送らない（sent=false）ので、エージェントは安全に修正・再試行できる。
 fn validate(name: &str, args: &Value) -> Result<(), ToolResult> {
     let spec = cua_driver_contract::computer_use::tools()
         .into_iter()
@@ -257,6 +320,8 @@ fn validate(name: &str, args: &Value) -> Result<(), ToolResult> {
                         .is_some_and(|values| values.iter().all(Value::is_string))
             }
         };
+        // 【補足】`is_none_or(f)` は「None なら true、Some なら f の結果」。数値でない値や
+        // スキーマに制約が無い場合はチェックを素通りさせる書き方。
         let range = value.as_f64().is_none_or(|number| {
             schema["minimum"]
                 .as_f64()
@@ -295,6 +360,9 @@ fn validate(name: &str, args: &Value) -> Result<(), ToolResult> {
     Ok(())
 }
 
+// 【補足】絶対パスを比較用に正規化する。絶対パスでなければ None（アプリ名などとして扱う）。
+// Windows パス（"C:..." や "\\server..."）は区切りを "/" にし、大文字小文字を区別しないので小文字化する。
+// "." は除去、".." は一つ上へ戻る。例: "C:\\Apps\\..\\Editor.exe" → "c:/editor.exe"。
 fn normalized_path(value: &str) -> Option<String> {
     let windows = value.as_bytes().get(1) == Some(&b':') || value.starts_with("\\\\");
     if !value.starts_with('/') && !windows {
@@ -319,6 +387,9 @@ fn normalized_path(value: &str) -> Option<String> {
     Some(components.join("/").trim_end_matches('/').to_owned())
 }
 
+// 【補足】アプリの識別子（エージェントへ見せる "id" で、AppState のキーにも使う）を決める。
+// 優先順: 引数付き起動コマンド（opaque_launch）ならその文字列そのまま → 正規化した起動パス →
+// bundle_id → アプリ名。
 fn identity(app: &Value) -> String {
     let launch = app["launch_path"].as_str().unwrap_or_default();
     let bundle = app["bundle_id"].as_str().unwrap_or_default();
@@ -330,6 +401,9 @@ fn identity(app: &Value) -> String {
         .unwrap_or_else(|| app["name"].as_str().unwrap_or_default().to_owned())
 }
 
+// 【補足】Windows で launch_path が「実行ファイルパス + 引数」（例: "C:\\Editor.exe --Profile ABC"）の
+// ような、パスとして正規化してはいけない文字列かどうかを判定する。bundle_id が Windows の
+// 絶対パスで、launch_path がそれと異なる場合に true。
 fn opaque_launch(app: &Value) -> bool {
     let launch = app["launch_path"].as_str().unwrap_or_default();
     let bundle = app["bundle_id"].as_str().unwrap_or_default();
@@ -339,6 +413,11 @@ fn opaque_launch(app: &Value) -> bool {
         && launch != bundle
 }
 
+// 【補足】エージェントの "app" 指定（selector）に一致するアプリを一覧から 1 つ選ぶ。
+// - identity と完全一致すれば一致。
+// - selector が絶対パスなら、launch_path / bundle_id を正規化して比較する。
+// - それ以外は name / bundle_id と大文字小文字を無視して比較する。
+// 0 件なら app_not_found、2 件以上なら app_ambiguous（誤ったアプリを操作しないよう曖昧さを許さない）。
 fn resolve_app(apps: &Value, selector: &str) -> Result<Value, ToolResult> {
     if selector.trim().is_empty() {
         return Err(error(
@@ -387,6 +466,9 @@ fn resolve_app(apps: &Value, selector: &str) -> Result<Value, ToolResult> {
 }
 
 impl AppState {
+    // 【補足】ウィンドウ一覧から is_app_target=true のものがちょうど 1 つある場合だけ選ぶ。
+    // `let [window] = slice else {..}` はスライスパターンで「要素数がちょうど 1」を判定している。
+    // 対象ウィンドウが前回と変わったら invalidate() し、古い要素 ID が別ウィンドウで使われるのを防ぐ。
     fn select_window(&mut self, pid: u64, windows: &Value) -> Result<Value, ToolResult> {
         let selected = windows
             .as_array()
@@ -426,6 +508,8 @@ impl AppState {
         self.screenshot = false;
     }
 
+    // 【補足】ネイティブ要素番号に対応する連番 ID を返す（未登録なら新たに払い出す）。
+    // 同じ系統（lineage）の観測が続く間は同じ要素に同じ ID が割り当てられる。
     fn id(&mut self, native: u64) -> u64 {
         *self.ids.entry(native).or_insert_with(|| {
             self.next_id += 1;
@@ -433,6 +517,10 @@ impl AppState {
         })
     }
 
+    // 【補足】ネイティブの Markdown ツリーの各行の "[ネイティブ番号]" を "[連番 ID]" に書き換える。
+    // 例: "[100] button Save" → "[1] button Save"。行頭が空白または差分記号（+ - ~）の後に "[" が
+    // 来る行だけを対象にする。合計文字数が budget（max_text_chars）− 100 を超えそうになったら
+    // 打ち切り、続きを得る方法（force_full と大きな max_text_chars）を案内する 1 行を付ける。
     fn render(&mut self, raw: &str, budget: usize) -> String {
         let mut lines = Vec::new();
         let mut chars = 0;
@@ -473,6 +561,8 @@ impl AppState {
 }
 
 impl ComputerUseRuntime {
+    // 【補足】セッション終了時に、そのセッションのアプリ状態・デスクトップ状態を捨てる。
+    // tool.rs の enable_computer_use() で登録されたセッション終了フックから呼ばれる。
     pub(crate) fn clear_session(&self, session: &str) {
         self.apps
             .lock()
@@ -483,6 +573,9 @@ impl ComputerUseRuntime {
         });
     }
 
+    // 【補足】tool.rs の ToolRegistry から呼ばれる入口。内部では「エラーも ToolResult」として
+    // Result<ToolResult, ToolResult> で扱い（`?` で早期 return するため）、最後に Ok/Err の
+    // どちらでも中身の ToolResult を返す。
     pub(crate) async fn invoke(
         &self,
         registry: &ToolRegistry,
@@ -507,6 +600,9 @@ impl ComputerUseRuntime {
         if name == "get_state" {
             authorize_app(name, &args, None, None)?;
         }
+        // 【補足】call はネイティブツールを呼ぶ補助クロージャ。呼び出し元の session 引数を引き継ぐ。
+        // Box::pin は再帰的な async 呼び出し（ネイティブツールもレジストリ経由）で future の型サイズが
+        // 決まらない問題を避けるため。
         let session = args.get("session").cloned();
         let call = |name: &'static str, mut input: Value| {
             if let Some(session) = &session {
@@ -526,6 +622,7 @@ impl ComputerUseRuntime {
                     false,
                 )
             })?;
+        // 【補足】get_state: 特定アプリではなく、アプリ一覧とウィンドウ一覧の概要だけを返す。
         if name == "get_state" {
             let inventory = checked(call("list_windows", json!({})).await, false)?;
             let windows = inventory.structured_content.as_ref()
@@ -567,6 +664,8 @@ impl ComputerUseRuntime {
                 false,
             )
         })?;
+        // 【補足】(セッション, アプリ識別子) の状態を取り出す（無ければ既定値で作る）。外側の
+        // std Mutex はこの文の中だけで解放され、以降は各アプリ専用の非同期ロックを保持して処理する。
         let state = self
             .apps
             .lock()
@@ -575,6 +674,9 @@ impl ComputerUseRuntime {
             .or_default()
             .clone();
         let mut state = state.lock().await;
+        // 【補足】アプリが起動していない場合: 操作系は app_not_running で拒否（勝手に起動しない）。
+        // get_app だけはアプリを起動し、起動後の一覧からもう一度アプリを解決する。
+        // Windows は起動にアプリ名と起動パスの両方を渡す。
         if app["running"] == false || app["pid"].as_u64().unwrap_or(0) == 0 {
             state.invalidate();
             if name != "get_app" {
@@ -609,6 +711,9 @@ impl ComputerUseRuntime {
             .as_u64()
             .filter(|pid| *pid > 0)
             .ok_or_else(|| error("app_not_running", "The app has no running process.", false))?;
+        // 【補足】アクセシビリティ観測では、アプリの UI ツリーが準備できるまで待つ期限
+        // （AX_READINESS_BUDGET）を 1 つだけ決め、ウィンドウ選択とツリー取得の両方で共有する
+        // （それぞれが別々に待って合計時間が伸びるのを防ぐ）。操作系とスクリーンショットだけの場合は待たない。
         let readiness_deadline = (observing && name != "get_screenshot")
             .then(|| std::time::Instant::now() + crate::tool::AX_READINESS_BUDGET);
         let call = |name: &'static str, mut input: Value| {
@@ -625,6 +730,9 @@ impl ComputerUseRuntime {
             call("list_windows", json!({"pid":pid,"app_context":true})).await,
             false,
         )?;
+        // 【補足】直前に操作していた場合、観測の前に画面が落ち着くのを待つ。
+        // 操作から最大 400ms の間、50ms ごとにウィンドウ一覧を取り直し、2 回連続で変化なし
+        // かつ操作から 300ms 以上経過したら打ち切る。クリック直後の中途半端な状態を観測しないため。
         if observing {
             if let Some(action) = state.last_action.take() {
                 let deadline = action + std::time::Duration::from_millis(400);
@@ -657,6 +765,14 @@ impl ComputerUseRuntime {
         )?;
         let (pid, window_id) = state.window.expect("selected window");
         authorize_app(name, &args, Some(pid), Some(window_id))?;
+        // 【補足】観測系の処理:
+        // 1. max_text_chars（既定 12000、512〜1000000）を確認する。
+        // 2. get_window_state の引数を組み立てる。アクセシビリティを含む場合は observation_revision で
+        //    前回のリビジョンを渡し、差分取得を要求する（get_app、force_full 指定、初回は全量）。
+        // 3. 結果の lineage が変わったら ID 対応を捨て、element_token の対応表を作り直す。
+        // 4. スクリーンショットの有無を記録する（座標指定操作の前提）。
+        // 5. ツリーを連番 ID に書き換えて本文を作り、取得不完全・別スペース（off-space）の注意書きを先頭に付ける。
+        // 6. 生の elements 一覧は返さず、本文・メタデータ・画像だけを返す。
         if observing {
             let budget = args
                 .get("max_text_chars")
@@ -768,6 +884,8 @@ impl ComputerUseRuntime {
             );
             return Ok(result);
         }
+        // 【補足】操作系（要素 ID 指定）: 現在の観測で払い出した ID から element_token を引く。
+        // 見つからない（古い ID・別ウィンドウ・別セッション）なら、何も送らず element_stale を返す。
         if let Some(element) = args.get("element") {
             let token = element
                 .as_u64()
@@ -784,6 +902,8 @@ impl ComputerUseRuntime {
             state.last_action = Some(std::time::Instant::now());
             return self.act(registry, name, input, pid, window_id).await;
         }
+        // 【補足】座標指定の操作は、このウィンドウのスクリーンショットを観測済みであることが前提。
+        // 要素も座標も無いクリック系操作は対象不明として拒否する。
         if name == "drag" || args.get("x").is_some() || args.get("y").is_some() {
             if !state.screenshot {
                 return Err(error(
@@ -818,6 +938,13 @@ impl ComputerUseRuntime {
         self.act(registry, name, args, pid, window_id).await
     }
 
+    // 【補足】解決済みの pid / window_id を付けてネイティブ操作ツールを呼ぶ。
+    // 1. 高水準 API 専用の app / element 引数を取り除き、pid / window_id を設定する。
+    // 2. ネイティブツールが対応していれば app_context=true、delivery_mode="background"
+    //    （ユーザーの前面アプリを奪わずに入力する方式）を指定する。
+    // 3. click の key（修飾キー）はネイティブの modifier（配列）に変換する。
+    // 4. Windows/Linux でバックグラウンド入力が使えず、かつ未送信（sent=false）で拒否された場合だけ、
+    //    foreground（前面化して入力）で 1 回だけ再試行する。未送信なので二重入力にはならない。
     async fn act(
         &self,
         registry: &ToolRegistry,
@@ -859,6 +986,8 @@ impl ComputerUseRuntime {
         Self::acknowledge(result)
     }
 
+    // 【補足】操作結果をエージェント向けの簡潔な応答にする。効果が確認できた（Confirmed）なら本文は空、
+    // そうでなければ「送ったが未確認。再試行前に状態を確認せよ」と返す（二重操作の防止）。
     fn acknowledge(result: ToolResult) -> Result<ToolResult, ToolResult> {
         let result = checked(result, true)?;
         let confirmed = result
@@ -875,6 +1004,12 @@ impl ComputerUseRuntime {
         Ok(output)
     }
 
+    // 【補足】scope:"desktop"（画面全体）向けの処理。
+    // - get_screenshot: get_desktop_state で画面を撮り、大きすぎる PNG は JPEG に変換して 4MB 以内に収める。
+    //   画像の寸法を DesktopFrame としてセッションごとに保存する。
+    // - click 等の座標操作: 保存済みフレームが必須。現在の画面サイズ・倍率がフレームと異なれば
+    //   （ディスプレイ構成が変わった）フレームを捨てて再撮影を求める。一致すれば画像座標を画面座標へ変換する。
+    // - double_click / right_click はネイティブの click に count=2 / button="right" を付けて代用する。
     async fn desktop(
         &self,
         registry: &ToolRegistry,
@@ -917,6 +1052,8 @@ impl ComputerUseRuntime {
                     data, mime_type, ..
                 } = part
                 {
+                    // 【補足】Base64 は 3 バイトを 4 文字で表すので、文字列長が上限の 4/3 倍未満なら
+                    // デコードせずに上限以下と判断できる（無駄なデコードを避ける事前チェック）。
                     if mime_type == "image/png"
                         && data.len() >= MAX_MODEL_IMAGE_BYTES.div_ceil(3) * 4
                     {
@@ -1026,6 +1163,12 @@ mod tests {
     use crate::tool::TrustedInvocationEvidence;
     use std::time::Duration;
 
+    // 【補足】テストの全体像: 偽のネイティブツール（Native / Fixture）をレジストリに登録し、
+    // 高水準 API の呼び出しがどのネイティブツールにどんな引数で変換されるか、どの場合に
+    // ネイティブを呼ぶ前に拒否されるかを検証する。
+
+    // 【補足】app と desktop の排他、key（修飾キー）が文字列でも配列でも受け付けられ、数値配列は拒否、
+    // key_down は desktop 必須、といった引数検証を確認する。
     #[test]
     fn flat_schema_keeps_target_and_modifier_validation() {
         for args in [json!({}), json!({"app":"Fixture","scope":"desktop"})] {
@@ -1040,6 +1183,8 @@ mod tests {
         assert!(validate("key_down", &json!({"scope":"desktop","key":"shift"})).is_ok());
     }
 
+    // 【補足】送信前拒否に分類されるコード（not_settable）でも、ネイティブが明示的に sent=true を
+    // 返していればそれを優先することを確認する。
     #[test]
     fn explicit_dispatch_state_survives_error_classification() {
         let result = ToolResult::computer_use_error(
@@ -1051,6 +1196,8 @@ mod tests {
         assert_eq!(checked.structured_content.unwrap()["sent"], true);
     }
 
+    // 【補足】effect=refused のエラーでは sent が明示されていればその値、無ければ false になること、
+    // コードが保持されることを確認する。
     #[test]
     fn refused_keyboard_recovery_preserves_dispatch_evidence() {
         for explicit_sent in [None, Some(false), Some(true)] {
@@ -1073,6 +1220,9 @@ mod tests {
         }
     }
 
+    // 【補足】Fixture は偽ネイティブツール群の共有状態: 返すウィンドウ ID、画面幅、off-space フラグ、
+    // 呼ばれたツールと引数の記録（calls）、各呼び出し時の準備待ち期限（readiness）、デスクトップ画像。
+    // Native は ToolDef ごとに Fixture を参照し、ツール名に応じて固定の応答を返す偽ツール。
     #[derive(Default)]
     struct Fixture {
         window: Mutex<u64>,
@@ -1132,6 +1282,8 @@ mod tests {
             }
         }
     }
+    // 【補足】偽ツールを登録し Computer Use を有効化したレジストリと、Standard モードの認可コンテキストを作る。
+    // call() はトランスポートセッション ID を指定してツールを呼ぶ（セッション分離のテストに使う）。
     fn setup() -> (
         ToolRegistry,
         Arc<Fixture>,
@@ -1186,6 +1338,8 @@ mod tests {
             .invoke_with_context_and_evidence(name, args, context, evidence)
             .await
     }
+    // 【補足】4MB を超える（乱数で圧縮しにくくした）PNG が JPEG に変換されて上限内に収まり、画像の
+    // 寸法は変わらず、その画像座標 (1500,600) が画面座標 (750,300) に換算されることを確認する。
     #[tokio::test]
     async fn large_desktop_image_fits_model_budget_without_changing_coordinates() {
         let (registry, fixture, context) = setup();
@@ -1242,6 +1396,8 @@ mod tests {
             (Some(750.0), Some(300.0))
         );
     }
+    // 【補足】get_app ではウィンドウ選択とツリー取得が同じ準備待ち期限を共有し、list_apps は待たないこと、
+    // click と get_screenshot では待ち期限が設定されないことを確認する。
     #[tokio::test]
     async fn ax_observation_shares_one_readiness_deadline_but_input_and_screenshot_do_not_wait() {
         let (registry, fixture, context) = setup();
@@ -1287,6 +1443,9 @@ mod tests {
         }
         assert!(crate::tool::current_ax_readiness_deadline().is_none());
     }
+    // 【補足】デスクトップ操作の検証: 撮影前のクリックは拒否、撮影後は座標換算と修飾キー変換が行われる、
+    // 画像範囲外の座標は拒否、別セッション（desktop-b）は撮影済みとみなされない、画面幅が変わったら
+    // 再撮影を要求、さらにアプリ用のツール（list_apps 等）は一切呼ばれないこと。
     #[tokio::test]
     async fn desktop_maps_the_observed_frame_once_and_invalidates_changed_geometry() {
         let (mut registry, fixture, context) = setup();
@@ -1385,6 +1544,9 @@ mod tests {
             .any(|(name, _)| matches!(name.as_str(), "list_apps" | "get_window_state")));
     }
 
+    // 【補足】get_app でネイティブ番号 100 が ID 1 として表示され、生の elements は返さないこと。
+    // ウィンドウが 7→8 に変わると古い ID 1 は element_stale（未送信）で拒否され click は呼ばれない。
+    // 再観測後は新しい ID でクリックでき、ネイティブには window_id=8 と element_token が渡ることを確認する。
     #[tokio::test]
     async fn app_calls_resolve_in_the_driver_and_refuse_stale_ids_before_dispatch() {
         let (registry, fixture, context) = setup();
@@ -1453,6 +1615,8 @@ mod tests {
         assert!(action.get("element").is_none());
     }
 
+    // 【補足】ウィンドウが別の仮想デスクトップ（Space）にあり古い状態の可能性がある場合、
+    // すべての観測ツールで注意書きが本文とメタデータに残ることを確認する。
     #[tokio::test]
     async fn app_observation_preserves_off_space_warning_on_all_observation_routes() {
         let (registry, fixture, context) = setup();
@@ -1484,6 +1648,8 @@ mod tests {
             );
         }
     }
+    // 【補足】セッション a で観測した ID はセッション b では使えないこと、スキーマに無い引数
+    // （delivery_mode）はネイティブ呼び出し前に拒否されることを確認する。
     #[tokio::test]
     async fn app_state_is_transport_isolated_and_options_are_checked_before_native_calls() {
         let (registry, fixture, context) = setup();
@@ -1519,6 +1685,8 @@ mod tests {
         );
         assert_eq!(fixture.calls.lock().unwrap().len(), before);
     }
+    // 【補足】Windows の引数付き起動コマンドは識別子としてそのまま保持され、同名アプリ 2 つは
+    // 名前指定だと曖昧として拒否、パス指定（大文字小文字無視）なら一意に解決できることを確認する。
     #[test]
     fn app_identity_preserves_opaque_windows_launch_arguments_and_rejects_ambiguity() {
         let apps = json!([

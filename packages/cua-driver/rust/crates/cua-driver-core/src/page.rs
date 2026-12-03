@@ -32,6 +32,17 @@
 //! ほかの OS でも理由が分かるよう、トレイトの既定実装はパニックを
 //! 起こさず「このプラットフォームは未対応」というエラーを返す。
 
+// 【補足】このファイルの役割:
+// - 旧来（legacy）のブラウザー操作ツール `page` の、OS 共通部分（ツール定義・引数検証・振り分け）。
+// - 実処理は PageBackend トレイト（Java の interface 相当）の実装に委譲する。実装は
+//   platform-macos/src/tools/page.rs、platform-windows/src/tools/page.rs、
+//   platform-linux/src/tools/page.rs にあり、各 OS のツール登録処理
+//   （platform-*/src/tools/mod.rs や impl_.rs）で `PageTool::new(Arc::new(...))` として登録される。
+// - 新しい型付きツール（get_browser_state / browser_*）が推奨で、こちらは互換用。
+//   ページを書き換える操作（JS 実行・クリック・入力など）は既定で無効で、環境変数
+//   CUA_DRIVER_ENABLE_LEGACY_PAGE_MUTATIONS を有効にしたときだけ使える。
+// - `#[async_trait]` は「トレイトに async fn を書けるようにするマクロ」。
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -42,8 +53,10 @@ use crate::{
     tool::{Tool, ToolDef},
 };
 
+// 【補足】ページを書き換える旧来操作を許可するための環境変数名。デーモン起動時に読まれる。
 const LEGACY_PAGE_MUTATIONS_ENV: &str = "CUA_DRIVER_ENABLE_LEGACY_PAGE_MUTATIONS";
 
+// 【補足】環境変数が "1" / "true" / "yes" / "on"（大文字小文字・前後空白は無視）なら true。
 fn env_flag_enabled(name: &str) -> bool {
     std::env::var(name).is_ok_and(|value| {
         matches!(
@@ -53,6 +66,8 @@ fn env_flag_enabled(name: &str) -> bool {
     })
 }
 
+// 【補足】ページやブラウザー設定を変更しうる（＝既定で禁止する）アクションか。
+// get_text / query_dom は読み取り専用なので含まれない。
 fn is_mutating_action(action: &str) -> bool {
     matches!(
         action,
@@ -177,6 +192,9 @@ pub trait PageBackend: Send + Sync {
 
     /// macOS-only: enable "Allow JavaScript from Apple Events" on the named
     /// browser bundle. Default impl returns an unsupported-platform error.
+    ///
+    /// macOS 専用。指定したバンドル ID のブラウザーで「Apple Events からの JavaScript を
+    /// 許可」を有効にする。既定実装は「このプラットフォームは未対応」のエラーを返す。
     async fn enable_javascript_apple_events(&self, _bundle_id: &str) -> anyhow::Result<String> {
         anyhow::bail!(
             "enable_javascript_apple_events is only supported on macOS \
@@ -260,6 +278,13 @@ pub trait PageBackend: Send + Sync {
     /// `target_url_contains` が指定された場合、その部分文字列を URL に
     /// 含むブラウザータブを選ぶ。複数タブがあるときに必要となる。バックエンドが最初に
     /// 見つけたタブと `window_id` には、CDP 呼び出し先を決める直接の対応関係がない。
+    ///
+    /// 【補足】上の英語のうち、既定実装と `cdp_port` の段落の訳:
+    /// 既定実装は、キー入力の手段を持たないバックエンドもコンパイルできるよう、
+    /// 対処方法の分かる「未実装」エラーを返す。`cdp_port` を指定すると、`pid` から
+    /// ポートを自動検出せずにそのポートを直接使う。起動時のフラグではなく、ブラウザー自身の
+    /// 「リモートデバッグを許可」設定で開いた CDP エンドポイントは、自動検出が頼る
+    /// 従来の `/json` 問い合わせに応答しないことがあるため、この指定が必要になる。
     async fn type_keystrokes(
         &self,
         _pid: i32,
@@ -328,6 +353,9 @@ pub struct PageTool {
     legacy_mutations_enabled: bool,
 }
 
+// 【補足】legacy_mutations_enabled は生成時に環境変数から 1 度だけ読む。
+// そのため設定を変えたらデーモンの再起動が必要（ツール説明文にもその旨がある）。
+// with_legacy_mutations はテスト専用（`#[cfg(test)]`）で、環境変数に依存せず切り替えるためのもの。
 impl PageTool {
     pub fn new(backend: Arc<dyn PageBackend>) -> Self {
         Self {
@@ -345,6 +373,12 @@ impl PageTool {
     }
 }
 
+// 【補足】`page` ツールの定義（名前・説明文・入力 JSON Schema・性質フラグ）。
+// OnceLock で初回呼び出し時に 1 度だけ作り、以降は同じ参照を返す。
+// description はモデル（LLM）がツールの使い分けを判断する材料になるプロンプトの一部で、
+// 「型付き browser_* ツールを優先」「書き換え操作は運用者の明示的な有効化が必要」
+// 「insert_text → type_keystrokes の順に強い手段へ進む」などを伝えている。
+// open_world: true は「外部の世界（ブラウザー上のページ）に作用しうる」ことを示す MCP のヒント。
 fn def() -> &'static ToolDef {
     static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
     DEF.get_or_init(|| ToolDef {
@@ -457,6 +491,13 @@ impl Tool for PageTool {
         def()
     }
 
+    // 【補足】ツール実行の入口。処理の流れ:
+    // 1. action を取り出す（無ければエラー）。
+    // 2. 書き換え系アクションで、運用者が有効化していなければ即エラー（バックエンドは呼ばない）。
+    // 3. enable_javascript_apple_events 以外は pid / window_id を検証して取り出す。
+    // 4. action ごとに必要な引数を検証し、PageBackend の対応メソッドへ委譲する。
+    // 5. 結果を ToolResult（成功テキスト / エラー）に変換して返す。
+    // エラーは Rust の Result で上位へ投げず、ToolResult::error として MCP クライアントへ返す。
     async fn invoke(&self, args: Value) -> ToolResult {
         let action = match args.get("action").and_then(|v| v.as_str()) {
             Some(v) => v.to_owned(),
@@ -497,7 +538,7 @@ impl Tool for PageTool {
         };
 
         let (pid, window_id) = if action == "enable_javascript_apple_events" {
-            (0i32, 0u64) // unused
+            (0i32, 0u64) // unused （使わない値）
                          // 未使用。
         } else {
             let pid = match resolve_pid(&args) {
@@ -512,6 +553,8 @@ impl Tool for PageTool {
         };
 
         match action.as_str() {
+            // 【補足】ブラウザーを終了・再起動させる操作なので、ユーザーの確認済みフラグ
+            // （user_has_confirmed_enabling=true）が無ければ実行しない。
             "enable_javascript_apple_events" => {
                 let confirmed = args
                     .get("user_has_confirmed_enabling")
@@ -537,6 +580,8 @@ impl Tool for PageTool {
                 }
             }
 
+            // 【補足】cdp_port / target_url_contains が指定されたら、そのページを狙って実行する。
+            // 対応しないバックエンドは既定実装で明示的なエラーになる（指定を黙って無視しない）。
             "execute_javascript" => {
                 if !self.backend.supports_javascript() {
                     return ToolResult::error(
@@ -638,6 +683,8 @@ impl Tool for PageTool {
                 }
             }
 
+            // 【補足】css_selector 省略時は "*"（全要素）、attributes 省略時は空リスト。
+            // 配列中の文字列以外の要素は黙って捨てる（filter_map）。
             "query_dom" => {
                 let selector = args
                     .get("css_selector")
@@ -668,6 +715,8 @@ impl Tool for PageTool {
     }
 }
 
+// 【補足】任意引数 cdp_port の検証。未指定なら Ok(None)。整数でない、0、65535 超
+// （u16 に収まらない）はエラーにして、バックエンドへ不正なポートを渡さない。
 fn optional_cdp_port(args: &Value) -> Result<Option<u16>, String> {
     let Some(value) = args.get("cdp_port") else {
         return Ok(None);
@@ -687,6 +736,9 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    // 【補足】モックのバックエンド。execute_javascript_targeted に渡された引数を記録するだけで、
+    // 実際のブラウザーには触れない。対象指定なしの execute_javascript が呼ばれたら
+    // エラーにして、「対象指定付きの経路が使われていること」を検出できるようにしている。
     type TargetedCall = (i32, u64, String, Option<u16>, Option<String>);
 
     #[derive(Default)]
@@ -738,6 +790,8 @@ mod tests {
         }
     }
 
+    // 【補足】cdp_port と target_url_contains がそのままバックエンドに渡ること、および
+    // u32 の範囲を超えるウィンドウ ID（Wayland で起こりうる）も切り捨てられずに渡ることを確認。
     #[tokio::test]
     async fn execute_javascript_forwards_explicit_page_target() {
         let backend = Arc::new(RecordingBackend::default());
@@ -768,6 +822,8 @@ mod tests {
         );
     }
 
+    // 【補足】入力スキーマが cdp_port の範囲（1〜65535）と、target_url_contains の
+    // 「一致するタブがちょうど 1 つ」という条件をモデルに伝えていることを確認。
     #[test]
     fn schema_advertises_targeted_execute_javascript() {
         let schema = &def().input_schema["properties"];
@@ -783,6 +839,8 @@ mod tests {
             .contains("exactly one"));
     }
 
+    // 【補足】運用者が有効化していない場合、書き換え系 5 アクションすべてがエラーになり、
+    // エラー文に有効化用の環境変数名が含まれ、バックエンドが一切呼ばれないことを確認。
     #[tokio::test]
     async fn every_legacy_mutation_refuses_without_operator_opt_in() {
         let backend = Arc::new(RecordingBackend::default());
@@ -808,6 +866,7 @@ mod tests {
         assert!(def().open_world);
     }
 
+    // 【補足】範囲外の cdp_port（65536）はバックエンドへ渡す前に拒否されることを確認。
     #[tokio::test]
     async fn rejects_out_of_range_cdp_port_before_dispatch() {
         let backend = Arc::new(RecordingBackend::default());

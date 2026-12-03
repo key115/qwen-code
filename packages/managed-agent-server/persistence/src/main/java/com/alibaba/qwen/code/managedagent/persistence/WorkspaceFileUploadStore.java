@@ -42,6 +42,17 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Semaphore;
 
+// 【補足】このファイルの役割: Web UI からワークスペースへのファイルアップロード（最大 8MiB）を、
+// 冪等かつ障害に強く処理するストア。アップロード 1 件を ma_operation（operation_kind = WORKSPACE_UPLOAD）の行として記録する。
+// 主な呼び出し元: server の WorkspaceFileController（アップロード API・状態照会 API）。
+// 流れ:
+// 1) upload(): 入力検証 → 本文を読み込む → admit() で操作行を RUNNING で登録（同じ uploadId なら既存を再利用）。
+// 2) exchange(): LOCAL なら LocalWorkspaceFiles（Node.js ワーカー）、SSH_LOCAL なら SshWorkspaceFiles に書き込みを依頼。
+// 3) finish(): 結果（completed / failed）を操作行に保存し、ストレージのメンバー数を戻す。
+// 書き込み結果が不明（通信断など）の場合は 503 workspace_upload_pending を返し、クライアントは query() で状態を照会する。
+// 未完了の操作は reconcile()（5 秒ごと）がバックグラウンドで upload-status を問い合わせて確定させる。
+// member_count: アップロード中はストレージ所有者行（ma_storage_owner）の member_count を +1 し、
+// 保守作業（マウント変更など）がアップロード中に始まらないようにしている。
 @Component
 public class WorkspaceFileUploadStore {
     private LocalWorkspaceFiles localFiles;
@@ -60,6 +71,8 @@ public class WorkspaceFileUploadStore {
     private final TransactionTemplate transaction;
     private final ObjectMapper mapper;
     private final Executor executor;
+    // 【補足】slots: 同時に処理できるアップロード/照会の数（4）。running: このプロセスで処理中の操作キー
+    // （reconcile() が同じ操作を二重に実行しないため。ConcurrentHashMap.newKeySet() はスレッドセーフな Set）。
     private final Semaphore slots = new Semaphore(4);
     private final Set<String> running = ConcurrentHashMap.newKeySet();
 
@@ -86,6 +99,9 @@ public class WorkspaceFileUploadStore {
             int sizeBytes, String sha256, String code) {
     }
 
+    // 【補足】Frozen: 受付時点で確定（凍結）した書き込み先情報。ma_operation.request_json に JSON で保存し、
+    // 後で照会・再試行するときも受付時と同じ書き込み先・ワーカー設定で実行できるようにする。
+    // Operation: 操作行を読んだ結果（key, 要求ダイジェスト, 書き込み先, 結果, 今回新規に登録したか fresh）。
     private record Frozen(String tenant, String actor, String workspace, String cwd, String revision, String session,
             String uploadId, String path, int sizeBytes, String sha256, String physical,
             String node, String entry, Map<String, Object> request, FileTarget remote) {
@@ -99,6 +115,13 @@ public class WorkspaceFileUploadStore {
         return upload(tenant, actor, new WorkspaceFileStore.Locator(null, workspace, cwd), path, revision, uploadId, input, contentLength);
     }
 
+    // 【補足】アップロード本体。手順:
+    // 1) パス・リビジョン・uploadId を検証し、同時実行枠（slots）を確保。空きが無ければ 409 workspace_busy。
+    // 2) 初回なら現在のスコープのリビジョンが一致するか確認、再送なら元の操作の権限を確認。
+    // 3) 本文を最大 LIMIT+1 バイト読み、要求内容のダイジェスト（利用者・場所・パス・サイズ・SHA-256 等）を作る。
+    // 4) admit() で受付。fresh（今回新規登録）の場合だけ本文をワーカーに送り、再送時は状態照会のみ行う。
+    // 5) 失敗時は defer() で再照会時刻を後ろにずらし、503 pending を返す（結果が不明なので成功/失敗を断定しない）。
+    // 6) completed なら結果を返し、failed なら 409 で失敗コードを返す。
     public UploadResult upload(String tenant, String actor, WorkspaceFileStore.Locator locator, String path,
             String revision, String uploadId, InputStream input, long contentLength) {
         validate(path, revision, uploadId);
@@ -156,6 +179,8 @@ public class WorkspaceFileUploadStore {
         }
     }
 
+    // 【補足】アップロード状態の照会。結果が確定済みならそれを返し、未確定ならワーカーに upload-status を問い合わせる。
+    // 枠が空いていない・問い合わせに失敗した場合は "pending" を返す（例外にはしない）。
     public UploadStatus query(String tenant, String actor, String uploadId) {
         validateId(uploadId);
         Operation operation = find(tenant, uploadId, false);
@@ -184,6 +209,8 @@ public class WorkspaceFileUploadStore {
         }
     }
 
+    // 【補足】未完了（RUNNING）で再確認時刻を過ぎたアップロードを最大 4 件取り出し、executor（別スレッド）で状態照会する。
+    // 処理後は必ず defer() で次回の確認時刻を 5 秒後にずらし、running と slots を解放する。
     @Scheduled(scheduler = "managedAgentScheduler", initialDelay = 5000, fixedDelay = 5000)
     public void reconcile() {
         var due = jdbc.queryForList("SELECT tenant_id, operation_id FROM ma_operation WHERE operation_kind = ?"
@@ -253,6 +280,12 @@ public class WorkspaceFileUploadStore {
         return previous;
     }
 
+    // 【補足】受付の本体（1 トランザクション）。
+    // 1) 既に同じ uploadId の操作があれば replay（ダイジェストが違えば 409 workspace_upload_conflict）。
+    // 2) ロック付きでスコープを解決し、リビジョン・ストレージ種別（LOCAL / SSH_LOCAL のみ）・移行中でないことを確認。
+    // 3) ストレージ所有者行をロックし、マウントが READY でリビジョンが一致し、メンバー参加が許可されていることを確認。
+    // 4) 書き込み先（Frozen）を確定。LOCAL ならワーカーへの要求テンプレート、SSH なら freezeFiles() の結果を保持。
+    // 5) ma_operation に RUNNING で INSERT（available_at = 現在 + 60 秒）し、member_count を +1。
     private Operation admitOnce(String tenant, String actor, WorkspaceFileStore.Locator locator, String path,
             String revision, String uploadId, int size, String sha256, String digest) {
         return transaction.execute(status -> {
@@ -318,6 +351,11 @@ public class WorkspaceFileUploadStore {
         });
     }
 
+    // 【補足】ワーカーに書き込み（bytes あり: upload）または状態照会（bytes なし: upload-status）を依頼する。
+    // 本文は Base64 で JSON に埋め込む。応答の uploadId・パス・サイズ・SHA-256 が要求と一致し、状態が既知の値でなければ pending。
+    // failed の場合、コードが ssh_runtime_file_* 形式でなければ信用せず pending 扱いにする。
+    // completed / failed なら finish() で確定、pending なら defer() して pending を返す。
+    // 現在の構成でそのバックエンド（ローカル/SSH）が無効になっている場合も pending（後で再試行）。
     private UploadStatus exchange(Operation operation, byte[] bytes) {
         Frozen target = operation.target();
         String backend = target.remote() == null
@@ -364,6 +402,8 @@ public class WorkspaceFileUploadStore {
         return finish(operation, upload);
     }
 
+    // 【補足】結果の確定。所有者行 → 操作行の順にロックし、まだ RUNNING なら member_count を -1 して結果を保存する。
+    // 既に確定済みならその結果を返す（二重確定しない）。
     private UploadStatus finish(Operation operation, UploadStatus result) {
         return transaction.execute(status -> {
             // No tenant guard: lock the directory row before the operation row, as admission does.
@@ -392,6 +432,7 @@ public class WorkspaceFileUploadStore {
         });
     }
 
+    // 【補足】操作行を読み、保存された Frozen / UploadStatus を復元する。テナント・uploadId が食い違う、JSON が壊れている場合は pending。
     private Operation find(String tenant, String uploadId, boolean lock) {
         var rows = jdbc.queryForList("SELECT request_digest, request_json, result_json FROM ma_operation"
                 + " WHERE operation_ref = ? AND operation_kind = ?" + (lock ? " FOR UPDATE" : ""),
@@ -413,6 +454,8 @@ public class WorkspaceFileUploadStore {
         }
     }
 
+    // 【補足】アップロードした本人で、ワークスペースへの作成権限があり、（セッション指定なら）セッションが削除されていないこと。
+    // 満たさなければ存在を隠すために 404 を返す。
     private void authorize(Operation operation, String actor) {
         if (!operation.target().actor().equals(actor)
                 || !registry.accessOf(operation.target().tenant(), actor, operation.target().workspace()).canCreate()
@@ -445,6 +488,7 @@ public class WorkspaceFileUploadStore {
         return new UploadStatus(target.revision(), target.uploadId(), state, target.path(), target.sizeBytes(), target.sha256(), code);
     }
 
+    // 【補足】本文を LIMIT + 1 バイトまで読む（1 バイト多く読むことで上限超過を検出）。Content-Length と実サイズの不一致は 400。
     private static byte[] read(InputStream input, long declared) {
         if (declared > LIMIT) {
             throw tooLarge();
@@ -463,6 +507,8 @@ public class WorkspaceFileUploadStore {
         }
     }
 
+    // 【補足】書き込み先パスの検証。相対パスで、空要素・"."・".."（ディレクトリトラバーサル）・バックスラッシュ・制御文字・
+    // 単独サロゲートを含まず、.git / .qwen-child-workspaces / .qwen-managed-* といった内部用ディレクトリに触れないこと。
     private static void validate(String path, String revision, String uploadId) {
         validateId(uploadId);
         if (revision == null || !revision.matches("[a-f0-9]{64}") || path == null || path.length() > 1024

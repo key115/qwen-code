@@ -34,11 +34,25 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.fail;
 
+// 【補足】このファイルの役割: ManagedLocalConfiguration（server の config パッケージ。Spring プロファイル
+// managed-local 用の構成）の結合テスト。managed-local は 1 台のマシンで個人が動かす構成で、MySQL の代わりに
+// データディレクトリ内の「ファイル型 H2 データベース」を使う。そのため次のような安全策を検証する:
+//   - データディレクトリとその下の database / runtime / workspaces / legacy は所有者だけが読み書きできる権限（rwx------）
+//   - シンボリックリンクで別の場所に向けられた状態ディレクトリは拒否
+//   - DB ファイルは 1 プロセスだけが開ける（別 JVM からの同時オープンはロックで拒否）
+//   - DB URL の改変（AUTO_SERVER=TRUE で他プロセスに公開する等）や、0.0.0.0 での待ち受けは DB 作成前に拒否
+//   - 自分のスキーマでない既存 DB ファイルは、データを壊さずに拒否
+//   - コミット済みデータはプロセスが強制終了しても残り、未コミットのトランザクションはロールバックされる
+// POSIX のファイル権限とシンボリックリンクを使うため、@EnabledOnOs で Linux / macOS でだけ実行する。
 @EnabledOnOs({OS.LINUX, OS.MAC})
 class ManagedLocalConfigurationTest {
     @TempDir
     Path temporary;
 
+    // 【補足】プロファイル managed-local を有効にして Spring コンテキストを起動し、次を確認する:
+    // データソースがファイル型 H2 の URL で 1 つだけ作られる / Flyway でスキーマ（バージョン 1）が作成される /
+    // 環境変数で指定したワークスペース ID が設定に反映される / H2 の Web コンソールは無効 / ヘルスプローブは有効。
+    // ConfigDataApplicationContextInitializer は application.yml やプロファイル別 yml を読み込ませるためのもの。
     @Test
     void bindsTheLocalProfileAndInitializesItsFileDatabase() throws Exception {
         Path directory = temporary.toRealPath();
@@ -64,6 +78,8 @@ class ManagedLocalConfigurationTest {
                 });
     }
 
+    // 【補足】コミット済みの行（committed）と未コミットの行（uncommitted、autoCommit を切って挿入したまま接続を閉じる）を作り、
+    // DB を開き直すと committed だけが残ることを確認する。あわせて各ディレクトリが所有者専用の権限で作られていることも見る。
     @Test
     void preservesCommittedStateAndRollsBackAnUncommittedTransactionAcrossReopen() throws Exception {
         Path directory = temporary.toRealPath();
@@ -86,6 +102,11 @@ class ManagedLocalConfigurationTest {
         }
     }
 
+    // 【補足】別プロセスとの排他と、強制終了からの復旧を確認する（@Timeout(60) で最大 60 秒）:
+    // 1. 子 JVM（下の DatabaseProcess.main）を起動し、DB を開いて committed / uncommitted を書かせ、
+    //    "LOCAL_DATABASE_READY" がログに出るまで待つ。
+    // 2. その間にこのプロセスから同じ DB を開こうとすると "Database may be already in use" で拒否される。
+    // 3. 子 JVM を強制終了（destroyForcibly = kill -9 相当）した後に開き直すと、committed だけが残っている。
     @Test
     @Timeout(60)
     void locksOutAnotherJvmAndRecoversCommittedStateAfterTheOwnerIsKilled() throws Exception {
@@ -120,6 +141,8 @@ class ManagedLocalConfigurationTest {
         }
     }
 
+    // 【補足】既に無関係なテーブル（foreign_data）が入った DB ファイルに対しては、スキーマ作成（migrate）を拒否し、
+    // 既存のデータもテーブル構成も一切変更しない（誤って他のデータベースを上書きしないため）。
     @Test
     void refusesAForeignFileDatabaseWithoutChangingItsData() throws Exception {
         Path directory = temporary.toRealPath();
@@ -134,6 +157,8 @@ class ManagedLocalConfigurationTest {
         }
     }
 
+    // 【補足】DB URL に AUTO_SERVER=TRUE（H2 を他プロセスから TCP で接続可能にする指定）を足した場合と、
+    // サーバーを 0.0.0.0 で待ち受ける場合は拒否する。どちらも DB ディレクトリを作る前に止めることを確認する。
     @Test
     void refusesAChangedDatabaseUrlAndExposedListenersBeforeDatabaseCreation() throws Exception {
         Path directory = temporary.toRealPath();
@@ -148,6 +173,8 @@ class ManagedLocalConfigurationTest {
         assertThat(Files.exists(directory.resolve("database"))).isFalse();
     }
 
+    // 【補足】データディレクトリが他ユーザーから読める権限（rwxr-xr-x）なら owner-only を求めて拒否。
+    // 権限を直しても、database がシンボリックリンクになっていれば拒否する（リンク先経由での情報漏えい・改ざん対策）。
     @Test
     void refusesPublicPermissionsAndSymlinkedPrivateState() throws Exception {
         Path directory = temporary.toRealPath();
@@ -158,6 +185,10 @@ class ManagedLocalConfigurationTest {
         assertThatThrownBy(() -> source(directory)).isInstanceOf(Exception.class);
     }
 
+    // 【補足】以下はヘルパー。source()/configure(): ManagedLocalConfiguration.managedLocalDataSource() を直接呼んで
+    // データソースを作る（ここで権限・URL・待ち受けアドレスの検証が走る）。properties()/server()/managed(): 正常な
+    // 既定の入力（ファイル H2 の URL、127.0.0.1 待ち受け、データディレクトリ配下の各パス）を作る。
+    // migrate(): Flyway でスキーマを作成/検証する。insert()/assertSessions(): ma_session への書き込みと確認。
     private static DruidDataSource source(Path directory) throws Exception {
         return configure(directory, properties(directory), server(), managed(directory));
     }

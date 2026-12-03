@@ -64,6 +64,17 @@
 //! 命令を書く。連続するフレーム更新を ffmpeg が
 //! 内部で補間するので、アニメーションが滑らかになる。
 
+// 【補足】このファイルの役割: 録画済みディレクトリ（`recording.rs` が書き出した
+// recording.mp4 と各ターンの action.json）を読み、クリック位置に寄るズーム演出を
+// かけた MP4 を ffmpeg で書き出す「後処理（オフライン）レンダラー」。
+// 呼び出し元は CLI の `qwen-cua-driver recording render` サブコマンド
+// （`crates/cua-driver/src/cli.rs` の run_recording_render()）。
+// 録画データの読み込みは `recording_loader.rs` の load()、
+// ズーム区間の算出は `recording_zoom.rs` の generate_zoom_regions() が担う。
+// 【注意: 実装との差異】上のモジュールドキュメントは sendcmd ファイル方式を説明しているが、
+// 現在の実装（render() / build_zoompan_expressions()）は sendcmd を使わず、
+// `zoompan` フィルターの式を文字列で組み立てる方式になっている。
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -76,6 +87,8 @@ use crate::video_ffmpeg::{find_ffmpeg, find_ffprobe};
 /// 既定のズーム倍率。
 const DEFAULT_ZOOM_SCALE: f64 = 2.0;
 
+// 【補足】レンダリングの設定。CLI 引数（--no-zoom、--scale）から作られる。
+// Java でいえば設定用の POJO に近い。`#[derive(Clone)]` で値コピーが可能になる。
 #[derive(Debug, Clone)]
 pub struct RenderOptions {
     /// Skip the zoom curve and re-encode the input as-is. Useful as a
@@ -101,6 +114,8 @@ impl Default for RenderOptions {
     }
 }
 
+// 【補足】render() の結果。出力先パス、入力映像の長さ（ミリ秒、ffprobe が無ければ 0）、
+// 生成したズーム区間の数を CLI が表示に使う。
 #[derive(Debug)]
 pub struct RenderResult {
     pub output_path: PathBuf,
@@ -113,6 +128,16 @@ pub struct RenderResult {
 ///
 /// `input_dir` の録画ディレクトリを読み込み、
 /// 処理後の mp4 を `output_path` に書き出す。
+///
+/// 【補足】処理の流れ:
+/// 1. `load()` で録画ディレクトリ（session.json、turn-NNNNN/action.json 等）を読み、クリック一覧と動画情報を得る。
+/// 2. PATH 上の ffmpeg を探す。無ければインストール方法を含むエラーを返す。
+/// 3. クリック一覧からズーム区間（ZoomRegion）を作る（`no_zoom` なら空）。
+/// 4. 区間があれば zoompan の z/x/y 式を作り、デバッグ用に render.expression.txt にも書き出す。
+/// 5. ffmpeg を子プロセスとして同期実行し（`output()` は終了まで待つ）、失敗時は stderr をエラーに含める。
+///
+/// 戻り値の `anyhow::Result` は「どんなエラー型でも包める Result」で、Java の
+/// `throws Exception` に近い使い方。`?` 演算子はエラーなら即 return する（例外の伝播に相当）。
 pub fn render(
     input_dir: &Path,
     output_path: &Path,
@@ -167,6 +192,14 @@ pub fn render(
         //         default is 90 which is a slideshow assumption)
         //   - fps=30: target frame rate
         //   - s=WxH: output size matches input
+        //
+        // 日本語
+        // zoompan フィルターで「フレームごとに」滑らかにズームする。以前は `crop` の
+        // `w`/`h` 式を使おうとしたが、`crop` は w/h を「初期化時に 1 回だけ」評価し、
+        // フレームごとに評価されるのは x/y だけなので、黙って期待どおりに動かなかった。
+        // zoompan はまさにこの用途（Ken Burns 風ズーム）向けで、`z`・`x`・`y` の式を
+        // 出力フレームごとに評価する。
+        //
         // 指定するパラメーター。
         //   - z はズーム倍率。`build_zoom_expression` が返す式を使う。
         //   - x, y は入力座標系で表した切り抜き領域の左上。
@@ -274,6 +307,11 @@ pub fn render(
 /// `x` と `y` が入力座標での切り抜き領域の左上を表す。
 /// 元画像での切り抜き寸法は幅 `iw/z`、高さ `ih/z`。
 /// 出力は常にフィルター引数の `s=WxH` で指定する。
+///
+/// 【補足】`points_to_pixels` は録画時の表示倍率（display_scale_factor、Retina なら 2.0）。
+/// クリック座標は論理座標（ポイント）で記録されているため、動画のピクセル座標に変換する。
+/// 戻り値は区間ごとの `if(between(time,開始,終了), 区間の式, 次の式)` を入れ子にした
+/// 3 本の文字列。区間が多いほど式が深くなる点に注意（モジュール冒頭の深さ制限の話）。
 fn build_zoompan_expressions(
     regions: &[ZoomRegion],
     video_w: f64,
@@ -315,6 +353,10 @@ fn build_zoompan_expressions(
         let ease = format!("(1-pow(1-({phase}),5))");
         let region_z = format!("(1+{ease}*({peak_scale}-1))");
         // x = clip(focus - iw/(2*z), 0, iw - iw/z)
+        // （x は「注目点 − 切り抜き幅の半分」を、0 〜「画面幅 − 切り抜き幅」の範囲に収めた値。
+        //   これで注目点が中央に来つつ、切り抜き枠が画面外にはみ出さない）
+        // 【補足】具体例: 幅 1920px、z=2 なら切り抜き幅は 960px。注目点 x=100px のとき
+        // 100-480=-380 は 0 に切り上げられ、画面左端に寄せた枠になる。
         let region_x =
             format!("max(0,min({video_w}-{video_w}/{region_z},{fx_px}-{video_w}/(2*{region_z})))");
         let region_y =

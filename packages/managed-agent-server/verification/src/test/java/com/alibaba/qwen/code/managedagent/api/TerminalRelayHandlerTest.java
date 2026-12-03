@@ -41,6 +41,15 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: api/TerminalRelayHandler（Web ターミナルの WebSocket 中継ハンドラー）のテスト。
+// TerminalRelayHandler はブラウザー側 WebSocket（Spring の WebSocketSession）と、Runtime ワーカー側 WebSocket
+// （JDK の java.net.http.WebSocket）の間でフレームを双方向にそのまま中継する。接続時の流れは:
+//   1. ハンドシェイク（TerminalRelayHandshakeInterceptor）がセッション属性に紐付け・セッション ID・端末 ID を格納
+//   2. afterConnectionEstablished() で broker.admitTerminalHold() により端末の「保持（hold）」を確保
+//      （Runtime が端末使用中に解放されないようにする永続的な記録）
+//   3. HttpClient でワーカーの /internal/managed-runtime/v3/terminal に WebSocket 接続し、以後フレームを中継
+// テストでは broker（RuntimeBrokerOperations）・HttpClient・WebSocket をすべて Mockito の mock にし、
+// 順序、失敗時の hold の扱い、クローズコードの変換、フレームの分割/キューイング/上限、並行クローズの競合を検証する。
 /**
  * The relay admits the terminal's durable hold before it opens the worker
  * terminal, and refuses the browser connection when the hold cannot be
@@ -52,6 +61,7 @@ import static org.mockito.Mockito.when;
  * ない。
  */
 class TerminalRelayHandlerTest {
+    // 【補足】READY 状態の Runtime 紐付け（binding）を作る。リースにはワーカーの URL・Bearer トークン・リース ID・エポック 7 を持たせる。
     private static RuntimeBindingRecord binding() {
         RuntimeScope scope = new RuntimeScope("tenant", "workspace", "1",
                 "/workspace", "capability", "session");
@@ -59,11 +69,13 @@ class TerminalRelayHandlerTest {
                 "iso", "static", null);
         RuntimeLease lease = new RuntimeLease("runtime-1",
                 URI.create("http://127.0.0.1:43190"), "token", "lease-1", 7);
+        // 【補足】上の行の "http://..." はコメントではなく文字列リテラル（ワーカーのエンドポイント URL）。
         return new RuntimeBindingRecord("binding-1", request, 1,
                 RuntimeBindingRecord.State.READY, lease, false, null, null, 0, 1,
                 Instant.now(), Instant.now());
     }
 
+    // 【補足】ハンドシェイク済みのブラウザー側セッションを mock で作る。属性に紐付け・セッション ID・端末 ID を入れ、isOpen() は true。
     private static WebSocketSession session() {
         WebSocketSession session = mock(WebSocketSession.class);
         Map<String, Object> attributes = new HashMap<>();
@@ -75,6 +87,8 @@ class TerminalRelayHandlerTest {
         return session;
     }
 
+    // 【補足】hold の確保（admitTerminalHold）が、ワーカーへの WebSocket 生成（newWebSocketBuilder）より先に行われることを
+    // Mockito の InOrder で検証する。WebSocket.Builder はメソッドチェーンなので、header()/connectTimeout() は自分自身を返すようスタブする。
     @Test
     void admitsTheHoldBeforeOpeningTheWorkerTerminal() {
         RuntimeBrokerOperations broker = mock(RuntimeBrokerOperations.class);
@@ -103,6 +117,8 @@ class TerminalRelayHandlerTest {
         order.verify(client).newWebSocketBuilder();
     }
 
+    // 【補足】hold 確保の非同期処理（未完了の CompletableFuture）中にブラウザーが閉じた場合、完了後に
+    // 今回作成した hold を abandonTerminalHold() で解放し、ワーカーには接続しないことを検証する。
     @Test
     void browserGoneDuringAdmissionAbandonsTheCreatedHoldWithoutOpeningAWorker() {
         RuntimeBrokerOperations broker = mock(RuntimeBrokerOperations.class);
@@ -129,6 +145,8 @@ class TerminalRelayHandlerTest {
         verify(client, never()).newWebSocketBuilder();
     }
 
+    // 【補足】ワーカー接続時に Authorization・リース ID・リースエポックのヘッダーが付き、接続先のパスとクエリ
+    // （terminalId、cwd、replay=1）が正しいことを、ArgumentCaptor で URI を捕まえて検証する。
     @Test
     void presentsTheLeaseIdentityAndTerminalTargetOnTheWorkerUpgrade() throws Exception {
         RuntimeBrokerOperations broker = mock(RuntimeBrokerOperations.class);
@@ -163,6 +181,8 @@ class TerminalRelayHandlerTest {
                 .isEqualTo("terminalId=term-1&cwd=session-a&replay=1");
     }
 
+    // 【補足】新規作成した hold（created=true）でワーカー接続が失敗した場合、その hold を解放し、
+    // ブラウザーを 4003（端末喪失・再試行不可）で閉じることを検証する。
     @Test
     void failedFreshAttachAbandonsOnlyTheHoldItCreated() throws Exception {
         RuntimeBrokerOperations broker = mock(RuntimeBrokerOperations.class);
@@ -195,6 +215,7 @@ class TerminalRelayHandlerTest {
         verify(session).close(new CloseStatus(4003));
     }
 
+    // 【補足】既存 hold の再利用（created=false）で接続が失敗した場合は hold を解放しない（稼働中の PTY を守る）ことを検証する。
     @Test
     void failedReconnectRetainsTheReusedLiveHold() throws Exception {
         RuntimeBrokerOperations broker = mock(RuntimeBrokerOperations.class);
@@ -224,6 +245,7 @@ class TerminalRelayHandlerTest {
         verify(session).close(new CloseStatus(4003));
     }
 
+    // 【補足】再利用した hold で接続が成功したら markTerminalPtyEstablished() で PTY 確立を記録することを検証する。
     @Test
     void successfulReconnectMarksTheReusedHoldPtyEstablished() throws Exception {
         RuntimeBrokerOperations broker = mock(RuntimeBrokerOperations.class);
@@ -256,6 +278,7 @@ class TerminalRelayHandlerTest {
         verify(broker, never()).abandonTerminalHold(anyString(), anyString(), anyString());
     }
 
+    // 【補足】hold の実体はツール実行記録（ToolExecutionRecord、状態 PREPARED）として表現される。そのテスト用インスタンスを作る。
     private static ToolExecutionRecord hold(String executionCallId) {
         // A real record: getExecutionCallId is final and cannot be stubbed.
         // 実際のレコードを使う。getExecutionCallId は final でスタブに置き換えられない。
@@ -267,6 +290,7 @@ class TerminalRelayHandlerTest {
                 null, null, 0, 1, null);
     }
 
+    // 【補足】hold の確保が非同期に失敗したら、ワーカーに接続せずブラウザーを SERVER_ERROR で閉じることを検証する。
     @Test
     void holdAdmissionFailureClosesTheBrowserWithoutOpeningTheWorker() throws Exception {
         RuntimeBrokerOperations broker = mock(RuntimeBrokerOperations.class);
@@ -284,6 +308,7 @@ class TerminalRelayHandlerTest {
         verify(session).close(CloseStatus.SERVER_ERROR);
     }
 
+    // 【補足】hold の確保が（Future を返す前に）同期的に例外を投げても、例外を外へ漏らさずブラウザーを SERVER_ERROR で閉じることを検証する。
     @Test
     void synchronousAdmissionThrowIsContainedAndClosesTheBrowser() throws Exception {
         RuntimeBrokerOperations broker = mock(RuntimeBrokerOperations.class);
@@ -305,6 +330,8 @@ class TerminalRelayHandlerTest {
         verify(session).close(CloseStatus.SERVER_ERROR);
     }
 
+    // 【補足】ワーカーから分割（fragment）されて届いたバイナリメッセージを、1 つに結合してからブラウザーへ送ることを検証する。
+    // 具体例: "终端€" の UTF-8 バイト列を 4 バイト目で分割すると、マルチバイト文字の途中で切れる。
     @Test
     void reassemblesWorkerFragmentsBeforeTheBrowserDecodesThem() throws Exception {
         WebSocket worker = mock(WebSocket.class);
@@ -334,6 +361,8 @@ class TerminalRelayHandlerTest {
         verify(worker, org.mockito.Mockito.times(3)).request(1);
     }
 
+    // 【補足】ブラウザー→ワーカー方向で、前の送信が完了するまで次のフレームを待たせ、送信順を保つことを検証する。
+    // JDK の WebSocket は送信中に次の送信を呼ぶと例外になるため、リレー側で直列化する必要がある。
     @Test
     void queuesASecondFrameWhileTheFirstSendIsPending() throws Exception {
         WebSocket worker = mock(WebSocket.class);
@@ -379,12 +408,17 @@ class TerminalRelayHandlerTest {
         verify(attached.browser, never()).close(any(CloseStatus.class));
     }
 
+    // 【補足】ワーカー接続後の送信待ちが、バイト数だけでなく件数でも上限（8192 件）を持つことを検証する。
+    // 8192 件までは閉じず、8193 件目で TOO_BIG_TO_PROCESS（1009）で閉じる。
     @Test
     void boundsThePostAttachChainByEntryCountNotOnlyBytes() throws Exception {
         WebSocket worker = mock(WebSocket.class);
         // A send that never completes keeps every chained entry pending, so a
         // flood of 1-byte frames piles up entries far below the 8 MiB byte
         // ceiling — the attached path must bound the entry count too.
+        // 完了しない送信があると、連結されたすべての待ち項目が保留のままになる。
+        // 1 バイトのフレームを大量に送られると、8 MiB のバイト上限よりはるかに手前で項目が積み上がるため、
+        // 接続後の経路でも項目数に上限を設ける必要がある。
         when(worker.sendBinary(any(ByteBuffer.class), eq(true)))
                 .thenReturn(new CompletableFuture<>());
         Attached attached = attach(worker);
@@ -399,6 +433,7 @@ class TerminalRelayHandlerTest {
                 status.getCode() == CloseStatus.TOO_BIG_TO_PROCESS.getCode()));
     }
 
+    // 【補足】ワーカー側のクローズコード（アプリケーション定義の 4001）をそのままブラウザーに転送することを検証する。
     @Test
     void forwardsTheWorkerCloseCodeToTheBrowser() throws Exception {
         WebSocket worker = mock(WebSocket.class);
@@ -411,6 +446,8 @@ class TerminalRelayHandlerTest {
         verify(attached.browser).close(argThat(status -> status.getCode() == 4001));
     }
 
+    // 【補足】WebSocket の予約コード（1005 = コードなし、1006 = 異常切断、1015 = TLS 失敗）や転送エラーは、
+    // 4003（端末喪失）に変換してブラウザーへ伝えることを検証する。
     @Test
     void mapsIrretrievableWorkerLossToTheNonRetryableTerminalLostCode() throws Exception {
         // The JDK client reports reserved codes when the worker dies without a
@@ -434,6 +471,8 @@ class TerminalRelayHandlerTest {
         verify(attached.browser).close(argThat(status -> status.getCode() == 4003));
     }
 
+    // 【補足】接続済みワーカーへの送信失敗でブラウザーを 4003 で閉じることを検証する。
+    // 失敗処理は非同期に走るため、Mockito の timeout(2000) で最大 2 秒待って検証している。
     @Test
     void aFailedSendToTheAttachedWorkerClosesTheBrowserWithTheTerminalLostCode() throws Exception {
         // The worker is already attached; a send to it failing means the worker
@@ -454,6 +493,14 @@ class TerminalRelayHandlerTest {
                 .close(argThat(status -> status.getCode() == 4003));
     }
 
+    // 【補足】並行処理の競合（race condition）テスト。ワーカーの onOpen（ワーカーソケットの登録）と、ブラウザーのクローズが
+    // 同時に起きても、ワーカーソケットが閉じられずに取り残される（orphan）ことがないことを検証する。
+    // 手順:
+    //   1. isOpen() の 2 回目の呼び出し（onOpen 内の生存確認）で CountDownLatch により一時停止させ、競合の窓を広げる
+    //   2. 別スレッド opener で onOpen を実行し、生存確認で停止したことを probeEntered で待つ
+    //   3. 別スレッド closer でブラウザーのクローズ処理を開始する
+    //   4. 生存確認を再開させ、両スレッドの終了を待つ
+    //   5. 最終的にワーカーへ sendClose(NORMAL_CLOSURE) が送られていれば、取り残しはない
     @Test
     void browserCloseRacingWorkerRegistrationNeverOrphansTheWorkerSocket() throws Exception {
         RuntimeBrokerOperations broker = mock(RuntimeBrokerOperations.class);
@@ -476,6 +523,8 @@ class TerminalRelayHandlerTest {
         // Park the browser liveness probe to widen the window between the probe
         // and the worker registration, so a concurrent browser close can land
         // inside it.
+        // ブラウザーの生存確認を一時停止させ、確認とワーカー登録の間の時間を広げる。
+        // こうすることで、並行するブラウザーのクローズがその間に入り込めるようにする。
         CountDownLatch probeEntered = new CountDownLatch(1);
         CountDownLatch releaseProbe = new CountDownLatch(1);
         WebSocketSession browser = session();
@@ -504,12 +553,17 @@ class TerminalRelayHandlerTest {
         // registration sharing one monitor, closeWorker waits and then closes the
         // registered worker; with the probe outside the monitor it would see no
         // worker yet and orphan the socket the registration is about to store.
+        // 生存確認が停止している間にブラウザーが閉じる。生存確認と登録が同じモニター
+        // （synchronized のロック）を共有していれば、closeWorker は待機した後、登録済みのワーカーを閉じる。
+        // 生存確認がモニターの外にあると、まだワーカーが見えず、直後に登録されるソケットを取り残してしまう。
         Thread closer = new Thread(
                 () -> handler.afterConnectionClosed(browser, CloseStatus.NORMAL),
                 "relay-close");
         closer.start();
         // Let the closer reach closeWorker (it parks on the monitor when the
         // probe and registration are atomic) before the probe is released.
+        // 生存確認を再開させる前に、closer を closeWorker まで進ませる
+        // （生存確認と登録が不可分なら、closer はモニターで待機する）。join(500) で最大 0.5 秒だけ待つ。
         closer.join(500);
         releaseProbe.countDown();
         opener.join(10_000);
@@ -518,6 +572,8 @@ class TerminalRelayHandlerTest {
         verify(worker).sendClose(eq(WebSocket.NORMAL_CLOSURE), anyString());
     }
 
+    // 【補足】ワーカーの接続完了（onOpen）前にブラウザーから届いたフレーム（例: 端末サイズ変更）を破棄せずキューに溜め、
+    // onOpen 後にワーカーへ送ることを検証する。ここでは buildAsync のスタブで onOpen を呼ばず、テストから手動で呼ぶ。
     @Test
     void queuesBrowserFramesUntilTheWorkerAttaches() throws Exception {
         RuntimeBrokerOperations broker = mock(RuntimeBrokerOperations.class);
@@ -560,6 +616,7 @@ class TerminalRelayHandlerTest {
         assertThat(bytes).isEqualTo(frame);
     }
 
+    // 【補足】キューに溜めたフレームは受け付け時点でコピーされ、元のバイト配列が後から書き換えられても影響しないことを検証する。
     @Test
     void snapshotsQueuedBinaryFramesAgainstContainerBufferReuse() throws Exception {
         // The container may reuse the incoming ByteBuffer once the handler
@@ -607,11 +664,14 @@ class TerminalRelayHandlerTest {
         assertThat(bytes).isEqualTo("original".getBytes(StandardCharsets.UTF_8));
     }
 
+    // 【補足】接続前キューも件数上限（8192 件）を持ち、8193 件目で TOO_BIG_TO_PROCESS で閉じることを検証する。
     @Test
     void boundsThePreAttachQueueByEntryCountNotOnlyBytes() throws Exception {
         // A flood of 1-byte frames stays under the 8 MiB byte ceiling but each
         // queued entry costs ~124 bytes of heap; the entry cap must close the
         // browser before the queue exhausts memory.
+        // 1 バイトのフレームを大量に送っても 8 MiB のバイト上限には届かないが、
+        // キューの各項目はヒープを約 124 バイト消費する。メモリを使い果たす前に、項目数の上限でブラウザーを閉じる必要がある。
         RuntimeBrokerOperations broker = mock(RuntimeBrokerOperations.class);
         when(broker.admitTerminalHold("session-a", "term-1"))
                 .thenReturn(CompletableFuture.completedFuture(
@@ -638,11 +698,14 @@ class TerminalRelayHandlerTest {
         }
         verify(browser, never()).close(any(CloseStatus.class));
         // The 8193rd entry crosses the cap.
+        // 8193 件目で上限を超える。
         handler.handleBinaryMessage(browser, new BinaryMessage(new byte[] {1}));
         verify(browser).close(argThat(status ->
                 status.getCode() == CloseStatus.TOO_BIG_TO_PROCESS.getCode()));
     }
 
+    // 【補足】ワーカー接続中にブラウザーが送った release（端末解放）テキストフレームは、ブラウザーが閉じた後でも
+    // ワーカー接続完了時に送り届けてからワーカーを閉じることを検証する。文字列先頭の NUL 文字（文字コード 0）は制御メッセージの目印【推測】。
     @Test
     void flushesAnAcceptedReleaseToTheWorkerWhenTheBrowserClosedDuringAttach() throws Exception {
         // The browser sent a release just before closing while the worker
@@ -687,6 +750,7 @@ class TerminalRelayHandlerTest {
                 .sendClose(eq(WebSocket.NORMAL_CLOSURE), anyString());
     }
 
+    // 【補足】リースのエンドポイントが "HTTPS://..."（大文字）でも、ワーカー接続には wss（TLS 付き WebSocket）を選ぶことを検証する。
     @Test
     void picksTheWssSchemeForAnHttpsLeaseEndpointCaseInsensitively() throws Exception {
         RuntimeBrokerOperations broker = mock(RuntimeBrokerOperations.class);
@@ -715,6 +779,7 @@ class TerminalRelayHandlerTest {
         // ws を選んでしまうため、リレーは wss に対応付ける必要がある。
         RuntimeLease lease = new RuntimeLease("runtime-1",
                 URI.create("HTTPS://secure.example:443"), "token", "lease-1", 7);
+        // 【補足】上の行の "HTTPS://..." はコメントではなく文字列リテラル（大文字スキームのエンドポイント URL）。
         RuntimeBindingRecord httpsBinding = new RuntimeBindingRecord("binding-1",
                 request, 1, RuntimeBindingRecord.State.READY, lease, false, null,
                 null, 0, 1, Instant.now(), Instant.now());
@@ -734,10 +799,10 @@ class TerminalRelayHandlerTest {
     }
 
     /** A relay attached to a mock worker, exposing the JDK listener the relay
+     * registers so fragment and backpressure behavior can be driven directly.
      *
      * 模擬ワーカーに接続したリレー。リレーが登録する JDK リスナーを公開し、フラグメント処理と
-     * バックプレッシャーを直接検証できるようにする。
-     * registers so fragment and backpressure behavior can be driven directly. */
+     * バックプレッシャーを直接検証できるようにする。 */
     private static final class Attached {
         private final TerminalRelayHandler handler;
         private final WebSocketSession browser;
@@ -753,6 +818,8 @@ class TerminalRelayHandlerTest {
         }
     }
 
+    // 【補足】ワーカー接続済み（buildAsync 内で即 onOpen を呼ぶ）の状態を作る補助メソッド。
+    // ブラウザーへ送られたメッセージは sent リストに記録され、テストから中継内容を確認できる。
     private static Attached attach(WebSocket worker) throws Exception {
         RuntimeBrokerOperations broker = mock(RuntimeBrokerOperations.class);
         when(broker.admitTerminalHold("session-a", "term-1"))

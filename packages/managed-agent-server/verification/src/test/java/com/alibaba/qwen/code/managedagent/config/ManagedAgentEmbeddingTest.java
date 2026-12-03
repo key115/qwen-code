@@ -25,13 +25,27 @@ import java.util.concurrent.Executors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: managed-agent を「既存の業務アプリ（ホスト）に組み込む（embedding）」構成の
+// 結合テスト。ManagedAgentConfiguration を、独自の DataSource・JdbcTemplate・トランザクション管理・Clock・
+// ExecutorService を持つホスト（下の Host クラス）と同じ Spring コンテキストに載せたとき:
+//   - managed-agent は専用 DB（qwen.managed-agent.datasource.url）と専用 Bean を使い、ホストの Bean を奪わない
+//   - ホスト側の「型による注入」（@Autowired DataSource など）に managed-agent の Bean が割り込まない
+//     （defaultCandidate=false: 型だけでの注入候補から外す Spring の指定）
+//   - 危険な設定（非ループバックの平文 http）は起動時に拒否する
+// ことを確認する。ApplicationContextRunner は、テストごとに小さな Spring コンテキストを起動して検査できる
+// Spring Boot のテスト用ユーティリティ（サーバーは立てない）。
 class ManagedAgentEmbeddingTest {
+    // 【補足】Jackson とタスクスケジューリングの自動構成 + ManagedAgentConfiguration + ホスト構成を載せたランナー。
     private ApplicationContextRunner runner() {
         return new ApplicationContextRunner()
                 .withConfiguration(AutoConfigurations.of(JacksonAutoConfiguration.class, TaskSchedulingAutoConfiguration.class))
                 .withUserConfiguration(ManagedAgentConfiguration.class, Host.class);
     }
 
+    // 【補足】Harness の URL が非ループバックの平文 http（192.0.2.1 はドキュメント用の予約アドレス）なら起動失敗にし、
+    // しかも Harness コネクター Bean を作る前に止めることを確認する。BeanPostProcessor（Bean 生成後に呼ばれる
+    // フック）で hostedHarnessConnector の生成回数を数え、0 回であることを見る。
+    // 作ってから失敗すると、接続処理やスレッドが始動してしまう恐れがあるため。
     @Test
     void coreRejectsRemotePlaintextHarnessBeforeCreatingTheConnector() {
         var connectorsCreated = new java.util.concurrent.atomic.AtomicInteger();
@@ -51,6 +65,7 @@ class ManagedAgentEmbeddingTest {
                         "qwen.managed-agent.harness.capability-digest=sha256:" + "a".repeat(64),
                         "qwen.managed-agent.session-store.enabled=true",
                         "qwen.managed-agent.session-store.base-url=https://callbacks.example.invalid",
+                        // 【補足】セッションストアの URL は https なので問題なく、拒否理由は Harness の URL だけになる。
                         "qwen.managed-agent.session-store.binding-key=" + "k".repeat(32))
                 .run(context -> {
                     assertThat(context).hasFailed();
@@ -60,6 +75,7 @@ class ManagedAgentEmbeddingTest {
                 });
     }
 
+    // 【補足】組み込み構成でも、ツール公開サービスの URL が非ループバックの平文 http なら起動失敗にする。
     @Test
     void coreRejectsRemotePlaintextPublicationEndpoint() {
         runner().withPropertyValues("qwen.managed-agent.datasource.url=" + url(),
@@ -72,6 +88,12 @@ class ManagedAgentEmbeddingTest {
                 });
     }
 
+    // 【補足】組み込みの基本形の確認:
+    // 1. ホストが型で受け取る DataSource・JdbcTemplate・トランザクション管理・Clock はホスト自身の Bean のまま
+    //    （ObjectMapper だけは managed-agent 専用のものと別インスタンス）
+    // 2. managed-agent は専用の DB 接続プール（Druid）を持ち、スキーマ（ma_agent_definition）を作成済み
+    // 3. 公開 API の @RestController は組み込み時には登録されない（ホストの URL 空間を汚さない）
+    // 4. コンテキストを閉じると専用プールも閉じられる（接続リークしない）
     @Test
     void ownsDedicatedPoolAndLeavesUnqualifiedHostBeansAlone() {
         runner().withPropertyValues("qwen.managed-agent.datasource.url=" + url()).run(context -> {
@@ -93,6 +115,8 @@ class ManagedAgentEmbeddingTest {
         });
     }
 
+    // 【補足】起動したコンテキスト上の ThreadPoolTaskScheduler Bean を実際に列挙し、Spring Boot 自身の
+    // taskScheduler 以外（managed-agent 専用のもの）がすべて defaultCandidate=false であることを確認する。
     @Test
     void dedicatedSchedulersAreNotDefaultCandidates() {
         runner().withPropertyValues("qwen.managed-agent.datasource.url=" + url()).run(context -> {
@@ -126,6 +150,9 @@ class ManagedAgentEmbeddingTest {
         });
     }
 
+    // 【補足】前のテストを静的に補完する。ManagedAgentConfiguration の @Import に列挙された構成クラスを
+    // リフレクションで走査し、TaskScheduler / TaskExecutor / ExecutorService を返す @Bean メソッドすべてに
+    // defaultCandidate = false が宣言されていることを確認する（条件付きで起動時に作られない Bean も検査できる）。
     @Test
     void declaredManagedSchedulerAndExecutorBeansAreNotDefaultCandidates() {
         var imported = ManagedAgentConfiguration.class.getAnnotation(org.springframework.context.annotation.Import.class);
@@ -178,6 +205,7 @@ class ManagedAgentEmbeddingTest {
         });
     }
 
+    // 【補足】専用 DB の URL を設定しない場合、ホストの業務 DB を勝手に流用せず、起動失敗にして設定キーを示す。
     @Test
     void failsWithoutDedicatedConfigurationInsteadOfUsingBusinessDatabase() {
         runner().run(context -> {
@@ -186,6 +214,8 @@ class ManagedAgentEmbeddingTest {
         });
     }
 
+    // 【補足】ホストが managedAgentDataSource という名前で DataSource を明示的に渡した場合（借用）、managed-agent は
+    // それを使い、コンテキスト終了時に勝手に close しない（所有者はホストなので）。
     @Test
     void usesExplicitBorrowedSourceWithoutAnAdditionalCloseRegistration() {
         var source = new DruidDataSource();
@@ -206,6 +236,9 @@ class ManagedAgentEmbeddingTest {
         }
     }
 
+    // 【補足】トランザクション管理の分離の確認。managed-agent のリポジトリで失敗（長すぎる値で DataAccessException）
+    // すると専用 DB 側の書き込みはすべてロールバックされ（定義・受領記録とも 0 件）、ホストの業務トランザクションは
+    // 影響を受けずに通常どおりコミットできる。
     @Test
     void selectedManagerRollsBackManagedRepositoryWithoutTouchingBusinessTransaction() {
         runner().withPropertyValues("qwen.managed-agent.datasource.url=" + url()).run(context -> {
@@ -224,10 +257,14 @@ class ManagedAgentEmbeddingTest {
         });
     }
 
+    // 【補足】テストごとに名前の異なる H2 インメモリ DB（MySQL 互換モード）の URL を作る。DB を共有しないため。
     private static String url() {
         return "jdbc:h2:mem:embedding-" + UUID.randomUUID() + ";MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1";
     }
 
+    // 【補足】HostDependencies: ホストが「型だけ」で注入を受けたら何が届くかを記録する入れ物。
+    // Host: 典型的な業務アプリを模した構成。業務用 DataSource（business_record テーブル付き）・JdbcTemplate・
+    // トランザクション管理・Clock・ExecutorService を、修飾子なしの通常 Bean として定義する。
     record HostDependencies(DataSource source, JdbcTemplate jdbc, DataSourceTransactionManager manager,
             ObjectMapper mapper, Clock clock) { }
 

@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 「単一リクエスト fork」— 親エージェントの完了済みターンの要求プレフィックス
+// （システムプロンプト・ツールスキーマ・履歴）をそのまま再利用し、末尾に 1 つのユーザー入力を足して
+// モデルに 1 回だけ推論させる軽量な仕組み。query() のエージェントループは使わず、プロバイダーへ直接
+// ストリーミング要求を送る。ツール呼び出しは禁止（toolChoice: 'none'、出たら失敗扱い）。
+// 主な用途: 次の入力候補の提案（prompt suggestion、services/promptSuggestionFork.ts が mode: 'singleRequest' で起動）。
+// 呼び出し元: core/forkedAgent.ts の runForkedAgent()（execute コールバックとして呼ぶ）。
+// 【補足】親と同じプレフィックス・同じモデルで送ることでプロンプトキャッシュが当たり、安く速く処理できる。
 import { randomUUID } from 'node:crypto';
 import type { Config } from '../config/config.js';
 import {
@@ -39,9 +46,14 @@ import type {
 } from './fork-accounting.js';
 import type { QueryCollectorResult } from './query-result-collector.js';
 
+// 【補足】fork 要求のタイムアウト（ミリ秒）。通常 30 秒、入力候補の提案（prompt_suggestion）は 60 秒。
+// `30_000` の `_` は数値の桁区切り（Java の 30_000 と同じ）。
 const SINGLE_REQUEST_FORK_TIMEOUT_MS = 30_000;
 export const PROMPT_SUGGESTION_FORK_TIMEOUT_MS = 60_000;
 
+// 【補足】単一リクエスト fork の引数。parent は CacheSafeQuerySnapshot（親要求のキャッシュ安全な
+// スナップショット）から必要なフィールドだけを Pick した型に、完了済みターン情報（completedTurn）を
+// 必須で加えたもの。`NonNullable<T>` は T から null/undefined を除いた型。
 export interface SingleRequestForkParams {
   readonly mode: 'singleRequest';
   readonly config: Config;
@@ -64,7 +76,20 @@ export interface SingleRequestForkParams {
   readonly onObservation?: ModelRequestObserver;
 }
 
-/** Execute one inference against the completed parent prefix. */
+// 【補足】処理の流れ:
+//   1. 親の識別情報（requestSetId / sessionId）と、モデルが親と同一であることを検証する
+//      （モデルが違うとキャッシュが当たらないので禁止）。
+//   2. タイムアウト用 AbortController を作り、呼び出し側の signal と AbortSignal.any() で合成する
+//      （どちらかが中断すれば中断）。timeout.unref() はこのタイマーだけでプロセス終了を妨げないため。
+//   3. 親の履歴 + 新しいユーザー入力でメッセージを作り、入力トークン数 + 最大出力トークン数が
+//      コンテキストウィンドウを超えないか事前に確認する。
+//   4. サブエージェント用のライフサイクル（AgentLifecycleState）を作り、requestSetId を得る。
+//   5. 要求を組み立てて streamProviderRequest() でストリーミング実行。tool_use が現れたら即失敗。
+//   6. 完了結果が正常（complete かつ end_turn かつ tool_use 無し）ならテキストを返し、
+//      それ以外は reason: 'error' の結果を返す（例外ではなく結果オブジェクトで失敗を表す）。
+//   7. finally でストリームを閉じ、要求スコープを終了し、タイマーを解除する。
+// 戻り値は query() の結果と同じ形（QueryCollectorResult）なので、呼び出し側は区別せず扱える。
+/** Execute one inference against the completed parent prefix. （完了済みの親プレフィックスに対して推論を 1 回実行する） */
 export async function runSingleRequestFork(
   options: SingleRequestForkParams,
   accounting: ForkRequestContext,
@@ -121,6 +146,7 @@ export async function runSingleRequestFork(
     }
     const started = Date.now();
     const requestId = randomUUID();
+    // 【補足】raceWithAbortSignal: Promise と中断シグナルを競争させ、中断されたら待たずに抜ける。
     const lifecycle = await raceWithAbortSignal(
       AgentLifecycleState.createForSubagent(
         turn.sessionId,
@@ -133,6 +159,8 @@ export async function runSingleRequestFork(
       signal,
     );
     requestSetId = lifecycle.requestSetId;
+    // 【補足】[SINGLE_REQUEST_FORK]: true は計算プロパティ名（シンボル等をキーにする構文）で、
+    // この要求が単一リクエスト fork であることを下流に示す目印。
     const request = {
       [SINGLE_REQUEST_FORK]: true,
       resolution: selection,
@@ -156,7 +184,7 @@ export async function runSingleRequestFork(
           querySource,
           options.policyLabels?.subTask ?? querySource,
         ),
-        // Suggestions reuse the completed turn's route, including its default.
+        // Suggestions reuse the completed turn's route, including its default. （入力候補の提案は、完了済みターンのルート（既定値を含む）をそのまま再利用する）
         taskRouting:
           querySource === 'prompt_suggestion'
             ? turn.taskRouting
@@ -183,6 +211,8 @@ export async function runSingleRequestFork(
       },
     });
     try {
+      // 【補足】ストリームを最後まで読む。テキストは最終結果（next.value）から取り出すので、
+      // 途中のイベントは tool_use が始まっていないかの監視だけに使う。
       let next = await stream.next();
       while (!next.done) {
         const event = next.value;

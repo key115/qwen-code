@@ -22,6 +22,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+// 【補足】このファイルの役割: Session リソース（ma_resource 行のバイト列）の書き込み処理をまとめたクラス。
+// JdbcManagedSessionStore が生成し、次の経路を委譲する:
+//   - publishAgentInstructions / publishAgentSkills / publishInheritedExtensionResource:
+//     エージェント定義（指示文・スキル・親から継承する拡張設定）を Session 開始時に公開する。
+//   - publishToolResult: ツール実行結果を、ジャーナルのコミットより先にリソースとして公開する。
+//   - commitResources: JournalCommit.commit() の中で、トランザクションに添付されたリソースを保存し、
+//     ジャーナルリビジョンからの参照（ma_resource_ref, owner_kind = 'JOURNAL'）を登録する。
+// 【補足】共通方針: resourceId は「内容が同じなら同じ ID」として再利用できる（冪等）。既存行があれば
+// kind・スキーマ版・長さ・ダイジェストが一致するかを検証し、違えば 409 managed_session_resource_conflict。
 final class JournalResourceWrites {
     private final JournalFencing fencing;
     private final JournalStoreRows storeRows;
@@ -38,6 +47,7 @@ final class JournalResourceWrites {
         this.settings = settings;
     }
 
+    // 【補足】大きなリソースを外部オブジェクトストレージ（OSS）に置く経路が設定で有効かどうか。
     private boolean ossEnabled() {
         var resources = settings == null ? null : settings.getSessionResources();
         return resources != null && resources.isEnabled();
@@ -74,6 +84,7 @@ final class JournalResourceWrites {
         return publishAgentResource(tenantId, workspaceId, sessionId, source.kind(), source.bytes(), source.resourceId());
     }
 
+    // 【補足】resourceId を「接頭辞 + 内容の SHA-256」で作る版。同じ内容なら同じ ID になる（内容アドレス方式）。
     ToolResultResourceRef publishAgentResource(String tenantId,
             String workspaceId, String sessionId, String kind, String prefix, byte[] bytes) {
         return publishAgentResource(tenantId, workspaceId, sessionId, kind, bytes, prefix + JournalStoreRows.sha256(bytes));
@@ -81,6 +92,8 @@ final class JournalResourceWrites {
 
     ToolResultResourceRef publishAgentResource(String tenantId, String workspaceId, String sessionId,
             String kind, byte[] bytes, String resourceId) {
+        // 【補足】未登録なら DB 内（MYSQL_INLINE）に PUBLISHED 状態で INSERT し、登録済みなら内容一致を検証するだけ。
+        // ライター認可は行わない（Session 作成側の信頼された経路から呼ばれる前提）【推測】。
         String digest = JournalStoreRows.sha256(bytes);
         Timestamp now = storeRows.databaseNow();
         JournalStoreRows.ResourceRow existing = storeRows.findResource(tenantId, sessionId, resourceId);
@@ -119,6 +132,13 @@ final class JournalResourceWrites {
     ToolResultResourceRef publishToolResult(String tenantId, String sessionId,
             String writerToken, PublishToolResultRequest request,
             RuntimeLifecycleAuthority authority) {
+        // 【補足】ツール結果の公開。手順:
+        //   1. 入力検証: ID 形式、ツール結果の種類ごとのサイズ上限（Base64 文字列長でも事前に弾く）、
+        //      デコード後の長さと SHA-256 の一致。
+        //   2. コミットと同じ順序でロック・フェンシング: Session ルート → 配置 → ストレージ → ヘッド → ライター。
+        //   3. 既存行があれば内容一致を検証。無ければ INSERT し、同時 INSERT の衝突（DuplicateKeyException）は
+        //      勝者の行を読み直して同じ検証にかける。
+        // 戻り値の参照（resourceId/kind/版/長さ/ダイジェスト）を、ランタイムは後続のジャーナルコミットで使う。
         JournalStoreRows.validateScope(tenantId, request.workspaceId(), sessionId);
         fencing.requireCredential(tenantId, request.workspaceId(), sessionId,
                 writerToken);
@@ -163,6 +183,8 @@ final class JournalResourceWrites {
         fencing.requireNoLifecycleClaim(tenantId, sessionId);
         Timestamp now = storeRows.databaseNow();
         fencing.requireWriter(head, request.writerId(), request.writerGeneration(), writerToken, now, true);
+        // 【補足】まずロックなしで存在確認し、存在する場合だけロック付きで読み直す（commitResources と同じ
+        // ギャップロック回避の手法。下の commitResources 内の英語コメント参照）。
         JournalStoreRows.ResourceRow existing = storeRows.findResource(tenantId, sessionId, request.resourceId(), false);
         if (existing != null) {
             existing = storeRows.findResource(tenantId, sessionId, request.resourceId());
@@ -213,6 +235,13 @@ final class JournalResourceWrites {
             String sessionId, CommitTransactionRequest request,
             long revision, Timestamp now,
             List<ValidatedResource> resources) {
+        // 【補足】コミットに添付された各リソースについて:
+        //   1. 同一トランザクション内の resourceId 重複を拒否する。
+        //   2. 既存行を探す（ギャップロック回避のため、まずロックなしで確認）。
+        //   3. 無ければ、本体バイト列がある場合は INSERT（状態 REFERENCED）、無い場合は外部参照の欠落として拒否。
+        //   4. 既存（または競合の勝者）行のスコープ・保存内容・メタデータ一致を検証する。
+        //   5. ma_resource_ref に「このジャーナルリビジョンがこのリソースを参照する」行を追加する。
+        //      この参照行があるリソースは、保持期間処理（ガベージコレクション）で消されない【推測】。
         String ownerRef = ManagedIdentityRefs.ref(ManagedIdentityRefs.OWNER_REF_BYTES, tenantId, sessionId);
         Set<String> resourceIds = new HashSet<>();
         for (ValidatedResource input : resources) {
@@ -326,6 +355,7 @@ final class JournalResourceWrites {
         return null;
     }
 
+    // 【補足】JournalCommit.validateCommit() で検証済みのリソース宣言と、デコード済み本体（外部参照なら null）。
     record ValidatedResource(CommitResource resource, byte[] bytes) {
     }
 }

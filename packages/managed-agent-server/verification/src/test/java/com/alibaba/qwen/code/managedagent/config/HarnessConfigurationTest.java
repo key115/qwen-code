@@ -39,7 +39,20 @@ import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: HarnessConfiguration.hostedHarnessConnector()（server の config パッケージ）の単体テスト。
+// このメソッドは設定から「Harness（エージェントを実際に動かすプロセス）への接続口」= HarnessConnector を組み立てる
+// Spring の @Bean ファクトリー。単体の Harness か、複数台をまとめたプール（pool）かを設定で切り替える。
+// 実際の HTTP 通信を避けるため、HostedHarnessClient.builder() という static メソッドを Mockito の mockStatic で
+// 差し替え、モックのクライアントを返させている（try-with-resources を抜けると元に戻る）。
+// ReflectionTestUtils は private フィールド/メソッドを読む・呼ぶための Spring のテスト用ユーティリティ。
 class HarnessConfigurationTest {
+    // 【補足】単体 Harness のコネクターで子セッション（親セッションから起動された子エージェント）を作成するとき、
+    // 1. セッションのスキル一覧を公開（publishAgentSkills）し、sessionSkillsRef を作成要求に含める
+    // 2. 親セッションの child_run 記録 → 起動入力（publicLaunch）→ 拡張機能バンドルとたどり、そのバンドルを
+    //    子セッションのワークスペースにコピー公開（publishInheritedExtensionResource）する
+    // 3. 作成要求（CreateHarnessSession を JSON 化したもの）の publicChildExtensionAgent に、元の参照と
+    //    コピー後の参照（effectiveConfigRef）の両方が入る
+    // ことを確認する。
     @Test
     void standaloneConnectorPublishesSkillsAndInheritedExtensions() throws Exception {
         String sessionId = "33333333-3333-4333-8333-333333333333";
@@ -123,6 +136,9 @@ class HarnessConfigurationTest {
         // アップグレードコマンドはプール構成の Harness の単一の base-url を評価する。
         // 各メンバーのコネクターはメンバー固有のエンドポイントでなくこの URL から構築され、コネクターが
         // 拒否したメンバーはプールから外れるが、サーバー自体は UP を報告し続ける。
+        // 【補足】3 種類の base-url で試し、プールのメンバー h1 が受け入れ可能（accepting）になるかを記録する。
+        // 正しい URL だけが 1、前後に空白がある URL と、ホスト名に "_" を含む URL（qwen_harness）は
+        // コネクターが拒否して 0 になる（起動自体は失敗しない）。
         Map<String, Integer> accepted = new java.util.LinkedHashMap<>();
         for (String base : new String[] {"http://127.0.0.1:4170",
                 " http://127.0.0.1:4170 ", "http://qwen_harness:4170"}) {
@@ -178,12 +194,15 @@ class HarnessConfigurationTest {
                 Map.entry("http://qwen_harness:4170", 0));
     }
 
+    // 【補足】work-pull（Harness 側が仕事を取りに来る方式。引数の 1 つ目の true）を有効にしたのに
+    // プールが無効なら、起動時に IllegalStateException で止める。メッセージで両方の設定キーを示す。
     @Test
     void refusesWorkPullWithoutAPoolAtStartup() {
         var properties = new ManagedAgentProperties();
         var harness = properties.getHarness();
         harness.setEnabled(true);
         harness.setBaseUrl("http://127.0.0.1:4170");
+        // 【補足】ループバックの平文 URL なので、URL 自体は検証を通る（拒否理由はプール設定だけになる）。
         harness.setToken("test-harness-token");
         harness.setCapabilityDigest("sha256:" + "a".repeat(64));
         properties.getSessionStore().setEnabled(true);
@@ -201,12 +220,15 @@ class HarnessConfigurationTest {
                 .hasMessageContaining("harness.pool.enabled");
     }
 
+    // 【補足】プールのメンバー発見方式（discovery）は現状 static（設定ファイルに列挙）だけをサポートする。
+    // kubernetes など未対応の方式を指定したら、黙って無視せず起動時に拒否する。
     @Test
     void refusesNonStaticPoolDiscoveryAtStartup() {
         var properties = new ManagedAgentProperties();
         var harness = properties.getHarness();
         harness.setEnabled(true);
         harness.setBaseUrl("http://127.0.0.1:4170");
+        // 【補足】URL は有効な値にしておき、discovery の設定だけが拒否理由になるようにしている。
         harness.setToken("test-harness-token");
         harness.setCapabilityDigest("sha256:" + "a".repeat(64));
         harness.getPool().setEnabled(true);

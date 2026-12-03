@@ -54,6 +54,19 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+// 【補足】このファイルの役割: Managed Agent の Session・ターン・操作（Operation）の状態を DB に保存する
+// AgentStateStore インターフェースの JDBC 実装の「窓口（ファサード Facade）」。
+// - 実処理はほぼすべて役割別のヘルパークラスへ委譲する（このクラス自体にロジックはほとんど無い）:
+//     sessionAdmissions（Session 作成）/ sessionCommands（ターン投入・キャンセル・名前変更等）/
+//     sessionPolicies（モデル・承認モード・MCP/拡張の可否）/ lifecycleOperations（Close/Archive/Delete 等）/
+//     executionOperations（コンテキスト圧縮・cwd 変更・タスクキャンセル）/ turnExecution・turnHandOff・
+//     actionParking（ターン実行のリースと状態遷移）/ messageProjection（メッセージ一覧の投影）/ eventJournal（イベント追記）。
+// - それらの部品は ManagedStoreAssembly がまとめて組み立てる（private コンストラクタ参照）。
+// - このクラスの重要な仕事は、各メソッドに Spring の @Transactional を付けて「トランザクション境界」を
+//   定めること。委譲先の処理はすべてこの境界の中で実行される。
+// 主な利用元: control-plane の ManagedAgentService / HarnessCoordinator / SessionLifecycleCoordinator など
+// （AgentStateStore 型で注入される）。
+// 親クラス ManagedAgentReadEntries は読み取り系メソッドを提供する。
 @Repository
 @Qualifier("managedAgentTransactionManager")
 public class ManagedAgentStore extends ManagedAgentReadEntries implements AgentStateStore {
@@ -69,6 +82,9 @@ public class ManagedAgentStore extends ManagedAgentReadEntries implements AgentS
     private final AgentActionParking actionParking;
     private final AgentExecutionOperations executionOperations;
 
+    // 【補足】コンストラクタが複数あるのは、テスト等で一部の依存を省略して作れるようにするため（省略分は null）。
+    // Spring が使うのは @Autowired の付いた最も引数の多いコンストラクタ。@Nullable の依存は、機能が無効な構成では
+    // Bean が存在しなくてもよいことを示し、@Lazy は循環依存を避けるため実際に使うまで生成を遅らせる指定。
     public ManagedAgentStore(JdbcTemplate jdbc, ObjectMapper objectMapper, Clock clock,
             CommittedEventPublisher eventPublisher, JdbcManagedWorkspaceRegistry workspaces,
             ManagedAgentSettings properties, HarnessRules harnessRules) {
@@ -137,6 +153,9 @@ public class ManagedAgentStore extends ManagedAgentReadEntries implements AgentS
         this.executionOperations = assembly.executionOperations();
     }
 
+    // 【補足】ここから Session の作成・照会。insert*SessionCommand は冪等キー（idempotencyKey）と
+    // リクエストダイジェストで重複作成を防ぐ「受け付け（Admission）」を返す。replay* / find*Replay は同じキーでの
+    // 再送に対して前回の受け付け結果を返す。Child は親 Session から生成される子エージェント用 Session。
     @Override
     public JdbcSessionWorktreeStore.Descriptor findSessionWorktree(String tenantId, String sessionId) {
         return sessionQueries.findSessionWorktree(tenantId, sessionId);
@@ -244,6 +263,9 @@ public class ManagedAgentStore extends ManagedAgentReadEntries implements AgentS
         return sessionQueries.findChildLineage(tenantId, sessionId);
     }
 
+    // 【補足】ここから Session の方針（ポリシー）判定。プランモードや MCP・拡張機能を使えるか等を判定する。
+    // Propagation.MANDATORY のメソッドは「既に始まっているトランザクションの中でしか呼べない」指定で、
+    // 呼び出し側のコミット処理（設定のコミット）と同じトランザクションで検査させるためのもの。
     @Override
     @Transactional
     public WebShellSessionOptions workspaceSessionOptions(
@@ -288,6 +310,8 @@ public class ManagedAgentStore extends ManagedAgentReadEntries implements AgentS
         sessionPolicies.requireConfigurationCommit(tenantId, workspaceId, sessionId, body);
     }
 
+    // 【補足】ここから Session へのコマンド受け付け: ターン（ユーザー入力 1 回分）の投入、キャンセル、
+    // 名前変更、Session の変更（begin → complete / abandon の 2 段階）、各種操作の開始。
     @Transactional
     public Admission insertTurnCommand(String tenantId, String operation,
             String idempotencyKey, String requestDigest, String sessionId,
@@ -378,6 +402,9 @@ public class ManagedAgentStore extends ManagedAgentReadEntries implements AgentS
         return sessionAdmissions.creationToolProfile(tenantId, actorId, agentId, requestedRevision, workspaceId);
     }
 
+    // 【補足】ここからライフサイクル操作（Close / Archive / Delete / Unarchive、子 Session の Close）の開始。
+    // begin* は ma_operation に操作を登録して受け付け結果を返すだけで、実際の処理はバックグラウンドの
+    // 配送ワーカーが後で行う（下の findDeliverableOperations → claimOperation → complete/fail/retry 参照）。
     @Override
     @Transactional
     public OperationAdmission beginWorkspaceClose(String tenantId, String sessionId, String actorId, String actorDigest, String key, String digest, boolean supported) {
@@ -402,6 +429,8 @@ public class ManagedAgentStore extends ManagedAgentReadEntries implements AgentS
         return lifecycleOperations.unarchiveWorkspaceSession(tenantId, sessionId, actorId, scopedKey, requestDigest);
     }
 
+    // 【補足】エラーコード定数を委譲先 AgentSessionCommands から再公開している。
+    // 【推測】分割前の名残。現時点で ManagedAgentStore.〜 としての参照は見当たらない。
     static final String SUBMIT_INPUT_UNCONFIRMED = AgentSessionCommands.SUBMIT_INPUT_UNCONFIRMED;
 
     static final String CANCEL_UNCONFIRMED = AgentSessionCommands.CANCEL_UNCONFIRMED;
@@ -414,6 +443,9 @@ public class ManagedAgentStore extends ManagedAgentReadEntries implements AgentS
         return lifecycleOperations.beginChildClose(tenantId, parentSessionId, childSessionId, childRunId, actorDigest, key, digest, supported);
     }
 
+    // 【補足】ここから実行系の操作: コンテキスト圧縮（会話履歴を要約してトークン数を減らす処理）、
+    // 作業ディレクトリ（cwd）変更、タスクキャンセル、承認待ちで保留（parked）された操作の決着。
+    // どれも「操作を登録 → ワーカーが claim（リース取得）→ 実行 → settle/fail で決着」という同じ流れ。
     @Override
     @Transactional
     public OperationAdmission beginContextCompression(String tenantId, String sessionId,
@@ -530,6 +562,9 @@ public class ManagedAgentStore extends ManagedAgentReadEntries implements AgentS
         return executionOperations.settleTaskCancel(tenantId, sessionId, operationId, owner, claimGeneration, outcome, retryAt);
     }
 
+    // 【補足】ここからライフサイクル操作の配送ワーカー用 API。claimOperation でリース（所有者 + 世代 + 期限）を取り、
+    // 処理後に completeOperation / failOperation / retryOperation / blockLifecycleOperation で決着させる。
+    // owner と claimGeneration を毎回渡すのは、リースを失った古いワーカーの更新を無効にする（フェンシング）ため。
     @Override
     public Optional<OperationRecord> findOperation(String tenantId, String sessionId, String operationId) {
         return lifecycleOperations.findOperation(tenantId, sessionId, operationId);
@@ -608,6 +643,9 @@ public class ManagedAgentStore extends ManagedAgentReadEntries implements AgentS
         lifecycleOperations.markOperationAnswered(tenantId, sessionId, operationId, owner, claimGeneration);
     }
 
+    // 【補足】Web Shell からの Session 設定変更（使用モデル・承認モード・権限ルール・プランモード）。
+    // expectedRevision による楽観的排他で、同時に別の変更が入っていれば衝突として扱う。
+    // changeSessionApproval の多数のオーバーロードは、後から追加された引数をデフォルト値で補う互換用。
     @Override
     @Transactional
     public WebShellModelChangeResult changeSessionModel(String tenantId, String actorId,
@@ -654,6 +692,10 @@ public class ManagedAgentStore extends ManagedAgentReadEntries implements AgentS
         return sessionPolicies.changeSessionApproval(tenantId, actorId, sessionId, key, digest, mode, expectedRevision, supported, agentDefinitionSupported, requestedPlanMode, planModeSupported, liveSupported, requestedRules, rulesSupported, autoSupported);
     }
 
+    // 【補足】ここからメッセージ投影（イベントからチャット表示用メッセージを組み立てたもの）の読み書き。
+    // findMessagePage は読み取り専用・REPEATABLE READ で、1 ページ内の複数クエリが同じスナップショットを見るようにする
+    // （途中で新しいイベントが入ってもページ内容がずれない）。materializeNextBatch はイベントを少しずつ
+    // メッセージへ変換（実体化）するバッチ処理、advanceReplayFloor は再生可能な最小シーケンスを進める。
     @Override
     @Transactional(transactionManager = "managedAgentTransactionManager", readOnly = true,
             isolation = Isolation.REPEATABLE_READ)
@@ -684,6 +726,11 @@ public class ManagedAgentStore extends ManagedAgentReadEntries implements AgentS
         messageProjection.deferMaterializationTarget(tenantId, sessionId);
     }
 
+    // 【補足】ここからターン実行（エージェントが 1 回のユーザー入力を処理する単位）の状態管理。
+    // 実行ワーカーが claimTurn でリースを取り、renewTurn で延長しながら、ハーネス（実行ランタイム）への
+    // 結び付け（bindHarness）・投入（markSubmissionAttempted）・受理記録（recordAdmission*）・
+    // イベント記録（recordHarnessEvents）を行い、最後に失敗・キャンセル・復旧待ち等へ遷移させる。
+    // park* はランタイム復旧待ちやユーザーの承認（Action）待ちでターンを一時停止させる。
     @Transactional
     public Optional<TurnRecord> claimTurn(String tenantId, String sessionId, String turnId, String owner, Duration leaseDuration) {
         return turnExecution.claimTurn(tenantId, sessionId, turnId, owner, leaseDuration);
@@ -883,11 +930,14 @@ public class ManagedAgentStore extends ManagedAgentReadEntries implements AgentS
         eventJournal.appendLiveSessionEventIfAbsent(tenantId, sessionId, type, data, sourceKey);
     }
 
+    // 【補足】ResultSet の行からワークスペースのコンテキストバインディングを読む static ユーティリティ（実体は AgentStoreRows）。
     public static ContextBinding readBinding(ResultSet result)
             throws SQLException {
         return AgentStoreRows.readBinding(result);
     }
 
+    // 【補足】インターフェースの default メソッド（AgentStateStore.super.xxx で呼ぶ Java 8+ の構文）をそのまま使いつつ、
+    // @Transactional を付けるためだけにオーバーライドしている（default メソッドにはトランザクション境界が付かないため）。
     @Override
     @Transactional
     public Admission insertSessionCommand(String tenantId, String operation,

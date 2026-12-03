@@ -24,6 +24,16 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.function.LongSupplier;
 
+// 【補足】このファイルの役割: 廃止（retired）された Session の MySQL 内リソース（ma_resource の inline_bytes）を
+// ガベージコレクション（GC）する回収ワーカー。台帳として ma_operation に SESSION_RESOURCE_GC 行を 1 Session 1 行で持つ。
+// 処理の流れ:
+// 1) ensureLedgers(): ma_session を少しずつ走査し、猶予期間（deletion grace）を過ぎた廃止済み Session に台帳行を作る。
+// 2) claim(): 実行可能な台帳行を 1 件リース（LEASED）する。blocker() が回収してはいけない理由を返したら保留する。
+// 3) page(): 1 トランザクションで最大 100 行・32MB 分のリソース本体を COLLECTED にして削除し、カーソルを進める。
+// 4) 全ページ終わったら SUCCEEDED にし、ManagedSessionRetirementStore に回収完了を記録する。
+// 生成箇所: server の ToolPublicationConfiguration（通常版）と SessionResourceGcConfiguration（mysqlOnly 版）。
+// 台帳追加: ToolPublicationRetentionStore から enqueueCollections() が呼ばれる。
+
 /**
  * Collects unreferenced immutable SQL resources of permanently retired Sessions; every page commits
  * atomically because no object store is involved.
@@ -33,6 +43,16 @@ import java.util.function.LongSupplier;
  */
 public final class SessionResourceCollectionCollector {
     private static final Logger LOG = LoggerFactory.getLogger(SessionResourceCollectionCollector.class);
+    // 【補足】定数の意味:
+    // - CLAIM_MILLIS: リースの有効期間（60 秒）。この間に処理しないと他のワーカーが奪える。
+    // - LEDGER_SCAN_NANOS: 台帳作成のための ma_session 走査の間隔（1 分）。
+    // - SCAN_ROWS: 1 回の走査で見る ma_session の行数。
+    // - PROTECTED_RECHECK_MILLIS: 復旧保護中など長期的な理由で保留したときの再確認間隔（24 時間）。
+    // - PAGE_ROWS / PAGE_BYTES: 1 トランザクションで回収する最大行数・最大バイト数。
+    // - RESOURCE_PAGE: 回収候補をカーソル（resource_id）順に 1 ページ分取る SQL。collectible 列は
+    //   「MySQL インライン保存で、外部ストレージ参照も削除操作も無く、どこからも参照（ma_resource_ref）されていない」なら 1。
+    //   `/*! FORCE INDEX ... */` は MySQL だけが解釈する実行可能コメントで、他の DB（テスト用 H2 等）では無視される。
+    //   LIMIT を PAGE_ROWS + 1 にしているのは、「次のページがあるか」を 1 行多く取って判定するため。
     private static final long CLAIM_MILLIS = 60_000;
     private static final long LEDGER_SCAN_NANOS = Duration.ofMinutes(1).toNanos();
     private static final int SCAN_ROWS = 32;
@@ -55,6 +75,8 @@ public final class SessionResourceCollectionCollector {
     private final ManagedAgentSettings properties;
     private final LongSupplier clock;
     private final boolean mysqlOnly;
+    // 【補足】owner はこのプロセス（インスタンス）固有の ID。リースの所有者として ma_operation.claim_owner に書く。
+    // ledgerScanId / ledgerScanRoundEnd は ensureLedgers() の走査位置（id のカーソル）と 1 巡の終端。
     private final String owner = UUID.randomUUID().toString();
     private long lastLedgerScanNanos;
     private long ledgerScanId;
@@ -70,6 +92,8 @@ public final class SessionResourceCollectionCollector {
         this(jdbc, manager, properties, clock, false);
     }
 
+    // 【補足】オブジェクトストアを使わない構成向けのファクトリ。mysqlOnly=true だと gc 有効設定や投影リソース回収を見ず、
+    // 外部ストレージにデータがある Session は回収対象から外す（blocker の external_storage_present）。
     public static SessionResourceCollectionCollector mysqlOnly(JdbcTemplate jdbc,
             PlatformTransactionManager manager, ManagedAgentSettings properties) {
         return new SessionResourceCollectionCollector(jdbc, manager, properties, System::nanoTime, true);
@@ -95,6 +119,7 @@ public final class SessionResourceCollectionCollector {
         this.mysqlOnly = mysqlOnly;
     }
 
+    // 【補足】1 秒間隔で runOnce() を呼ぶ定期処理。例外はログに出して次回に再試行する。
     @Scheduled(fixedDelay = 1000, scheduler = "managedToolOutputScheduler")
     public void tick() {
         try {
@@ -104,6 +129,8 @@ public final class SessionResourceCollectionCollector {
         }
     }
 
+    // 【補足】1 回分の回収処理。戻り値は「何か変化があったか」（テストや呼び出し側の繰り返し判定に使う）。
+    // synchronized で、同一インスタンス内の tick() と wake() が同時に走らないようにしている。
     public synchronized boolean runOnce() {
         if (!mysqlOnly && !properties.getToolPublication().isGcEnabled()) {
             return false;
@@ -127,6 +154,8 @@ public final class SessionResourceCollectionCollector {
         return collect(claim) || projectionChanged;
     }
 
+    // 【補足】特定の Session について、定期実行を待たずにすぐ回収を試みる（外部からの通知で呼ばれる）。
+    // 未完了の台帳行が既にある場合だけ動く。台帳行を新規作成しないのは、不正・古い通知で余計な行を作らないため。
     public synchronized void wake(String tenant, String session) {
         // An unsolicited or stale message must not create a Session or tenant guard during lock acquisition.
         // 要求されていないメッセージや古いメッセージを受けて、ロック取得時に Session やテナントガードを
@@ -146,6 +175,9 @@ public final class SessionResourceCollectionCollector {
 
     // Package-private so a test can interleave a recovery registration in the claim→page gap.
     // テストで取得からページ処理までの間に復旧の登録を挟めるよう、パッケージ内から利用できる。
+    // 【補足】page() を 1 トランザクションで実行する。page() が false（リースを失った・保留理由が出た）なら
+    // defer() で台帳行を PENDING に戻し、後で再試行させる。例外時も defer() してから例外を再送出する
+    // （defer 自体の失敗は addSuppressed で元の例外に添付）。
     boolean collect(Claim claim) {
         try {
             boolean confirmed = Boolean.TRUE.equals(transactions.execute(status -> page(claim)));
@@ -179,6 +211,8 @@ public final class SessionResourceCollectionCollector {
         return value == null ? JSON.createObjectNode() : JdbcManagedToolResultStore.parse((String) value);
     }
 
+    // 【補足】ma_session を id 順に SCAN_ROWS 件ずつ走査し、廃止から猶予期間を過ぎていて台帳行がまだ無い Session に
+    // SESSION_RESOURCE_GC 行を作る。1 巡の終端（開始時点の MAX(id)）に達するか、ページが短ければカーソルを 0 に戻す。
     private void ensureLedgers() {
         if (ledgerScanId == 0) {
             Long roundEnd = jdbc.queryForObject("SELECT MAX(id) FROM ma_session", Long.class);
@@ -216,6 +250,7 @@ public final class SessionResourceCollectionCollector {
 
     // Caller owns the transaction and Session locks, including on retirement replay.
     // 廃止操作の再生時も含め、トランザクションと Session のロックは呼び出し元が所有する。
+    // 【補足】INSERT IGNORE なので、既に台帳行があれば何もしない（冪等）。
     static void enqueue(JdbcTemplate jdbc, String tenant, String session, long current) {
         String request = JSON.createObjectNode().put("version", 1).put("sessionId", session).toString();
         jdbc.update(
@@ -224,6 +259,8 @@ public final class SessionResourceCollectionCollector {
                 ManagedSchemaKeys.key(request), request, current, current);
     }
 
+    // 【補足】Session の台帳行に加え、RETIRING 状態の出力キャプチャごとの回収（ToolPublicationCollector）もまとめて登録する。
+    // ToolPublicationRetentionStore（Session 廃止時）から呼ばれる。
     static void enqueueCollections(JdbcTemplate jdbc, String tenant, String session, long time) {
         enqueue(jdbc, tenant, session, time);
         var captures = jdbc.query(
@@ -234,6 +271,8 @@ public final class SessionResourceCollectionCollector {
         ToolPublicationCollector.enqueue(jdbc, captures, time);
     }
 
+    // 【補足】期限が来ていてリースが空いている（または自分のもの）台帳行を最大 32 件候補として取り、
+    // 先頭から順に claim(tenant, session) を試して最初に取れたものを返す。
     Claim claim() {
         long time = ToolPublicationRetentionStore.now(jdbc);
         var candidates = jdbc.query(
@@ -251,6 +290,12 @@ public final class SessionResourceCollectionCollector {
         return null;
     }
 
+    // 【補足】1 Session の台帳行をロックしてリースを取る。手順:
+    // 1) テナントロック → Session ヘッドロック → 台帳行（FOR UPDATE）の順でロック（デッドロック回避のため順序固定）。
+    //    skipContended はロック競合時に待たずに null を返すためのラッパー。
+    // 2) 完了済み・期限前・他者のリースが有効、のいずれかなら null。
+    // 3) blocker() で保留理由があれば failure_code と次回確認時刻を書いて null（理由が変わったときだけ INFO ログ）。
+    // 4) 世代番号（claim_generation）を +1 して LEASED にし、進捗カーソル付きの Claim を返す。
     Claim claim(String tenant, String session) {
         String key = operationKey(tenant, session);
         return JdbcManagedSessionStore.skipContended(transactions, status -> {
@@ -294,6 +339,8 @@ public final class SessionResourceCollectionCollector {
         });
     }
 
+    // 【補足】保留理由ごとの次回確認時刻。猶予期間なら「廃止時刻 + 猶予」、読み取り中なら最短のリース期限、など。
+    // switch 式（Java 14+）の `case A, B -> 値` は複数ラベルをまとめて値を返す構文。
     private long nextCheck(String tenant, String session, long now, String blocker) {
         return switch (blocker) {
             case "recovery_protected", "external_storage_present" -> now + PROTECTED_RECHECK_MILLIS;
@@ -306,6 +353,12 @@ public final class SessionResourceCollectionCollector {
         };
     }
 
+    // 【補足】回収してはいけない理由をコード文字列で返す（null なら回収可能）。上から順に判定する:
+    // session_not_retired（未廃止）/ recovery_protected（復旧のため保護）/ grace_period（猶予期間中）/
+    // session_head_live（書き込み側がまだ生きている）/ external_storage_present（mysqlOnly で外部ストレージあり）/
+    // reader_active（有効な読み取りリースあり）/ put_unresolved（オブジェクト書き込みが未解決）/
+    // child_start_unresolved（子セッション起動が未解決）/ recovery_active（ワークスペース復旧が実行中）。
+    // 消したバイト列は他にコピーが無く取り返しがつかないため、少しでも読まれる可能性があれば保留する方針。
     private String blocker(String tenant, String session, long now, Map<String, Object> head) {
         var roots =
                 jdbc.query(
@@ -384,6 +437,8 @@ public final class SessionResourceCollectionCollector {
                 Boolean.class, tenant, session, tenant, session, tenant, session));
     }
 
+    // 【補足】この Session を対象に実行中（CAPTURING / VERIFYING）のワークスペース復旧操作があるか。
+    // locking=true だと FOR UPDATE 付きのロック読み取りにし、REPEATABLE READ のスナップショットに無い新しい行も見えるようにする。
     private boolean recoveryInFlight(String tenant, String session, boolean locking) {
         return !jdbc.query(
                         "SELECT w.operation_ref FROM ma_operation_work w JOIN ma_operation o ON"
@@ -394,6 +449,14 @@ public final class SessionResourceCollectionCollector {
                 (row, index) -> row.getString(1), tenant, session).isEmpty();
     }
 
+    // 【補足】1 ページ分の回収（collect() からトランザクション内で呼ばれる）。戻り値 false はリース喪失/保留で、defer される。
+    // 手順:
+    // 1) claim() と同じ順でロックし、台帳行がまだ自分のリース（所有者・世代・期限・カーソル一致）か確認。
+    // 2) blocker() と recoveryInFlight(ロック付き) で再確認。
+    // 3) まず所有者行（deleteOwnerBatch）と成果物行（deleteArtifactBatch）を少しずつ消す。消した分があればそこで終了（次回続行）。
+    // 4) RESOURCE_PAGE で候補を読み、行数・バイト数の上限まで collectible な ID を集めて COLLECTED に更新（本体を NULL 化）。
+    // 5) 続きがあればカーソルを保存してリース延長、ジャーナルパックが残っていれば WAITING_JOURNAL_PACKS で待機、
+    //    すべて終わったら SUCCEEDED にし、期限切れの読み取りリース行も掃除する。
     private Boolean page(Claim claim) {
         // Session locks precede the ledger row lock, matching claim()'s order.
         // claim() と同じ順序で、台帳行をロックする前に Session のロックを取得する。
@@ -509,6 +572,8 @@ public final class SessionResourceCollectionCollector {
         return true;
     }
 
+    // 【補足】Session の成果物（ma_artifact）とその参照行（ma_resource_ref）を最大 PAGE_ROWS 件削除する。
+    // 参照を先に消すことで、後続の RESOURCE_PAGE で該当リソースが collectible になる。削除があれば true。
     private boolean deleteArtifactBatch(String tenant, String session) {
         String scope = JdbcManagedToolResultStore.scope(tenant, session);
         var artifacts = jdbc.query("SELECT artifact_id FROM ma_artifact WHERE scope_ref = ?"
@@ -529,6 +594,8 @@ public final class SessionResourceCollectionCollector {
         return !artifacts.isEmpty();
     }
 
+    // 【補足】リースを手放し、CLAIM_MILLIS 後に再実行されるよう PENDING に戻す。claim_owner と世代が一致する場合だけ更新する
+    // （既に他者にリースが移っていれば何もしない＝フェンシング）。
     private void defer(Claim claim) {
         transactions.executeWithoutResult(
                 status -> {
@@ -547,5 +614,7 @@ public final class SessionResourceCollectionCollector {
                 });
     }
 
+    // 【補足】リース取得結果。record は Java 16+ の不変データクラス（getter・equals・hashCode が自動生成）。
+    // generation はフェンシング用の世代番号、cursor は回収済みの最後の resource_id。
     record Claim(String scope, String tenant, String session, long generation, String cursor) {}
 }

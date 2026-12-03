@@ -19,12 +19,22 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+// 【補足】このファイルの役割: ワークスペース関連の長時間操作（復旧・移行・廃止・子ワークスペース・セッション worktree）を
+// ma_operation（操作 1 件 = 1 行）と ma_operation_work（操作内の作業単位）に保存・更新する共通ヘルパー。
+// 1 インスタンスは 1 テナントに固定され、全ての読み書きでテナントの一致を確認する。
+// 主な利用元: WorkspaceRecoveryStore, WorkspaceMigrationStore, WorkspaceOperatorRecoveryStore,
+// JdbcChildWorkspaceStore, JdbcSessionWorktreeStore, ExternalWorkspaceRetirementService, WorkspaceStorageGuard など。
+// データ形式: 操作固有のデータは result_json / payload_json に {"schemaVersion":1,"data":{...}} の封筒（envelope）形式で保存。
+// 状態遷移は requireTransition() で種類ごとに許可された遷移だけを受け付ける（不正な遷移は例外）。
 final class WorkspaceOperations {
+    // 【補足】操作の種類。名前がそのまま ma_operation.operation_kind 列の値になる。
     enum Kind {
         WORKSPACE_RECOVERY, WORKSPACE_OPERATOR_RECOVERY, STORAGE_MIGRATION, WORKSPACE_RETIREMENT, CHILD_WORKSPACE, SESSION_WORKTREE
     }
 
     private static final ObjectMapper JSON = new ObjectMapper();
+    // 【補足】TypeReference は Jackson でジェネリック型（Map<String, Object>）へ変換するための型情報。
+    // Java の型消去（実行時にジェネリクスの型引数が消える）を回避するため、匿名サブクラス `{ }` で型を保持する定石。
     private static final TypeReference<LinkedHashMap<String, Object>> MAP = new TypeReference<>() { };
     private final JdbcTemplate jdbc;
     private final String tenant;
@@ -46,6 +56,8 @@ final class WorkspaceOperations {
         return ManagedSchemaKeys.key(fields);
     }
 
+    // 【補足】操作行を読み、result_json の data 部分に主要列（状態・作成時刻など）を足した Map を返す。無ければ null。
+    // lock=true なら FOR UPDATE。保存されたテナント・ID が要求と違えば不整合として例外。
     Map<String, Object> find(Kind kind, String id, boolean lock) {
         List<Map<String, Object>> rows = jdbc.query("SELECT " + ManagedSchemaProjection.OPERATION.columns() + " FROM ma_operation WHERE operation_ref = ?"
                         + " AND operation_kind = ?" + (lock ? " FOR UPDATE" : ""),
@@ -60,6 +72,11 @@ final class WorkspaceOperations {
         return row;
     }
 
+    // 【補足】操作行を新規作成する。data のキーで列を決める:
+    // - storage_id: 対象ストレージ。LOCAL なら物理 ID（physical_id）も記録し、子ワークスペース/worktree 作成時は移行中でないことを確認。
+    // - binding_id があれば対象種別は RUNTIME_BINDING、無ければ STORAGE。
+    // - state（既定 PENDING）, phase, request_json, request_digest, available_at などは指定があれば使う。
+    // その他の項目はすべて result_json の data に入る。
     void create(Kind kind, String id, Map<String, Object> data) {
         String storage = (String) data.get("storage_id");
         Object physical = null;
@@ -87,6 +104,8 @@ final class WorkspaceOperations {
                 data.getOrDefault("request_digest", hash(request)), request, envelope(data), data.getOrDefault("available_at", 0L));
     }
 
+    // 【補足】行ロックして読み、状態遷移が許可されているか確認してから changes をマージして保存する。
+    // state だけ変えて phase を指定しなかった場合は phase も同じ値にそろえる。
     void update(Kind kind, String id, Map<String, Object> changes) {
         Map<String, Object> row = find(kind, id, true);
         if (row == null) {
@@ -107,6 +126,8 @@ final class WorkspaceOperations {
                 ManagedSchemaRows.read(row), arguments);
     }
 
+    // 【補足】可変長引数をキーと値の交互の並びとして受け取り、順序付き Map にする小道具。
+    // 例: values("state", "READY", "storage_id", "s1") → {state=READY, storage_id=s1}。
     static Map<String, Object> values(Object... fields) {
         Map<String, Object> result = new LinkedHashMap<>();
         for (int index = 0; index < fields.length; index += 2) {
@@ -115,6 +136,8 @@ final class WorkspaceOperations {
         return result;
     }
 
+    // 【補足】操作配下の作業単位（ma_operation_work）を追加・検索・更新する。target は作業対象（セッション ID 等）。
+    // payload_json には workKey（= target_id）も埋め込み、読み出し時に列と一致するか確認して取り違えを検出する。
     void insertWork(Kind kind, String id, String workKind, String target,
             String session, Map<String, Object> data, String state) {
         jdbc.update("INSERT INTO ma_operation_work (operation_ref, work_kind, target_id, tenant_id, session_id, storage_id, state, payload_json, evidence_resource_ref, evidence_sha256, gmt_create, gmt_modified) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, " + ManagedSchemaTime.SQL_NOW + ", " + ManagedSchemaTime.SQL_NOW + ")",
@@ -171,6 +194,7 @@ final class WorkspaceOperations {
         return data;
     }
 
+    // 【補足】操作の種類ごとに許される状態の一覧。switch 式（Java 14+）で種類 → 状態集合を返している。
     static void requireState(Kind kind, String state) {
         Set<String> allowed = switch (kind) {
             case WORKSPACE_RECOVERY -> Set.of("CAPTURING", "VERIFYING", "SEALED", "VERIFIED", "INVALIDATED");
@@ -188,6 +212,12 @@ final class WorkspaceOperations {
         }
     }
 
+    // 【補足】許可される状態遷移（同じ状態への更新は常に可）:
+    // - WORKSPACE_RECOVERY: CAPTURING → SEALED / INVALIDATED、VERIFYING → VERIFIED
+    // - WORKSPACE_OPERATOR_RECOVERY: PREPARED → ATTESTED → COMPLETED
+    // - STORAGE_MIGRATION: RETIRING → RETIRED → PREPARING → PREPARED → COMPLETED。完了/中止前ならいつでも ABORTED / INVALIDATED へ
+    // - WORKSPACE_RETIREMENT: DRAINING → PLATFORM_CLEANED → RELEASED
+    // - CHILD_WORKSPACE / SESSION_WORKTREE: このヘルパー経由の状態変更は不可（各専用ストアが直接管理する）【推測】
     private static void requireTransition(Kind kind, String from, String to) {
         requireState(kind, from);
         requireState(kind, to);
@@ -231,6 +261,7 @@ final class WorkspaceOperations {
         }
     }
 
+    // 【補足】result_json 用に、列として別に保存される項目（状態・時刻・ID など）を除いて封筒形式に包む。
     private static String envelope(Map<String, Object> value) {
         Map<String, Object> data = new LinkedHashMap<>(value);
         data.remove("created_at");

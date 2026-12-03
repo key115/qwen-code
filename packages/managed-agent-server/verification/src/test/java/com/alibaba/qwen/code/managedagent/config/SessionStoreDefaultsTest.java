@@ -20,6 +20,13 @@ import java.nio.file.Path;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: Managed Session Store（セッション履歴などを保存するストア）の設定既定値を検証するテスト。
+// 対象は ManagedAgentProperties（qwen.managed-agent.* をバインドする設定クラス）の SessionStore 部分で、主に:
+//   1. session-store.enabled の既定値が harness.enabled に追従すること（Hosted Harness はストア必須）
+//   2. base-url 未設定時に、サーバー自身のリスナー（server.address/port や内部専用リスナー）から
+//      ループバック URL（127.0.0.1 / [::1]）を自動導出すること。導出できないときは空のままにすること
+//   3. workspace-id 未設定時に Runtime Broker のワークスペース識別子を共有すること
+// を確認する。validateWorkspaceFiles() は設定の検証と、これら未設定値の補完を行うメソッド。
 class SessionStoreDefaultsTest {
     private static final String STORE_ENABLED =
             "qwen.managed-agent.session-store.enabled";
@@ -27,6 +34,13 @@ class SessionStoreDefaultsTest {
     private final ApplicationContextRunner context = new ApplicationContextRunner()
             .withUserConfiguration(StoreConfiguration.class);
 
+    // 【補足】同梱 application.yml の session-store.enabled は
+    // 「環境変数 QWEN_MANAGED_AGENT_SESSION_STORE_ENABLED → 無ければ harness.enabled → 無ければ false」という
+    // ネストしたプレースホルダになっている。これを実際に Spring に解決させて、
+    //   - 既定: ストア無効（storeRoutes Bean なし）
+    //   - harness 有効: ストアも自動的に有効
+    //   - harness 有効なのに環境変数でストアだけ明示的に無効: 矛盾として起動失敗
+    // となることを検証する。
     @Test
     void theShippedStoreSwitchFollowsTheHarnessUnlessSetExplicitly() throws IOException {
         Object shipped = new YamlPropertySourceLoader()
@@ -53,6 +67,9 @@ class SessionStoreDefaultsTest {
                         .hasRootCauseMessage("Hosted Harness requires the Managed Session Store"));
     }
 
+    // 【補足】base-url を自動導出できるケースを網羅する。リスナーがループバックまたはワイルドカード
+    // （0.0.0.0 / ::）で待ち受けていれば、同一ホストから 127.0.0.1（IPv6 の ::1 なら [::1]）で到達できるため、
+    // その URL を base-url にする。内部専用リスナー（internal-server.port）がある場合はそちらを優先する。
     @Test
     void derivesTheBaseUrlFromALoopbackOrWildcardListener() {
         assertBaseUrl("http://127.0.0.1:8080");
@@ -75,6 +92,9 @@ class SessionStoreDefaultsTest {
                 "server.ssl.enabled=false");
     }
 
+    // 【補足】ループバックで到達できない場合は推測せず空文字のままにすることを検証する:
+    // 特定の外部アドレス（10.0.0.5）でのみ待ち受け、ランダムポート（port=0 で起動前には番号不明）、
+    // TLS 有効な公開リスナー（平文 http では接続できない）など。誤った URL を自動設定するより空の方が安全なため。
     @Test
     void leavesTheBaseUrlBlankWhenNoLoopbackUrlReachesTheListener() {
         assertBaseUrl("", "server.address=10.0.0.5");
@@ -92,6 +112,8 @@ class SessionStoreDefaultsTest {
         assertThat(plain.getSessionStore().getBaseUrl()).isEmpty();
     }
 
+    // 【補足】利用者が明示的に設定した base-url / workspace-id は、自動導出で上書きされないことを検証する。
+    // @TempDir は JUnit 5 がテストごとに一時ディレクトリを作って注入し、終了後に削除してくれる機能。
     @Test
     void neverReplacesConfiguredValues(@TempDir Path workspace) {
         assertBaseUrl("https://store.example", "server.port=9090",
@@ -104,6 +126,11 @@ class SessionStoreDefaultsTest {
         assertThat(properties.getSessionStore().getWorkspaceId()).isEqualTo("configured");
     }
 
+    // 【補足】ストアの workspace-id が Runtime Broker と同じ識別子になることを検証する。
+    //   1. Broker 側に workspace-id が明示されていればそれをそのまま使う
+    //   2. 無ければ workspace-cwd の実パス（シンボリックリンクを解決した toRealPath()）の SHA-256 先頭 16 文字を使う。
+    //      EmbeddedRuntimeBroker.workspaceId() と同じ計算であることも確認する
+    // ストアとランタイムで識別子がずれると、同じワークスペースのセッションが別物として扱われてしまう。
     @Test
     void sharesTheBrokerWorkspaceIdentity(@TempDir Path workspace) throws IOException {
         ManagedAgentProperties explicit = enabledStore();
@@ -123,6 +150,9 @@ class SessionStoreDefaultsTest {
                 .isEqualTo(expected);
     }
 
+    // 【補足】Broker 由来の識別子が無いとき workspace-id は空のままになることを検証する:
+    // cwd 未設定、provisioner=static（固定ランタイムで組み込み Broker のワークスペースを使わない）、
+    // ストア自体が無効、の 3 ケース。
     @Test
     void leavesTheWorkspaceIdBlankWithoutABrokerIdentity(@TempDir Path workspace) {
         ManagedAgentProperties none = enabledStore();
@@ -141,6 +171,7 @@ class SessionStoreDefaultsTest {
         assertThat(disabled.getSessionStore().getWorkspaceId()).isEmpty();
     }
 
+    // 【補足】存在しない workspace-cwd は実パスに解決できないため、識別子を作らず例外で拒否することを検証する。
     @Test
     void refusesAWorkspaceDirectoryThatCannotBeResolved(@TempDir Path workspace) {
         ManagedAgentProperties properties = enabledStore();
@@ -150,6 +181,8 @@ class SessionStoreDefaultsTest {
                 .hasMessage("Runtime Broker workspace cwd could not be resolved");
     }
 
+    // 【補足】ストアを有効化し、追加のプロパティ（可変長引数 values）を与えて起動したときの base-url が expected と
+    // 一致するか検証するヘルパー。as(...) で失敗時にどの設定の組み合わせだったかをメッセージに出す。
     private void assertBaseUrl(String expected, String... values) {
         context.withPropertyValues(STORE_ENABLED + "=true").withPropertyValues(values)
                 .run(started -> {
@@ -170,6 +203,8 @@ class SessionStoreDefaultsTest {
         return properties;
     }
 
+    // 【補足】本番でストア有効時にだけ登録されるルート群の代わりとなるダミー Bean（storeRoutes）を持つ設定。
+    // @ConditionalOnProperty は Environment の値を見るため、プレースホルダ解決後の有効/無効がこの Bean の有無に現れる。
     @Configuration(proxyBeanMethods = false)
     @EnableConfigurationProperties(ManagedAgentProperties.class)
     static class StoreConfiguration {

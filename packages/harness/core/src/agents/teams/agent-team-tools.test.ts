@@ -5,6 +5,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: agent-team-tools.ts が提供する SendMessage ツール（エージェント同士・
+// チームメンバー同士でメッセージを送るツール）のテスト。
+// 宛先の種類によって配送経路が変わるため、それぞれを検証している:
+//   - 実行中の通常バックグラウンドエージェント → コマンドキューに積んで次のツールラウンドで割り込ませる
+//   - 永続化済み（停止済み）のバックグラウンドエージェント → 保存されたタスク記録を探して再開する
+//   - チームメイト → 宛先の受信箱（mailbox ファイル）に書き込み、宛先を起こす
+//   - メイン（main / team-lead） → メインエージェントのキューへ直接積む
+// さらに、シャットダウン要求/承認といった構造化プロトコルメッセージの扱いと、権限チェックも検証する。
+// 受信箱・名簿は一時ディレクトリ上の実ファイル、キューやタスクレジストリも実物を使い、
+// ディスク上のタスク記録の読み込み（readAgentTaskRecord）だけをモックしている。
 import { ENV_CONFIG_DIR } from '../../config/brand.js';
 import { getSessionTranscriptPath } from '../../services/transcript-paths.js';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -32,6 +42,9 @@ import {
   upsertAgentTeamMember,
 } from './agent-team-runtime.js';
 
+// 【補足】永続化されたエージェントのタスク記録を読む関数だけをモックに差し替える（他はそのまま）。
+// 既定では null（記録なし）を返し、特定のテストで「停止済みのエージェントが見つかる」状況を作る。
+// importOriginal で本物のモジュールを取り込み、スプレッド構文 `...actual` で残りの関数は本物を使う。
 vi.mock('../agent-task-runtime.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../agent-task-runtime.js')>();
   return {
@@ -40,6 +53,9 @@ vi.mock('../agent-task-runtime.js', async (importOriginal) => {
   };
 });
 
+// 【補足】タスクレジストリに登録するエージェントタスクを作るヘルパー。既定は「実行中の通常バックグラウンド
+// エージェント（local_agent）」。overrides で一部のプロパティを差し替えて、チームメイト
+// （type: 'in_process_teammate'）なども表現する。Partial<T> は T の全プロパティを省略可能にした型。
 function makeAgentTask(
   overrides: Partial<AgentUnifiedTask> = {},
 ): AgentUnifiedTask {
@@ -62,6 +78,11 @@ function makeAgentTask(
   };
 }
 
+// 【補足】ツールを動かすのに必要な最小限の実行環境（Config のスタブ・タスクレジストリ・エージェントループ文脈）を作る。
+// プロジェクトルートは worktree 配下（.qwen/worktrees/...）だが、セッション成果物のルートは元の '/tmp/project'。
+// この差は「worktree 内で動いていても、タスク記録は元プロジェクト側から探す」ことを検証するために使う。
+// getActiveSessionTranscriptPath は `this` を使うので、アロー関数ではなく通常のメソッド構文で書いている
+// （アロー関数だと this がオブジェクトに束縛されない）。
 function makeRuntime() {
   const taskRegistry = new TaskRegistry();
   const config = {
@@ -86,6 +107,10 @@ function makeRuntime() {
   return { config, taskRegistry, agentLoopContext };
 }
 
+// 【補足】SendMessage ツールを実際に 1 回実行するヘルパー。
+// build() で入力を検証してツール呼び出し（invocation）を作り、executeWithContext() で実行する。
+// message は「文字列（通常メッセージ）」か「シャットダウン要求/応答の構造化オブジェクト」のユニオン型。
+// executeWithContext! の `!` は「undefined ではない」と TypeScript に伝える非 null アサーション。
 async function executeSendMessage(params: {
   tool: AnyDeclarativeTool;
   agentLoopContext: AgentLoopContext;
@@ -117,6 +142,9 @@ async function executeSendMessage(params: {
 describe('SendMessage', () => {
   let tempDir: string;
 
+  // 【補足】各テスト前の準備: 一時ディレクトリを設定ディレクトリにし、コマンドキューと
+  // SDK 向けイベント（drainSubagentSdkEvents で全部取り出して捨てる）を空にし、タスク記録モックを初期化する。
+  // これらはモジュールレベルの共有状態なので、前のテストの残りがあると検証結果が狂う。
   beforeEach(async () => {
     tempDir = await mkdtemp(path.join(os.tmpdir(), 'test-send-message-'));
     vi.stubEnv(ENV_CONFIG_DIR, tempDir);
@@ -127,6 +155,7 @@ describe('SendMessage', () => {
     vi.mocked(readAgentTaskRecord).mockResolvedValue(null);
   });
 
+  // 【補足】後始末も同様に、共有状態のクリア・環境変数の復元・一時ディレクトリの削除を行う。
   afterEach(async () => {
     clearCommandQueue();
     drainSubagentSdkEvents('session-root', () => true);
@@ -135,6 +164,8 @@ describe('SendMessage', () => {
     await rm(tempDir, { recursive: true, force: true });
   });
 
+  // 【補足】プランモードが未実装の間は、plan_approval_response（プラン承認応答）を
+  // ツールのスキーマに含めないことを検証する。モデルに見せると、使えない機能を呼ぼうとしてしまうため。
   it('does not expose plan approval responses before plan mode is implemented', () => {
     const runtime = makeRuntime();
     const tool = createAgentTeamTools({
@@ -147,6 +178,10 @@ describe('SendMessage', () => {
     );
   });
 
+  // 【補足】ツール説明文とスキーマが元実装（source）と揃っていることを検証する。
+  // 説明文には見出し・レガシーのプロトコル応答の節・宛先 "team-lead" の例が含まれ、
+  // message の oneOf（取りうる形の候補）のうち、2 番目には説明が無く、3 番目の request_id に説明が付いている。
+  // モデルはこの説明とスキーマを読んでツールの使い方を判断するので、文言の変化はモデルの振る舞いに直結する。
   it('exposes the source-aligned SendMessage prompt and schema', () => {
     const runtime = makeRuntime();
     const tool = createAgentTeamTools({
@@ -176,6 +211,9 @@ describe('SendMessage', () => {
     ).toBe('must be the request id being responded to');
   });
 
+  // 【補足】実行中のバックグラウンドエージェントへ agentId 指定で送ると、メッセージがコマンドキューに
+  // targetAgentId 付き・isMeta 付きで積まれることを検証する。
+  // 送り手はチームに属さないメイン側なので origin は coordinator になる。
   it('queues a message for a running background agent by agent ID', async () => {
     const runtime = makeRuntime();
     runtime.taskRegistry.register(makeAgentTask());
@@ -211,6 +249,9 @@ describe('SendMessage', () => {
     ]);
   });
 
+  // 【補足】タスクレジストリに無い（停止済みで永続化された）エージェントを探すとき、
+  // worktree のルートではなく元プロジェクト（'/tmp/project'）側のトランスクリプトパスを基準に
+  // タスク記録を読むことを検証する。worktree 内で動いているセッションでも、記録は元プロジェクトに保存されるため。
   it('looks up a persisted background agent from the source project in a worktree', async () => {
     const runtime = makeRuntime();
     vi.mocked(readAgentTaskRecord).mockResolvedValueOnce({
@@ -251,6 +292,13 @@ describe('SendMessage', () => {
     );
   });
 
+  // 【補足】チームメイト（architect）からメイン（'main'）宛てに送ると、
+  //   - メインエージェントのキューに <agent-message from="architect"> で包んで積まれる
+  //   - origin は peer（チームメイト由来）で、送り手のタスク ID・本文が含まれる
+  //   - 表示用の要約・色（名簿の red）が付く
+  //   - リーダーの受信箱には未読として残らない（キュー経由で配送済みのため二重配送を防ぐ）
+  //   - 戻り値に wake（相手を起こした結果）は含まれない
+  // ことを検証する。'session-session-' はテスト用に明示指定しているチーム名。
   it('delivers a teammate message to main without leaving it unread', async () => {
     const runtime = makeRuntime();
     await upsertAgentTeamMember({
@@ -333,6 +381,11 @@ describe('SendMessage', () => {
     ).resolves.toEqual([]);
   });
 
+  // 【補足】チームメイト同士（architect → reviewer）の送信で、
+  //   - reviewer の受信箱に送り手の色・要約付きでメッセージが書き込まれる
+  //   - 戻り値に受信箱のメッセージ ID（msg_id）と、送り手/宛先の色を含むルーティング情報が入る
+  //   - モデルに返す llmContent は toolUseResult を JSON 化したものと一致する
+  // ことを検証する。reviewer のコントローラーを登録しておき「実行中なので起こすだけ」の経路を通す。
   it('returns the mailbox message ID and sender color for teammate delivery', async () => {
     const runtime = makeRuntime();
     await upsertAgentTeamMember({
@@ -411,6 +464,9 @@ describe('SendMessage', () => {
     }
   });
 
+  // 【補足】チームに属さない通常のバックグラウンドエージェントは、シャットダウン要求などの
+  // 構造化プロトコルメッセージを送れないことを検証する（失敗が返り、キューにも何も積まれない）。
+  // 任意のエージェントがチームメイトを停止できてしまうのを防ぐ権限チェック。
   it('rejects structured team protocol from an ordinary background agent', async () => {
     const runtime = makeRuntime();
     await upsertAgentTeamMember({
@@ -457,6 +513,11 @@ describe('SendMessage', () => {
     expect(getCommandQueueSnapshot()).toEqual([]);
   });
 
+  // 【補足】シャットダウン要求を送ると、
+  //   - 戻り値に `shutdown-<数字>@<宛先名>` 形式の request_id が入る
+  //   - 宛先の受信箱に JSON 形式のプロトコルメッセージが書き込まれる
+  //   - JSON 内のキーはモデルに見せる形式の camelCase の requestId で、snake_case の request_id ではない
+  // ことを検証する。受け手のチームメイトはこの requestId を使って shutdown_response で応答する。
   it('delivers a shutdown request with the model-visible protocol fields', async () => {
     const runtime = makeRuntime();
     await upsertAgentTeamMember({
@@ -520,6 +581,10 @@ describe('SendMessage', () => {
     }
   });
 
+  // 【補足】名簿上 stopped（停止済み）のメンバーにはメッセージを配送せず、
+  // "No agent named 'architect' is reachable" というエラーを返すことを検証する。
+  // 【推測】このツールは teamName を指定していないため、セッション ID 'session-root' から導出される
+  // 別のチーム名が使われ、名簿の検索自体でも architect は見つからない。
   it('does not route a message to a stopped roster member', async () => {
     const runtime = makeRuntime();
     await upsertAgentTeamMember({
@@ -559,6 +624,15 @@ describe('SendMessage', () => {
     );
   });
 
+  // 【補足】チームメイトがシャットダウン要求を承認（shutdown_response, approve: true）したときの一連の処理を検証する:
+  //   1. 戻り値は「承認した・リーダーへ確認を送った・終了する」旨のメッセージと request_id
+  //   2. メインエージェントのキューに shutdown_approved のプロトコルメッセージ
+  //      （requestId・paneId・backendType: in-process を含む）が積まれる
+  //   3. チームメイトの AbortController が理由 'shutdown-approved' で中断される（＝実行ループが止まる）
+  //   4. タスクレジストリ上のタスクが killed・通知済みになる
+  //   5. SDK 向けに「バックグラウンドタスク一覧の変化」「タスク更新」「タスク停止通知」のイベントが出る
+  //   6. 名簿からチームメイトが削除され、リーダーだけが残る
+  //   7. 以後そのチームメイトへ送ろうとしても失敗する
   it('removes a teammate from the roster after shutdown approval', async () => {
     const runtime = makeRuntime();
     const abortController = new AbortController();
@@ -667,6 +741,7 @@ describe('SendMessage', () => {
       ),
     ).toEqual(['team-lead']);
 
+    // 【補足】ここからは手順 7 の確認。メイン側のツールから、退出済みの architect へ送ると失敗する。
     const mainTool = createAgentTeamTools({
       config: runtime.config,
       agentLoopContext: runtime.agentLoopContext,

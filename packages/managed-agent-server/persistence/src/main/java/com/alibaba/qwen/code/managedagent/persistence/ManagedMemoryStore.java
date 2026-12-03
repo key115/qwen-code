@@ -30,6 +30,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+// 【補足】このファイルの役割: 個人メモリ（Personal memory: エージェントがユーザーごとに覚えておく情報）の
+// 永続化を担う MemoryRepository の JDBC 実装。扱うテーブル:
+//   - ma_memory_store: ユーザー（tenant + actor）ごとのメモリストア（1 人 1 つ）
+//   - ma_memory_entry: ストアに属するメモリ項目の ID 台帳（本文は外部プロバイダー側、例: Mem0MemoryProvider）
+//   - ma_request_receipt: 操作の受領記録（冪等性 = 同じリクエストの再送で二重実行しないための記録）
+// 主な利用元: ManagedMemoryController（ストア作成・一覧）、ManagedMemoryService / ManagedMemorySessionController
+// （Session 中のメモリツール呼び出し: admit → プロバイダー実行 → complete）、AgentSessionAdmissions（bind）。
+// 【補足】メモリ本文は外部サービスにあるため、このクラスは「誰のどのストアか」「その ID は本当にこのストアの
+// ものか」を DB で保証し、他人のメモリを読み書きさせない役割を持つ。
 @Repository
 public class ManagedMemoryStore implements MemoryRepository {
     private final JdbcTemplate jdbc;
@@ -70,6 +79,9 @@ public class ManagedMemoryStore implements MemoryRepository {
                 tenant, owner);
     }
 
+    // 【補足】ストアを作成する（既にあれば既存を返す冪等な操作）。同時に 2 リクエストが来て INSERT が
+    // 一意制約違反（DuplicateKeyException）になった場合は、相手が作ったストアを読み直して返す。
+    // namespace は外部メモリプロバイダー上の名前空間で、乱数 UUID から作る（【推測】ストア間で衝突・推測されないため）。
     @Override
     public Store create(String tenant, String actor) {
         var existing = list(tenant, actor);
@@ -91,6 +103,11 @@ public class ManagedMemoryStore implements MemoryRepository {
         }
     }
 
+    // 【補足】Session 作成時（AgentSessionAdmissions）に、指定されたメモリストアを Session へ結び付ける。
+    // - 同じトランザクション内で Session 行の作成と一緒に確定させるため、トランザクション外の呼び出しは拒否。
+    // - ストアが呼び出し者本人のものでなければ 404（存在を隠す）。
+    // - 結び付けた Session は owner_only = 1（本人専用）になり、個人メモリが他人に共有されないようにする。
+    // - 既に別ストアが結び付いていれば 409（後から変更不可）。
     public static void bind(JdbcTemplate jdbc, String tenant, String actor, String session, String store) {
         if (store == null) {
             return;
@@ -121,6 +138,15 @@ public class ManagedMemoryStore implements MemoryRepository {
         }
     }
 
+    // 【補足】Session 中のメモリ操作（recall / remember / get / forget / binding）を受け付ける前段処理。
+    // 外部プロバイダーを呼ぶ前に、1 トランザクション（10 秒タイムアウト）で次を行う:
+    //   1. ライタートークンで Session への書き込み権限を確認（authorizeOrdinary）
+    //   2. Session に結び付いたストアと namespace を取得（本人専用 Session のみ）
+    //   3. operation = binding なら、結び付きの有無だけ返して終了
+    //   4. 冪等キー（入力 ID + 呼び出し ID）で受領記録を探し、あれば前回結果を再生（引数が違えば 409）
+    //   5. 入力 ID が受理済みのユーザー入力か確認し、get/forget では対象 ID がこのストアのものか確認
+    //   6. DISPATCHED 状態の受領記録を作る。拒否が確定していれば即座に結果を保存して返す
+    // 戻り値 Admission の result が null なら「プロバイダーを実際に呼び、complete() で結果を確定せよ」の意味。
     @Override
     public Admission admit(String tenant, String session, String writerToken, Query request) {
         request.validate();
@@ -155,6 +181,8 @@ public class ManagedMemoryStore implements MemoryRepository {
                 if (!digest.equals(prior.requestDigest())) {
                     throw new ManagedAgentException(409, "idempotency_conflict", "Memory operation arguments changed.");
                 }
+                // 【補足】受領記録はあるが結果が無い = 前回はプロバイダー呼び出し中に中断した。書き込み系は
+                // 実際に反映されたか分からないので "unknown"、読み取り系は "unavailable" として返す（再実行しない）。
                 Result replay = prior.resultJson() == null ? Result.status(write(request) ? "unknown" : "unavailable")
                         : decode(prior.resultJson());
                 return new Admission(tenant, session, store, namespace, key, digest, request, replay);
@@ -174,6 +202,11 @@ public class ManagedMemoryStore implements MemoryRepository {
         });
     }
 
+    // 【補足】プロバイダー実行後の結果を確定し、受領記録に保存する。
+    // - stored（remember 成功）: 返ってきた memoryId を ma_memory_entry に登録し、このストアの所有として台帳化。
+    // - deleted（forget 成功）: 台帳の項目を論理削除（is_deleted = 1）。
+    // - items（recall/get の結果一覧）: 台帳にある自ストアの項目だけに絞り込む（他人の項目の混入を防ぐ）。
+    // 既に結果が保存済み（並行・再送）なら、新しい結果ではなく保存済みの結果を返す。
     @Override
     public Result complete(Admission admitted, Result result) {
         return transaction.execute(status -> {
@@ -210,6 +243,10 @@ public class ManagedMemoryStore implements MemoryRepository {
         });
     }
 
+    // 【補足】メモリ操作の起点となった入力が、この Session で受理済みであることを確認する。
+    // 入力 ID が "umsg_<id>:<revision>" 形式ならユーザーメッセージ（claimed/consumed 状態）、
+    // それ以外はターン（ma_turn の prompt_id）として照合する。エージェントが勝手な入力 ID で
+    // メモリ操作を発生させることを防ぐ。
     private void requireInput(String tenant, String session, String input) {
         int separator = input.lastIndexOf(':');
         Integer count;
@@ -239,6 +276,7 @@ public class ManagedMemoryStore implements MemoryRepository {
                 Integer.class, tenant, store, id) == 1;
     }
 
+    // 【補足】受領記録を COMPLETED にして結果 JSON を保存する。result_json IS NULL 条件により最初の 1 回だけ書ける。
     private void save(Admission admitted, Result result) {
         try {
             jdbc.update("UPDATE ma_request_receipt SET state='COMPLETED',result_json=?,gmt_modified=? WHERE receipt_key=?"
@@ -261,6 +299,7 @@ public class ManagedMemoryStore implements MemoryRepository {
 
     private static boolean write(Query query) { return "remember".equals(query.operation()) || "forget".equals(query.operation()); }
     private static String value(String value) { return value == null ? "" : value; }
+    // 【補足】認証済みアクター ID を検証し、所有者キーとして返す（空・512 文字超なら 401）。
     private static String owner(String tenant, String actor) {
         if (!MemoryModels.text(actor, 512)) {
             throw new ManagedAgentException(401, "actor_required", "A trusted actor is required.");

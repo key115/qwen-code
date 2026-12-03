@@ -10,6 +10,18 @@
 //! 担う。マニフェストができるのは組み込み・管理者・利用者の
 //! 各ポリシーをさらに絞ることだけで、未レビューのツールは導入できない。
 
+// 【補足】このファイルの役割:
+// 「機能マニフェスト（capability manifest）」という YAML ファイルを読み込み、
+// 「このデーモンで使ってよいツール」と「触ってよいリソース（ブラウザーのオリジン、
+// ウィンドウ、ファイルパス、終了してよいプロセス、変更してよい設定値）」を判定する。
+// - 読み込み: 環境変数 CUA_DRIVER_CAPABILITY_MANIFEST_FILE（旧名 CUA_DRIVER_SESSION_POLICY_FILE）
+//   のパスを configured_capability_manifest() が一度だけ読み、プロセス全体で共有する。
+// - ツール単位の判定: authorization.rs の認可処理が decision() と authorize_call() を呼ぶ。
+// - リソース単位の判定: consent.rs や tool.rs が authorize_protected_resource() を呼ぶ。
+// - 有効期限: session_authorization.rs が check_lifetime() / commit_authorized_dispatch() を呼ぶ。
+// 方針は「宣言されていないものはすべて拒否（fail closed）」で、マニフェストは権限を狭めるだけで広げない。
+// Java でいえば、起動時に一度だけ組み立てる不変（immutable）なセキュリティポリシーオブジェクトに相当する。
+
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,11 +33,17 @@ use serde::Deserialize;
 #[cfg(feature = "yaml")]
 use sha2::{Digest, Sha256};
 
+// 【補足】マニフェストを指定・承認するための環境変数名。
+// *_FILE はマニフェストのパス、*_APPROVED はランチャーが内容を承認済みであることを示すフラグ
+// （"1"/"true"/"yes"/"on"）。SESSION_POLICY_* は旧名で、互換のために残っている。
 pub const SESSION_POLICY_FILE_ENV: &str = "CUA_DRIVER_SESSION_POLICY_FILE";
 pub const SESSION_POLICY_APPROVED_ENV: &str = "CUA_DRIVER_SESSION_POLICY_APPROVED";
 pub const CAPABILITY_MANIFEST_FILE_ENV: &str = "CUA_DRIVER_CAPABILITY_MANIFEST_FILE";
 pub const CAPABILITY_MANIFEST_APPROVED_ENV: &str = "CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED";
 
+// 【補足】ツール名ごとのマニフェスト判定結果。
+// Allow=許可リストにある / Deny=拒否リストにある / Ask=確認が必要（現在は読み込み時に Deny へ
+// 変換されるため実際には返らない）/ Undeclared=どこにも書かれていない（呼び出し側で拒否される）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManifestDecision {
     Allow,
@@ -34,6 +52,16 @@ pub enum ManifestDecision {
     Undeclared,
 }
 
+// 【補足】検証済みのマニフェスト本体。load_manifest() でのみ生成される。
+// 主なフィールドの意味:
+// - sha256: 監査ログ用のマニフェストのハッシュ値（どのマニフェストで動いたかを記録する）
+// - expires_unix_ms / idle_timeout: 絶対的な有効期限と、無操作で失効するまでの時間
+// - allow / deny / ask: ツール名の集合
+// - existing_profiles / desktop_windows: 許可された (pid, window_id) の組
+// - browser_origins: 許可されたオリジン（例: "https://app.example.com"）
+// - readable_* / writable_*: 読み書きを許可されたパス（完全一致の集合と、ディレクトリ単位の許可）
+// - last_authorized_dispatch / idle_expired: アイドル判定用の可変状態。
+//   Clone してもカウンターを共有できるよう Arc（参照カウント付き共有ポインター）で包んでいる。
 #[derive(Debug, Clone)]
 pub struct SessionManifest {
     version: u32,
@@ -60,6 +88,9 @@ pub struct SessionManifest {
     idle_expired: Arc<AtomicBool>,
 }
 
+// 【補足】マニフェスト v2 以降の `resources.apps` 1 件分。pid ではなく、起動前でも分かる
+// アプリの識別子（macOS の bundle_id か実行ファイルの絶対パスのどちらか一方）で許可を与える。
+// terminate は、そのアプリのプロセスを終了してよい範囲（禁止 / ドライバーが起動したものだけ / すべて）。
 #[derive(Debug, Clone)]
 struct ApplicationGrant {
     bundle_id: Option<String>,
@@ -77,6 +108,8 @@ enum TerminationGrant {
     Any,
 }
 
+// 【補足】ディレクトリ単位のパス許可。recursive=true なら配下すべて、false なら直下のみ許可する
+// （判定は path_allowed() を参照）。
 #[derive(Debug, Clone)]
 struct PathGrant {
     root: PathBuf,
@@ -104,6 +137,9 @@ impl SessionManifest {
         (self.allow.len(), self.deny.len(), self.ask.len())
     }
 
+    // 【補足】ツール名に対する判定。deny → ask → allow の順に調べるので、拒否が常に優先される。
+    // 別名（type_text_chars など）は canonical_tool_name() で正式名にそろえてから比較する。
+    // authorization.rs の認可処理から呼ばれ、Undeclared は呼び出し側で拒否扱いになる。
     pub fn decision(&self, tool: &str) -> ManifestDecision {
         let tool = canonical_tool_name(tool);
         if self.deny.contains(tool) {
@@ -124,6 +160,14 @@ impl SessionManifest {
     /// 移行が完了したアダプターにはリソースフィールドの制約を適用する。
     /// ツールが許可リストに入っていても、未宣言のブラウザープロセス、
     /// ネイティブウィンドウ、オリジンへのアクセスは許可しない。
+    ///
+    /// 【補足】decision() が Allow になった後に、引数の中身まで確認する第二段階のチェック。
+    /// 現在は次の 2 つだけを見る（それ以外のツールは素通しで Ok）:
+    /// 1. browser_prepare で strategy.kind が "existing_profile"（利用者の既存ブラウザーを操作）
+    ///    → 引数の (pid, window_id) がマニフェストに列挙されているか、profiles に existing_profile 種別が許可されているか。
+    /// 2. browser_navigate → 移動先 URL のオリジンが browser_origins に含まれるか。
+    ///
+    /// `args.pointer("/strategy/kind")` は JSON Pointer 記法で入れ子の値を取り出す serde_json の機能。
     pub fn authorize_call(&self, tool: &str, args: &serde_json::Value) -> Result<(), String> {
         match tool {
             "browser_prepare"
@@ -181,6 +225,18 @@ impl SessionManifest {
     /// 有効なアダプターの実装が確認したリソースを、変更不能な機能
     /// マニフェストと照合する。ツールが許可リストに入っているだけ
     /// で、起動時に承認したリソースの範囲が広がることはない。
+    ///
+    /// 【補足】consent.rs（保護リソースの同意処理）や tool.rs から呼ばれる。
+    /// `adapter_id` は保護リソースを扱うアダプターの種類、`resource` はアダプターが
+    /// 「これから触る対象」として申告（attest）した JSON で、`kind` フィールドで細分類される。
+    /// adapter_id × kind の組ごとに、対応するマニフェストの許可と照合する:
+    /// - private_observation（画面の観察）→ ウィンドウ / アプリ / ディスプレイ全体 / ブラウザーのオリジン
+    /// - desktop_input（入力操作）→ ウィンドウ / アプリ / ディスプレイ全体
+    /// - file_transfer_and_output → ファイルパス（authorize_file_resource）
+    /// - browser_bound_input / browser_consequential_action → ブラウザーのオリジン
+    /// - process_control → 終了してよい pid か、アプリ識別子 + terminate 許可
+    /// - driver_configuration → 許可された「キーと値の完全一致」の変更か
+    /// どれにも該当しない組み合わせは refused() で拒否する（fail closed）。
     pub fn authorize_protected_resource(
         &self,
         adapter_id: &str,
@@ -190,6 +246,7 @@ impl SessionManifest {
             .get("kind")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| format!("{adapter_id} did not attest a resource kind"))?;
+        // 【補足】共通の拒否レスポンスを作るクロージャー（Java のラムダに相当）。
         let refused = || {
             Err(format!(
                 "{adapter_id} resource kind '{kind}' is outside the capability manifest"
@@ -233,6 +290,11 @@ impl SessionManifest {
             "browser_bound_input" | "browser_consequential_action" => {
                 self.authorize_resource_origin(resource)
             }
+            // 【補足】プロセス終了の許可。次のいずれかなら許可する:
+            // (a) processes.terminate に pid が直接列挙されている
+            // (b) apps の executable が一致し、terminate が any、または driver_launched かつ
+            //     このプロセスをドライバー自身が起動した（driver_owned=true）
+            // `Option::zip` は両方が Some のときだけ組 (a, b) を作るので、片方が欠けていれば不一致になる。
             "process_control" => {
                 let pid = resource
                     .pointer("/fingerprint/pid")
@@ -267,6 +329,8 @@ impl SessionManifest {
                     ))
                 }
             }
+            // 【補足】設定変更の許可。変更されるすべてのキーについて、マニフェストに
+            // 「同じキーかつ同じ値」の組があることを求める（値の範囲指定はできない）。
             "driver_configuration" => {
                 let changes = resource
                     .get("exact_changes")
@@ -293,6 +357,8 @@ impl SessionManifest {
         }
     }
 
+    // 【補足】ウィンドウ単位の許可判定。desktop.windows、browser.existing_profiles に (pid, window_id) が
+    // あるか、全ウィンドウを許可された（windows: all）アプリの識別子に一致すれば許可。
     fn authorize_desktop_window(&self, resource: &serde_json::Value) -> Result<(), String> {
         let pid = resource
             .get("pid")
@@ -314,6 +380,8 @@ impl SessionManifest {
         }
     }
 
+    // 【補足】アプリ（プロセス）単位の許可判定。desktop.applications に pid がある、
+    // existing_profiles のいずれかと pid が一致する、またはアプリの識別子が一致すれば許可。
     fn authorize_desktop_application(&self, resource: &serde_json::Value) -> Result<(), String> {
         let pid = resource
             .get("pid")
@@ -334,6 +402,10 @@ impl SessionManifest {
         }
     }
 
+    // 【補足】リソースが申告したアプリ識別子（bundle_id、または実行ファイルパス）が
+    // マニフェストの apps のどれかと一致するか。実行ファイルパスは fingerprint.executable →
+    // executable → launch_path の順で最初に見つかったものを使う。
+    // require_all_windows=true のときは windows: all のアプリだけを対象にする。
     fn resource_matches_application(
         &self,
         resource: &serde_json::Value,
@@ -374,6 +446,12 @@ impl SessionManifest {
         }
     }
 
+    // 【補足】ファイル入出力の許可判定。kind ごとに「どのフィールドのパスを、読み取り許可と
+    // 書き込み許可のどちらで照合するか」が決まっている:
+    // - browser_upload（アップロード）: canonical_paths の全要素を読み取り許可で照合（空配列は不可）
+    // - trajectory_replay（操作記録の再生）: 読み込むディレクトリを読み取り許可で照合
+    // - browser_download / screenshot_output / recording_*: 出力先を書き込み許可で照合
+    // パスは呼び出し側で正規化（シンボリックリンク解決済み）された値である前提。
     fn authorize_file_resource(
         &self,
         kind: &str,
@@ -457,6 +535,7 @@ impl SessionManifest {
         }
     }
 
+    // 【補足】expires_after から計算した絶対期限（UNIX エポックからのミリ秒）を過ぎたか。
     pub fn is_expired(&self) -> bool {
         self.expires_unix_ms
             .is_some_and(|expires_unix_ms| expires_unix_ms < now_unix_ms())
@@ -469,6 +548,12 @@ impl SessionManifest {
     /// Check the optional idle lease without refreshing it.
     ///
     /// 任意のアイドルリースを、有効期間を更新せずに確認する。
+    ///
+    /// 【補足】判定の順序: 1) 絶対期限切れ → 2) idle_timeout 未設定なら OK →
+    /// 3) すでにアイドル失効済み → 4) 最後に許可した呼び出しから idle_timeout を超えた。
+    /// 4 に該当すると idle_expired を true にして、以後は二度と復活しない。
+    /// AtomicBool の Acquire/Release は、別スレッドから書いた値を確実に読むためのメモリ順序指定
+    /// （Java の volatile に近い）。
     pub fn check_lifetime(&self) -> Result<(), String> {
         if self.is_expired() {
             return Err("capability manifest expired".to_owned());
@@ -494,6 +579,10 @@ impl SessionManifest {
     /// マニフェストのすべての判断とリソース検査を呼び出しが通過してから、
     /// 機能マニフェストのアイドルリースを更新する。一度期限が切れたら、この
     /// デーモンインスタンスでは失効が確定し、ツール呼び出しで復活させることはできない。
+    ///
+    /// 【補足】session_authorization.rs の commit_authorized_dispatch() 経由で、tool.rs が
+    /// ツール実行を確定する直前に呼ぶ。Mutex のロックを取ったまま「期限超過の再確認」と
+    /// 「最終時刻の更新」を行うので、並行した呼び出しが期限切れ後に時刻を更新してしまうことはない。
     pub fn commit_authorized_dispatch(&self) -> Result<(), String> {
         self.check_lifetime()?;
         let Some(idle_timeout) = self.idle_timeout else {
@@ -516,6 +605,8 @@ impl SessionManifest {
         self.commit_authorized_dispatch()
     }
 
+    // 【補足】権限モード（PermissionMode）との整合性チェック。Bounded（制限付き自律）モードでは
+    // 有効期限とアイドルタイムアウトの両方を必須とし、その上で現在も有効期間内かを確認する。
     pub fn validate_for_mode(
         &self,
         mode: crate::authorization::PermissionMode,
@@ -532,6 +623,20 @@ impl SessionManifest {
     }
 }
 
+// 【補足】ここから下の Raw* 構造体は、YAML をそのまま受け取るための「生の」型（DTO に相当）。
+// serde の Deserialize で自動的にマッピングされ、load_manifest() で検証・変換されて
+// SessionManifest になる。`deny_unknown_fields` は未知のキーがあれば解析エラーにする指定で、
+// タイプミスした制限が黙って無視される（＝意図より広い権限になる）ことを防ぐ。
+// `#[serde(default)]` は省略時に Default 値（空の Vec や None）を使う指定。
+// `#[cfg(feature = "yaml")]` は Cargo の "yaml" 機能が有効なときだけコンパイルする条件付きコンパイル。
+//
+// YAML の例:
+//   version: 3
+//   expires_after: 8h
+//   idle_timeout: 30m
+//   resources:
+//     browser: { origins: [https://app.example.com] }
+//   allow: { tools: [browser_navigate] }
 #[cfg(feature = "yaml")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -644,6 +749,9 @@ struct RawFileResources {
     write: Vec<RawPathResource>,
 }
 
+// 【補足】`untagged` により、YAML 上の書き方で型を判別する。
+// 文字列 "/path/to/file" なら Exact（完全一致のパス）、
+// `{ dir: /path, recursive: true }` のようなマップなら Directory（ディレクトリ単位の許可）になる。
 #[cfg(feature = "yaml")]
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
@@ -688,8 +796,14 @@ struct RawToolSet {
     tools: Vec<String>,
 }
 
+// 【補足】環境変数で指定されたマニフェストを、プロセス内で一度だけ読み込んで保持する。
+// OnceLock はスレッド安全な遅延初期化（Java の「初回アクセス時に一度だけ初期化する static フィールド」）。
+// 読み込み失敗（Err）もキャッシュされるため、途中でファイルを差し替えても反映されない（＝不変性の保証）。
+// 値の意味: Ok(None)=マニフェスト未指定 / Ok(Some)=読み込み成功 / Err=指定されたが不正。
 static CONFIGURED_MANIFEST: OnceLock<Result<Option<SessionManifest>, String>> = OnceLock::new();
 
+// 【補足】authorization.rs や session_authorization.rs から呼ばれる取得口。
+// `&'static` はプログラム終了まで有効な参照で、OnceLock に格納済みの値を指す。
 pub fn configured_session_manifest() -> Result<Option<&'static SessionManifest>, String> {
     match CONFIGURED_MANIFEST.get_or_init(load_configured_manifest) {
         Ok(manifest) => Ok(manifest.as_ref()),
@@ -697,15 +811,19 @@ pub fn configured_session_manifest() -> Result<Option<&'static SessionManifest>,
     }
 }
 
+// 【補足】新しい名前の別名。中身は configured_session_manifest() と同じ。
 pub fn configured_capability_manifest() -> Result<Option<&'static SessionManifest>, String> {
     configured_session_manifest()
 }
 
+// 【補足】マニフェストのパスが環境変数で指定されているか（読み込みはしない）。
 pub fn capability_manifest_configured() -> bool {
     std::env::var_os(CAPABILITY_MANIFEST_FILE_ENV).is_some()
         || std::env::var_os(SESSION_POLICY_FILE_ENV).is_some()
 }
 
+// 【補足】ランチャーがマニフェストを承認済みかを、*_APPROVED 環境変数で判定する。
+// authorization.rs の起動時の検査と、状態表示（capability_manifest_approved_at_startup）で使われる。
 pub fn capability_manifest_approved() -> bool {
     [
         CAPABILITY_MANIFEST_APPROVED_ENV,
@@ -722,6 +840,8 @@ pub fn capability_manifest_approved() -> bool {
     })
 }
 
+// 【補足】新旧 2 つの環境変数からマニフェストのパスを決める。両方が別々のパスを指していれば
+// どちらを信じるべきか分からないためエラー。どちらも無ければマニフェストなし（Ok(None)）。
 fn load_configured_manifest() -> Result<Option<SessionManifest>, String> {
     let capability_path = std::env::var_os(CAPABILITY_MANIFEST_FILE_ENV);
     let legacy_path = std::env::var_os(SESSION_POLICY_FILE_ENV);
@@ -741,6 +861,17 @@ fn load_configured_manifest() -> Result<Option<SessionManifest>, String> {
 ///
 /// 信頼済みランタイムまたはセッションのコンストラクター用に、
 /// 変更不能な機能マニフェストを読み込んで検証する。
+///
+/// 【補足】処理の流れ:
+/// 1. ファイルを読み、空でないことを確認して YAML を RawManifest に変換する
+///    （"yaml" 機能なしでビルドした場合は常にエラー）。
+/// 2. 分割代入（destructuring）で Raw* の各フィールドを取り出す。
+/// 3. バージョン別の規則を検査する（v1/v2 は mode・期限が必須、v3 は mode と ask を禁止）。
+/// 4. 期限（最大 24h）、ツール集合（既知ツールのみ・重複なし・判定集合の重なりなし）を検証する。
+/// 5. 各リソース（ブラウザー、アプリ、デスクトップ、ファイル、プロセス、設定変更）を検証・正規化する。
+/// 6. オリジン制限がある場合、オリジン検査を迂回できる汎用入力ツールの許可を禁止する。
+/// 7. ドメイン文字列＋ファイル内容の SHA-256 を計算し、SessionManifest を組み立てる。
+/// どこかで不正があれば即座に Err を返し、部分的に有効なマニフェストは作らない。
 pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
     let bytes = std::fs::read(path).map_err(|error| {
         format!(
@@ -802,6 +933,9 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
             changes: raw_configuration_changes,
         } = driver_configuration;
 
+        // 【補足】バージョン別の規則:
+        // - v1/v2（旧形式）: mode は "bounded"（旧名 "autonomous" も可）が必須、expires_after と idle_timeout も必須。
+        // - v3: mode は書けない（権限モードは別の設定で決める）、期限は任意、ask.tools は使えない。
         if !matches!(version, 1..=3) {
             return Err(format!(
                 "unsupported capability manifest version {}; expected 1, 2, or 3",
@@ -823,6 +957,8 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
                 "legacy capability manifests require expires_after and idle_timeout".to_owned(),
             );
         }
+        // 【補足】`Option<&str>` → `Option<Result<Duration>>` → `transpose()` で
+        // `Result<Option<Duration>>` に入れ替え、`?` で解析エラーだけを即座に返す定番の書き方。
         let expires_after = expires_after.as_deref().map(parse_duration).transpose()?;
         let idle_timeout = idle_timeout.as_deref().map(parse_duration).transpose()?;
         if expires_after.is_some_and(|duration| {
@@ -835,6 +971,9 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
         }) {
             return Err("idle_timeout must be greater than zero and no more than expires_after when both are declared".to_owned());
         }
+        // 【補足】ツール集合の検証。旧形式の ask.tools は「確認が必要」ではなく deny に統合する
+        // （無人で動くデーモンでは確認ダイアログを出せないため、安全側の拒否に倒す）。
+        // そのため最終的な ask は常に空集合になる。同じツールが複数の集合にあればエラー。
         let allow = validate_tools("allow", allow.tools)?;
         let mut deny = validate_tools("deny", deny.tools)?;
         let legacy_ask = if version < 3 {
@@ -869,6 +1008,8 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
                 ));
             }
         }
+        // 【補足】既存ブラウザープロファイル（利用者がログイン済みのブラウザー）の
+        // (pid, window_id) を検証する。0 以下の pid や 0 の window_id、重複は拒否。
         let mut existing_profiles = HashSet::new();
         for profile in raw_existing_profiles {
             if profile.pid <= 0 || profile.window_id == 0 {
@@ -901,6 +1042,9 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
                 }
             }
         }
+        // 【補足】オリジンは「正規形そのもの」で書くことを要求する。
+        // 例: "https://app.example.com" は OK、"https://app.example.com/path" はパス付きなのでエラー。
+        // 曖昧な書き方を許すと、書いた人の意図と実際に許可される範囲がずれるため。
         let mut browser_origins = HashSet::new();
         for raw_origin in raw_browser_origins {
             let origin = canonical_origin(&raw_origin)?;
@@ -939,6 +1083,8 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
         let (writable_paths, writable_roots) =
             validate_manifest_path_resources("files.write", raw_writable_paths, version)?;
         let terminable_pids = validate_positive_pids("processes.terminate", raw_terminable_pids)?;
+        // 【補足】許可する設定変更（キーと値の組）。capture_scope は廃止済みの設定キーなので拒否する
+        // （キャプチャ範囲はセッション単位のツールで扱う。session_tools.rs 参照）。
         let mut configuration_changes = Vec::new();
         for change in raw_configuration_changes {
             let key = change.key.trim();

@@ -12,10 +12,21 @@ import java.nio.file.Path;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: ManagedAgentProperties の「Harness 認証情報ファイル」（harness.credentials-file）
+// 読み込みと検証（validateWorkspaceFiles()）の単体テスト。
+// 認証情報ファイルは bootstrap スクリプトが生成する KEY=value 形式の env ファイル（harness.env）で、
+// QWEN_SERVER_TOKEN（Harness への接続トークン）と QWEN_HOSTED_HARNESS_CAPABILITY_DIGEST（Harness の能力の
+// ダイジェスト）を持つ。同じファイルを Harness 側も読む（systemd の EnvironmentFile やシェルで読み込む想定）ため、
+// サーバー（Java）が読む値と Harness 側が読む値が食い違う書き方（行継続、エスケープ、変数展開、;
+// コメントなど）は一律に拒否する。食い違うと「サーバーと Harness で別のトークンを使う」ことになり接続が失敗する。
+// エラーメッセージに秘密の値を含めないことも各所で検証している。
+// @TempDir は JUnit 5 がテストごとに用意して後で削除する一時ディレクトリ。
 class HarnessCredentialsFileTest {
     private static final String TOKEN = "a".repeat(64);
     private static final String DIGEST = "sha256:" + "b".repeat(64);
 
+    // 【補足】同梱の application.yml が、環境変数 QWEN_MANAGED_AGENT_HARNESS_CREDENTIALS_FILE（未設定なら空）を
+    // harness.credentials-file に割り当てていることを確認する（"${VAR:}" は Spring の「VAR、無ければ空文字」構文）。
     @Test
     void theShippedConfigurationBindsTheFileVariable() throws IOException {
         assertThat(new YamlPropertySourceLoader()
@@ -24,6 +35,8 @@ class HarnessCredentialsFileTest {
                 .isEqualTo("${QWEN_MANAGED_AGENT_HARNESS_CREDENTIALS_FILE:}");
     }
 
+    // 【補足】正常系の読み込み規則: # コメント・空行・代入でない行は無視、同じキーは後の行が勝つ、
+    // 行頭行末の空白は除去、値を囲む ' や " は外す、関係ないキー（BROKER_ARGS）は無視する。
     @Test
     void readsBothCredentialsFromTheHarnessEnvironmentFile(@TempDir Path directory) throws IOException {
         Path file = Files.writeString(directory.resolve("harness.env"), String.join("\n",
@@ -46,6 +59,7 @@ class HarnessCredentialsFileTest {
         assertThat(properties.getHarness().getToken()).isEqualTo(TOKEN);
     }
 
+    // 【補足】キーと値の区切りは最初の "=" だけ。Base64 のパディング（==）など値の中の "=" は値として残す。
     @Test
     void keepsEveryEqualsSignAfterTheFirst(@TempDir Path directory) throws IOException {
         Path file = Files.writeString(directory.resolve("harness.env"),
@@ -55,6 +69,7 @@ class HarnessCredentialsFileTest {
         assertThat(properties.getHarness().getToken()).isEqualTo("QmFzZTY0==");
     }
 
+    // 【補足】両方の読み手が文字どおりに扱う文字（英数字と . _ : / + = -）だけならトークンとして受け入れる。
     @Test
     void acceptsEveryCharacterBothReadersTakeLiterally(@TempDir Path directory) throws IOException {
         String token = "AZaz09._:/+=-";
@@ -65,6 +80,11 @@ class HarnessCredentialsFileTest {
         assertThat(properties.getHarness().getToken()).isEqualTo(token);
     }
 
+    // 【補足】2 つの読み手で解釈が分かれる書き方を拒否する網羅テスト。cases は {3 行目に書く内容, 期待する理由文} の表。
+    // 各ケースで「# Generated / ダイジェスト / 問題の行」の 3 行ファイルを作り、
+    // 「line 3 uses <理由>」というメッセージで拒否されること、メッセージに秘密（secret）が含まれないことを確認する。
+    // 主な分類: 行継続（末尾 \）、ダブルクォート内のエスケープ、閉じていないクォート、クォート後の余分な文字、
+    // CR 文字、; コメント、= の前後の空白、export 付きなど変数名でないキー、$ や ` や空白などシェルが解釈する文字。
     @Test
     void refusesConstructsTheTwoReadersDisagreeOn(@TempDir Path directory) throws IOException {
         String digest = "QWEN_HOSTED_HARNESS_CAPABILITY_DIGEST=" + DIGEST;
@@ -140,6 +160,9 @@ class HarnessCredentialsFileTest {
         assertThat(properties.getHarness().getToken()).isEqualTo(TOKEN);
     }
 
+    // 【補足】存在しないファイルは、パスと例外の型名（NoSuchFileException）を含むメッセージで拒否する。
+    // 原因例外（cause）は付けない（hasNoCause）。preflight（起動前チェック）は最も内側の例外のメッセージを表示するため、
+    // cause を付けると肝心のパス情報が表示されなくなる。
     @Test
     void refusesAFileThatCannotBeRead(@TempDir Path directory) {
         Path missing = directory.resolve("missing.env");
@@ -151,6 +174,7 @@ class HarnessCredentialsFileTest {
                 .hasNoCause();
     }
 
+    // 【補足】Harness を無効にしている間は、ファイルが存在しなくてもエラーにせず読み込みもしない。
     @Test
     void ignoresTheFileWhileTheHarnessIsDisabled(@TempDir Path directory) {
         ManagedAgentProperties properties = withFile(directory.resolve("missing.env"));
@@ -159,6 +183,8 @@ class HarnessCredentialsFileTest {
         assertThat(properties.getHarness().getToken()).isEmpty();
     }
 
+    // 【補足】必須キーが無い・値が空の場合は、どのキーが足りないかを名指しして拒否する。拒否時は片方だけ
+    // 反映されることもない（中途半端な状態を作らない）。
     @Test
     void namesTheMissingOrBlankKey(@TempDir Path directory) throws IOException {
         Path noDigest = Files.writeString(directory.resolve("token-only.env"), "QWEN_SERVER_TOKEN=" + TOKEN + "\n");
@@ -178,6 +204,8 @@ class HarnessCredentialsFileTest {
                 .hasMessage("Hosted Harness credentials file " + blankToken + " does not set QWEN_SERVER_TOKEN");
     }
 
+    // 【補足】ファイルと設定値の両方でトークンまたはダイジェストを指定したら拒否する。
+    // どちらが優先されるか曖昧な状態を許さず、設定元を 1 つに絞らせるため。
     @Test
     void refusesASecondSourceForEitherCredential(@TempDir Path directory) throws IOException {
         Path file = Files.writeString(directory.resolve("harness.env"),
@@ -194,6 +222,14 @@ class HarnessCredentialsFileTest {
         }
     }
 
+    // 【補足】ファイルにランタイムブローカー（Runtime Broker）の URL とトークンが書かれていれば、
+    // サーバー側もそのトークンを共有して使う。確認すること:
+    // 1. URL・トークンが読み込まれる（IPv6 の [::1] もそのまま）
+    // 2. URL とトークンは片方だけでは拒否（どちらも反映しない）
+    // 3. 空値は「設定済みの空」として拒否
+    // 4. ファイルと設定値の両方でブローカートークンを指定したら拒否
+    // 5. ファイルにキーが無ければ、設定値で直接指定したトークンを使う
+    // 6. これらの行にも、トークン・ダイジェストと同じ書式の規則を適用する
     @Test
     void sharesTheBrokerTokenWhenTheFileCarriesIt(@TempDir Path directory) throws IOException {
         String credentials = "QWEN_SERVER_TOKEN=" + TOKEN + "\nQWEN_HOSTED_HARNESS_CAPABILITY_DIGEST=" + DIGEST + "\n";
@@ -287,6 +323,7 @@ class HarnessCredentialsFileTest {
         }
     }
 
+    // 【補足】認証情報ファイルを指定しない場合は、設定値で直接指定したトークン・ダイジェストをそのまま使う。
     @Test
     void leavesDirectCredentialsAloneWithoutAFile() {
         ManagedAgentProperties properties = new ManagedAgentProperties();
@@ -297,6 +334,8 @@ class HarnessCredentialsFileTest {
         assertThat(properties.getHarness().getCapabilityDigest()).isEqualTo(DIGEST);
     }
 
+    // 【補足】Harness とセッションストアを有効にし、認証情報ファイルのパスだけを設定したプロパティを作るヘルパー。
+    // ファイルの読み込み・検証は validateWorkspaceFiles() を呼んだ時点で行われる。
     private static ManagedAgentProperties withFile(Path file) {
         ManagedAgentProperties properties = new ManagedAgentProperties();
         properties.getHarness().setEnabled(true);

@@ -2,6 +2,18 @@
 //!
 //! MCP ツールの呼び出しに、設定された場合だけ権限ポリシーを適用する。
 
+// 【補足】このファイルの役割:
+// - 「どの MCP ツールを、どんな引数でなら呼んでよいか」を外部ファイルで制限する権限ポリシー機能。
+// - ポリシーは 2 層: 管理者用（環境変数 CUA_DRIVER_MANAGED_POLICY_FILE）と利用者用
+//   （CUA_DRIVER_POLICY_FILE）。両方が許可したときだけ実行できる（共通部分 = AND）。
+// - 形式は YAML（allow/deny のツール一覧と引数制約）か Rego（OPA のポリシー言語。
+//   `data.cua.policy.allow` が true なら許可）。Cargo の feature "yaml" / "rego" で有効化される。
+// - 未設定ならポリシーなし（全ツール許可）。設定されているのに読めない場合は失敗側に倒す（fail-closed）。
+// - 主な呼び出し元: authorization.rs（デーモンのディスパッチ直前の authorize_tool_call）、
+//   computer_use.rs、session_authorization.rs / browser/grant.rs（ポリシーの SHA-256 で
+//   「認可時と同じポリシーか」を照合）。
+// - `#[cfg(feature = "...")]` はコンパイル時の条件分岐（Java にはない。ビルド設定でコードごと除外される）。
+
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -10,11 +22,15 @@ use anyhow::{bail, Result};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+// 【補足】利用者ポリシー / 管理者ポリシーのパスを指定する環境変数名と、
+// Rego で評価するルール名（このルールが true なら許可）。
 pub const POLICY_FILE_ENV: &str = "CUA_DRIVER_POLICY_FILE";
 pub const MANAGED_POLICY_FILE_ENV: &str = "CUA_DRIVER_MANAGED_POLICY_FILE";
 #[cfg(feature = "rego")]
 const REGO_ALLOW_RULE: &str = "data.cua.policy.allow";
 
+// 【補足】1 回の評価結果。Deny は「ポリシーが拒否した（理由付き）」、
+// Error は「評価自体に失敗した」。呼び出し側ではどちらも実行不可として扱う。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyDecision {
     Allow,
@@ -22,6 +38,9 @@ pub enum PolicyDecision {
     Error(String),
 }
 
+// 【補足】読み込み済みのポリシー本体。有効な feature によって存在するバリアントが変わる。
+// どちらの feature も無いビルドでは Disabled だけになる。
+// Rego を Box で包んでいるのは、enum のサイズを大きなバリアントに引きずられないようにするため。
 #[derive(Debug, Clone)]
 pub enum PolicyEngine {
     #[cfg(feature = "yaml")]
@@ -44,6 +63,12 @@ impl PolicyEngine {
     /// 呼び出し元は*未設定*のポリシーを `None` としてこの関数に渡す。
     /// パスが指定されていれば、対象が存在しないのは設定エラーで
     /// あり、ポリシー適用を暗黙に無効化する指示とは扱わない。
+    ///
+    /// 【補足】形式の判定順:
+    /// 1. パスが存在しなければエラー。
+    /// 2. ディレクトリなら Rego（中の *.rego をすべて読む）。
+    /// 3. 拡張子 .yaml/.yml なら YAML、.rego なら Rego、それ以外はエラー。
+    /// 対応 feature が無効なビルドで該当形式を指定した場合もエラー（黙って無効化しない）。
     pub fn load(path: &Path) -> Result<Option<Self>> {
         if !path.exists() {
             bail!(
@@ -97,6 +122,11 @@ impl PolicyEngine {
         }
     }
 
+    // 【補足】1 回のツール呼び出しを評価する。前処理として
+    // 1. ツール名を正規名へそろえる（別名でポリシーをすり抜けられないように）。
+    // 2. 引数から `_session_id` 等の内部用予約引数を取り除く（tool_args.rs）。
+    //    ポリシーが見るのはモデル由来の引数だけで、転送層の内部値には依存させない。
+    // `let _ = (tool, args);` は feature 無効ビルドでの「未使用変数」警告を消すためのもの。
     pub fn evaluate(&self, tool: &str, args: &Value) -> PolicyDecision {
         let tool = canonical_tool_name(tool);
         let mut sanitized_args = args.clone();
@@ -146,6 +176,8 @@ impl PolicyEngine {
     }
 }
 
+// 【補足】別名ツールを正規名に寄せる。type_text_chars は type_text と同じ操作
+// （文字入力）なので、ポリシー上は type_text として判定する。
 fn canonical_tool_name(tool: &str) -> &str {
     match tool {
         "type_text_chars" => "type_text",
@@ -153,16 +185,23 @@ fn canonical_tool_name(tool: &str) -> &str {
     }
 }
 
+// 【補足】読み込み済みの 1 層分のポリシーと、その内容の SHA-256（来歴の照合用）。
 #[derive(Debug, Clone)]
 struct ConfiguredPolicyLayer {
     engine: PolicyEngine,
     sha256: String,
 }
 
+// 【補足】プロセス全体で 1 回だけ読み込むためのキャッシュ。OnceLock は
+// 「初回アクセス時に 1 度だけ初期化される、スレッド安全な遅延初期化の箱」
+// （Java の Holder イディオムや `AtomicReference` + 初回計算に近い）。
+// 読み込み失敗も Err(String) としてキャッシュされるので、再試行はされない。
 static CONFIGURED_POLICY: OnceLock<Result<Option<ConfiguredPolicyLayer>, String>> = OnceLock::new();
 static CONFIGURED_MANAGED_POLICY: OnceLock<Result<Option<ConfiguredPolicyLayer>, String>> =
     OnceLock::new();
 
+// 【補足】ハッシュ計算の対象ファイル一覧。ファイルならそれ自体、ディレクトリなら
+// 直下の *.rego を名前順に並べる（順序を固定してハッシュを安定させる）。
 fn policy_files(path: &Path) -> Result<Vec<PathBuf>> {
     if path.is_file() {
         return Ok(vec![path.to_path_buf()]);
@@ -191,6 +230,10 @@ fn policy_files(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+// 【補足】ポリシー内容の指紋（SHA-256 の 16 進文字列）を計算する。
+// 版を示す固定の接頭辞に続けて、各ファイルの「名前の長さ・名前・内容の長さ・内容」を順に混ぜる。
+// 長さを前置するのは、名前と内容の境界をずらした別の入力が同じハッシュにならないようにするため。
+// ファイル名も含めるので、内容が同じでも別名のファイルは別のハッシュになる（テストで確認）。
 fn policy_sha256(path: &Path) -> Result<String> {
     let files = policy_files(path)?;
     let mut digest = Sha256::new();
@@ -210,6 +253,12 @@ fn policy_sha256(path: &Path) -> Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
+// 【補足】環境変数で指定された 1 層分のポリシーを読み込む。
+// 1. 環境変数が未設定なら Ok(None)（ポリシーなし）。
+// 2. パスが無ければエラー。
+// 3. 読み込み前にハッシュ → 読み込み → 読み込み後に再度ハッシュ。
+// 4. 前後でハッシュが違えば「読み込み中に書き換えられた」としてエラー。
+//    これにより、記録される SHA-256 と実際に使うポリシーの中身が必ず一致する。
 fn load_configured_layer(env_name: &str) -> Result<Option<ConfiguredPolicyLayer>, String> {
     let Some(path_os) = std::env::var_os(env_name) else {
         return Ok(None);
@@ -262,6 +311,9 @@ pub fn configured_managed_policy() -> Result<Option<&'static PolicyEngine>, Stri
     }
 }
 
+// 【補足】指定層のポリシーの SHA-256 を返す（未設定なら None）。
+// user_policy_sha256 / managed_policy_sha256 経由で session_authorization.rs や
+// browser/grant.rs が使い、「認可を与えたときと同じポリシーがまだ有効か」を照合する。
 fn layer_sha256(
     layer: &'static OnceLock<Result<Option<ConfiguredPolicyLayer>, String>>,
     env_name: &str,
@@ -280,6 +332,9 @@ pub fn managed_policy_sha256() -> Result<Option<String>, String> {
     layer_sha256(&CONFIGURED_MANAGED_POLICY, MANAGED_POLICY_FILE_ENV)
 }
 
+// 【補足】認可失敗の種類。thiserror の `#[error("...")]` で Display（エラーメッセージ）を生成する。
+// Expired: 認可コンテキストの期限切れ、Denied: ポリシーが拒否、
+// Evaluation: 評価時エラー、Loading: ポリシー読み込み失敗。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AuthorizationError {
     #[error("Authorization context expired: {0}")]
@@ -292,6 +347,9 @@ pub enum AuthorizationError {
     Loading(String),
 }
 
+// 【補足】複数層のポリシーを順に評価し、1 つでも拒否/エラーなら即座に失敗を返す
+// （全層が Allow のときだけ Ok）。これが「管理者 ∩ 利用者」の共通部分を実現している。
+// エラーメッセージには層の名前（"managed" / "user"）を付け、どちらが拒否したか分かるようにする。
 fn authorize_policy_layers<'a>(
     tool: &str,
     args: &Value,
@@ -326,6 +384,9 @@ fn authorize_policy_layers<'a>(
 /// デーモンのどのディスパッチ経路でも、レジストリの検索・呼び出し
 /// の直前にこの関数を呼ぶ必要がある。プロキシが早期の拒否に
 /// 使うこともできるが、最終的な権限判断はデーモンが行う。
+///
+/// 【補足】管理者層 → 利用者層の順に評価する。どちらかの読み込みに失敗していれば
+/// Loading エラーで拒否（fail-closed）。呼び出し元: authorization.rs、computer_use.rs。
 pub fn authorize_tool_call(tool: &str, args: &Value) -> Result<(), AuthorizationError> {
     let managed = configured_managed_policy()
         .map_err(|message| AuthorizationError::Loading(format!("managed policy: {message}")))?;
@@ -396,6 +457,16 @@ pub fn validate_configured_policy() -> Result<(), AuthorizationError> {
     Ok(())
 }
 
+// 【補足】YAML 形式のポリシー（コンパイル済み）。書式の例:
+//   allow:
+//     tools: [screenshot, wait]          # 無条件で許可するツール
+//     rules:                             # 引数制約付きで許可するツール
+//       - tool: click
+//         constraints:
+//           x: { min: 0, max: 1920 }
+//   deny:
+//     tools: [shell_execute]             # 明示的に拒否（allow より優先）
+// 一覧にないツールは拒否（deny-by-default）。
 #[cfg(feature = "yaml")]
 #[derive(Debug, Clone)]
 pub struct YamlPolicy {
@@ -413,6 +484,8 @@ impl YamlPolicy {
             .with_context(|| format!("failed to parse YAML policy {}", path.display()))
     }
 
+    // 【補足】YAML 文字列を解析して YamlPolicy を作る。空のツール名や不正な制約
+    // （正規表現の誤り、min > max など）は、実行時ではなく読み込み時にエラーにする。
     fn from_str(source: &str) -> Result<Self> {
         let document: RawYamlPolicy = serde_yaml_ng::from_str(source)?;
         let (allowed_tools, raw_rules) = document.allow.into_parts();
@@ -433,6 +506,12 @@ impl YamlPolicy {
         })
     }
 
+    // 【補足】判定順:
+    // 1. deny.tools に含まれる → 拒否（allow にあっても deny が優先）。
+    // 2. allow.tools に含まれる → 無条件で許可。
+    // 3. そのツールの allow.rules が 1 つも無い → 拒否（既定は拒否）。
+    // 4. 該当ルールのどれか 1 つでも引数制約を満たせば許可（ルール同士は OR）。
+    //    すべて不成立なら、各ルールの不成立理由を "; " でつないで拒否理由にする。
     fn evaluate(&self, tool: &str, args: &Value) -> PolicyDecision {
         if self.denied_tools.iter().any(|denied| denied == tool) {
             return PolicyDecision::Deny(format!("tool '{tool}' is explicitly denied"));
@@ -484,6 +563,13 @@ impl YamlPolicy {
     }
 }
 
+// 【補足】ここから下の Raw* 型は、YAML をそのまま受け取るための「生の」構造。
+// 解析後に YamlPolicy / YamlRule / Constraint へ変換（コンパイル）する。
+// `deny_unknown_fields` により、綴り間違いのキーは無視されずエラーになる（ポリシーの抜け穴防止）。
+// `untagged` の enum は「先頭のバリアントから順に当てはまる形を試す」指定で、
+// 次の 2 通りの書き方を両方受け付けるために使っている:
+//   allow: { tools: [...], rules: [...] }   （Detailed 形式）
+//   allow: [screenshot, {tool: click, constraints: ...}]   （Entries 形式: 文字列とルールの混在リスト）
 #[cfg(feature = "yaml")]
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -522,6 +608,7 @@ impl Default for RawAllow {
     }
 }
 
+// 【補足】どちらの書き方でも「無条件許可ツール一覧」と「ルール一覧」の組に正規化する。
 #[cfg(feature = "yaml")]
 impl RawAllow {
     fn into_parts(self) -> (Vec<String>, Vec<RawYamlRule>) {
@@ -592,6 +679,8 @@ struct RawYamlRule {
     constraints: std::collections::BTreeMap<String, RawConstraint>,
 }
 
+// 【補足】1 引数に対する制約。min/max は数値の範囲、max_length は文字数の上限、
+// pattern は正規表現、allowed は許可する値の列挙。指定したものすべてを満たす必要がある（AND）。
 #[cfg(feature = "yaml")]
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -631,6 +720,9 @@ impl YamlRule {
         })
     }
 
+    // 【補足】引数オブジェクトがこのルールの全制約を満たすか。制約に挙げた引数が
+    // 欠けていれば不成立（制約を回避するために引数を省略する手を防ぐ）。
+    // 不成立なら理由文字列を Err で返す。
     fn matches(&self, args: &Value) -> Result<(), String> {
         let object = args
             .as_object()
@@ -657,6 +749,10 @@ struct Constraint {
 
 #[cfg(feature = "yaml")]
 impl Constraint {
+    // 【補足】生の制約を検証して実行用に変換する。チェックが 1 つも無い制約、
+    // min > max、不正な正規表現は読み込み時エラー。`.transpose()` は
+    // Option<Result<T>> を Result<Option<T>> に入れ替える関数で、`?` で正規表現の
+    // コンパイルエラーだけを伝搬させるために使っている。
     fn compile(raw: RawConstraint) -> Result<Self> {
         if raw.min.is_none()
             && raw.max.is_none()
@@ -685,6 +781,10 @@ impl Constraint {
         })
     }
 
+    // 【補足】値の検査。min/max があれば値は数値でなければならず、max_length/pattern が
+    // あれば文字列でなければならない（型が違えばその時点で不成立）。
+    // 文字数は chars().count()（Unicode 文字単位）で数える。pattern は部分一致なので、
+    // 全体一致を求めるなら YAML 側で ^...$ を書く必要がある。
     fn matches(&self, argument: &str, value: &Value) -> Result<(), String> {
         if self.min.is_some() || self.max.is_some() {
             let number = value
@@ -731,6 +831,8 @@ impl Constraint {
     }
 }
 
+// 【補足】Rego（Open Policy Agent のポリシー言語）形式のポリシー。regorus は Rust 製の
+// Rego インタプリタ。入力は {"server":"cua-driver","tool":<名前>,"arguments":<引数>}。
 #[cfg(feature = "rego")]
 #[derive(Debug, Clone)]
 pub struct RegoPolicy {
@@ -770,6 +872,9 @@ impl RegoPolicy {
         Self::load_files(&files)
     }
 
+    // 【補足】.rego ファイル群をエンジンに読み込み、ダミー入力で allow ルールを 1 度評価して、
+    // 結果が真偽値（または未定義）になることを読み込み時に確認する。
+    // ルール名の誤りや型の誤りを、実際のツール呼び出しより前に検出するため。
     fn load_files(paths: &[PathBuf]) -> Result<Self> {
         let mut engine = regorus::Engine::new();
         for path in paths {
@@ -798,6 +903,9 @@ impl RegoPolicy {
             Ok(input) => input,
             Err(error) => return PolicyDecision::Error(error.to_string()),
         };
+        // 【補足】エンジンは入力を内部状態として持つため、共有の self.engine を直接
+        // 書き換えず、呼び出しごとに複製して評価する（&self のまま並行呼び出し可能にする）。
+        // true → 許可、false/未定義 → 拒否、それ以外の値 → 評価エラー。
         let mut engine = self.engine.clone();
         if let Err(error) = engine.set_input_json(&input_json) {
             return PolicyDecision::Error(error.to_string());
@@ -822,11 +930,13 @@ mod tests {
     use std::fs;
     use tempfile::tempdir;
 
+    // 【補足】テスト用: YAML 文字列から直接 PolicyEngine を作る（ファイルを経由しない）。
     #[cfg(feature = "yaml")]
     fn yaml_policy(source: &str) -> PolicyEngine {
         PolicyEngine::Yaml(YamlPolicy::from_str(source).unwrap())
     }
 
+    // 【補足】allow.tools のツールは許可、deny.tools のツールは「explicitly denied」で拒否されること。
     #[cfg(feature = "yaml")]
     #[test]
     fn yaml_parses_and_evaluates_tool_lists() {
@@ -848,6 +958,7 @@ deny:
         ));
     }
 
+    // 【補足】どこにも書かれていないツールは拒否される（既定拒否）こと。
     #[cfg(feature = "yaml")]
     #[test]
     fn yaml_is_deny_by_default() {
@@ -858,6 +969,8 @@ deny:
         ));
     }
 
+    // 【補足】管理者層が許可していても、利用者層が許可していなければ拒否されること
+    // （利用者は範囲を狭められる）。拒否理由に "user policy" が含まれることも確認。
     #[cfg(feature = "yaml")]
     #[test]
     fn managed_and_user_layers_are_intersected() {
@@ -880,6 +993,8 @@ deny:
         assert!(denied.to_string().contains("user policy"));
     }
 
+    // 【補足】同じファイルのハッシュは毎回同じ、同内容でも別名ファイルなら別ハッシュ、
+    // 内容を書き換えればハッシュが変わることを確認する。
     #[cfg(feature = "yaml")]
     #[test]
     fn policy_hash_is_content_bound_and_stable() {
@@ -904,6 +1019,8 @@ deny:
         );
     }
 
+    // 【補足】引数制約の境界値テスト: 数値範囲（1920 は可、1921 は不可）、
+    // 文字数上限と正規表現（"hello" は可、"hello!" は不可）、許可値の列挙。
     #[cfg(feature = "yaml")]
     #[test]
     fn yaml_enforces_numeric_string_and_allowed_constraints() {
@@ -950,6 +1067,7 @@ allow:
         ));
     }
 
+    // 【補足】同じツールが allow と deny の両方にあれば deny が優先されること。
     #[cfg(feature = "yaml")]
     #[test]
     fn explicit_deny_overrides_allow() {
@@ -960,6 +1078,7 @@ allow:
         ));
     }
 
+    // 【補足】空のツール名は評価時ではなく読み込み時にエラーになること。
     #[cfg(feature = "yaml")]
     #[test]
     fn empty_tool_names_fail_at_load_time() {
@@ -967,6 +1086,7 @@ allow:
         assert!(error.to_string().contains("empty tool name"));
     }
 
+    // 【補足】不正な正規表現（"["）は読み込み時に "invalid constraint" エラーになること。
     #[cfg(feature = "yaml")]
     #[test]
     fn invalid_patterns_fail_at_load_time() {
@@ -977,6 +1097,7 @@ allow:
         assert!(error.to_string().contains("invalid constraint"));
     }
 
+    // 【補足】Rego ポリシーで、無条件許可・引数条件付き許可・既定拒否が正しく判定されること。
     #[cfg(feature = "rego")]
     #[test]
     fn rego_evaluates_allow_and_constraints() {
@@ -1023,6 +1144,8 @@ allow if {
         ));
     }
 
+    // 【補足】ディレクトリ指定時は中の .rego ファイルがすべて読まれ、
+    // 複数ファイルに分けたルールが 1 つのポリシーとして合成されること。
     #[cfg(feature = "rego")]
     #[test]
     fn rego_directory_loads_all_policy_files() {
@@ -1044,6 +1167,7 @@ allow if {
         );
     }
 
+    // 【補足】別名 type_text_chars が正規名 type_text の許可で判定されること。
     #[cfg(feature = "yaml")]
     #[test]
     fn policy_uses_canonical_tool_names() {
@@ -1054,6 +1178,8 @@ allow if {
         );
     }
 
+    // 【補足】`_session_id` などの内部予約引数がポリシーへ渡らないこと。
+    // Rego 側で「引数のキーが x だけ」を要求しても許可されることで確認している。
     #[cfg(feature = "rego")]
     #[test]
     fn rego_does_not_receive_internal_transport_arguments() {
@@ -1088,6 +1214,7 @@ allow if {
         );
     }
 
+    // 【補足】指定されたポリシーのパスが存在しない場合、無効化ではなくエラーになること（fail-closed）。
     #[test]
     fn explicitly_configured_missing_policy_fails_closed() {
         let dir = tempdir().unwrap();

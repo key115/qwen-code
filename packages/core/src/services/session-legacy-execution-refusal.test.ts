@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Managed（管理された実行エンジン）が所有するセッションのトランスクリプトを、
+// Legacy（従来の）経路が誤って実行・フォーク・記録・リネームしないこと（拒否＝refusal）を検証する結合テスト。
+// 背景: 同じ <sessionId>.jsonl を 2 つのエンジンが扱えると、Legacy が書いたレコードを Managed が
+// 「取り込めない履歴」として拒否するなど、セッションが壊れる。そこで所有者レコード
+// （session_execution_engine）や Managed ヘッダー（managed_session_header_v1）を「証拠」として判定する。
+// 主な対象:
+//   - SessionService.assertLegacySessionExecution / forkSession / renameSession（sessionService.ts）
+//   - ChatRecordingService.recordExecutionEngine（chatRecordingService.ts）
+//   - sessionStorageUtils.ts の isManagedExecutionTranscriptSync / isManagedOwnerRecord /
+//     isManagedSessionTranscriptSync（同期の簡易判定）
+//   - session-transcript-reader.ts の readSessionTranscriptSnapshot（本格的な所有者判定）
+// 後半では「簡易判定」と「本格的な所有者リーダー」の判断が食い違わないことを表形式で確認する。
 import { LocalJsonlManagedSessionJournalStore } from '../managed-runtime/local-jsonl-managed-session-journal-store.js';
 import { randomUUID } from 'node:crypto';
 import {
@@ -30,6 +42,7 @@ import {
   isManagedSessionTranscriptSync,
 } from '../utils/sessionStorageUtils.js';
 
+// 【補足】テスト対象のセッション ID と、フォーク先として使うセッション ID（どちらも UUID 形式）。
 const SESSION_ID = '3f2504e0-4f89-41d3-9a0c-0305e82c3301';
 const FORK_ID = '650e8400-e29b-41d4-a716-446655440000';
 
@@ -37,6 +50,9 @@ let root: string;
 let projectDir: string;
 let config: Config;
 
+// 【補足】各テストで一時ディレクトリ配下にプロジェクトとランタイムディレクトリを用意し、
+// 実物の Config（設定とサービス群の入口）を生成する。Storage.setRuntimeBaseDir() で
+// セッション保存先をユーザーのホームではなく一時ディレクトリへ向ける（実環境を汚さないため）。
 beforeEach(async () => {
   root = await mkdtemp(path.join(os.tmpdir(), 'qwen-legacy-refusal-'));
   projectDir = path.join(root, 'project');
@@ -54,6 +70,7 @@ beforeEach(async () => {
   });
 });
 
+// 【補足】グローバルな保存先設定を null に戻し、他のテストファイルへ影響しないようにする。
 afterEach(async () => {
   Storage.setRuntimeBaseDir(null);
   await rm(root, { recursive: true, force: true });
@@ -63,6 +80,7 @@ function runtimeDir(): string {
   return path.join(root, 'runtime');
 }
 
+// 【補足】トランスクリプト 1 行分のレコードを作るヘルパー。uuid は毎回ランダムに生成する。
 function line(fields: Record<string, unknown>): string {
   return JSON.stringify({
     uuid: randomUUID(),
@@ -75,6 +93,8 @@ function line(fields: Record<string, unknown>): string {
   });
 }
 
+// 【補足】所有者レコード（どのエンジンのセッションかを示すシステムレコード）を作る。
+// 引数型 'legacy' | 'managed' はリテラル型のユニオン（Java の enum に近い制約）。
 function owner(engine: 'legacy' | 'managed'): string {
   return line({
     type: 'system',
@@ -87,6 +107,8 @@ function userMessage(text: string): string {
   return line({ type: 'user', message: { role: 'user', parts: [{ text }] } });
 }
 
+// 【補足】Managed セッション作成時に必要な永続リソース参照（定義・ルートスナップショット）のダミー。
+// digest は SHA-256 風の 64 文字。
 function durableRef(kind: string) {
   return {
     resourceId: kind,
@@ -97,6 +119,7 @@ function durableRef(kind: string) {
   };
 }
 
+// 【補足】SessionService が使う正規のトランスクリプトパスに内容を書き込み、そのパスを返す。
 async function writeTranscript(content: string): Promise<string> {
   const transcriptPath = config
     .getSessionService()
@@ -106,7 +129,11 @@ async function writeTranscript(content: string): Promise<string> {
   return transcriptPath;
 }
 
+// 【補足】Legacy 経路が Managed 所有のトランスクリプトを拒否することの検証グループ。
 describe('Legacy refusal of Managed-owned transcripts', () => {
+  // 【補足】Managed である証拠が「所有者レコードだけ」（Managed ヘッダーなし）でも、
+  // 実行・フォーク・エンジン記録・リネーム（2 種）をすべて拒否し、
+  // フォーク先ファイルも作られず、元のファイル内容が 1 バイトも変わらないことを確認する。
   it('refuses to execute, fork, record or rename a transcript whose only Managed evidence is its owner record', async () => {
     const transcriptPath = await writeTranscript(
       `${owner('managed')}\n${userMessage('hello')}\n`,
@@ -116,6 +143,9 @@ describe('Legacy refusal of Managed-owned transcripts', () => {
 
     // Not a Managed Session log, so format-specific paths keep treating it as
     // an ordinary transcript; only its owner makes it Managed.
+    // 日本語
+    // Managed Session のログ形式ではないので、形式固有の経路は通常のトランスクリプトとして扱い続ける。
+    // これを Managed にしているのは所有者レコードだけ。
     expect(isManagedSessionTranscriptSync(transcriptPath)).toBe(false);
     expect(isManagedExecutionTranscriptSync(transcriptPath)).toBe(true);
 
@@ -157,6 +187,7 @@ describe('Legacy refusal of Managed-owned transcripts', () => {
     expect(await readFile(transcriptPath, 'utf8')).toBe(before);
   });
 
+  // 【補足】アーカイブ済み（archive/ 配下）のトランスクリプトでも同様にリネームを拒否し、内容を変えないこと。
   it('refuses to rename an archived transcript whose only Managed evidence is its owner record', async () => {
     const archivedPath = path.join(
       path.dirname(
@@ -180,6 +211,10 @@ describe('Legacy refusal of Managed-owned transcripts', () => {
   it('keeps a legacy transcript whose glued tail merely carries marker text on the legacy paths', async () => {
     // A torn append can glue unparseable marker-looking text onto a valid
     // line; the marker is quoted evidence, not a Managed header record.
+    // 日本語
+    // 途中で切れた追記（torn append）によって、マーカーのように見える解析不能なテキストが正しい行に
+    // くっつくことがある。そのマーカーは文字列として引用されているだけで、Managed のヘッダーレコードではない。
+    // 【補足】文字列の部分一致で誤判定すると、正常な Legacy セッションが使えなくなるため、その防止を確認する。
     const transcriptPath = await writeTranscript(
       `${owner('legacy')}\n${userMessage('hello')} and the raw bytes "subtype":"managed_session_header_v1" landed here\n`,
     );
@@ -194,6 +229,8 @@ describe('Legacy refusal of Managed-owned transcripts', () => {
     ).resolves.toBe(true);
   });
 
+  // 【補足】subtype が JSON のエスケープ（_ = '_'）で書かれていても、
+  // 解析後の値で判定して Managed ヘッダーとして検出できることを確認する。
   it('detects a Managed header whose subtype is written with JSON escapes', async () => {
     const header = line({
       type: 'system',
@@ -213,6 +250,8 @@ describe('Legacy refusal of Managed-owned transcripts', () => {
   it('keeps a Managed create that stopped before its header completable', async () => {
     // What a Managed create leaves when it stops between its owner record and
     // its header.
+    // 日本語
+    // Managed のセッション作成が、所有者レコードを書いた後・ヘッダーを書く前に停止した場合に残る状態。
     const transcriptPath = await writeTranscript(`${owner('managed')}\n`);
 
     await expect(
@@ -221,6 +260,13 @@ describe('Legacy refusal of Managed-owned transcripts', () => {
 
     // A Legacy record after the owner would make the next Managed open refuse
     // the transcript as history it cannot import.
+    // 日本語
+    // 所有者レコードの後に Legacy のレコードが書かれると、次に Managed が開くときに
+    // 取り込めない履歴としてトランスクリプトを拒否してしまう。
+    // 【補足】そこで Legacy のリネームは拒否し、ファイルを「Managed が作成を完了できる状態」のまま保つ。
+    // 後半では実際に SessionWriterLease（書き込み権のリース＝排他ロック）を取得し、
+    // LocalManagedSessionAuthority.open() で作成を再開してヘッダーが書けることを確認する。
+    // try/finally でリースを必ず解放する（Java の try-finally と同じ）。
     const lease = await SessionWriterLease.acquire({
       runtimeBaseDir: runtimeDir(),
       sessionId: SESSION_ID,
@@ -253,6 +299,7 @@ describe('Legacy refusal of Managed-owned transcripts', () => {
     expect(isManagedSessionTranscriptSync(transcriptPath)).toBe(true);
   });
 
+  // 【補足】所有者レコードが無く Managed Session ヘッダーだけがある場合も、Legacy 実行は拒否される。
   it('still refuses a transcript that carries only the Managed Session header', async () => {
     const transcriptPath = await writeTranscript(
       `${line({
@@ -268,6 +315,10 @@ describe('Legacy refusal of Managed-owned transcripts', () => {
     ).toThrow('belongs to managed, cannot execute with legacy');
   });
 
+  // 【補足】Managed の証拠とみなしてはいけない（Legacy で実行・リネームを続けてよい）ケースの一覧:
+  //   Legacy の所有者 / 所有者なし / 途中で切れた行 / 途中で切れた所有者レコード /
+  //   本文中に引用された所有者レコード / 別 subtype のシステムレコード / system 以外の type のレコード。
+  // どれも文字列としては 'managed' を含むが、正しく解析された所有者レコードではない点が共通。
   it.each([
     ['a Legacy owner', () => `${owner('legacy')}\n${userMessage('hello')}\n`],
     ['no owner record', () => `${userMessage('hello')}\n`],
@@ -279,6 +330,8 @@ describe('Legacy refusal of Managed-owned transcripts', () => {
       'an owner record that does not parse whole',
       // Cut just before its closing braces, so the line still names the
       // Managed engine.
+      // 日本語
+      // 閉じ波括弧の直前で切っているので、この行はまだ Managed エンジンの名前を含んでいる。
       () => `${userMessage('hello')}\n${owner('managed').slice(0, -2)}`,
     ],
     [
@@ -323,6 +376,7 @@ describe('Legacy refusal of Managed-owned transcripts', () => {
     },
   );
 
+  // 【補足】Legacy 所有のトランスクリプトは通常どおりフォークできる（拒否が過剰に効かないこと）。
   it('forks a Legacy-owned transcript', async () => {
     await writeTranscript(`${owner('legacy')}\n${userMessage('hello')}\n`);
 
@@ -332,7 +386,10 @@ describe('Legacy refusal of Managed-owned transcripts', () => {
   });
 });
 
+// 【補足】Legacy 側の簡易判定（isManagedOwnerRecord / isManagedExecutionTranscriptSync）と、
+// 本格的な所有者リーダー（readSessionTranscriptSnapshot の executionEngine）が一致することの検証グループ。
 describe('Managed owner evidence', () => {
+  // 【補足】所有者レコード型の JSON オブジェクトを作るヘルパー（fields で type や systemPayload を上書き）。
   const ownerRecord = (fields: Record<string, unknown>) =>
     JSON.parse(
       line({ type: 'system', subtype: 'session_execution_engine', ...fields }),
@@ -342,6 +399,13 @@ describe('Managed owner evidence', () => {
   // decides what Legacy refuses. Within the head window, a record the reader
   // verifies as Managed must be evidence, and evidence the reader rejects must
   // leave the owner unavailable, never Legacy.
+  // 日本語
+  // 所有者リーダーはどのエンジンがセッションを開いてよいかを決め、証拠は Legacy が何を拒否するかを決める。
+  // 先頭ウィンドウ内では、リーダーが Managed と検証したレコードは必ず証拠でなければならず、
+  // リーダーが拒否する証拠は所有者を unavailable にすべきで、決して Legacy にしてはならない。
+  // 【補足】表の各行は [説明, レコードの上書き内容, Legacy 側で証拠とみなすか, リーダーの判定結果]。
+  // 例: version の無い Managed 所有者は「証拠あり（Legacy は拒否）」かつ「リーダーは unavailable」で、
+  // どちらのエンジンでも開けない安全側の状態になる。it.each<[...]> の型引数はタプル型で各列の型を指定している。
   it.each<[string, Record<string, unknown>, boolean, string]>([
     [
       'the owner record a Managed create writes',
@@ -387,6 +451,8 @@ describe('Managed owner evidence', () => {
     async (_name, fields, evidence, readOwner) => {
       // Built here, after beforeEach, so the record carries the project
       // directory as a real one does.
+      // 日本語
+      // beforeEach の後であるここで作ることで、実際のレコードと同様にプロジェクトディレクトリを含める。
       const record = ownerRecord(fields);
       expect(isManagedOwnerRecord(record)).toBe(evidence);
 
@@ -399,6 +465,8 @@ describe('Managed owner evidence', () => {
         SESSION_ID,
       );
       const state = snapshot!.executionEngine;
+      // 【補足】`snapshot!` の `!` は非 null アサーション（null でないとコンパイラに伝える。実行時チェックはしない）。
+      // verified なら engine 名、そうでなければ status（'unavailable'）を期待値と比較する。
       expect(state.status === 'verified' ? state.engine : state.status).toBe(
         readOwner,
       );
@@ -408,6 +476,12 @@ describe('Managed owner evidence', () => {
   // The owner reader parses each line tolerantly: objects written back to back
   // on one line count separately, a leading byte-order mark is skipped, and
   // JSON escapes decode. Legacy reads the head lines the same way.
+  // 日本語
+  // 所有者リーダーは各行を寛容に解析する。1 行に連続して書かれたオブジェクトはそれぞれ数え、
+  // 先頭のバイトオーダーマーク（BOM）は読み飛ばし、JSON エスケープはデコードする。
+  // Legacy も先頭行を同じ方法で読む。
+  // 【補足】表の各行は「Managed 所有者レコードの配置パターン」を作る関数。どの配置でも
+  // リーダーは managed と判定し、Legacy 側は実行もリネームも拒否することを確認する。
   it.each<[string, (ownerLine: string) => string]>([
     [
       'on a line of its own',

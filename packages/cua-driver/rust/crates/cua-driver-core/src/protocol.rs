@@ -2,11 +2,22 @@
 //!
 //! MCP の JSON-RPC 2.0 プロトコル型。
 
+// 【補足】このファイルの役割:
+// - cua-driver（PC の GUI をエージェントに操作させる MCP サーバー）が、MCP クライアント
+//   （Qwen Code などのエージェント）とやり取りする JSON-RPC 2.0 メッセージの型を定義する。
+// - Request（受信）/ Response（送信）/ ToolResult（tools/call の結果）/ Content（結果内の
+//   テキスト・画像）と、initialize 応答に載せるエージェント向け説明文（instructions）を持つ。
+// - 主な利用元: cua-driver-core/src/server.rs（stdio のディスパッチ処理 handle_request など）、
+//   cua-driver/src/mcp_http.rs（HTTP 経由の MCP）。
+// - MCP_MODEL_PAYLOAD_FILTER=1 のときは model_payload.rs のフィルターで、送受信テキストの
+//   特定語を符号化/復号する（*_with_filter 系の関数）。
+// - serde は Java の Jackson に相当する（Serialize/Deserialize の derive で JSON と相互変換）。
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 // ── Request ──────────────────────────────────────────────────────────────────
-// ── 要求 ──
+// ── ここから要求（Request）関連の型 ──
 
 /// An incoming JSON-RPC 2.0 request or notification.
 ///
@@ -24,14 +35,22 @@ pub struct Request {
 }
 
 impl Request {
+    // 【補足】JSON-RPC では id の無いメッセージが「通知（notification）」で、応答を返してはならない。
     pub fn is_notification(&self) -> bool {
         self.id.is_none()
     }
 
+    // 【補足】`tools/call` 要求の params から、ツール名と引数（ToolCall）を取り出す。
+    // server.rs のディスパッチ処理から呼ばれる。フィルターの有無は環境変数で決まる。
     pub fn tool_call(&self) -> anyhow::Result<ToolCall> {
         self.tool_call_with_filter(crate::model_payload::is_enabled())
     }
 
+    // 【補足】実処理。テストからフィルターの有無を直接指定できるよう分けてある。
+    // 1. params が無ければエラー、params.name（文字列）が無ければエラー。
+    // 2. params.arguments が無ければ空オブジェクト `{}` を引数とする。
+    // 3. フィルター有効時は、モデルが符号化トークンのまま送ってきた名前・引数を元の語に復号する。
+    // `?` 演算子は「Err なら即 return」する Rust の構文（Java の throws 伝搬に近い）。
     fn tool_call_with_filter(&self, filter_enabled: bool) -> anyhow::Result<ToolCall> {
         let params = self
             .params
@@ -64,6 +83,14 @@ impl Request {
     /// メタデータだけを抽出する。初期化ペイロード全体は
     /// 保持も転送もせず、任意の `_meta`、機能のペイロード、
     /// クライアント独自の拡張値は意図的に無視する。
+    ///
+    /// 【補足】initialize 以外のメソッドなら None。抽出するのは次だけ:
+    /// protocolVersion、clientInfo.name/version、capabilities の各キーの有無、
+    /// `_meta["ai.cua/agent-context"]` の provider/model/agent_name/agent_version。
+    /// 文字列はすべて bounded_metadata_value() で整形・長さ制限する。
+    /// 呼び出し元: cua-driver/src/mcp_http.rs、および server.rs のセッション開始通知
+    /// （テレメトリ用のオブザーバーへ渡る）。プロンプト等の機微情報を漏らさないための限定抽出。
+    /// `and_then` の連鎖は Java の `Optional.flatMap` 連鎖と同じ考え方。
     pub fn initialize_metadata(&self) -> Option<InitializeMetadata> {
         if self.method != "initialize" {
             return None;
@@ -181,8 +208,12 @@ impl ReportedAgentContext {
     }
 }
 
+// 【補足】メタデータ文字列の最大文字数（バイト数ではなく Unicode 文字数）。
 const MAX_METADATA_CHARS: usize = 128;
 
+// 【補足】自己申告の文字列を安全な形に整える。
+// 前後の空白を除去 → 制御文字（改行など）を除去 → 先頭 128 文字に切り詰め。
+// 結果が空なら None（「値なし」として扱う）。
 fn bounded_metadata_value(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -196,6 +227,8 @@ fn bounded_metadata_value(raw: &str) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
+// 【補足】capabilities オブジェクトに name キーが存在するか（値の中身は見ない）。
+// nested_capability_declared は `capabilities.parent.child` の存在を見る版。
 fn capability_declared(capabilities: Option<&Value>, name: &str) -> bool {
     capabilities
         .and_then(|v| v.as_object())
@@ -209,14 +242,19 @@ fn nested_capability_declared(capabilities: Option<&Value>, parent: &str, child:
         .is_some_and(|value| value.contains_key(child))
 }
 
+// 【補足】tools/call 要求から取り出した「呼ぶツール名」と「引数 JSON」。
 pub struct ToolCall {
     pub name: String,
     pub args: Value,
 }
 
 // ── Response ─────────────────────────────────────────────────────────────────
-// ── 応答 ──
+// ── ここから応答（Response）関連の型 ──
 
+// 【補足】送信する JSON-RPC 応答。`#[serde(flatten)]` により body の中身
+// （result または error）が同じ階層に展開され、次の形の JSON になる:
+//   {"jsonrpc":"2.0","id":1,"result":{...}}  または  {"jsonrpc":"2.0","id":1,"error":{...}}
+// ResponseBody の `#[serde(untagged)]` は「型名のタグを付けずに中身だけ出す」指定。
 #[derive(Debug, Serialize)]
 pub struct Response {
     pub jsonrpc: &'static str,
@@ -238,6 +276,9 @@ pub struct RpcError {
     pub message: String,
 }
 
+// 【補足】応答を組み立てるファクトリ関数群。フィルター有効時は、モデルへ返す
+// result 内のテキストやエラーメッセージを model_payload で符号化してから詰める。
+// parse_error（-32700）/ method_not_found（-32601）は JSON-RPC 2.0 標準のエラーコード。
 impl Response {
     pub fn ok(id: Value, result: Value) -> Self {
         Self::ok_with_filter(id, result, crate::model_payload::is_enabled())
@@ -294,6 +335,10 @@ impl Response {
 /// A single item in the `content` array of a `tools/call` result.
 ///
 /// `tools/call` の結果の `content` 配列に含まれる 1 項目。
+///
+/// 【補足】Rust の enum はバリアントごとに別のフィールドを持てる（Java の sealed interface +
+/// record 群に近い）。`#[serde(tag = "type", rename_all = "lowercase")]` により
+/// `{"type":"text","text":...}` / `{"type":"image","data":...,"mimeType":...}` の形で出力される。
 #[derive(Debug, Serialize, Clone)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Content {
@@ -359,6 +404,10 @@ pub struct ToolResult {
 }
 
 impl ToolResult {
+    // 【補足】Computer Use 系ツールの失敗結果を作る。sent は「入力（クリック等）を既に
+    // アプリへ送ってしまったか」。送信済みなら、操作が効いている可能性があるので
+    // 「再試行の前に状態を観測せよ」、未送信なら「再観測して現在の対象を使え」と
+    // エージェントへ次の行動（next）を示す。テキストと structuredContent の両方に同じ情報を載せる。
     pub fn computer_use_error(code: &str, reason: impl Into<String>, sent: bool) -> Self {
         let reason = reason.into();
         let next = if sent {
@@ -386,6 +435,8 @@ impl ToolResult {
         }
     }
 
+    // 【補足】with_* はビルダー風メソッド。self を値で受け取り、変更して返す
+    // （`ToolResult::text("..").with_structured(..)` のように連結して使う）。
     pub fn with_structured(mut self, v: Value) -> Self {
         self.structured_content = Some(v);
         self
@@ -401,8 +452,11 @@ impl ToolResult {
 }
 
 // ── Initialize result ─────────────────────────────────────────────────────────
-// ── 初期化結果 ──
+// ── ここから初期化結果（initialize の応答）──
 
+// 【補足】MCP の initialize 要求への応答本体。server.rs の "initialize" 分岐から呼ばれる。
+// 対応プロトコル版、提供機能（tools のみ）、サーバー名と版（Cargo のパッケージ版を
+// コンパイル時に埋め込む `env!`）、そしてエージェント向け説明文を返す。
 pub fn initialize_result() -> Value {
     serde_json::json!({
         "protocolVersion": "2025-06-18",
@@ -435,6 +489,11 @@ pub fn initialize_result() -> Value {
 /// 埋め込む。接続したエージェントには自分に該当する経路だけ
 /// が見える。Goose の `ComputerController` 拡張と Open
 /// Interpreter のシステムメッセージも同じ方式を使う。
+///
+/// 【補足】環境変数 CUA_DRIVER_EXTRA_TOOLS=1 のときは、追加のネイティブツール群
+/// （element_index / get_window_state / verify_state 等）向けの旧来の説明文、
+/// それ以外は app 単位の簡潔な Computer Use 向け説明文を返す。
+/// どちらも下のテストで「200 語以内」が保証されている。
 fn agent_instructions() -> String {
     if std::env::var("CUA_DRIVER_EXTRA_TOOLS").as_deref() == Ok("1") {
         legacy_agent_instructions()
@@ -443,6 +502,11 @@ fn agent_instructions() -> String {
     }
 }
 
+// 【補足】既定の説明文。`cfg!(target_os = ...)` はコンパイル対象 OS で決まる定数で、
+// OS ごとに冒頭の 1 文（アプリの指定方法）を差し替える。
+// 本文（英語プロンプト）の要旨: GUI 以外の目的は API/CLI/ファイル操作を優先、get_state →
+// get_app で状態取得、操作後は必ず再観測（受理応答は UI 変化の証明ではない）、座標は
+// スクリーンショットのピクセル、desktop スコープの扱い、session ラベルの使い方。
 fn computer_use_instructions() -> String {
     let platform = if cfg!(target_os = "macos") {
         "macOS: application names, bundle IDs or absolute application paths."
@@ -464,6 +528,10 @@ Request `get_screenshot(app)` before point actions. Coordinates are window scree
     )
 }
 
+// 【補足】CUA_DRIVER_EXTRA_TOOLS=1 時の説明文。OS ごとにアクセシビリティツリーの名前と
+// 参照すべきスキル文書名を埋め込み、座標系（正規化座標かピクセルか）の説明も切り替える。
+// 本文の要旨: 意味的に最も狭い手段から試し、背景での要素操作 → 座標 → 前面操作 → デスクトップ
+// の順にフォールバックする。転送が成功しただけで先に進まない。
 fn legacy_agent_instructions() -> String {
     let (tree_kind, platform_skill_pointer) = if cfg!(target_os = "macos") {
         (
@@ -502,6 +570,9 @@ If the `cua-driver` skill is loaded, follow SKILL.md plus {platform_skill_pointe
     )
 }
 
+// 【補足】座標系の呼び名と補足文を返す。正規化座標が既定なら「0-<scale> normalized
+// coordinates」と「左上原点の 0-<scale> グリッドでありピクセルではない」という注記、
+// そうでなければ "pixels" と空文字列。戻り値はタプル（Java なら 2 要素の record）。
 fn coordinate_terms(normalized: bool) -> (String, String) {
     if normalized {
         let scale = crate::coord_norm::coordinate_scale() as u64;
@@ -514,11 +585,14 @@ fn coordinate_terms(normalized: bool) -> (String, String) {
     }
 }
 
+// 【補足】model_payload フィルターと protocol の境界のテスト。
+// 環境変数に依存しないよう *_with_filter を直接呼び、有効/無効を明示している。
 #[cfg(test)]
 mod qwen_boundary_tests {
     use super::*;
     use serde_json::json;
 
+    // 【補足】フィルター無効時は result がそのまま（1 バイトも変わらず）出力されることを確認。
     #[test]
     fn payload_filter_is_byte_compatible_when_disabled() {
         let result = json!({
@@ -529,6 +603,10 @@ mod qwen_boundary_tests {
         assert_eq!(serde_json::to_value(response).unwrap()["result"], result);
     }
 
+    // 【補足】フィルター有効時:
+    // 1. 符号化されたツール名・引数キー・引数値が tool_call で元の語に復号される（往復できる）。
+    // 2. 応答のテキストは符号化される一方、画像データ（base64）は変更されない
+    //    （バイナリを書き換えると画像が壊れるため）。
     #[test]
     fn payload_filter_preserves_media_and_round_trips_arguments() {
         let encoded_name = crate::model_payload::encode_text("Qwen_tool").into_owned();
@@ -589,6 +667,7 @@ mod image_mime_type_tests {
         assert_eq!(v.get("data").and_then(|t| t.as_str()), Some("ZmFrZQ=="));
     }
 
+    // 【補足】JPEG 版でも mimeType が "image/jpeg" になることを確認。
     #[test]
     fn image_jpeg_serializes_with_explicit_mime_type() {
         let c = Content::image_jpeg("ZmFrZQ==".into());
@@ -626,6 +705,8 @@ mod action_record_wire_tests {
         ActionEffect, ActionExecutionRecord, ActionTransport, ActualDelivery, RequestedDelivery,
     };
 
+    // 【補足】action_record（デーモン内部用の実行記録）を付けても付けなくても、
+    // MCP へ出力される JSON が完全に同一であることを確認する（#[serde(skip)] の保証）。
     #[test]
     fn internal_action_record_never_changes_mcp_serialization() {
         let legacy = serde_json::json!({
@@ -657,6 +738,12 @@ mod action_record_wire_tests {
 mod agent_instruction_tests {
     use super::{computer_use_instructions, initialize_result, legacy_agent_instructions};
 
+    // 【補足】エージェント向け説明文の内容を文字列検査で固定するテスト群。
+    // 説明文はモデルの振る舞いを左右するプロンプトなので、重要な文言の欠落や
+    // 200 語の上限超過（毎ターンのトークンコスト増）を回帰として検出する。
+
+    // 【補足】旧来版: 検証は verify_state（unknown は成功ではない）と視覚判断を区別すること、
+    // API/CLI 等の意味的手段がネイティブ UI 操作より先に書かれていることを確認。
     #[test]
     fn instructions_route_structured_and_visual_verification_to_the_right_owner() {
         let instructions = legacy_agent_instructions();
@@ -681,6 +768,8 @@ mod agent_instruction_tests {
         );
     }
 
+    // 【補足】既定版: 現行ツール名（get_app 等）と座標の説明が含まれ、旧来版の
+    // ツール名（element_index 等）や正規化座標の説明が混入していないことを確認。
     #[test]
     fn compact_instructions_match_app_desktop_and_pixel_consumers() {
         let instructions = computer_use_instructions();
@@ -708,6 +797,8 @@ mod agent_instruction_tests {
         assert!(instructions.split_whitespace().count() <= 200);
     }
 
+    // 【補足】initialize 応答の説明文が「start_session は任意で、暗黙のセッションがある」
+    // という現行のセッション仕様を伝えており、明示的なセッション開始を要求していないことを確認。
     #[test]
     fn initialize_instructions_describe_implicit_session_lifecycle() {
         let result = initialize_result();
@@ -732,6 +823,7 @@ mod agent_instruction_tests {
 mod initialize_metadata_tests {
     use super::*;
 
+    // 【補足】テスト用に、指定 params を持つ initialize 要求を作るヘルパー。
     fn request(params: Value) -> Request {
         serde_json::from_value(serde_json::json!({
             "jsonrpc": "2.0",
@@ -742,6 +834,8 @@ mod initialize_metadata_tests {
         .expect("initialize request")
     }
 
+    // 【補足】宣言済みフィールドだけが抽出され、secret / prompt / task などの余計な値が
+    // Debug 出力にすら現れない（＝どこにも保持されていない）ことを確認する。
     #[test]
     fn extracts_only_declared_initialize_fields() {
         let req = request(serde_json::json!({
@@ -795,6 +889,8 @@ mod initialize_metadata_tests {
         }
     }
 
+    // 【補足】文字列整形の確認: 前後空白と制御文字（\n）の除去、空白だけの値は None、
+    // 長すぎる値は MAX_METADATA_CHARS 文字に切り詰め。
     #[test]
     fn bounds_reported_strings_and_drops_empty_values() {
         let long_model = "m".repeat(MAX_METADATA_CHARS + 50);
@@ -817,6 +913,7 @@ mod initialize_metadata_tests {
         );
     }
 
+    // 【補足】initialize 以外の要求では、似た params があっても抽出しない（None）。
     #[test]
     fn non_initialize_requests_have_no_initialize_metadata() {
         let req: Request = serde_json::from_value(serde_json::json!({

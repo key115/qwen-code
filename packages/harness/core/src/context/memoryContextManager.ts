@@ -63,6 +63,7 @@ import type { Message } from '../protocol/transcript/message.js';
 import { getCurrentLocalDate } from '../utils/date.js';
 import { raceWithAbortSignal } from '../utils/abort-race.js';
 
+
 // 【補足】このファイルの役割: 「メモリ」= AGENTS.md / QWEN.md などの指示ファイル群を探索・読み込み・
 // 管理し、LLM へのシステム的なユーザーコンテキストとして提供する中核クラス MemoryContextManager。
 // メモリは次の層（tier）に分かれる:
@@ -694,7 +695,7 @@ export class MemoryContextManager {
             alwaysExternalDeduped,
             importFormat,
             boundaryMarkers,
-            true, // always allow external imports for global/extension/userProject
+            true, // always allow external imports for global/extension/userProject （global/拡張/ユーザー単位のファイルは常に外部 import を許可）
             contextFileNames,
           )
         : Promise.resolve([]),
@@ -703,7 +704,7 @@ export class MemoryContextManager {
             gatedDeduped,
             importFormat,
             boundaryMarkers,
-            externalApproved, // gate by approval status
+            externalApproved, // gate by approval status （承認状態に応じて許可/ブロック）
             contextFileNames,
           )
         : Promise.resolve([]),
@@ -1331,7 +1332,7 @@ export class MemoryContextManager {
       this.filesWithExternalImports,
       this.config.getImportFormat(),
       this.config.getMemoryBoundaryMarkers(),
-      true, // includeExternal
+      true, // includeExternal （外部 import を含める）
       this.config.getAllContextFileNames(),
     );
 
@@ -1405,7 +1406,7 @@ export class MemoryContextManager {
             pathsToRead,
             this.config.getImportFormat(),
             this.config.getMemoryBoundaryMarkers(),
-            true, // includeExternal since user approved
+            true, // includeExternal since user approved （ユーザーが承認済みなので外部 import を含める）
             this.config.getAllContextFileNames(),
           )
         : [];
@@ -1559,6 +1560,10 @@ export class MemoryContextManager {
   /**
    * Returns the categorized memory paths from the last refresh.
    * Used by the TUI to display memory files with proper type labels.
+   *
+   * 日本語
+   * 直近の refresh で得た、層ごとに分類したメモリのパスを返す（refresh 前なら null）。
+   * TUI がメモリファイルを正しい種別ラベル付きで表示するのに使う。
    */
   getCategorizedPaths(): {
     global: readonly string[];
@@ -1582,6 +1587,15 @@ export class MemoryContextManager {
    * Tier-oriented callers (memory attachment generators) must
    * keep using getCategorizedPaths() — mixing JIT paths in there would cause
    * getRelevantMemoriesAttachments to suppress legitimate JIT emissions.
+   *
+   * 日本語
+   * getCategorizedPaths() と同様だが、JIT で発見した入れ子メモリのパスも project/local に
+   * マージして返す。メモリ管理 UI が使い、JIT で差し込まれた入れ子の AGENTS.md もユーザーに
+   * 見えるようにする。層を前提とする呼び出し元（メモリ添付の生成器）は getCategorizedPaths() を
+   * 使い続けなければならない — そこに JIT パスを混ぜると、getRelevantMemoriesAttachments が
+   * 本来出すべき JIT の添付を抑制してしまうため。
+   * 【補足】呼び出し元: packages/harness/core/src/config/config.ts（Config 経由で UI に提供）。
+   * 追加分が無ければ元の配列をそのまま返し、不要なコピーを避ける。
    */
   getCategorizedPathsWithJit(): {
     global: readonly string[];

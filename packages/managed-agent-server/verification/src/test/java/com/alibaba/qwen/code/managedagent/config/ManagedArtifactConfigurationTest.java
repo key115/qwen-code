@@ -9,7 +9,15 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: ManagedArtifactConfiguration（server の config パッケージ）が作る Bean の単体テスト。
+// - managedArtifactPolicy(): 成果物（artifact: エージェントが作ったファイル等）の公開・閲覧を許可するかを
+//   設定から判断するポリシー。メタデータの有効化・原本（original）の公開・共有プレビュー（preview）の公開を
+//   それぞれ別のスイッチで承認させる。
+// - automationScannerExecutor(): 自動化スキャナーが行（row）ごとの処理に使うスレッドプール。
+// Spring を起動せず、Bean ファクトリーメソッドを直接呼んで結果を検査する。
 class ManagedArtifactConfigurationTest {
+    // 【補足】artifacts.enabled（メタデータ機能）を有効にしただけでは、原本の公開・閲覧も共有プレビューの公開も許可されない。
+    // publish-preview だけを true にしても、原本の公開が承認されていなければプレビューは許可されない。
     @Test
     void enablingMetadataDoesNotApproveOriginalsOrSharedPreviews() {
         var properties = new ManagedAgentProperties();
@@ -23,6 +31,12 @@ class ManagedArtifactConfigurationTest {
         assertThat(policy.publishPreview("tenant", "workspace", "session")).isFalse();
     }
 
+    // 【補足】承認を段階的に増やしたときの振る舞い:
+    // 1. publish-original を true → 原本の公開と（actor が特定できる場合の）閲覧が許可。actor が空/null なら閲覧不可。
+    // 2. publish-preview も true → 共有プレビューも許可。
+    // 3. enabled を false → すべて不許可に戻る。
+    // 設定が変わるたびに version()（ポリシーのフィンガープリント）が変わることも確認する。
+    // ManagedToolResultProjector はこの値を投影結果と一緒に保存しており、値が変われば判定し直す必要があると分かる。
     @Test
     void originalAndSharedPreviewApprovalAreSeparateAndVersioned() {
         var properties = new ManagedAgentProperties();
@@ -60,6 +74,10 @@ class ManagedArtifactConfigurationTest {
         // リレーのタイムアウトを待って終了処理が止まることもない。ただし実行中の行が最後まで終わる保証は
         // ない。awaitTerminationSeconds(0) により終了待ちは行わず、下で finished が成立するのはこの
         // テスト自身が終了を待つためである。
+        // 【補足】検証の流れ:
+        // 1. スレッド数 3 のプールを作り、2 秒眠るタスクを投入して開始を待つ（CountDownLatch）。
+        // 2. destroy()（コンテキスト終了時に呼ばれる）が 1.5 秒未満で戻る = タスク完了を待たない。
+        // 3. その後テスト自身が終了を待つと、タスクは割り込み（interrupt）されずに最後まで実行されている。
         var properties = new ManagedAgentProperties();
         properties.getAutomation().setScannerThreads(3);
         var executor = new ManagedArtifactConfiguration()
@@ -104,6 +122,7 @@ class ManagedArtifactConfigurationTest {
         // the context that used to boot fine.
         // 自動化が無効なら正数であることの検証を省き、スキャナーが無効な間はプールを使わない。
         // 休止中の設定値 0 のために、以前は起動できたコンテキストが失敗してはならない。
+        // 【補足】スレッド数 0 を渡しても、プールは最小 1 スレッドで作られ例外にならない。
         var properties = new ManagedAgentProperties();
         properties.getAutomation().setScannerThreads(0);
         var executor = new ManagedArtifactConfiguration()

@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 書き込み機能（context_remember）用の設定読み込み
+// （write-config.ts の loadWriteRuntimeConfiguration と schemas.ts の parseWriteInstanceConfig /
+// parseWriteDialect）のテスト。書き込み用インスタンス設定は schemaVersion 4 で、環境変数
+// QWEN_EXTERNAL_CONTEXT_MEM0_WRITE_CONFIG で場所を指定する。削除用（delete-config.test.ts）と同様に
+//   - 他用途（検索 v2 / Auto Recall v3）の設定と取り違えない
+//   - 書き込みダイアレクトは作成（POST）の決まった形だけを許す
+//   - 接続先・パス・作業ディレクトリ（repositoryRoot 配下）を厳格に検証する
+//   - 資格情報はすべての検証が通った後にだけ読む
+// ことを確認する。fixture は test/fixtures/synthetic-write-v1.json（合成データ）。
+
 import {
   mkdir,
   mkdtemp,
@@ -33,6 +43,8 @@ afterEach(async () => {
   );
 });
 
+// 【補足】一時ディレクトリ（realpath 済み）に書き込み用の instance.json / dialect.json を書き出し、
+// パス・設定・環境変数をまとめて返す。repositoryRoot はその一時ディレクトリ自身。
 async function configuration() {
   const root = await realpath(
     await mkdtemp(join(tmpdir(), 'mem0-write-config-')),
@@ -56,6 +68,8 @@ async function configuration() {
 }
 
 describe('Mem0 writer configuration', () => {
+  // 【補足】リポジトリ配下のサブディレクトリから起動すると v4 設定を正しく読み込めること、
+  // そして同じ v4 ファイルを検索用・Auto Recall 用のローダーに渡すと拒否されることを確認する。
   it('loads only V4 and validates the canonical startup cwd before reading a credential', async () => {
     const config = await configuration();
     const child = join(config.root, 'subdir');
@@ -82,6 +96,8 @@ describe('Mem0 writer configuration', () => {
     }
   });
 
+  // 【補足】timeoutMs の境界値（100 と 30000 は可）と、v2/v3、空のスコープ、範囲外のタイムアウト、
+  // 未定義プロパティ（write）を拒否することを確認する。
   it('requires a fixed nonempty scope and bounded explicit write timeout', () => {
     for (const timeoutMs of [100, 30000])
       expect(
@@ -100,6 +116,8 @@ describe('Mem0 writer configuration', () => {
       );
   });
 
+  // 【補足】書き込みダイアレクトの不正な拡張を拒否する: infer（サーバー側の推論で内容を加工させる指定）、
+  // POST 以外のメソッド、スコープの置き場所の変更、応答の解釈方法（completion と collection）の矛盾した組み合わせ。
   it('rejects scriptable, inferred, or incompatible write dialects', () => {
     for (const value of [
       { ...fixture.dialect, infer: true },
@@ -133,6 +151,8 @@ describe('Mem0 writer configuration', () => {
       );
   });
 
+  // 【補足】repositoryRoot が相対パス・ファイルシステムのルート・存在しないパスなら拒否し、
+  // そのとき資格情報の環境変数を一度も読んでいないことを Proxy で記録して確認する。
   it.each(['relative', '/', '/missing-write-repository'])(
     'rejects invalid repository root %s before credential access',
     async (repositoryRoot) => {
@@ -159,6 +179,8 @@ describe('Mem0 writer configuration', () => {
     },
   );
 
+  // 【補足】作業ディレクトリが別のリポジトリ・外部を指すシンボリックリンク（Windows ではジャンクション）・
+  // 相対パスなら 'writer is outside its repository' で拒否する。資格情報を読んだら例外になる Proxy で検証。
   it('rejects an outside cwd and symlink escape without reading a credential', async () => {
     const config = await configuration();
     const outside = await configuration();
@@ -182,6 +204,8 @@ describe('Mem0 writer configuration', () => {
     }
   });
 
+  // 【補足】危険な接続先（URL 内の認証情報、origin のパスやクエリ、平文 http）や basePath の
+  // パス走査・別ホスト指定・エンコードされた '..' を拒否する。
   it.each([
     { origin: 'https://credential@memory.example.com' },
     { origin: 'https://memory.example.com/path' },
@@ -204,6 +228,8 @@ describe('Mem0 writer configuration', () => {
     ).rejects.toThrow('invalid');
   });
 
+  // 【補足】設定には userId があるのにダイアレクトがそれを送らない（omit）場合はスコープ不整合として拒否し、
+  // dialectPath が相対パスの場合も拒否する。
   it('rejects mismatched scope placement and relative dialect paths', async () => {
     const config = await configuration();
     await writeFile(
@@ -225,6 +251,7 @@ describe('Mem0 writer configuration', () => {
     ).rejects.toThrow('dialect path must be absolute');
   });
 
+  // 【補足】設定ファイルがディレクトリ・存在しない・64 KiB 超・壊れた JSON・相対パスなら拒否する。
   it('rejects unavailable, nonregular, oversized and malformed files', async () => {
     const config = await configuration();
     for (const file of [config.root, join(config.root, 'missing')]) {
@@ -252,6 +279,8 @@ describe('Mem0 writer configuration', () => {
     ).rejects.toThrow('path must be absolute');
   });
 
+  // 【補足】資格情報が未展開のプレースホルダーなら拒否。一方、平文 HTTP でも allowInsecureHttp: true で
+  // 明示許可していれば（ローカル検証用など）正常に読み込めることを確認する。
   it('requires a credential only after the entire valid binding is loaded', async () => {
     const config = await configuration();
     await expect(

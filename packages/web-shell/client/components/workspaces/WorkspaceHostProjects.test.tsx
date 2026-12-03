@@ -688,6 +688,7 @@ describe('WorkspaceSection storageKey', () => {
     );
     expect(toggles).toHaveLength(2);
     // Collapse only the host-namespaced section.
+    // ホスト名前空間付きのセクションだけを折りたたむ。
     toggles[0]?.click();
     const stored = Object.keys(localStorage).filter((key) =>
       key.startsWith('qwen.web-shell.sidebar.workspace-expanded:'),

@@ -92,6 +92,17 @@
 //! LRU は**ランタイムと PID の組ごと**に独立している。別の
 //! 区画のスナップショットはカウンターの値が同じでも衝突しない。
 
+// 【補足】このファイルの役割: UI 要素を指す「要素トークン（element_token）」の発行・検証を行うレジストリ。
+// 背景: エージェントは get_window_state でウィンドウ内の操作可能な要素一覧（番号付き）を受け取り、
+// その番号で click などを指示する。しかし画面は刻々と変わるので、古い番号のまま操作すると
+// 別のボタンを押してしまう。そこで「どのスナップショット（観測時点）の何番か」を
+// トークン `s{ID 8 桁の16進}:{添字}` に埋め込み、古いスナップショットなら明示的にエラーにする。
+// - 登録側: 各 OS の get_window_state / 要素キャッシュ（platform-macos/src/ax/cache.rs、
+//   platform-linux/src/atspi/cache.rs など）が global().register_snapshot_*() を呼ぶ。
+// - 解決側: click などの要素操作ツールが resolve_element_args() で引数を検証する
+//   （platform-macos/src/tools/click.rs、platform-linux/src/tools/impl_.rs など）。
+// - データは「(ランタイムのスコープ, pid) → スナップショットのリスト（LRU）」で Mutex に守られて保持される。
+
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -132,6 +143,8 @@ pub const STALE_TOKEN_ERROR: &str =
 /// One valid snapshot retained in the per-pid LRU.
 ///
 /// PID ごとの LRU に保持する、有効なスナップショット1件。
+// 【補足】element_indices が Some のときは「実在する添字の集合」で範囲判定し、None のときは 0..element_count で判定する。
+// binding は観測時点の OS ネイティブなデータ（payload）、owner_session はそのスナップショットを作ったセッション ID。
 #[derive(Debug, Clone)]
 struct SnapshotEntry {
     /// Monotonic, process-global id assigned by [`mint_snapshot_id`].
@@ -177,6 +190,9 @@ impl std::fmt::Debug for SnapshotBinding {
 }
 
 impl SnapshotBinding {
+    // 【補足】保持しているペイロードを型 S として読み出す。pid / window_id が一致しない、または型が違えば None。
+    // `Arc<dyn Any>` は「型を消した共有ポインタ」で、downcast_ref で元の型に戻す（Java の Object を instanceof + キャストするのに近い）。
+    // こうすることで core クレートが macOS / Windows / Linux 固有の型を知らずに済む。
     pub fn with_payload<S: Any, R>(
         &self,
         pid: i32,
@@ -203,6 +219,8 @@ impl SnapshotBinding {
 /// データ構造は `HashMap<pid, Vec<SnapshotEntry>>`。PID ごと
 /// の Vec が LRU で、最新項目を末尾に置く。上限が 8 と小さく、
 /// 走査はどちらでも線形なので VecDeque の代わりに Vec を使う。
+// 【補足】キーの String は「ランタイムのスコープ」（同じプロセス内の別ランタイム／世代を区別する名前。
+// 未設定なら "legacy"）。Mutex で包んでいるので、複数スレッドから同時に呼ばれても安全。
 pub struct TokenRegistry {
     by_runtime_and_pid: Mutex<HashMap<(String, i32), Vec<SnapshotEntry>>>,
 }
@@ -243,6 +261,7 @@ impl TokenRegistry {
         self.register(pid, window_id, element_count, None, None, None)
     }
 
+    // 【補足】添字に欠番がある（Linux など）場合用。実在する添字の集合を登録する。
     pub fn register_snapshot_indices(
         &self,
         pid: i32,
@@ -253,6 +272,7 @@ impl TokenRegistry {
         self.register(pid, window_id, indices.len(), Some(indices), None, None)
     }
 
+    // 【補足】観測時点のネイティブデータ（payload）も一緒に登録する版。解決時に SnapshotBinding として受け取れる。
     pub fn register_snapshot_payload<S: Any + Send + Sync>(
         &self,
         pid: i32,
@@ -263,6 +283,8 @@ impl TokenRegistry {
         self.register_snapshot_payload_for_session(pid, window_id, indices, payload, None)
     }
 
+    // 【補足】さらに所有セッションを記録する版。セッション終了時に clear_session() でまとめて消せる。
+    // 呼び出し元の例: platform-macos/src/ax/cache.rs。
     pub fn register_snapshot_payload_for_session<S: Any + Send + Sync>(
         &self,
         pid: i32,
@@ -286,6 +308,11 @@ impl TokenRegistry {
         )
     }
 
+    // 【補足】登録処理の本体。手順:
+    // 1. 新しいスナップショット ID を発行する。
+    // 2. 同じウィンドウの古いスナップショットを削除する（＝古いトークンは即座に失効）。
+    // 3. 末尾に新しいエントリを追加し、LRU 上限を超えた分を先頭（最も古いもの）から捨てる。
+    // `lock().unwrap()` は Mutex のロックを取る処理。別スレッドが panic してロックが壊れていたら panic する。
     fn register(
         &self,
         pid: i32,
@@ -360,6 +387,10 @@ impl TokenRegistry {
             .map(|(window, index, _)| (window, index))
     }
 
+    // 【補足】resolve の詳細版。ネイティブデータ（SnapshotBinding）も返す。
+    // 現在のランタイムの区画に見つからず、別ランタイムには同じ ID がある場合は、
+    // 単なる失効ではなく「別世代のトークン」として区別したエラーにする（原因調査をしやすくするため）。
+    // `?` は Err なら即 return する演算子、`ok_or_else` は Option を Result に変換する。
     pub fn resolve_bound(
         &self,
         pid: i32,
@@ -403,6 +434,7 @@ impl TokenRegistry {
         Ok((entry.window_id, idx, entry.binding.clone()))
     }
 
+    // 【補足】指定セッションが登録したスナップショットをすべて削除し、削除件数を返す。
     pub fn clear_session(&self, session_id: &str) -> usize {
         let mut entries = self.by_runtime_and_pid.lock().unwrap();
         let before = entries.values().map(Vec::len).sum::<usize>();
@@ -413,6 +445,7 @@ impl TokenRegistry {
         before - entries.values().map(Vec::len).sum::<usize>()
     }
 
+    // 【補足】指定したランタイムのスコープの区画をまるごと削除し、削除した区画数を返す。
     pub fn clear_runtime_scope(&self, runtime_scope: &str) -> usize {
         let mut entries = self.by_runtime_and_pid.lock().unwrap();
         let before = entries.len();
@@ -505,6 +538,7 @@ impl TokenRegistry {
     }
 }
 
+// 【補足】現在処理中のツール呼び出しが属するランタイムのスコープ名を取得する（crate::tool で管理）。
 fn current_runtime_scope() -> String {
     crate::tool::current_dispatch_runtime_scope().unwrap_or_else(|| "legacy".to_owned())
 }
@@ -562,6 +596,8 @@ fn mint_snapshot_id() -> u32 {
 /// Surface 6 の規定（8～16文字）に収まり、対応表なしで
 /// ログを検索できる。レジストリは `(pid, snapshot_id)` を
 /// キーにするため、別 PID の ID が同じ値でも取り違えない。
+// 【注意: 実装との差異】上の英語コメント冒頭の「16進数4桁の接頭辞」は旧仕様の記述で、
+// 現在の実装は `{snapshot_id:08x}` により 8 桁で出力する（2 段落目の説明が現行仕様）。
 pub fn format_token(snapshot_id: u32, element_index: usize) -> String {
     format!("s{snapshot_id:08x}:{element_index}")
 }
@@ -577,6 +613,7 @@ pub fn format_token(snapshot_id: u32, element_index: usize) -> String {
 /// 不正など、形式に誤りがあれば `None` を返す。
 /// トークンを作るのは [`format_token`] のみで、利用側は
 /// 形式に依存したり手動で組み立てたりしてはならない。
+// 【補足】例: "s0000002a:7" → Some((0x2a, 7))。16 進部分が厳密に 8 桁でなければ None。
 fn parse_token(token: &str) -> Option<(u32, usize)> {
     let body = token.strip_prefix('s')?;
     let (hex, idx) = body.split_once(':')?;
@@ -588,6 +625,7 @@ fn parse_token(token: &str) -> Option<(u32, usize)> {
     Some((sid, idx))
 }
 
+// 【補足】snapshot_id 引数（例: "s0000002a"、添字なし）を数値 ID に変換する。
 fn parse_snapshot_handle(snapshot_id: &str) -> Option<u32> {
     let hex = snapshot_id.strip_prefix('s')?;
     if hex.len() != 8 || hex.contains(':') {
@@ -718,6 +756,11 @@ impl ResolvedElement {
 /// 既存の `args.opt_u64("window_id")` で JSON から
 /// 取り出した `window_id` 引数。その値を渡せば、
 /// 各ツールで値を取り出す処理を1か所にまとめられる。
+// 【補足】`match (a, b, c)` で 3 つの引数の有無の組み合わせごとに分岐している。
+// resolve_token クロージャは、通常のトークンと「リビジョントークン」
+// （crate::observation_revision が発行する別形式のトークン）の両方を受け付け、
+// 失敗理由に応じて stale_element_token / generation_mismatch / invalid_element_token の拒否コードを付ける。
+// 拒否は ToolResult::error に構造化データ {status:"refused", refusal:{code, message}} を付けて返す。
 pub fn resolve_element_args(
     pid: i32,
     args_element_index: Option<usize>,
@@ -830,8 +873,12 @@ pub fn resolve_element_args(
 // ── Tests ─────────────────────────────────────────────────────────────────
 // ── テスト ─────────────────────────────────────────────────────────────────
 
+// 【補足】ユニットテスト。主にトークンの形式、LRU による失効、ランタイム／pid／ウィンドウ単位の掃除、
+// resolve_element_args の引数組み合わせ規則を検証する。
 #[cfg(test)]
 mod tests {
+    // 【補足】同じウィンドウで新しいスナップショットが登録されても、解決済みの binding は元のペイロードを指し続け、
+    // 古いトークンの新規解決は失効エラーになることを確認する。
     #[test]
     fn resolved_payload_does_not_switch_to_a_replacement_snapshot() {
         let registry = super::TokenRegistry::new();
@@ -853,6 +900,9 @@ mod tests {
         );
     }
 
+    // 【補足】2 スレッドで登録の順序を入れ替えたとき（遅れて公開されたスナップショット）でも、
+    // 各スナップショットが自分のペイロードを持ち、最後に公開された方だけが有効になることを確認する。
+    // mpsc チャネルでスレッド間の実行順序を制御している。
     #[test]
     fn delayed_publication_owns_its_payload_instead_of_the_latest_window_cache() {
         let registry = std::sync::Arc::new(super::TokenRegistry::new());
@@ -882,6 +932,8 @@ mod tests {
         );
     }
 
+    // 【補足】Drop 回数を数えるペイロードで、掃除（clear_runtime_scope / clear_target / LRU 追い出し）後に
+    // 最後の参照が消えた時点でメモリが解放されること（リークしないこと）を確認する。
     #[test]
     fn snapshot_cleanup_releases_payload_after_the_last_resolved_action() {
         struct Payload(std::sync::Arc<std::sync::atomic::AtomicUsize>);
@@ -916,6 +968,8 @@ mod tests {
         assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 
+    // 【補足】観測失敗による失効（clear_current_target）は自分のランタイムだけに効き、
+    // 他ランタイムのスナップショットや解決済みペイロードは残ることを確認する。
     #[test]
     fn observation_invalidation_preserves_peer_runtime_and_resolved_payload() {
         use crate::tool::with_runtime_scope;
@@ -945,6 +999,7 @@ mod tests {
         });
     }
 
+    // 【補足】欠番のある添字集合では、実在する添字だけが解決でき、ウィンドウごとに独立して失効することを確認する。
     #[test]
     fn sparse_indices_are_membership_checked_and_window_scoped() {
         let registry = super::TokenRegistry::new();
@@ -986,6 +1041,7 @@ mod tests {
         TokenRegistry::new()
     }
 
+    // 【補足】format_token → parse_token の往復で値が保たれることを確認する。
     #[test]
     fn token_round_trips_through_format_then_parse() {
         // The full 32-bit id survives the round trip now that neither the
@@ -999,6 +1055,7 @@ mod tests {
         assert_eq!(idx, 42);
     }
 
+    // 【補足】ID が小さくても 8 桁にゼロ埋めされ、16 ビットを超える ID も正しく扱えることを確認する。
     #[test]
     fn token_format_pads_to_eight_hex_chars() {
         // Small ids must still pad to the full 8-char prefix so the parser's
@@ -1020,6 +1077,7 @@ mod tests {
         assert_eq!(parse_token(&wide), Some((0x0001_0001, 3)));
     }
 
+    // 【補足】形式の崩れたトークン（接頭辞違い・コロンなし・桁数違い・非16進・非10進）を拒否することを確認する。
     #[test]
     fn parse_rejects_unknown_prefix_or_shape() {
         assert!(parse_token("").is_none());
@@ -1031,6 +1089,7 @@ mod tests {
         assert!(parse_token("s00001234:abc").is_none(), "non-decimal index");
     }
 
+    // 【補足】登録直後のトークンが (window_id, 添字) に解決できる基本ケース。
     #[test]
     fn register_then_resolve_returns_window_and_index() {
         let reg = fresh_registry();
@@ -1078,6 +1137,7 @@ mod tests {
         assert!(err.contains("out of range"), "got: {err}");
     }
 
+    // 【補足】同じウィンドウで再観測すると、古いトークンは LRU 上限を待たずに即座に失効することを確認する。
     #[test]
     fn next_snapshot_for_same_window_invalidates_old_immediately() {
         let reg = fresh_registry();
@@ -1091,6 +1151,7 @@ mod tests {
         let _ = reg.resolve(pid, &format_token(s2, 0)).expect("s2 fresh");
     }
 
+    // 【補足】同じ pid の別ウィンドウのスナップショットは同時に有効でいられることを確認する。
     #[test]
     fn snapshots_for_different_windows_share_the_bounded_lru() {
         let reg = fresh_registry();
@@ -1178,6 +1239,7 @@ mod tests {
         assert_eq!(err, STALE_TOKEN_ERROR);
     }
 
+    // 【補足】テスト用の clear() で全状態が消えることを確認する。
     #[test]
     fn clear_then_register_starts_clean() {
         let reg = fresh_registry();
@@ -1186,6 +1248,7 @@ mod tests {
         assert_eq!(reg.snapshot_count(1), 0);
     }
 
+    // 【補足】プロセス終了時の掃除（clear_pid）が、そのプロセスのトークンだけを失効させることを確認する。
     #[test]
     fn process_exit_cleanup_invalidates_only_that_pid() {
         let reg = fresh_registry();
@@ -1199,6 +1262,7 @@ mod tests {
         assert_eq!(reg.resolve(42, &format_token(live, 0)).unwrap().0, 2);
     }
 
+    // 【補足】ウィンドウを閉じたときの掃除（clear_target）が、同じプロセスの他ウィンドウには影響しないことを確認する。
     #[test]
     fn target_cleanup_preserves_other_windows_for_the_same_pid() {
         let reg = fresh_registry();
@@ -1231,19 +1295,21 @@ mod tests {
     // 単体テストで確認している。resolve_element_args は
     // その上で引数の優先順位を扱うだけである。
 
+    // 【補足】snapshot_id なしの element_index 単独指定は（誤クリック防止のため）拒否されることを確認する。
     #[test]
     fn bare_element_index_is_refused() {
         let result = resolve_element_args(
-            /* pid = */ 1,
-            /* element_index = */ Some(7),
-            /* element_token = */ None,
-            /* snapshot_id = */ None,
-            /* window_id = */ Some(99),
+            /* pid = （プロセス ID） */ 1,
+            /* element_index = （要素の添字） */ Some(7),
+            /* element_token = （トークン） */ None,
+            /* snapshot_id = （スナップショット ID） */ None,
+            /* window_id = （ウィンドウ ID） */ Some(99),
             "click",
         );
         assert!(result.is_err());
     }
 
+    // 【補足】トークンだけを渡せば window_id もトークンから復元され、via_token=true で解決されることを確認する。
     #[test]
     fn element_token_alone_resolves_to_same_action() {
         // Register a snapshot in the GLOBAL registry (resolve_element_args
@@ -1284,6 +1350,7 @@ mod tests {
         }
     }
 
+    // 【補足】トークンと異なる element_index を同時に渡すと、どちらを信じるか決めずに拒否することを確認する。
     #[test]
     fn conflicting_token_and_index_are_refused() {
         let reg = global();
@@ -1294,6 +1361,7 @@ mod tests {
         assert!(result.is_err());
     }
 
+    // 【補足】snapshot_id と element_index の組でも安全に解決でき、via_token=false になることを確認する。
     #[test]
     fn snapshot_id_and_index_resolve_safely() {
         let reg = global();
@@ -1335,6 +1403,7 @@ mod tests {
         );
     }
 
+    // 【補足】要素指定が何も無ければ ResolvedElement::None（エラーではない）を返すことを確認する。
     #[test]
     fn neither_returns_none() {
         let resolved = resolve_element_args(1, None, None, None, None, "click")

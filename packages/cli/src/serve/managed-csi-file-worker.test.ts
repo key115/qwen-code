@@ -44,6 +44,19 @@ import {
   type ManagedContextBinding,
 } from './managed-workspace-binding.js';
 
+// 【補足】このファイルの役割: managed-csi-file-worker.ts（CSI ディスク上のファイルを扱う「CSI ファイルワーカー」の
+// HTTP サーバー）の結合テスト。startManagedRuntimeAttestationWorker() で実際にワーカーを起動し、fetch で
+// 各ルート（context / attest / history / execute / finalize / drain）に要求を送って振る舞いを確認する。
+// 大きく 3 つの describe に分かれる:
+// 1. boot6 finalization: ワーカー退役時の凍結観測（observe）→ 確定（finalize）の手順と失敗時の扱い。
+// 2. CSI2 production construction: 起動・コンテキストのインストール・取り違え拒否・封鎖・close。
+// 3. boot5 history: 編集履歴（bind / prepare / snapshot）と execute ルートの所有権・再試行・順序。
+// 【補足】テスト名の「labelled ... seams」は、本物の Linux マウント（ManagedCsiMount）・ファイル合成器（composer）・
+// ブローカーからの読み戻し（nativeReadback）・保存済み CUT の確認などを、明示的にモック（継ぎ目 = seam で差し替え）
+// していることの断り書き。ここで検証しているのは HTTP 境界と状態遷移であり、本物の実環境での適格性ではない。
+// boot の版（boot4 / boot5 / boot6）で有効なルートが異なる（例: finalize は boot6 だけ）。
+
+// 【補足】ブローカー読み戻し（native readback）の共有フィクスチャ。インストール済みコンテキストや読み戻し応答に使う。
 const nativeFixture = JSON.parse(
   readFileSync(
     new URL(
@@ -54,6 +67,8 @@ const nativeFixture = JSON.parse(
   ),
 );
 
+// 【補足】CSI ファイルワーカー（プロトコル v2）の共有フィクスチャ。各版の boot 文書、Pod 情報、
+// 各ルートの正しい要求と期待応答が入っている。`as {...}` で JSON に型を与えている（実行時の検証はしない）。
 const fixture = JSON.parse(
   readFileSync(
     new URL('./contracts/managed-csi-files-v2.fixtures.json', import.meta.url),
@@ -79,6 +94,8 @@ const fixture = JSON.parse(
   drainRequest: { operation: string; retirementId: string };
   drainResponse: unknown;
 };
+// 【補足】nativeListen は本物の Server.prototype.listen を退避したもの（mockMountFixture で差し替えた後も
+// 内部から呼べるようにする）。worker は各テストで起動したワーカーで、afterEach で必ず close する。
 const boot = parseManagedCsiFileBoot(fixture.boot);
 const nativeListen = Server.prototype.listen;
 let worker: ManagedCsiFileWorkerHandle | undefined;
@@ -90,6 +107,7 @@ const headers = {
   'x-qwen-managed-lease-epoch': String(boot.context.epoch),
 };
 
+// 【補足】Kubernetes の Downward API で注入される Pod 情報を環境変数で模擬する（ワーカーの身元証明に使われる）。
 beforeEach(() => {
   vi.stubEnv('QWEN_POD_UID', fixture.expectedPod.uid);
   vi.stubEnv('QWEN_POD_NAMESPACE', fixture.expectedPod.namespace);
@@ -102,6 +120,11 @@ afterEach(async () => {
   vi.unstubAllEnvs();
 });
 
+// 【補足】本物の Linux CSI マウントが無い環境でワーカーを起動するための共通モック:
+// - ManagedCsiMount の isAvailable を常に true、observe はフィクスチャのマウント情報、close は即成功。
+//   prototype を spyOn するので、ワーカー内部で new されたインスタンスにも効く。
+// - Server.prototype.listen を差し替え、ワーカーが指定するポート/アドレスに関係なく 127.0.0.1 の空きポートで待ち受ける。
+// 戻り値の observe / close で、呼び出し回数を各テストから確認できる。
 function mockMountFixture() {
   vi.spyOn(ManagedCsiMount.prototype, 'isAvailable', 'get').mockReturnValue(
     true,
@@ -119,6 +142,9 @@ function mockMountFixture() {
   });
   return { observe, close };
 }
+// 【補足】起動中のワーカーに認証ヘッダー付きで POST するヘルパー。route が '/' で始まればそのまま、
+// そうでなければ CSI ファイルワーカーのプレフィックス配下（例: 'context' → <prefix>/context）として扱う。
+// override で一部のヘッダーだけ差し替えて異常系を作れる。
 function send(
   route: string,
   body: unknown,
@@ -134,6 +160,13 @@ function send(
   );
 }
 
+// 【補足】ワーカー退役の最終段階（finalize ルート、boot6 のみ）のテスト。流れは次のとおり:
+// 1. observe: 新規受付を封鎖し、実行中の操作を待ってから、履歴・ストレージ・実行器の状態を「凍結候補
+//    （FROZEN_CANDIDATE）」として観測し、その応答バイト列をキャッシュする（再送には同じバイト列を返す）。
+// 2. finalize: コントロールプレーン側でアプリケーションの CUT（切り替え点）が保存済みであることを確認した後、
+//    状態が凍結時から変わっていないことを再確認し、合成器を close して DRAINED（退役完了）の受領証を返す。
+// 状態の変化や後片付けの失敗があれば 409 で拒否し、その失敗は記憶され再試行でも覆らない（フェイルクローズド）。
+// candidate は boot6 の boot、installed はインストール済みコンテキスト、observation は合成器が返す観測結果のダミー。
 describe('boot6 finalization HTTP with labelled Linux/composer and saved-cut seams', () => {
   const candidate = parseManagedCsiFileBoot(fixture.finalizationBoot6);
   const installed = nativeFixture.valid[0].request.installedContext;
@@ -153,6 +186,8 @@ describe('boot6 finalization HTTP with labelled Linux/composer and saved-cut sea
       retainedBackups: [],
     },
   };
+  // 【補足】observe 要求（凍結観測）と finalize 要求（確定）を作るヘルパー。finalize は observe に
+  // 凍結した要求のハッシュ（frozenRequestSha256）と CUT のハッシュ（cutSha256）を加えたもの。
   const observeRequest = () =>
     finalization.csiFileFinalizeRequest(
       candidate,
@@ -173,6 +208,12 @@ describe('boot6 finalization HTTP with labelled Linux/composer and saved-cut sea
     frozenRequestSha256: 'b'.repeat(64),
     cutSha256: 'c'.repeat(64),
   });
+  // 【補足】finalize テストの前提状態を作るヘルパー。手順:
+  // 1. マウントをモックし、合成器（composeManagedCsiFiles）を、observe（履歴観測）・inventory（退役用の在庫確認）・
+  //    close・inspection（close 後の点検: すべて閉じて保留操作 0 件）を持つダミーに差し替える。
+  // 2. ブローカー読み戻し（readCurrentCsiNative）をフィクスチャの応答に固定する。
+  // 3. boot6 でワーカーを起動し、コンテキストをインストールし、履歴を bind する（いずれも 200 を確認）。
+  // 戻り値の各モックで、呼び出し回数や戻り値の差し替えを各テストが行う。
   async function startBound() {
     mockMountFixture();
     const observe = vi.fn().mockResolvedValue(observation);
@@ -244,6 +285,8 @@ describe('boot6 finalization HTTP with labelled Linux/composer and saved-cut sea
     return { observe, inventory, close, inspection, native };
   }
 
+  // 【補足】boot6 より前の版（boot4 / boot5）で起動したワーカーには finalize ルートが存在しない（404）ことを検証。
+  // 古い版のコントロールプレーンと組み合わさったときに、知らない退役手順が動かないようにするため。
   it.each([fixture.boot, fixture.executionBoot5])(
     'keeps the finalize route unavailable for original boot$version',
     async (oldBoot) => {
@@ -260,6 +303,13 @@ describe('boot6 finalization HTTP with labelled Linux/composer and saved-cut sea
     },
   );
 
+  // 【補足】observe の順序と冪等性を検証する。手順:
+  // 1. snapshot 要求を送り、合成器の observe を止めておく（受付済みで実行中の操作を作る）。
+  // 2. finalize の observe を送ると、まず受付が封鎖（sealAdmission）される。実行中の snapshot が終わるまで
+  //    在庫確認（inventory）は始まらない。封鎖後の context / attest / context-attest は 409。
+  // 3. snapshot を再開すると snapshot は 200、observe は 200 で state が FROZEN_CANDIDATE。
+  // 4. 同じ observe の再送は、キャッシュした「まったく同じバイト列」を返し、在庫確認は 1 回のまま。
+  // 5. 別の preparedCommitSha256 での observe は 409（凍結内容の取り違え）。合成器は close されない。
   it('closes admission before joining an accepted snapshot and caches exact observation bytes', async () => {
     const retained = await startBound();
     let resume!: () => void;
@@ -313,6 +363,12 @@ describe('boot6 finalization HTTP with labelled Linux/composer and saved-cut sea
     expect(retained.native).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】finalize の正常系を検証する:
+  // - 保存済み CUT の確認（requireSavedCsiApplicationCut）は、合成器の close より「前」に、凍結観測のバイト列の
+  //   SHA-256 を付けて 1 回だけ呼ばれる（モック内で close がまだ呼ばれていないことを確認している）。
+  // - 応答は DRAINED で、preCutObservationSha256 に凍結観測のハッシュが入る。close と点検はそれぞれ 1 回。
+  // - 同じ finalize の再送は最初の受領証と同じバイト列を返し、CUT 確認や close を繰り返さない。
+  // - 別の cutSha256 での finalize は 409。
   it('requires saved CUT before cleanup and returns the first exact receipt on retry', async () => {
     const retained = await startBound();
     const pre = await send(
@@ -362,6 +418,9 @@ describe('boot6 finalization HTTP with labelled Linux/composer and saved-cut sea
     expect(retained.native).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】凍結観測の後でストレージ状態が変わった場合（バックアップディレクトリの inode が変わった／
+  // 保持バックアップが増えた）、finalize は 409 で拒否され、再試行しても 409 のまま（CUT 確認は 1 回だけ）。
+  // close や点検は行われず、ワーカーの close も 'worker close failed' で失敗する（退役を完了扱いにしない）。
   it.each(['backup inode changed', 'backup membership grew'])(
     'refuses finalization when %s after the frozen observation',
     async (fault) => {
@@ -406,6 +465,9 @@ describe('boot6 finalization HTTP with labelled Linux/composer and saved-cut sea
     },
   );
 
+  // 【補足】ツール実行器の在庫（csiRetirementInventory）が凍結時と変わった場合（ここでは secondary.providerUsed が
+  // true に変化）、実行中の作業が無く静止状態（quiescent）であっても finalize を拒否することを検証。
+  // 「静かだから大丈夫」ではなく「凍結時と完全に同じか」で判定している。
   it('refuses changed executor state even when it remains quiescent', async () => {
     const retained = await startBound();
     const pre = await send(
@@ -437,6 +499,8 @@ describe('boot6 finalization HTTP with labelled Linux/composer and saved-cut sea
     worker = undefined;
   });
 
+  // 【補足】保存済み CUT の確認が失敗した場合、finalize は 409 で、再試行しても CUT 確認をやり直さず 409 のまま
+  // （最初の拒否を保持する）。後片付け（close）も行わないことを検証。
   it('retains a saved-cut refusal without cleanup or a replacement retry', async () => {
     const retained = await startBound();
     expect(
@@ -457,6 +521,8 @@ describe('boot6 finalization HTTP with labelled Linux/composer and saved-cut sea
     worker = undefined;
   });
 
+  // 【補足】実行器の close の一部（モニターレジストリの stopAll）が失敗した場合、管理中の活動が何も無くても
+  // finalize を 409 で拒否し、合成器の close・点検に進まないことを検証。
   it('refuses a failed executor close even when its registry has no retained activity', async () => {
     const retained = await startBound();
     expect(
@@ -479,6 +545,8 @@ describe('boot6 finalization HTTP with labelled Linux/composer and saved-cut sea
     worker = undefined;
   });
 
+  // 【補足】以前に失敗した操作（snapshot の失敗）は、完了して保留中の集合から外れた後も記憶され、
+  // その後の observe を 409 で拒否させることを検証。「今は何も実行中でない」だけでは退役を許さない。
   it('retains failures after completed operations leave the pending set', async () => {
     const retained = await startBound();
     retained.observe.mockRejectedValueOnce(new Error('Snapshot failed'));
@@ -506,7 +574,17 @@ describe('boot6 finalization HTTP with labelled Linux/composer and saved-cut sea
   });
 });
 
+// 【補足】ワーカーの起動（本番と同じ組み立て経路）と、コンテキストのインストール・封鎖・close のテスト。
+// マウントだけはモック（labelled mock Linux mount）で、それ以外はできるだけ本番どおりに組み立てる。
 describe('CSI2 production construction with labelled mock Linux mount', () => {
+  // 【補足】boot4 / boot5 / boot6 それぞれで起動し、以下を検証する:
+  // - 汎用のコンテキストルート登録・ツール実行器・履歴合成器は、起動時やインストール時には組み立てない
+  //   （呼ばれたら例外を投げるモックで確認）。必要になるまで作らない遅延構築。
+  // - 本番と同じポート 43190・全アドレス 0.0.0.0 で listen しようとする（モックで 127.0.0.1 に読み替えている）。
+  // - context-attest・attest がフィクスチャどおりの応答（ランタイム世代ヘッダー・no-store 付き）を返す。
+  // - context のインストールは 2 回送っても同じ応答（冪等）。boot5/6 はブローカーの記録に合わせた operationId を使う。
+  // - CSI ファイルワーカーが所有しない他系統のルート（v3 execute 等）や変種は 404。boot4 には history / execute が無い。
+  // - GET は 404、トークン違い 401、エポック違い 409、Cache-Control 違い 400。
   it.each([
     boot,
     parseManagedCsiFileBoot(fixture.executionBoot5),
@@ -629,6 +707,9 @@ describe('CSI2 production construction with labelled mock Linux mount', () => {
     },
   );
 
+  // 【補足】コンテキストのインストールで、boot が固定しているセッション ID・作業ディレクトリ・設定参照と
+  // 食い違う要求は 409。正しいインストール後に別リビジョン（contextRevision '2'）で上書きしようとしても 409。
+  // さらに、重複キー・複数の JSON 値の連結・'2.0' のような非正規な数値は 400、20KB 超の本文は 413 になることを検証。
   it('rejects crossed owner, configuration, context revision and ambiguous JSON', async () => {
     mockMountFixture();
     worker = await startManagedRuntimeAttestationWorker(
@@ -684,6 +765,11 @@ describe('CSI2 production construction with labelled mock Linux mount', () => {
     );
   });
 
+  // 【補足】コンテキストのインストールがマウント観測の途中で止まっている間に drain（封鎖）した場合を検証する:
+  // 1. 封鎖前の drain status は 409。drain を送るとフィクスチャどおりの応答で封鎖される。
+  // 2. 止めていたインストールを再開しても 409（封鎖後は完了させない）。再送も 409。
+  // 3. 別の退役 ID での drain は 409、元の退役 ID での status は同じ応答を返す（最初の退役 ID を保持）。
+  // 4. 封鎖後も attest は 200（身元証明は引き続き可能）。
   it('seals a pending installation and refuses retries while retaining the original retirement ID', async () => {
     const mount = mockMountFixture();
     worker = await startManagedRuntimeAttestationWorker(
@@ -734,6 +820,12 @@ describe('CSI2 production construction with labelled mock Linux mount', () => {
     expect((await send('attest', fixture.attestationRequest)).status).toBe(200);
   });
 
+  // 【補足】close と起動失敗時の後片付けを検証する:
+  // 1. worker.close() を 2 回呼ぶと同じ Promise が返り、マウントの close は 1 回だけ。マウントの close が
+  //    終わるまでワーカーの close も完了しない。
+  // 2. 起動時のマウント観測が失敗すると起動は reject し、マウントは close される（リソースを残さない）。
+  // 3. listen が 'error' イベントで失敗した場合も同様に reject し、マウントを close する。
+  //    queueMicrotask で listen 呼び出しの直後に非同期でエラーを発生させ、本物の失敗に近いタイミングを再現している。
   it('joins one original close promise and cleans up on observation/listener failure', async () => {
     const mount = mockMountFixture();
     worker = await startManagedRuntimeAttestationWorker(
@@ -785,6 +877,11 @@ describe('CSI2 production construction with labelled mock Linux mount', () => {
   });
 });
 
+// 【補足】boot5 で追加された履歴（history: bind / prepare / snapshot）と execute ルートのテスト。
+// - bind: 履歴の所有者としてこのワーカーを結び付ける（ブローカーの記録を読み戻して確認）。
+// - prepare: ツール実行前の準備。変更予定ファイルの事前状態（preimage）をバックアップする「効果（effect）」を伴う。
+// - snapshot: 現在の履歴状態の観測。
+// ブローカーからの読み戻し（readCurrentCsiNative）と合成器（composeManagedCsiFiles）はモック（seam）で差し替える。
 describe('boot5 history HTTP ownership with labelled readback/composer seams', () => {
   const candidate = parseManagedCsiFileBoot(nativeFixture.boot);
   const installed = nativeFixture.valid[0].request.installedContext;
@@ -802,6 +899,11 @@ describe('boot5 history HTTP ownership with labelled readback/composer seams', (
     },
     retainedBackups: [],
   };
+  // 【補足】以下はこの describe 内の共通ヘルパー:
+  // - start(): boot5 でワーカーを起動し、コンテキストをインストールする。
+  // - history(action): bind / snapshot の履歴要求を送る。
+  // - prepare(ref): 準備参照（preparationRef）付きの prepare 要求を送る。
+  // - retainedHistory(sample): 合成器を、observe・history.prepare・close を持つダミーに差し替える。
   async function start() {
     worker = await startManagedRuntimeAttestationWorker(
       candidate,
@@ -865,6 +967,11 @@ describe('boot5 history HTTP ownership with labelled readback/composer seams', (
     return { observe, historyPrepare, close, compose };
   }
 
+  // 【補足】コンテキストの（再）インストールの可否を検証する:
+  // 1. 最初のインストールで contextRevision '2' は 409（初回はブローカーの記録どおりの版でなければならない）。
+  // 2. 正しいインストール → bind は 200。
+  // 3. 別の operationId（再インストールのキー違い）は 409。
+  // 4. snapshot 後でも、同じ内容の再インストールは 200 で、その後の bind も 200（同一内容なら正本を壊さない）。
   it('refuses invalid first revisions and reinstall keys before replacing the canonical context', async () => {
     mockMountFixture();
     const sample = csiHistoryPreparationFixture();
@@ -920,6 +1027,8 @@ describe('boot5 history HTTP ownership with labelled readback/composer seams', (
     expect((await history('bind')).status).toBe(200);
   });
 
+  // 【補足】bind 時のブローカー読み戻し（認可情報の取得）が 1 回目で失敗した場合、409 を返すが合成器は作らず、
+  // 再試行すれば 200 になることを検証。何も作る前の失敗なので、恒久的な拒否にはせず再試行を許す。
   it('retries bind authority failure before composing any history', async () => {
     mockMountFixture();
     const retained = retainedHistory(csiHistoryPreparationFixture());
@@ -935,6 +1044,9 @@ describe('boot5 history HTTP ownership with labelled readback/composer seams', (
     expect(read).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】prepare の読み戻しが失敗した場合、事前状態のバックアップ（history.prepare）をまだ始めていないので
+  // 409 の後に同じ参照で再試行でき、200 になることを検証。さらにもう 1 回送っても 200 で、
+  // バックアップ処理は 1 回しか行われない（完了済みの準備を再実行しない）。
   it('retries the same prepare reference only while no preimage effects have started', async () => {
     mockMountFixture();
     const sample = csiHistoryPreparationFixture();
@@ -952,6 +1064,9 @@ describe('boot5 history HTTP ownership with labelled readback/composer seams', (
     expect(retained.historyPrepare).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】既に 200 ファイルを追跡している履歴に対して prepare すると、準備後の履歴が容量上限を超える見込みなので、
+  // バックアップを始める前に 409 'managed_csi_history_capacity_exceeded' で拒否することを検証。
+  // 拒否後も snapshot は 200 で、元の観測結果をそのまま返す（拒否によって履歴が壊れていない）。
   it('refuses projected history capacity before effects and still serves the original snapshot', async () => {
     mockMountFixture();
     const initial = structuredClone(observation);
@@ -994,6 +1109,8 @@ describe('boot5 history HTTP ownership with labelled readback/composer seams', (
     expect(await snapshot.json()).toHaveProperty('observation', initial);
   });
 
+  // 【補足】準備中に入力起因のエラー（対象がディレクトリだった: EISDIR）が起きた場合、履歴とストレージが
+  // 変化していなければ、409 の後も snapshot は使え、同じ prepare の再試行で 200 になる（恒久的な拒否にしない）ことを検証。
   it('keeps preparation input errors retryable when history and storage are unchanged', async () => {
     mockMountFixture();
     const sample = csiHistoryPreparationFixture();
@@ -1011,6 +1128,10 @@ describe('boot5 history HTTP ownership with labelled readback/composer seams', (
     expect((await prepare(sample.intentRef)).status).toBe(200);
   });
 
+  // 【補足】read_file（読み取り専用ツール）の execute 用フィクスチャを作る。共有フィクスチャ valid[3]
+  // （execute-read-only）を複製し、入力リソース（ツール名と入力 JSON を包んだラッパー）を note.txt の読み取りに
+  // 差し替える。それに合わせて argsDigest・byteLength・digest・grant 内の参照もすべて計算し直し、
+  // ブローカーの記録として矛盾のない（coherent な）応答にしている。
   function readExecutionFixture() {
     const sample = structuredClone(nativeFixture.valid[3]);
     const payloadJson = JSON.stringify({
@@ -1040,6 +1161,13 @@ describe('boot5 history HTTP ownership with labelled readback/composer seams', (
     return sample;
   }
 
+  // 【補足】prepare（事前状態のバックアップ）の実行中に execute が来た場合を、2 つのタイミングで検証する:
+  // - 'new request': prepare が始まってから新しい execute 要求が届く。
+  // - 'pending readback': execute の読み戻しが先に始まって止まっており、その間に prepare が始まる。
+  // どちらでも、execute は 409 で拒否され、準備中にツールは 1 回も実行されない（ファイルが変わると
+  // バックアップと食い違うため）。prepare は 200 で完了し、その後の execute の再試行は 200、snapshot も 200。
+  // 履歴の所有者（retained owner）は退役させず、同じ prepare の再送でもバックアップは 1 回のまま。
+  // `reading ??= ...` は「reading が null/undefined のときだけ代入する」演算子。
   it.each(['new request', 'pending readback'])(
     'refuses %s during preparation without retiring the retained owner',
     async (timing) => {
@@ -1116,6 +1244,8 @@ describe('boot5 history HTTP ownership with labelled readback/composer seams', (
     },
   );
 
+  // 【補足】逆に、execute（read_file）が実行中のときに prepare が来た場合、バックアップを始める前に 409 で拒否し、
+  // execute 完了後に同じ prepare を再試行すれば 200 になることを検証（バックアップは 1 回だけ）。
   it('refuses preparation before preimage effects while an execution is active and permits the same retry', async () => {
     mockMountFixture();
     const preparation = csiHistoryPreparationFixture();
@@ -1164,6 +1294,11 @@ describe('boot5 history HTTP ownership with labelled readback/composer seams', (
     expect((await history('snapshot')).status).toBe(200);
   });
 
+  // 【補足】execute ルートは、HTTP 要求本文ではなく、その都度ブローカーから読み戻した（fresh な）記録の入力を使って
+  // ツールを実行することを検証する:
+  // - 実行器には、読み戻した実行参照（sessionId / promptId / callId / argsDigest）と、入力リソースのラッパーから
+  //   取り出した read_file の入力がそのまま渡される。応答は settled + 結果。
+  // - 2 回目は読み戻しが失敗する（認可が変わった）ように設定しており、409 になってツールは再実行されない。
   it('uses fresh original Read input on the private execute route with labelled authority/executor seams', async () => {
     mockMountFixture();
     retainedHistory(csiHistoryPreparationFixture());
@@ -1216,6 +1351,8 @@ describe('boot5 history HTTP ownership with labelled readback/composer seams', (
     expect(execute).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】64KiB を超える結果（'中' は UTF-8 で 3 バイトなので 25000 文字で約 75KB）でも、実行器の結果予算内であれば
+  // 切り詰めずに返し、再送でも同じ結果を返すことを検証（HTTP 本文の 64KiB 上限と混同しないため）。
   it('delivers settled results above 64 KiB within the executor result budget', async () => {
     mockMountFixture();
     retainedHistory(csiHistoryPreparationFixture());
@@ -1239,6 +1376,12 @@ describe('boot5 history HTTP ownership with labelled readback/composer seams', (
     }
   });
 
+  // 【補足】ファイルを変更するツール（write_file / edit）は、同じワーカーでキャッシュされた元の準備（prepare）結果が
+  // 無ければ実行できないことを検証する。手順:
+  // 1. 準備済み（stage: 'prepared'）の履歴本文を作り、そのリソース参照（preparedRef）を含む execute の読み戻し応答を組み立てる。
+  // 2. prepare 前の execute は 409 で、ツールは実行されない。
+  // 3. prepare（200）後は、たとえ以後の履歴観測が失敗する（先行するファイル変更で作業ファイルが既に変わっている）
+  //    状況でも、キャッシュした準備を根拠に execute は 200 になり、正しい参照と入力でツールが 1 回実行される。
   it.each(['write_file', 'edit'])(
     'requires the cached original preparation for %s and keeps it after earlier file changes with labelled seams',
     async (toolName) => {
@@ -1337,6 +1480,9 @@ describe('boot5 history HTTP ownership with labelled readback/composer seams', (
     },
   );
 
+  // 【補足】execute の読み戻し中にワーカーを close した場合: close はまず受付を封鎖し、止まっている読み戻しの完了を
+  // 待ってから合成器を close する（読み戻し再開前は合成器の close が呼ばれない）。読み戻しが終わっても封鎖済みなので
+  // ツールは実行されない（ファイル I/O を始めない）。
   it('seals during fresh execution readback and joins it before closing without starting I/O', async () => {
     mockMountFixture();
     const retained = retainedHistory(csiHistoryPreparationFixture());
@@ -1367,6 +1513,12 @@ describe('boot5 history HTTP ownership with labelled readback/composer seams', (
     expect(retained.close).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】prepare の同時実行と冪等性を検証する:
+  // 1. 1 回目の prepare の読み戻しを止めている間に同じ prepare を再送すると、再送は 1 回目の Promise に合流し、
+  //    両方 200 になる。バックアップ処理は 1 回だけで、対象パス（existing.txt, new.txt）はブローカーから読み戻した
+  //    記録（fresh native evidence）から導出される（要求本文から取らない）。
+  // 2. 完了後の同じ prepare は、読み戻しをやり直さずキャッシュで 200。
+  // 3. ダイジェストの違う準備参照は 409（別の準備と取り違えない）。
   it('joins the original prepare promise and derives mutation paths from fresh native evidence', async () => {
     mockMountFixture();
     const sample = csiHistoryPreparationFixture();
@@ -1413,6 +1565,11 @@ describe('boot5 history HTTP ownership with labelled readback/composer seams', (
     expect(retained.historyPrepare).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】バックアップ処理が途中で失敗し、その影響（作りかけのバックアップ等）を説明できない状態になった場合:
+  // - prepare は 409 で、再試行しても 409 のまま、バックアップのコピーをやり直さない（1 回だけ）。
+  // - snapshot も 409 'managed_csi_history_retirement_required'（このワーカーは退役が必要）になる。
+  // - drain の観測は BLOCKED で、阻害要因に 'history-prepare-failed' が含まれる。
+  // 副作用の結果が不明なまま処理を続けると、履歴とファイルの整合性が壊れるおそれがあるため。
   it('retains a failed prepare without recopying preimages on retries', async () => {
     mockMountFixture();
     const sample = csiHistoryPreparationFixture();
@@ -1448,6 +1605,9 @@ describe('boot5 history HTTP ownership with labelled readback/composer seams', (
     expect(drained.blockers).toContain('history-prepare-failed');
   });
 
+  // 【補足】バックアップ処理中に snapshot 要求が届いて待ち行列に入った後、バックアップが（副作用を残して）失敗した場合、
+  // 待っていた snapshot も 409 'managed_csi_history_retirement_required' になることを検証。
+  // readCsiFileHistoryEnvelope の呼び出し回数（6 回）で、snapshot 要求が解析済み＝待ち行列に入ったことを確かめている。
   it('refuses an already queued snapshot after an effectful prepare fails', async () => {
     mockMountFixture();
     const sample = csiHistoryPreparationFixture();
@@ -1484,6 +1644,8 @@ describe('boot5 history HTTP ownership with labelled readback/composer seams', (
     );
   });
 
+  // 【補足】bind 時から履歴観測が変わっている（バックアップディレクトリの inode が違う）場合、
+  // prepare はバックアップの I/O を始める前に 409 で拒否することを検証。
   it('refuses changed original observation before preimage I/O', async () => {
     mockMountFixture();
     const sample = csiHistoryPreparationFixture();
@@ -1511,6 +1673,8 @@ describe('boot5 history HTTP ownership with labelled readback/composer seams', (
     expect(retained.historyPrepare).not.toHaveBeenCalled();
   });
 
+  // 【補足】prepare の読み戻し中にワーカーを close した場合も、封鎖 → 読み戻しの完了待ち → 合成器の close の順になり、
+  // バックアップ処理は始まらないことを検証（execute 版の上のテストと同じ考え方）。
   it('seals and joins pending preparation readback before closing the original composition', async () => {
     mockMountFixture();
     const sample = csiHistoryPreparationFixture();
@@ -1544,6 +1708,12 @@ describe('boot5 history HTTP ownership with labelled readback/composer seams', (
     expect(retained.close).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】bind の同時実行と封鎖後の振る舞いを検証する:
+  // 1. bind の読み戻しを止めている間に、bind の再送と snapshot を送る。再開まで合成器は作られない。
+  // 2. 再開すると 3 つとも 200 で同じ観測結果を返す。読み戻しと合成器の構築は 1 回だけ（合流している）。
+  // 3. drain すると BLOCKED で、阻害要因に 'retained-history-bound'（履歴を保持したまま bind 済み）が含まれる。
+  // 4. 封鎖後は bind / prepare / execute が 409（新しい読み戻しもしない）だが、snapshot（観測）は 200。
+  // 5. ワーカーの close で合成器の close とマウントの close がそれぞれ 1 回呼ばれる。
   it('joins concurrent bind, waits before snapshot and observes the retained owner after seal', async () => {
     const mount = mockMountFixture();
     let resume!: () => void;
@@ -1606,6 +1776,8 @@ describe('boot5 history HTTP ownership with labelled readback/composer seams', (
     expect(close).toHaveBeenCalledTimes(1);
     expect(mount.close).toHaveBeenCalledTimes(1);
   });
+  // 【補足】ブローカーの読み戻しが常に失敗する場合、bind は毎回 409 で、合成器は作られず、
+  // bind されていないので snapshot も 409 になることを検証（読み戻しは bind の 2 回分だけ）。
   it('refuses every unavailable bind attempt without constructing history', async () => {
     mockMountFixture();
     const native = vi
@@ -1619,6 +1791,9 @@ describe('boot5 history HTTP ownership with labelled readback/composer seams', (
     expect(native).toHaveBeenCalledTimes(2);
     expect(compose).not.toHaveBeenCalled();
   });
+  // 【補足】bind の読み戻し中に close した場合、close はまず封鎖し、読み戻しの完了を待ってからマウントを close する
+  // （await Promise.resolve() で 1 マイクロタスク進めても、まだマウントの close は呼ばれていない）。
+  // 封鎖済みなので合成器は作られない。
   it('close seals first and joins a pending native read before closing the original mount', async () => {
     const mount = mockMountFixture();
     let resume!: () => void;
@@ -1650,6 +1825,12 @@ describe('boot5 history HTTP ownership with labelled readback/composer seams', (
   });
 });
 
+// 【補足】boot 文書の読み込み経路と起動前の身元確認を検証する（boot4 / boot5）:
+// 1. コンテナ用の読み込み（ファイルから readManagedRuntimeContainerBoot）では受理される。
+// 2. 標準入力などストリームからの読み込み（readManagedRuntimeWorkerBoot、ローカル用）では拒否される。
+// 3. 第 4 引数 containerMode（コンテナ内で動いていることを示すフラグ）なしでの起動は拒否される。
+// 4. Pod UID が boot と食い違う環境では起動を拒否し、マウントの観測すら行わない。
+// 5. JSON 内に "version" が重複したファイルは拒否される（曖昧な JSON を受け付けない）。
 it.each([boot, parseManagedCsiFileBoot(fixture.executionBoot5)])(
   'accepts exact boot$version only at container reader and refuses local/stale/incomplete identity before mount',
   async (candidate) => {

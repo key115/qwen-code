@@ -18,12 +18,24 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 
+// 【補足】このファイルの役割: 「外部ランタイム（External Runtime）」プロバイダーのファクトリー。
+// Runtime Broker がセッション実行環境（ランタイム）を用意する方式の 1 つで、
+// 実行環境の作成を外部の HTTP サービス（external provider）に委ねる。
+// - META-INF/services/...RuntimeProviderFactory に登録され、Java の ServiceLoader で検出される
+//   （server 側 config/runtime/RuntimeProviderRegistry.java の discover()）。
+// - 設定値 qwen.managed-agent.runtime-broker.provisioner が kinds() のどれかと一致したときに選ばれ、
+//   validate() → create() の順に呼ばれる。preflight() は起動前診断で使われる。
+// - external-scratch: 使い捨てのセッション専用環境、external-workspace: 外部ストレージ上のワークスペースを使う環境。
 public final class ExternalRuntimeProviderFactory implements RuntimeProviderFactory {
+    // 【補足】このファクトリーが担当するプロバイダー種別（provisioner の設定値）。
     @Override
     public Set<String> kinds() {
         return Set.of(RuntimeProviderKinds.EXTERNAL_SCRATCH, RuntimeProviderKinds.EXTERNAL_WORKSPACE);
     }
 
+    // 【補足】設定を検証したうえで、外部プロバイダー用の HTTP クライアントを作り、
+    // workspace 種別なら ExternalWorkspaceProvisioner（外部ストレージ登録 ExternalStorageRegistry を使う）、
+    // scratch 種別なら ExternalRuntimeProvisioner を返す。transport はこの方式では使わない。
     @Override
     public RuntimeProvisioner create(ManagedAgentSettings settings, RuntimeTransport transport,
             RuntimeProviderDependencies dependencies) {
@@ -41,6 +53,9 @@ public final class ExternalRuntimeProviderFactory implements RuntimeProviderFact
                         broker.getExternalStartupTimeout());
     }
 
+    // 【補足】起動前診断（preflight）の結果を返す。ここでは設定を受け付けた旨（PASS）だけを返し、
+    // プロバイダーへの到達性などは初回利用時に確認する。workspace 種別ではファイル機能・Shell 機能が
+    // 本番投入前に検証が必要な段階であることを WARN で知らせる。
     @Override
     public List<Check> preflight(ManagedAgentSettings settings) {
         Check accepted = new Check("broker", Status.PASS,
@@ -73,6 +88,15 @@ public final class ExternalRuntimeProviderFactory implements RuntimeProviderFact
         return List.of(accepted);
     }
 
+    // 【補足】外部ランタイムで使えない設定の組み合わせを起動時に拒否する（IllegalStateException で起動失敗）。
+    // 検査の流れ:
+    //   1. 外部ランタイムで提供できない機能（ローカルマウント、ローカル Shell、拡張、子ワークスペース、
+    //      復旧機能、SSH ノードなど）が有効になっていないか
+    //   2. 分離クラス（isolation class）が session であり、セッション作成時のウォーム起動を使わないか
+    //   3. プロバイダー URL が認証情報・クエリ・フラグメントを含まない HTTP(S) URL か
+    //   4. トークンが安全な文字だけの 16〜4096 文字で、テンプレートの仮の値のままでないか
+    //   5. capability digest・ID・作業ディレクトリ（cwd）・タイムアウトの形式
+    // 設定ミスを実行時ではなく起動時に検出し、意図しない機能が外部ワーカー上で動くのを防ぐ。
     @Override
     public void validate(ManagedAgentSettings settings) {
         var runtimeBroker = settings.getRuntimeBroker();

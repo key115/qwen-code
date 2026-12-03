@@ -23,7 +23,15 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+// 【補足】このファイルの役割: managed-agent をホストの Web アプリに組み込み、さらに内部 API
+// （ManagedAgentInternalConfiguration: Harness からのコールバックを受ける /internal/managed-session-store/...）
+// も載せた構成の結合テスト。WebApplicationContextRunner で Web 用の小さなコンテキストを起動し、
+// MockMvc（実サーバーを立てずに HTTP リクエストを模擬する Spring のテスト機能）でルートを叩く。
+// 確認すること: 内部 API の認証（書き込みトークン）、ホストの JSON 設定（SNAKE_CASE）やルートを壊さないこと、
+// 必要な内部ルートが登録されていること。
 class ManagedAgentInternalEmbeddingTest {
+    // 【補足】ホスト側は spring.jackson.property-naming-strategy=SNAKE_CASE（JSON のキーを snake_case にする）を設定。
+    // managed-agent の内部 API は camelCase のままで、ホストの応答は snake_case のまま、という両立を検証するため。
     private WebApplicationContextRunner runner() {
         return new WebApplicationContextRunner()
                 .withConfiguration(AutoConfigurations.of(JacksonAutoConfiguration.class,
@@ -36,6 +44,7 @@ class ManagedAgentInternalEmbeddingTest {
                         "spring.jackson.property-naming-strategy=SNAKE_CASE");
     }
 
+    // 【補足】binding-key（内部コールバックの認証鍵）を設定しないまま内部 API を組み込むと、起動失敗にする。
     @Test
     void refusesUnboundCallbacks() {
         runner().run(context -> {
@@ -44,6 +53,10 @@ class ManagedAgentInternalEmbeddingTest {
         });
     }
 
+    // 【補足】1. ホストの /host は従来どおり snake_case（host_value）で応答する。
+    // 2. 内部 API の書き込み権取得（writers:acquire）は、偽造トークンなら 4xx、WriterCredentialPolicy が発行した
+    //    正規トークンなら 200 で writerGeneration（camelCase）を返す。
+    // 3. 公開 API のコントローラー（managedAgentController）は組み込み時には登録されない。
     @Test
     void authenticatesInternalWriterAndPreservesHostSerializationAndAdvice() {
         runner().withPropertyValues("qwen.managed-agent.session-store.binding-key=" + "k".repeat(32)).run(context -> {
@@ -64,6 +77,7 @@ class ManagedAgentInternalEmbeddingTest {
         });
     }
 
+    // 【補足】ホストが自分で /v1/agents というパスを使っていても、managed-agent のフィルター等に横取りされず 200 で届く。
     @Test
     void hostPublicRouteMustRemainAccessible() {
         runner().withPropertyValues("qwen.managed-agent.session-store.binding-key=" + "k".repeat(32)).run(context -> {
@@ -96,6 +110,7 @@ class ManagedAgentInternalEmbeddingTest {
         });
     }
 
+    // 【補足】以下はホストアプリを模した最小構成。/host と /v1/agents に応答する独自コントローラーを 1 つだけ持つ。
     record HostResponse(String hostValue) { }
 
     @Configuration(proxyBeanMethods = false)

@@ -20,9 +20,15 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+// 【補足】このファイルの役割: JdbcManagedExtensionRecordStore（Session の拡張レコード = タスク・子エージェント・
+// フック登録・MCP 設定などのドメインレコードの保存庫）が使う読み取り系 SQL をまとめた static ヘルパー。
+// 対象テーブルは主に ma_session_record（record_kind = 'DOMAIN' の行）で、レコード本文は別テーブルの
+// リソース（record_resource_id）に JSON として保存されている。本文を読むときは store.readResource() で
+// 取得し、ドメインごとの検証（RECORD_BODIES の require）を通してから返す。
 final class ManagedExtensionQueries {
     private ManagedExtensionQueries() { }
 
+    // 【補足】指定ドメインの全レコード本文を作成順に返す。未知のドメイン名は拒否する。
     static List<JsonNode> records(JdbcTemplate jdbc, JdbcManagedExtensionRecordStore store, String tenant, String session, String domain) {
         var body = ManagedExtensionProjection.RECORD_BODIES.get(domain);
         JdbcManagedExtensionRecordStore.require(body != null, "Unknown extension record domain.");
@@ -39,6 +45,8 @@ final class ManagedExtensionQueries {
         }).toList();
     }
 
+    // 【補足】確定済み（settled）のフック登録レコードのうち最新の 1 件を返す。
+    // 行の settled_at だけでなく、本文の run.state が "settled" であることも確認する。
     static Optional<JsonNode> latestHook(JdbcTemplate jdbc, JdbcManagedExtensionRecordStore store, String tenant, String session) {
         return jdbc.query("SELECT record_resource_id FROM ma_session_record WHERE record_kind ="
                         + " 'DOMAIN' AND tenant_id = ? AND session_id"
@@ -52,12 +60,15 @@ final class ManagedExtensionQueries {
                 }).filter(record -> "settled".equals(record.path("run").path("state").textValue())).findFirst();
     }
 
+    // 【補足】Session ジャーナルの現在リビジョン（無ければ null）。
     static String readRevision(JdbcTemplate jdbc, String tenant, String session) {
         return jdbc.query("SELECT journal_revision FROM ma_session_head WHERE tenant_id = ? AND"
                         + " harness_session_id = ? AND head_kind = 'MANAGED_SESSION'",
                 (row, index) -> row.getString("journal_revision"), tenant, session).stream().findFirst().orElse(null);
     }
 
+    // 【補足】configRef: ホスト型 MCP 設定レコードのリソース参照（resourceId/kind/schemaVersion/byteLength/digest）。
+    // mcpRefs: 未配信（delivery_state IS NULL）の MCP 設定レコード参照を新しい順に最大 limit 件（診断用、上限 257）。
     static Optional<JsonNode> configRef(JdbcTemplate jdbc, String tenant, String session) {
         return refs(jdbc, tenant, session, " AND r.domain = ? AND r.record_id = ?",
                 List.of(ManagedMcpSettings.DOMAIN, ManagedMcpSettings.RECORD_ID))
@@ -73,6 +84,9 @@ final class ManagedExtensionQueries {
                         + " ORDER BY r.gmt_create DESC, r.record_id DESC LIMIT ?", List.of(limit));
     }
 
+    // 【補足】suffix に追加の WHERE/ORDER/LIMIT 句、extra にそのバインド値を受け取る共通クエリ。
+    // suffix は呼び出し元の固定文字列だけで、外部入力は必ず ? プレースホルダー経由にしている（SQL インジェクション対策）。
+    // リソース行が無い場合（LEFT JOIN で NULL）でも参照は返るため、整合性検証は呼び出し側で行う。
     private static List<JsonNode> refs(JdbcTemplate jdbc, String tenant, String session, String suffix, List<?> extra) {
         List<Object> arguments = new ArrayList<>();
         arguments.add(tenant);
@@ -88,6 +102,15 @@ final class ManagedExtensionQueries {
                         .put("byteLength", row.getLong("byte_length")).put("digest", row.getString("sha256")), arguments.toArray());
     }
 
+    // 【補足】タスク一覧をカーソル方式でページングして返す（新しい順）。
+    // 並び順は「作成時刻 gmt_create の降順 → 同時刻なら公開 taskId（レコードハッシュ）の降順」。
+    // ところが DB 側では taskId で並べられない（ハッシュは列に無い）ため、次の手順で正しいページを作る:
+    //   1. カーソル（beforeCreatedAt + beforeRecordKey）があれば、同時刻グループを全件読み、taskId がカーソルより
+    //      小さいものだけ残す。
+    //   2. カーソル時刻より古い行を limit + 1 件読む（+1 は「次ページがあるか」の判定用）。
+    //   3. ページ末尾が同時刻グループの途中で切れていたら、その時刻のグループを全件読み直して差し替える。
+    //   4. メモリ上で（時刻, taskId）の降順に並べ、先頭 limit 件を返す。
+    // childrenOnly = true なら子エージェント（task_kind = 'child_agent'）だけに絞る。
     static TaskPage tasks(JdbcTemplate jdbc, String tenant, String session, Long beforeCreatedAt,
             String beforeRecordKey, int limit, boolean childrenOnly, RowMapper<TaskRow> mapper) {
         String select = "SELECT " + ManagedSchemaProjection.SESSION_RECORD.columns() + " FROM"
@@ -134,8 +157,11 @@ final class ManagedExtensionQueries {
         return new TaskPage(rows.stream().limit(limit).map(TimedTask::row).toList(), hasMore);
     }
 
+    // 【補足】TaskRow に並べ替え用の作成時刻を添えるだけの内部用レコード（Java 16+ の record）。
     private record TimedTask(TaskRow row, long createdAt) { }
 
+    // 【補足】task: 公開レコードキーから 1 件の TaskRow を引く。target: 同様に引き、本文 JSON まで読んだ
+    // TaskTarget（操作対象としての詳細）を返す。どちらもキーが見つからなければ Optional.empty()。
     static Optional<TaskRow> task(JdbcTemplate jdbc, String tenant, String session, String recordKey, RowMapper<TaskRow> mapper) {
         String[] identity = recordIdentity(jdbc, tenant, session, recordKey);
         if (identity == null) {
@@ -212,6 +238,8 @@ final class ManagedExtensionQueries {
             return Map.of();
         }
         Map<String, TaskRow> found = new HashMap<>();
+        // 【補足】RowMapper を「行ごとのコールバック」として使い、一致した行だけ found に詰める。
+        // 戻り値（null のリスト）は使わない。
         jdbc.query("SELECT " + ManagedSchemaProjection.SESSION_RECORD.columns()
                         + " FROM ma_session_record WHERE record_kind = 'DOMAIN' AND tenant_id = ? AND session_id = ?"
                         + " AND task_kind IS NOT NULL",

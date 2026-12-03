@@ -2,6 +2,17 @@
 //!
 //! MCP 要求の振り分けと、プライバシー上の範囲を限定した観測の共通処理。
 
+// 【補足】このファイルの役割は大きく 2 つ:
+// 1. MCP（Model Context Protocol）の JSON-RPC 要求を処理する共通入口 handle_request*()。
+//    initialize / tools/list / tools/call を受け、tools/call では予約引数の除去・認可チェック・
+//    セッション ID の注入を行ってから ToolProvider（ツール実行の抽象）に渡す。
+//    呼び出し元: `crates/cua-driver/src/proxy.rs`（標準入出力の MCP）、
+//    `crates/cua-driver/src/mcp_http.rs`（HTTP の MCP）。
+// 2. テレメトリ用の「観測（observation）」。ツール呼び出しの結果を、引数や出力内容を一切含まない
+//    固定の列挙値（所要時間の区分、出力の種類・サイズ区分、エラー区分、拒否コード）に要約する。
+//    受け手は `crates/cua-driver/src/telemetry.rs` の TelemetryObserver（set_stdio_observer で登録）。
+// 設計の要点は「個人情報やユーザーの入力内容がテレメトリに漏れない」ことで、テストの多くはそれを検証している。
+
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use tracing::warn;
@@ -23,6 +34,8 @@ use crate::tool::ToolRegistry;
 /// `ToolRegistry` による実装はコアのテストと組み込み用途向けに
 /// 残す。通信層の依存先をこの小さな契約に絞り、SDK の
 /// 非公開のプラットフォームレジストリに直接アクセスさせない。
+// 【補足】`#[async_trait]` は、トレイト（Java のインターフェースに相当）に async メソッドを書けるようにするマクロ。
+// 実装は 2 つ: 下の ToolRegistry 向け（テスト・組み込み用）と、`crates/cua-driver/src/sdk_adapter.rs` の SdkAdapter（本番）。
 #[async_trait::async_trait]
 pub trait ToolProvider: Send + Sync {
     fn tools_list(&self) -> serde_json::Value;
@@ -67,6 +80,7 @@ pub trait StdioObserver: Send + Sync + 'static {
     fn on_tool_completed(&self, outcome: ToolCompletionObservation);
 }
 
+// 【補足】プロセス全体で 1 つだけ登録できる観測者。未登録なら notify_* は何もしない。
 static STDIO_OBSERVER: OnceLock<Arc<dyn StdioObserver>> = OnceLock::new();
 
 /// Register the process-wide stdio observer. Registration is intentionally
@@ -406,6 +420,11 @@ impl ToolOperation {
     }
 }
 
+// 【補足】ツール名と引数から「どの種類の操作か」を固定の列挙値 ToolOperation に分類する。
+// 例: tool_name="browser_click", args={"input_route":"dom_event"} → BrowserClickDomEvent。
+// 引数の値そのもの（URL、入力文字列など）は戻り値に含まれず、未知の値は Other に丸める。
+// 複合ツール（page、browser_* など）以外は NotApplicable。
+// tool_observation_timer() から呼ばれ、結果は is_computer_action() とテレメトリに使われる。
 pub fn tool_operation(tool_name: &str, args: Option<&serde_json::Value>) -> ToolOperation {
     let string_arg = |key: &str| {
         args.and_then(|value| value.get(key))
@@ -506,6 +525,9 @@ pub fn tool_operation(tool_name: &str, args: Option<&serde_json::Value>) -> Tool
 /// ディスパッチ境界で判定することで、セッション集計と
 /// 呼び出しごとのテレメトリが同じ定義を使え、セレクター、
 /// テキスト、URL などのツール引数を保持せずに済む。
+// 【補足】判定の順序: (1) page と browser_dialog は操作種別で判断、(2) ファイル選択・ダウンロード・ポインター操作は常に true、
+// (3) それ以外は `tool.rs` の default_capabilities_for() が返す権限（capability）に、入力操作やアプリ起動・
+// ウィンドウ操作・ナビゲーションなど「状態を変える」ものが含まれるかで判断する。
 pub fn is_computer_action(tool_name: &str, operation: ToolOperation) -> bool {
     if tool_name == "page" {
         return matches!(
@@ -562,6 +584,8 @@ pub enum StdioExecutionPath {
 ///
 /// 一つのツール呼び出しの開始時の状態。デーモンへの直接接続とプロキシ経由の
 /// 接続で、プライバシー保護と区分の処理を共用できるよう公開する。
+// 【補足】使い方: 要求を受けた時点で start*() し、応答ができたら finish(&response) で
+// ToolCompletionObservation に変換する。finish は self を消費する（所有権を移す）ので二重に呼べない。
 pub struct ToolObservationTimer {
     tool_name: String,
     operation: ToolOperation,
@@ -708,6 +732,8 @@ fn notify_tool_completed(outcome: ToolCompletionObservation) {
 
 const MAX_TOOL_NAME_CHARS: usize = 64;
 
+// 【補足】クライアントが送ってきたツール名を、英数字と `_` だけ・最大 64 文字に切り詰める。
+// 任意の文字列（個人情報や巨大な文字列）がツール名経由でテレメトリに流れるのを防ぐ。
 fn bounded_tool_name(name: &str) -> String {
     let value: String = name
         .chars()
@@ -721,6 +747,14 @@ fn bounded_tool_name(name: &str) -> String {
     }
 }
 
+// 【補足】応答を観測値に要約する本体。
+// 1. 経過時間を区分（DurationBucket）に変換。
+// 2. JSON-RPC 応答が result か error かを見て、result 内の isError（ツール自身が報告したエラー）も確認。
+// 3. 成功判定 = 引数が有効 かつ 既知ツール かつ RPC エラーなし かつ isError でない。
+// 4. 失敗時の区分: 引数不正(-32602) → 未知ツール → プロキシ経路の内部エラー(-32603)は通信エラー
+//    → その他 RPC エラーは内部エラー → それ以外は structuredContent.code から判定。
+// 5. 成功時のみ、ブラウザー系ツールの「拒否（refused）」コードを取り出す（拒否はプロトコル上は成功扱い）。
+// 6. 出力の種類とシリアライズ後サイズを区分化する。
 fn classify_tool_completion(
     timer: ToolObservationTimer,
     response: &Response,
@@ -784,6 +818,11 @@ fn classify_tool_completion(
     }
 }
 
+// 【補足】拒否コードの取り出し方は 2 通り:
+//   (a) structuredContent.status == "refused" なら structuredContent.refusal.code を使う。
+//   (b) structuredContent.effect == "refused"（ActionResult 形式）なら、本文テキストの
+//       "refused (<code>): ..." という接頭辞からコードだけを切り出す。
+// どちらも from_wire_code() で既知コード以外は Other に丸めるので、任意文字列は外に出ない。
 fn structured_refusal_code(tool_name: &str, result: Option<&serde_json::Value>) -> ToolRefusalCode {
     if !matches!(
         tool_name,
@@ -842,6 +881,8 @@ fn structured_refusal_code(tool_name: &str, result: Option<&serde_json::Value>) 
     ToolRefusalCode::from_wire_code(wire_code)
 }
 
+// 【補足】JSON をシリアライズした「バイト数だけ」を数える。書き込まれたバイトを保存せず
+// 長さを足すだけの Writer（ByteCounter）を使うので、出力内容のコピーがメモリに残らない。
 fn serialized_size_without_retaining(value: &serde_json::Value) -> Option<usize> {
     struct ByteCounter(usize);
     impl std::io::Write for ByteCounter {
@@ -860,6 +901,7 @@ fn serialized_size_without_retaining(value: &serde_json::Value) -> Option<usize>
     Some(counter.0)
 }
 
+// 【補足】ツールが isError で返したときの structuredContent.code を、固定のエラー区分に対応付ける。
 fn structured_error_class(result: Option<&serde_json::Value>) -> ToolErrorClass {
     let code = result
         .and_then(|value| value.get("structuredContent"))
@@ -879,6 +921,7 @@ fn structured_error_class(result: Option<&serde_json::Value>) -> ToolErrorClass 
     }
 }
 
+// 【補足】MCP の content 配列の要素の type だけを見て、テキストのみ／画像のみ／両方／不明 に分類する。
 fn classify_output_type(result: Option<&serde_json::Value>) -> OutputType {
     let Some(content) = result
         .and_then(|value| value.get("content"))
@@ -964,6 +1007,16 @@ pub async fn handle_request_with_transport_session(
     handle_request_inner(req, id, provider, Some(transport_session)).await
 }
 
+// 【補足】tools/call の処理手順:
+// 1. 引数を解析（失敗なら JSON-RPC エラー -32602）。
+// 2. sanitize_reserved_args() でクライアントが送った `_` で始まる予約引数を除去する
+//    （`_session_id` などを偽装して他人のセッションになりすますのを防ぐ）。
+// 3. authorize_tool_call() で認可チェック。拒否なら isError=true のツール結果（permission_denied）を返す。
+// 4. 内部用の `_session_id`（公開ラベル `session` を優先、無ければ接続の ID）と
+//    `_transport_session_id`（信頼できる接続 ID を優先）を注入する。録画の所有者判定などに使われる。
+// 5. browser_download には「MCP ホスト経由で承認済み」を示す内部フラグを付ける。
+// 6. ToolProvider::invoke_tool() で実行。Err は isError=true のツール結果に変換する
+//    （JSON-RPC のエラーではなく、ツールの失敗として返す）。
 async fn handle_request_inner(
     req: Request,
     id: serde_json::Value,
@@ -1043,11 +1096,15 @@ fn tool_error_result(message: String, structured: serde_json::Value) -> serde_js
     })
 }
 
+// 【補足】以下はテスト。主に「境界で予約引数が正しく差し替えられるか」と
+// 「観測値に引数・出力・エラー文の内容が一切残らないか」を検証する。
 #[cfg(test)]
 mod observation_tests {
     use super::*;
     use std::sync::Mutex;
 
+    // 【補足】ツールを実行せず、渡された引数を保存するだけのモック。handle_request が
+    // 最終的にどんな引数でツールを呼ぶかを検査するために使う。
     struct CapturingProvider {
         arguments: Mutex<Option<serde_json::Value>>,
     }
@@ -1072,6 +1129,9 @@ mod observation_tests {
         ToolObservationTimer::start("click".to_owned(), known, valid, path)
     }
 
+    // 【補足】信頼できない入口（handle_request）では、クライアントが偽装した `_session_id` 等は捨てられ、
+    // 公開ラベル "public" から作り直されること、ダウンロード承認フラグがホスト側で true に上書きされること、
+    // 未知の予約引数（_protected_process_fingerprint）が除去されることを検証する。
     #[tokio::test]
     async fn mcp_boundary_replaces_forged_reserved_fields_with_host_evidence() {
         let provider = CapturingProvider {
@@ -1103,6 +1163,8 @@ mod observation_tests {
         assert!(arguments.get("_protected_process_fingerprint").is_none());
     }
 
+    // 【補足】信頼できる接続 ID がある場合、`_session_id` は公開ラベル、`_transport_session_id`
+    // （所有者）は接続 ID になり、両者が別々に保たれることを検証する。
     #[tokio::test]
     async fn trusted_transport_boundary_keeps_public_label_separate_from_owner() {
         let provider = CapturingProvider {
@@ -1140,6 +1202,7 @@ mod observation_tests {
         assert!(arguments.get("_protected_process_fingerprint").is_none());
     }
 
+    // 【補足】公開ラベル `session` が無い場合は、両方の ID が接続 ID（リース）から作られることを検証する。
     #[tokio::test]
     async fn trusted_transport_boundary_mints_implicit_identity_from_lease() {
         let provider = CapturingProvider {
@@ -1172,6 +1235,7 @@ mod observation_tests {
         assert_eq!(arguments["_transport_session_id"], "mcp-trusted-lease");
     }
 
+    // 【補足】テキストと画像を含む成功応答が Mixed と分類され、観測値の Debug 出力に本文が含まれないことを検証する。
     #[test]
     fn successful_mixed_output_is_shape_only() {
         let response = Response::ok(
@@ -1200,6 +1264,8 @@ mod observation_tests {
         }
     }
 
+    // 【補足】page ツールの action ごとの分類と「状態を変える操作か」の判定、および未知の action が Other になり、
+    // セレクターやスクリプト等の引数が分類結果に残らないことを検証する。
     #[test]
     fn page_operation_is_closed_and_retains_no_argument_content() {
         for (action, expected, computer_action) in [
@@ -1245,6 +1311,7 @@ mod observation_tests {
         ));
     }
 
+    // 【補足】browser_* 系ツールの引数パターンごとの分類と、引数の内容が分類結果に漏れないことを検証する。
     #[test]
     fn browser_operations_are_closed_and_retain_no_argument_content() {
         for (tool_name, args, expected) in [
@@ -1352,11 +1419,13 @@ mod observation_tests {
             tool_operation(
                 "browser_navigate",
                 Some(&serde_json::json!({"url": "https://private.example"})),
+                // 【補足】browser_navigate は複合ツールではないので NotApplicable になり、URL は保持されない。
             ),
             ToolOperation::NotApplicable
         );
     }
 
+    // 【補足】status="refused" 形式の拒否は success=true のまま refusal_code だけが付き、拒否メッセージや詳細は残らないことを検証する。
     #[test]
     fn browser_refusals_preserve_protocol_success_without_retaining_content() {
         let response = Response::ok(
@@ -1397,6 +1466,7 @@ mod observation_tests {
         }
     }
 
+    // 【補足】effect="refused"（ActionResult 形式）の場合に本文の "refused (code):" 接頭辞からコードを復元できることを検証する。
     #[test]
     fn action_result_browser_refusals_preserve_closed_telemetry_code() {
         let response = Response::ok(
@@ -1429,6 +1499,7 @@ mod observation_tests {
         );
     }
 
+    // 【補足】接頭辞の形式に合わない拒否文は Other に分類されることを検証する。
     #[test]
     fn action_result_refusal_without_a_known_text_code_is_other() {
         let response = Response::ok(
@@ -1455,6 +1526,8 @@ mod observation_tests {
         );
     }
 
+    // 【補足】BrowserRefusalCode → ToolRefusalCode の変換で文字列表現が一致すること（公開契約との整合）と、
+    // 未知の拒否コードが Other になることを検証する。
     #[test]
     fn browser_refusal_allowlist_matches_the_public_contract() {
         use crate::browser::refusal::BrowserRefusalCode;
@@ -1499,6 +1572,7 @@ mod observation_tests {
         );
     }
 
+    // 【補足】引数不正と未知ツールが別のエラー区分になることを検証する。
     #[test]
     fn invalid_params_and_unknown_tool_are_distinct() {
         let invalid = Response::error(serde_json::json!(1), -32602, "private invalid params");
@@ -1524,6 +1598,7 @@ mod observation_tests {
         assert!(!format!("{unknown_observation:?}").contains("private unknown-tool error"));
     }
 
+    // 【補足】同じ -32603 でも、プロキシ経路なら通信エラー、直接経路なら内部エラーに分類されることを検証する。
     #[test]
     fn proxy_internal_rpc_error_is_transport_error() {
         let response = Response::error(serde_json::json!(1), -32603, "private daemon failure");
@@ -1534,6 +1609,7 @@ mod observation_tests {
         assert!(!format!("{proxy:?}").contains("private daemon failure"));
     }
 
+    // 【補足】structuredContent.code の対応付けと、未知コードやエラー文が観測値に残らないことを検証する。
     #[test]
     fn structured_codes_map_without_error_text() {
         for (code, expected) in [
@@ -1561,6 +1637,7 @@ mod observation_tests {
         }
     }
 
+    // 【補足】計時オブジェクトがツール名だけを保持し、入力テキストやパスを保持しないことを検証する。
     #[test]
     fn tool_timer_retains_no_arguments() {
         let req: Request = serde_json::from_value(serde_json::json!({
@@ -1585,6 +1662,7 @@ mod observation_tests {
         assert!(!debug.contains("/secret/path"));
     }
 
+    // 【補足】テレメトリに出る列挙値のラベル文字列が変わっていないことを固定する（集計側との互換性のため）。
     #[test]
     fn observer_enum_labels_are_fixed() {
         assert_eq!(DurationBucket::Under10Ms.as_str(), "lt_10ms");

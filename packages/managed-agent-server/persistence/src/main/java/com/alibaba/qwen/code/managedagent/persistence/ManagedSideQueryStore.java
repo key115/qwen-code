@@ -42,6 +42,16 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 
+// 【補足】このファイルの役割: 「サイドクエリ（side query）」の永続化と状態管理を担う ManagedSideQueries の JDBC 実装。
+// サイドクエリ = メイン会話を進めずに、Session の内容についてモデルへ別途問い合わせる機能
+// （kind = "btw": 横からの質問、kind = "recap": 会話の要約）。詳細は contracts の ManagedSideQueryModels 参照。
+// 2 種類の呼び出し元がある:
+//   - 利用者側（control-plane の ManagedSideQueryService）: context / admit / get / list / cancel
+//   - 実行側（Harness ランタイム。server の ManagedSideQueryStoreController 経由）: claim → frozen / transactions /
+//     resource / modelConfig で入力を読み → stage / publishInput で入力を確定 → start → snapshot で結果を書き戻す
+// 状態遷移: preparing（入力準備中）→ running（モデル実行中）→ completed / failed / cancelled / interrupted
+// 【補足】クラス全体に @Transactional が付いているので、public メソッドはそれぞれ 1 トランザクションで実行される。
+// 多くのメソッドは最初に Session 行を FOR UPDATE でロック（lockRoot / authorize）し、同じ Session への操作を直列化する。
 @Repository
 @Transactional(transactionManager = "managedAgentTransactionManager")
 public class ManagedSideQueryStore implements ManagedSideQueries {
@@ -69,6 +79,10 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
         this.retention = new ToolPublicationRetentionStore(jdbc, manager);
     }
 
+    // 【補足】UI が「サイドクエリを出せるか・自動 recap の時期か」を判断するための現在状況を返す。
+    // - 会話履歴を取得できなければ（side_query_history_unavailable）利用不可の Context を返す。
+    // - automaticEligible: 完了済みユーザーターン数が、前回 recap 時点 + 2 以上（初回は 3 以上）なら自動 recap の対象。
+    // - available: Session が ACTIVE、モデル設定が保存済み、かつ呼び出し者が実行権限を持つ場合に true。
     @Override
     public Context context(String tenant, String actor, String session) {
         SessionRecord visible = authorize(tenant, actor, session, false);
@@ -93,6 +107,15 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
                 recap == null ? null : recap.source().completedUserTurnCount());
     }
 
+    // 【補足】サイドクエリ作成の受け付け。手順:
+    //   1. リクエスト検証と閲覧権限確認。冪等キーの受領記録があれば、同一内容なら前回のクエリを返す（違えば 409）。
+    //   2. 実行権限・モデル設定の有無を確認し、現在の会話範囲（Prefix = ジャーナル上の位置と内容版）を確定する。
+    //   3. 自動 recap の場合: 呼び出し側が見ていた内容版・入力境界が変わっていないか、メイン会話が実行中でないかを確認。
+    //      同じ内容版で既に自動実行していれば、そのクエリを返す（"automatic:<内容版>" キーで重複防止）。
+    //   4. recap は同じ内容版・同じモデル設定の既存結果（実行中を含む）があれば再利用する。
+    //   5. 新規作成: 同種の実行中クエリがあれば 409。読み取りリース（会話データが回収されないための保護）を取り、
+    //      btw なら過去の質問履歴も添えて ma_side_query に preparing で INSERT し、受領記録を残す。
+    // 戻り値 Admission の第 3 引数 true は「新規作成したので実行を開始せよ」の意味。
     @Override
     public Admission admit(String tenant, String actor, String session, Create request, boolean generationAvailable) {
         validate(request);
@@ -174,6 +197,9 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
         return row.query();
     }
 
+    // 【補足】自分のサイドクエリ一覧を新しい順にカーソル方式で返す。cursor はクエリ ID で、そのクエリの
+    // (作成時刻, ID) より古いものを limit 件読む。"~" は ASCII で大きい文字なので、カーソル無しのときの
+    // 「全 ID より大きい」初期値として使っている。limit + 1 件読んで次ページの有無を判定する。
     @Override
     public Page list(String tenant, String actor, String session, String cursor, int limit) {
         authorize(tenant, actor, session, false);
@@ -210,6 +236,10 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
         return terminal(row, "cancelled", "cancelled", row.query().text(), null, null);
     }
 
+    // 【補足】実行側（ランタイムのインスタンス + 起動 ID）がサイドクエリの処理権を取得する。
+    // preparing 状態・未取得・読み取り期限内のときだけ成功し、ランダムなトークンを発行する。
+    // DB にはトークンのハッシュだけを保存し、以降の実行側 API はこの Claim（インスタンス・起動 ID・世代・トークン）を
+    // 毎回提示して requireClaim() で照合される。世代を進めるので古い取得者の操作は無効になる。
     @Override
     public Claim claim(String tenant, String session, String id, String instance, String boot) {
         BrokerValues.requireInstanceId(instance, "claimInstanceId");
@@ -228,6 +258,8 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
         return new Claim(instance, boot, generation, token);
     }
 
+    // 【補足】ジャーナルパック（古いトランザクションの本文を外部ストレージにまとめて退避したもの）の読み出し器。
+    // 設定がある場合だけ setter 注入（@Autowired(required = false)）で用意され、無ければ null のまま。
     private JdbcJournalPacks packs;
 
     @Autowired(required = false)
@@ -240,6 +272,8 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
         }
     }
 
+    // 【補足】実行側に渡す「凍結された入力」（受け付け時点の質問・会話範囲・非公開履歴・モデル設定ダイジェスト）。
+    // 受け付け後に会話が進んでも、サイドクエリは受け付け時点の内容に対して答える。
     @Override
     public FrozenInput frozen(String tenant, String session, String id, Claim claim) {
         Row row = checked(tenant, session, id, claim, true);
@@ -250,6 +284,11 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
                 ManagedSideQueryModels.PROCESSING_VERSION, row.modelDigest(), row.query().deadlineAt(), row.inputId(), row.inputDigest());
     }
 
+    // 【補足】会話範囲内のジャーナルトランザクションを after の次から順にページで返す（実行側が会話履歴を再構築する用）。
+    // - リビジョンが連番で途切れていれば履歴欠落として 409。
+    // - 1 ページの合計バイト数がトランザクション上限を超えそうなら、そこで打ち切る（最低 1 件は返す）。
+    // - 本文が DB に無い（パックへ退避済み）トランザクションは packs から復元する。
+    // 戻り値には次の開始位置と「まだ続きがあるか」を含める。
     @Override
     public TransactionPage transactions(String tenant, String session, String id, Claim claim, long after, int limit) {
         Row row = checked(tenant, session, id, claim, true);
@@ -289,6 +328,8 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
         return new TransactionPage(transactions, next, next < row.query().source().journalRevision());
     }
 
+    // 【補足】実行側が読めるリソースは 2 種類だけ: (a) このサイドクエリ自身が stage したもの、
+    // (b) 会話範囲内（受け付け時点のリビジョン以下）のジャーナルが参照するもの。それ以外は 404。
     @Override
     public StoredResource resource(String tenant, String session, String id, Claim claim, String resourceId) {
         Row row = checked(tenant, session, id, claim, true);
@@ -310,6 +351,12 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
         return models.read(tenant, session, row.modelDigest());
     }
 
+    // 【補足】実行側が組み立てたモデル入力（マニフェスト managed-side-query-input、またはその分割片 chunk）を
+    // リソースとして一時保存する。手順:
+    //   1. 種類・サイズ・Base64 デコード後の長さと SHA-256 を検証する。
+    //   2. 未登録なら、このサイドクエリの保存済み件数（1024 件未満）と合計サイズ上限を確認して INSERT する。
+    //      登録済みなら、このサイドクエリが所有するもので、内容が同一であることを確認する（再送への冪等対応）。
+    //   3. ma_resource_ref に「SIDE_QUERY がこのリソースを所有」する参照行を（無ければ）追加する。
     @Override
     public void stage(String tenant, String session, String id, Claim claim, CommitResource resource) {
         checked(tenant, session, id, claim, true);
@@ -365,6 +412,10 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
         }
     }
 
+    // 【補足】stage 済みリソース群を「このサイドクエリの確定入力」として公開する。
+    // 全リソースが自分の所有であること、マニフェストのダイジェスト一致、マニフェストが参照する分割片の集合と
+    // 申告された resourceIds が過不足なく一致すること（verifyInputClosure）、会話範囲がまだ有効であること（verifyPrefix）
+    // を確認してから is_input_ready = 1 にし、もう会話データを読む必要がないので読み取りリースを解放する。
     @Override
     public Query publishInput(String tenant, String session, String id, Claim claim, InputPublication input) {
         Row row = checked(tenant, session, id, claim, true);
@@ -393,6 +444,8 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
         return read(tenant, session, id, false).query();
     }
 
+    // 【補足】start: 入力確定済みの preparing を running に進める（条件付き UPDATE で二重開始を防ぐ）。
+    // active: 実行側が「まだ続けてよいか」を確認する。終端状態なら false、期限切れ等なら例外。
     @Override
     public boolean start(String tenant, String session, String id, Claim claim) {
         Row row = checked(tenant, session, id, claim, false);
@@ -415,6 +468,12 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
         return true;
     }
 
+    // 【補足】実行側からの結果書き戻し（ストリーミング途中経過と最終結果の両方）。
+    // - 入力検証: 状態値・本文 1 MiB 以下・outcome / errorCode の長さ。
+    // - completed は「success かつ本文あり」か「insufficient_context（会話が短すぎて要約できない等）」のみ有効。
+    //   running を経ずに completed にできるのは recap の insufficient_context だけ。
+    // - running 以外の状態 → terminal() で終端状態にして入力リソースを解放する。
+    // - running（途中経過）→ 前回更新から 1 秒以上経っていれば本文を上書きする（DB 書き込み頻度の間引き）。
     @Override
     public Query snapshot(String tenant, String session, String id, Claim claim, ResultUpdate result) {
         Row row = checked(tenant, session, id, claim, false);
@@ -457,6 +516,8 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
         return terminal(row, "interrupted", "interrupted", row.query().text(), null, reason);
     }
 
+    // 【補足】定期実行される後始末: 締め切り超過、入力準備の読み取り期限切れ、Session が ACTIVE でなくなった
+    // サイドクエリを最大 32 件ずつ interrupted（side_query_expired）にする。戻り値は処理件数。
     @Override
     public int reconcileExpired() {
         var expired = jdbc.query("SELECT tenant_id,session_id,query_id FROM ma_side_query WHERE state IN ('preparing','running')"
@@ -472,6 +533,9 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
         return changed;
     }
 
+    // 【補足】実行側 API の共通前処理。Session とクエリ行をロックし、Claim の照合・終端でないこと・実行権限・
+    // 締め切り内であることを確認する。preparationRead = true（入力準備中の読み取り）なら、さらに preparing 状態であり、
+    // 入力未確定なら読み取りリースがまだ有効（Session 退役の世代が変わっていない・期限内）であることも確認する。
     private Row checked(String tenant, String session, String id, Claim claim, boolean preparationRead) {
         lockRoot(tenant, session);
         Row row = read(tenant, session, id, true);
@@ -502,6 +566,7 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
         return row;
     }
 
+    // 【補足】終端状態への遷移（既に終端なら何もしない冪等処理）。結果を保存し、入力リソース・読み取りリースを解放する。
     private Query terminal(Row row, String state, String outcome, String text, Map<String, Object> usage, String errorCode) {
         if (row.query().terminal()) {
             return row.query();
@@ -513,6 +578,8 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
         return read(row.tenant(), row.query().sessionId(), row.query().queryId(), false).query();
     }
 
+    // 【補足】Session が閉じられる・退役するときに、実行中のサイドクエリをまとめて cancelled（session_closed）にする。
+    // 呼び出し元: AgentLifecycleOperations と ToolPublicationRetentionStore（同じトランザクション内で呼ぶため static）。
     static void cancelSession(JdbcTemplate jdbc, String tenant, String session) {
         var active = jdbc.query("SELECT query_id,read_lease_id FROM ma_side_query WHERE tenant_id=? AND session_id=?"
                         + " AND state IN ('preparing','running') FOR UPDATE",
@@ -524,6 +591,8 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
         }
     }
 
+    // 【補足】サイドクエリが所有するリソース参照を削除し（実体の回収は ManagedProjectionResourceCollector に任せる）、
+    // 読み取りリースを消し、入力関連の列と非公開履歴を空に戻す。終端後に不要データを残さないための片付け。
     private static void releaseInput(JdbcTemplate jdbc, String tenant, String session, String id, String lease) {
         String key = queryKey(tenant, id);
         ManagedProjectionResourceCollector.release(jdbc, tenant, session, "SIDE_QUERY", key);
@@ -544,6 +613,9 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
         }
     }
 
+    // 【補足】Session 行をロックしたうえで閲覧権限を確認する（削除済み・見えない Session は存在を隠して 404）。
+    // execute = true なら、さらに ACTIVE であること・実行権限（canExecute）・Close/Archive/Delete の
+    // 受け付けが保留中でないことを要求し、満たさなければ 403。
     private SessionRecord authorize(String tenant, String actor, String session, boolean execute) {
         SessionRecord visible = sessions.requireSessionForUpdate(tenant, session);
         if ("DELETED".equals(visible.status()) || visible.deletedAt() != null) {
@@ -560,6 +632,9 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
         return visible;
     }
 
+    // 【補足】実行権限: ワークスペースの無い Session なら所有者本人のみ。ワークスペース付きなら、作成権限があり、
+    // 実行レジストリの情報が揃い、標準エージェント（qwen-code）か定義ダイジェスト付きのエージェントで、
+    // 標準のコンテキスト設定を使っている Session に限る。
     private boolean canExecute(SessionRecord session, String actor) {
         return session.workspace() == null ? workspaces.isSessionOwner(session.tenantId(), actor, session.sessionId())
                 : workspaces.accessOf(session.tenantId(), actor, session.workspace().getWorkspaceId()).canCreate()
@@ -579,6 +654,8 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
         sessions.requireSessionForUpdate(tenant, session);
     }
 
+    // 【補足】prefix: Session ヘッドをロックして、現時点の会話範囲（リビジョン・シーケンス・ダイジェスト・内容版）を作る。
+    // verifyPrefix: 受け付け時の会話範囲が今もジャーナル上に同じ形で存在するか（書き換わっていないか）を確認する。
     private Prefix prefix(String tenant, String session) {
         var heads = jdbc.queryForList("SELECT journal_revision,committed_sequence,last_commit_digest FROM ma_session_head"
                 + " WHERE tenant_id=? AND session_id=? AND head_kind='MANAGED_SESSION' FOR UPDATE", tenant, session);
@@ -602,6 +679,7 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
         }
     }
 
+    // 【補足】メイン会話が処理中（実行中のターンや未処理のユーザーメッセージがある）か。自動 recap はこの間は出さない。
     private boolean mainBusy(String tenant, String session) {
         return !jdbc.queryForList("SELECT turn_id FROM ma_turn WHERE tenant_id=? AND session_id=?"
                         + " AND status IN ('ACCEPTED','RUNNING','CANCELLING','RECOVERY_BLOCKED') LIMIT 1", tenant, session).isEmpty()
@@ -630,6 +708,8 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
         return null;
     }
 
+    // 【補足】btw 用の非公開履歴: 本人がこの Session で過去に成功した質問と回答を最大 20 件、古い順に並べて返す
+    // （SQL は新しい順に取るので Collections.reverse で反転）。モデルに前回までのやり取りを文脈として渡す。
     private List<Pair> privateHistory(String tenant, String actor, String session) {
         var pairs = jdbc.query("SELECT question,answer_text FROM ma_side_query WHERE actor_scope_ref=?"
                         + " AND tenant_id=? AND session_id=? AND actor_id=? AND kind='btw'"
@@ -640,6 +720,7 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
         return pairs;
     }
 
+    // 【補足】冪等キー → クエリ ID の受領記録を COMPLETED で残す（result_json にクエリ ID を入れる）。
     private void receipt(String tenant, String actor, String session, String scope, String key, String digest, String query) {
         ManagedReceipts.insert(jdbc, ReceiptNamespace.SIDE_QUERY, tenant, ReceiptScope.ACTOR, scope, key,
                 digest, "SIDE_QUERY", ManagedSchemaKeys.identity(actor), session, null, "COMPLETED", null, null, now());
@@ -647,6 +728,7 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
                 ManagedSchemaKeys.receiptKey(ReceiptNamespace.SIDE_QUERY, tenant, ReceiptScope.ACTOR, scope, key));
     }
 
+    // 【補足】DB 内保存（MYSQL_INLINE）かつ REFERENCED 状態のリソースだけを読み、長さとダイジェストを検証して返す。
     private StoredResource loadResource(String tenant, String session, String id) {
         var rows = jdbc.query("SELECT kind,schema_version,byte_length,sha256,inline_bytes,storage_kind,state"
                         + " FROM ma_resource WHERE tenant_id=? AND session_id=? AND resource_id=?",
@@ -664,6 +746,10 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
         return rows.getFirst();
     }
 
+    // 【補足】入力マニフェストの「閉包（closure）」検証。マニフェストが分割形式（qwen-side-query-input/1）なら、
+    // parts の各分割片を順に読み、メタデータ一致を確認しながら連結し、連結結果の長さ・SHA-256 がマニフェストの
+    // 宣言と一致することを確認する。最後に「マニフェスト + 参照された分割片」の集合が申告 resourceIds と完全一致すること。
+    // 余分なリソースを紛れ込ませたり、分割片を差し替えたりできないようにするための検査。
     private void verifyInputClosure(String tenant, String session, InputPublication input, StoredResource manifest) {
         try {
             var root = json.readTree(manifest.bytes());
@@ -728,6 +814,7 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
         return rows.getFirst();
     }
 
+    // 【補足】サイドクエリは作成者本人にしか見せない。他人のものは存在を隠して 404。
     private static void requireActor(Row row, String actor) {
         if (!actor.equals(row.actor())) {
             throw error(404, "side_query_not_found");
@@ -742,6 +829,8 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
         }
     }
 
+    // 【補足】作成要求の入力検証。kind は btw / recap、冪等キーは 1〜512 文字で "automatic:" 始まりは禁止
+    // （自動 recap 用の内部キーと衝突させないため）。btw は質問必須（4096 文字以内）で自動実行不可、recap は質問を持たない。
     private static void validate(Create request) {
         if (request == null || request.kind() == null || !Set.of("btw", "recap").contains(request.kind())
                 || request.idempotencyKey() == null || request.idempotencyKey().isBlank() || request.idempotencyKey().length() > 512
@@ -778,6 +867,7 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
         }
     }
 
+    // 【補足】時刻はアプリサーバーの時計ではなく DB の現在時刻を使う（複数サーバー間で期限判定をずらさないため）。
     private long now() {
         return ToolPublicationRetentionStore.now(jdbc);
     }
@@ -790,10 +880,13 @@ public class ManagedSideQueryStore implements ManagedSideQueries {
         return ManagedIdentityRefs.actorScopeRef(tenant, session, actor);
     }
 
+    // 【補足】エラーは HTTP ステータスとコードだけで区別し、メッセージは共通文言にして内部情報を漏らさない。
     private static ManagedAgentException error(int status, String code) {
         return new ManagedAgentException(status, code, "The side query request could not be completed.");
     }
 
+    // 【補足】ma_side_query 1 行分の内部表現。公開用の Query に加え、処理権（instance/boot/generation/claimHash）、
+    // 読み取りリース、モデル設定ダイジェスト、非公開履歴 JSON、入力確定フラグなど外部に出さない列を持つ。
     private record Row(String tenant, String actor, Query query, String instance, String boot,
             long generation, String claimHash, String lease, long readDeadline, String modelDigest,
             String history, boolean ready, String inputId, String inputDigest) {}

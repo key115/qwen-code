@@ -34,6 +34,14 @@ import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 
+// 【補足】このファイルの役割: ワークスペース作成 API の永続化処理。冪等キー（Idempotency-Key）付きの要求を
+// ma_request_receipt（受付記録）で管理し、同じキーでの再送には同じ結果を返す（replay）。
+// 主な呼び出し元: server の WorkspaceDiscoveryController（作成・ディレクトリ一覧 API）。
+// 作成の種類は 3 通り:
+// 1) 空の新規ワークスペース（created-）: WorkspaceCreationRoots.prepare() でディレクトリを作る。
+// 2) ローカルディレクトリの取り込み（imported-）: 既存の同じディレクトリを持つワークスペースがあればそれを再利用。
+// 3) 既存ワークスペースのサブディレクトリを指定して作成（同じストレージを共有）。
+// 関連: WorkspaceStorageGuard（ストレージの登録・検証）、JdbcManagedWorkspaceRegistry（所有権の確認・結果の読み出し）。
 @Repository
 public class WorkspaceCreationStore {
     private final JdbcTemplate jdbc;
@@ -63,6 +71,8 @@ public class WorkspaceCreationStore {
         this.clock = clock;
     }
 
+    // 【補足】機能フラグ群。enabled: 空の新規作成が可能か（作成ルート設定あり）/ directorySelectionEnabled: 既存ワークスペースの
+    // ディレクトリ選択が可能か / localDirectoryImportEnabled: ローカルディレクトリ取り込みが可能か。
     public boolean enabled() {
         return roots.enabled() && guard.enabled();
     }
@@ -84,6 +94,15 @@ public class WorkspaceCreationStore {
         return create(tenant, actor, displayName, key, sourceWorkspaceId, cwdRelative, null);
     }
 
+    // 【補足】ワークスペース作成の本体。DB トランザクションとファイル操作を分けた、再試行に強い 3 段階の流れ:
+    // 1) 入力検証（組み合わせ・機能有効・表示名・冪等キー）。
+    // 2) 受付記録が無ければトランザクションで PENDING として登録し、作成内容（Details）を result_json に保存。
+    //    同時に別リクエストが登録した場合は DuplicateKeyException を受けて既存記録を読み直す。
+    //    既存記録があれば要求内容のダイジェストが同じか確認し（違えば 409 idempotency_conflict）、
+    //    COMPLETED なら既存結果を返す（replay）。
+    // 3) トランザクション外でディレクトリ作成・ストレージ登録（または元ワークスペースの検証）を行う。
+    // 4) 再びトランザクションで ma_workspace / ma_workspace_access（OWNER）を作り、受付記録を COMPLETED にする。
+    // 途中で失敗しても受付記録は PENDING のまま残るので、同じ冪等キーで再送すれば続きから完了できる。
     public WorkspaceSummary create(String tenant, String actor, String displayName, String key,
             String sourceWorkspaceId, String cwdRelative, String localPath) {
         if (localPath != null && (sourceWorkspaceId != null || cwdRelative != null)) {
@@ -222,6 +241,7 @@ public class WorkspaceCreationStore {
         return replay(tenant, actor, details);
     }
 
+    // 【補足】ローカルディレクトリ取り込み用に、サーバー側ファイルシステムのディレクトリ一覧を返す（許可された範囲内のみ）。
     public DirectoryPage localDirectories(String localPath) {
         if (!localDirectoryImportEnabled()) {
             throw new ManagedAgentException(409, "workspace_creation_unavailable",
@@ -230,6 +250,10 @@ public class WorkspaceCreationStore {
         return localDirectories.directories(localPath);
     }
 
+    // 【補足】既存ワークスペース内のサブディレクトリ一覧（新しいワークスペースの作業ディレクトリ選択用）を返す。
+    // - 最大 1024 エントリを走査し、表示は 100 件まで（超えたら truncated=true）。
+    // - シンボリックリンク・読み取り不可・予約名（.git 等）・制御文字を含む名前は除外。
+    // - 走査の前後で所有権・バインディングを確認し、途中でワークスペースが差し替えられていないことを保証する。
     public DirectoryPage directories(String tenant, String actor, String workspace, String cwd) {
         WorkspaceStorageKindGuard.requireFreshTransaction();
         if (!directorySelectionEnabled()) {
@@ -273,6 +297,7 @@ public class WorkspaceCreationStore {
         return new DirectoryPage(root.toString(), selected.cwdRelative(), children, truncated);
     }
 
+    // 【補足】既存ワークスペースのディレクトリを元に作るときの Details。ストレージ ID と世代（generation）を元から引き継ぐ。
     private Details sourceDetails(String tenant, String actor, String name, String receiptKey, WorkspaceSelection selected) {
         var source = ownedSource(tenant, actor, selected);
         return new Details("workspace-" + receiptKey, source.binding().getStorageId(), name,
@@ -280,6 +305,8 @@ public class WorkspaceCreationStore {
                 selected.cwdRelative());
     }
 
+    // 【補足】取り込もうとしているローカルディレクトリが、利用者が既に所有する LOCAL ワークスペースのルート配下にあるか探す。
+    // 見つかれば新しいストレージを作らず、そのワークスペースのサブディレクトリ選択として扱う（同じディレクトリの二重登録を防ぐ）。
     private WorkspaceSelection localSource(String tenant, String actor, Path project) {
         List<String> candidates = jdbc.queryForList("SELECT w.workspace_id FROM ma_workspace w"
                         + " JOIN ma_workspace_access a ON a.tenant_id = w.tenant_id AND a.workspace_id = w.workspace_id"
@@ -305,6 +332,8 @@ public class WorkspaceCreationStore {
         return null;
     }
 
+    // 【補足】PENDING の取り込み要求について、ディスク上の識別情報が記録どおりか確認したうえで、
+    // その間に同じディレクトリを含むワークスペースができていれば、受付記録をそちらの再利用に書き換える。
     private Details reuseImportedRoot(String tenant, String actor, String scope, String key, Details details, String digest) {
         String receiptKey = details.workspaceId().substring("workspace-".length());
         Path root = Path.of(details.localRoot().root());
@@ -334,6 +363,8 @@ public class WorkspaceCreationStore {
         return ownedSource(tenant, actor, selected, true);
     }
 
+    // 【補足】利用者が所有する元ワークスペースのディレクトリを解決する。予約ディレクトリ（.git 等）を含むパスは拒否し、
+    // 実ディレクトリが読み取り・実行可能かも確認する。lock=true なら行ロック付きで解決する。
     private JdbcManagedWorkspaceRegistry.ResolvedBinding ownedSource(String tenant, String actor,
             WorkspaceSelection selected, boolean lock) {
         for (String segment : selected.cwdRelative().split("/")) {
@@ -352,6 +383,7 @@ public class WorkspaceCreationStore {
         return source;
     }
 
+    // 【補足】元ワークスペースが、受付時から世代・ストレージが変わっていないかを確認する。
     private JdbcManagedWorkspaceRegistry.ResolvedBinding verifySource(String tenant, String actor, Details details) {
         var source = ownedSource(tenant, actor,
                 new WorkspaceSelection(details.sourceWorkspaceId(), details.cwdRelative()));
@@ -366,6 +398,7 @@ public class WorkspaceCreationStore {
         return ".git".equals(name) || ".qwen-child-workspaces".equals(name);
     }
 
+    // 【補足】冪等キー再利用時の比較用に、要求内容（名前・元ワークスペース・ディレクトリ・世代・ローカルパス）のハッシュを作る。
     private static String digest(String name, WorkspaceSelection selected, Long generation, String localPath) {
         if (localPath != null) {
             return ManagedSchemaKeys.key("local-directory-import/1", name, localPath);
@@ -378,6 +411,7 @@ public class WorkspaceCreationStore {
 
     public record DirectoryPage(String root, String cwdRelative, List<Directory> directories, boolean truncated) {}
 
+    // 【補足】作成済み（または再送）の場合に、利用者から見えるワークスペース概要を返す。
     private WorkspaceSummary replay(String tenant, String actor, Details details) {
         WorkspaceSummary found = registry.findReadable(tenant, actor, details.workspaceId());
         if (found == null) {

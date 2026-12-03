@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: mcp.ts の MCP サーバー（createExternalContextMcpServer / runMcp）の単体テスト。
+// MCP（Model Context Protocol）は、モデルが呼べる「ツール」を外部プロセスが提供するためのプロトコル。
+// このサーバーは次の 2 ツールを提供する:
+//   - context_search({ query }): 外部の知識ベースを検索する（常に登録）
+//   - context_remember({ content }): Mem0 に記憶を書き込む（v1 設定で write.enabled かつ Mem0 のときだけ登録）
+// テストでは InMemoryTransport（メモリ上でつながったクライアント/サーバーの通信路）で MCP クライアントを接続し、
+// 実際のツール呼び出しと同じ経路でスキーマ検証・引数の受け渡し・エラー変換を確認する。
+// プロバイダー（検索）とライター（書き込み）は vi.fn() のモックで差し替える。
+// 重要な設計: モデルが指定できるのは検索語と保存内容だけで、検索先・保存先のスコープは設定で固定されていること。
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -20,6 +29,7 @@ import type {
   RememberResult,
 } from './types.js';
 
+// 【補足】runMcp() のテスト用に loadConfig だけをモックにする（ConfigurationError など他の export は本物を使う）。
 const loadConfig = vi.hoisted(() => vi.fn());
 
 vi.mock('./config.js', async (importOriginal) => ({
@@ -27,8 +37,11 @@ vi.mock('./config.js', async (importOriginal) => ({
   loadConfig,
 }));
 
+// 【補足】各テストで接続したクライアント/サーバーを閉じる後始末関数を溜める配列。
 const cleanups: Array<() => Promise<void>> = [];
 
+// 【補足】../contracts/v1/test-vectors.json（プロバイダー拡張プロファイルの公開契約に付属するテストデータ）の型。
+// 入力・出力それぞれについて「スキーマに合格すべき例」と「不合格になるべき例」を持つ。
 interface ProfileTestVector {
   name: string;
   value: unknown;
@@ -51,6 +64,13 @@ afterEach(async () => {
 });
 
 describe('external context MCP server', () => {
+  // 【補足】検索ツールだけが登録されることと、そのツール定義（JSON Schema）が公開契約どおりかを詳細に確認する:
+  //   1. annotations: destructiveHint は false（破壊的操作ではない）、readOnlyHint は未指定
+  //   2. inputSchema は additionalProperties: false（query 以外の引数を受け付けない）
+  //   3. Ajv（JSON Schema 検証ライブラリ）でスキーマをコンパイルし、契約のテストベクターすべてで合否が期待どおりか
+  //   4. 文字数上限は UTF-16 単位ではなくコードポイント単位（絵文字 2000 個は OK、2001 個は NG）。
+  //      JSON Schema の maxLength は UTF-16 単位で数えるため、サロゲートペアを 1 文字と数える正規表現 pattern で表現している
+  //   5. tenantId / repositoryId / filters のような検索範囲を選ぶ引数が存在しない
   it('registers only a provider-bound retrieval tool', async () => {
     const client = await connect({
       config: config(),
@@ -83,6 +103,7 @@ describe('external context MCP server', () => {
     expect(vectors.invalidInputs).toHaveLength(4);
     expect(vectors.validOutputs).toHaveLength(4);
     expect(vectors.invalidOutputs).toHaveLength(17);
+    // 【補足】テストベクターごとに { name, valid } の形で比較するのは、失敗時にどのベクターが原因か名前で分かるようにするため。
     for (const vector of vectors.validInputs) {
       expect({ name: vector.name, valid: validateInput(vector.value) }).toEqual(
         { name: vector.name, valid: true },
@@ -144,6 +165,8 @@ describe('external context MCP server', () => {
     );
   });
 
+  // 【補足】検索語の空白が正規化され、件数上限 5・中断シグナル付きでプロバイダーが呼ばれること、
+  // 結果が text コンテンツ（JSON 文字列）と structuredContent（同じ内容のオブジェクト）の両方で返ることを確認する。
   it('returns normalized context from the bound search provider', async () => {
     const search = vi
       .fn()
@@ -168,6 +191,7 @@ describe('external context MCP server', () => {
     });
     const text = result.content[0];
     expect(text).toMatchObject({ type: 'text' });
+    // 【補足】content 要素は text 以外の型もありうるユニオン型なので、`text.type === 'text'` で絞り込んでから .text を読む。
     const parsed = JSON.parse(text.type === 'text' ? text.text : '{}');
     expect(parsed).toMatchObject({
       untrusted_external_context: {
@@ -177,6 +201,8 @@ describe('external context MCP server', () => {
     expect(result.structuredContent).toEqual(parsed);
   });
 
+  // 【補足】スキーマにない引数（repository）をモデルが渡してきたら、プロバイダーを呼ばずにエラーにする。
+  // モデルが検索範囲を勝手に広げる（別リポジトリの情報を引き出す）ことを防ぐ。
   it('rejects model-selected retrieval scope without calling the provider', async () => {
     const search = vi.fn().mockResolvedValue([]);
     const client = await connect({
@@ -196,6 +222,7 @@ describe('external context MCP server', () => {
     expect(search).not.toHaveBeenCalled();
   });
 
+  // 【補足】検索語の上限をコードポイント単位で数えることを、実際のツール呼び出し経由で確認する。超過時はプロバイダーを呼ばない。
   it('accepts 2000 astral Unicode characters and rejects 2001', async () => {
     const search = vi.fn().mockResolvedValue([]);
     const client = await connect({
@@ -226,6 +253,8 @@ describe('external context MCP server', () => {
     expect(search).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】出力の各フィールドがちょうど上限（id 128 / content 1000 / title 200 / uri 500 / updatedAt 64 コードポイント）の
+  // 絵文字でも、出力スキーマ検証に通り、切り詰められずにそのまま返ることを確認する。
   it('accepts rendered output at astral Unicode field bounds', async () => {
     const client = await connect({
       config: config(),
@@ -265,6 +294,9 @@ describe('external context MCP server', () => {
     });
   });
 
+  // 【補足】クライアント側でツール呼び出しをキャンセル（AbortController.abort()）すると、MCP の取り消し通知を通じて
+  // サーバー側でプロバイダーに渡した中断シグナルも abort されることを確認する。
+  // received は「プロバイダーが呼ばれた」タイミングを待つための Promise（呼ばれる前に abort すると検証にならない）。
   it('aborts the provider when the client cancels a tool request', async () => {
     let providerSignal: AbortSignal | undefined;
     let signalReceived: (() => void) | undefined;
@@ -299,9 +331,12 @@ describe('external context MCP server', () => {
     controller.abort();
 
     await expect(result).rejects.toThrow();
+    // 【補足】vi.waitFor は条件が満たされるまで繰り返し確認する。キャンセル通知はサーバーに非同期で届くため。
     await vi.waitFor(() => expect(providerSignal?.aborted).toBe(true));
   });
 
+  // 【補足】プロバイダーのエラーは固定文言「External context search failed.」に置き換え、上流の応答内容を
+  // モデルに漏らさないことを確認する。
   it('returns stable errors without provider details', async () => {
     const client = await connect({
       config: config(),
@@ -321,6 +356,7 @@ describe('external context MCP server', () => {
     expect(JSON.stringify(result)).not.toContain('secret upstream');
   });
 
+  // 【補足】空白だけの検索語は正規化後に空になるので、プロバイダーを呼ばずに分かりやすいエラーを返す。
   it('reports an empty normalized query without calling the provider', async () => {
     const search = vi.fn().mockResolvedValue([]);
     const client = await connect({
@@ -340,6 +376,9 @@ describe('external context MCP server', () => {
     expect(search).not.toHaveBeenCalled();
   });
 
+  // 【補足】書き込み有効の設定とライターを渡した場合だけ context_remember が追加されることと、そのツール定義を確認する:
+  // annotations は「読み取り専用ではない・破壊的ではない・冪等ではない（同じ内容を 2 回送ると 2 件保存されうる）・
+  // 外部世界に開かれていない」。入力スキーマに保存先を選ぶような引数（tenant / repository / app_id など）がないことも確認する。
   it('registers the write tool only for an enabled Mem0 writer', async () => {
     const client = await connect({
       config: writeConfig(),
@@ -368,6 +407,8 @@ describe('external context MCP server', () => {
     );
   });
 
+  // 【補足】保存内容は前後の空白や改行も含めて「そのまま」ライターに渡され、モデルが付け足した余計な引数
+  // （app_id / tenant / filters / metadata）は一切ライターに渡らないことを確認する。
   it('stores exact validated content without forwarding model selectors', async () => {
     const remember = vi.fn().mockResolvedValue({
       status: 'accepted',
@@ -407,6 +448,8 @@ describe('external context MCP server', () => {
     });
   });
 
+  // 【補足】ライターの結果をツール結果に変換する規則: stored は成功、unknown はエラー扱いで
+  // 「自動でリトライしないこと」をモデルに伝えるメッセージを含める（二重保存の防止）。
   it.each([
     [{ status: 'stored' } satisfies RememberResult, false],
     [{ status: 'unknown' } satisfies RememberResult, true],
@@ -433,6 +476,7 @@ describe('external context MCP server', () => {
     }
   });
 
+  // 【補足】failed（プロバイダーが確定的に拒否）の場合は、「内容か設定を変えずに再試行しないこと」というメッセージを返す。
   it('returns a stable error for a definitive provider rejection', async () => {
     const client = await connect({
       config: writeConfig(),
@@ -456,6 +500,7 @@ describe('external context MCP server', () => {
     );
   });
 
+  // 【補足】ライターが例外を投げた場合も、固定文言のエラーにして上流の詳細を漏らさない。
   it('returns a stable memory error without provider details', async () => {
     const client = await connect({
       config: writeConfig(),
@@ -479,6 +524,8 @@ describe('external context MCP server', () => {
     expect(JSON.stringify(result)).not.toContain('secret upstream');
   });
 
+  // 【補足】検索と同様、クライアントのキャンセルが書き込み処理の中断シグナルに伝わることを確認する。
+  // 書き込みは 1 回しか呼ばれない（キャンセル後に再送されない）ことも確認する。
   it('aborts the memory writer when the client cancels the request', async () => {
     let writerSignal: AbortSignal | undefined;
     let signalReceived: (() => void) | undefined;
@@ -518,6 +565,8 @@ describe('external context MCP server', () => {
     expect(remember).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】設定の timeoutMs（ここでは 20ms）で書き込みが中断されることを確認する。中断時、ライターは unknown を返す
+  // （送信済みかもしれないため）ので、ツール結果もエラー + 「自動でリトライしないこと」になる。
   it('aborts the memory writer at the configured timeout', async () => {
     let writerSignal: AbortSignal | undefined;
     const remember = vi.fn(
@@ -552,6 +601,8 @@ describe('external context MCP server', () => {
     expect(remember).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】不正な保存内容（空白のみ、制御文字・書式文字のみ、対になっていないサロゲート、4001 文字）は
+  // ライターを呼ぶ前に拒否されることを確認する。
   it.each([
     ['whitespace', ' \t\n '],
     ['control and format characters', '\u0000\u001f\u200b\u202e'],
@@ -575,6 +626,7 @@ describe('external context MCP server', () => {
     expect(writer.remember).not.toHaveBeenCalled();
   });
 
+  // 【補足】上限ちょうど（絵文字 4000 個 = 4000 コードポイント）は受け付けられる。
   it('accepts exactly 4000 astral Unicode characters', async () => {
     const writer = memoryWriter({ status: 'stored' });
     const client = await connect({
@@ -597,7 +649,10 @@ describe('external context MCP server', () => {
   });
 });
 
+// 【補足】runMcp()（設定を読み込み、stdio で MCP サーバーを起動する入口）の検証。
+// McpServer.prototype のメソッドを spyOn して、ツール登録の呼び出しを観察し、connect（stdio 接続）は何もしないようにする。
 describe('runMcp', () => {
+  // 【補足】書き込み有効の Mem0 設定なら、実際のプロバイダー/ライター生成を経て 2 つのツールが登録されることを確認する。
   it('registers the write tool for a write-enabled Mem0 config', async () => {
     loadConfig.mockResolvedValue(writeConfig());
     const registerTool = vi.spyOn(McpServer.prototype, 'registerTool');
@@ -611,6 +666,7 @@ describe('runMcp', () => {
     ]);
   });
 
+  // 【補足】MCP サーバーは version 1 専用。version 2（auto-recall 用）の設定で起動しようとしたら ConfigurationError で止める。
   it('rejects a non-version-1 config at startup', async () => {
     loadConfig.mockResolvedValue({
       version: 2,
@@ -631,6 +687,7 @@ describe('runMcp', () => {
   });
 });
 
+// 【補足】検索専用（Generic HTTP）の v1 設定を作るヘルパー。token は環境変数から解決済みの資格情報を表す。
 function config(): ExternalContextConfigV1 {
   return {
     version: 1,
@@ -644,6 +701,7 @@ function config(): ExternalContextConfigV1 {
   };
 }
 
+// 【補足】書き込み有効（Mem0 Platform V3）の v1 設定を作るヘルパー。timeoutMs を変えてタイムアウトのテストにも使う。
 function writeConfig(timeoutMs = 1000): ExternalContextConfigV1 {
   return {
     version: 1,
@@ -658,18 +716,23 @@ function writeConfig(timeoutMs = 1000): ExternalContextConfigV1 {
   };
 }
 
+// 【補足】常に空の結果を返す検索プロバイダーのモック。
 function searchProvider(): ExternalContextProvider {
   return {
     search: vi.fn().mockResolvedValue([]),
   };
 }
 
+// 【補足】指定した結果を返す書き込みライターのモック。
 function memoryWriter(result: RememberResult): ExternalMemoryWriter {
   return {
     remember: vi.fn().mockResolvedValue(result),
   };
 }
 
+// 【補足】MCP サーバーを作り、メモリ上の通信路でテスト用クライアントと接続して返すヘルパー。
+// createLinkedPair() は互いにつながった 2 つのトランスポートを返す。サーバーとクライアントの connect は
+// 並行して行う必要があるので Promise.all で同時に待つ。後始末は cleanups に登録する。
 async function connect(runtime: {
   config: ExternalContextConfigV1;
   provider: ExternalContextProvider;

@@ -26,11 +26,18 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+// 【補足】このファイルの役割: api/WorkspaceFileController（Web Shell のワークスペースファイル API）のテスト。
+// ファイル一覧の照会（files/query）、読み取り（files/read）、バイナリアップロード（files/upload）、アップロード状態照会
+// （files/uploads/query）を、MockMvc（Spring MVC をサーバー起動なしで呼び出すテスト用クライアント）で検証する。
+// 対象ファイルの指定（Locator）は「sessionId のみ」か「workspaceId + cwdRelative」のどちらか一方で、混在や不足は 400。
+// 永続化層（WorkspaceFileStore / WorkspaceFileUploadStore）は Mockito の mock。テナント情報は requestAttr で
+// TenantContextFilter が設定するはずの属性を直接与えて、フィルターを経由せずに再現している。
 class WorkspaceFileControllerTest {
     WorkspaceFileStore files;
     WorkspaceFileUploadStore uploads;
     MockMvc mvc;
 
+    // 【補足】各テストの前に mock とコントローラーを作り、例外ハンドラーとテナント引数解決を組み込んだ MockMvc を構成する。
     @BeforeEach
     void setup() {
         uploads = mock(WorkspaceFileUploadStore.class);
@@ -40,6 +47,9 @@ class WorkspaceFileControllerTest {
                 .setCustomArgumentResolvers(new TenantContextArgumentResolver()).build();
     }
 
+    // 【補足】octet-stream のアップロードで、0x00 や 0xFF を含むバイト列が変換されずにそのまま保存層へ渡ること、
+    // テナント・アクター・Locator が正しく渡ること、応答に Cache-Control: no-store と uploadId・サイズが含まれることを検証する。
+    // thenAnswer で mock に渡された実引数をその場で検査している。
     @Test
     void rawUploadPreservesBinaryBytesAndReturnsTheScopedResult() throws Exception {
         byte[] bytes = new byte[] {0, (byte) 0xff, 1};
@@ -61,6 +71,9 @@ class WorkspaceFileControllerTest {
                 .andExpect(jsonPath("$.uploadId").value(id)).andExpect(jsonPath("$.sizeBytes").value(3));
     }
 
+    // 【補足】sessionId 指定のときはワークスペースやディレクトリを呼び出し元から受け付けないことを検証する。
+    // sessionId のみ → 200。Locator なし・workspaceId のみ（cwdRelative 不足）・sessionId と cwdRelative/workspaceId の混在 → 400。
+    // セッションが属するワークスペースを呼び出し元が上書きできると、他の場所のファイルにアクセスできてしまうため。
     @Test
     void sessionLocatorDoesNotAcceptCallerWorkspaceOrDirectory() throws Exception {
         mvc.perform(post("/api/agent/web-shell/v1/workspaces/files/query")
@@ -84,6 +97,8 @@ class WorkspaceFileControllerTest {
         verifyNoInteractions(uploads);
     }
 
+    // 【補足】アップロードには信頼できるアクターが必須（無ければ 401）で、Content-Encoding: gzip 付きや
+    // JSON の本文は 415（未対応メディアタイプ）で拒否されることを検証する。いずれも保存層に触れない。
     @Test
     void uploadsRequireATrustedActorAndUnencodedOctetStream() throws Exception {
         for (boolean actor : new boolean[] {false, true}) {
@@ -101,6 +116,7 @@ class WorkspaceFileControllerTest {
         verifyNoInteractions(uploads);
     }
 
+    // 【補足】アップロード状態照会が pending 状態とパスを返すこと、未知のフィールド（"root"）を含む要求は 400 で拒否することを検証する。
     @Test
     void statusQueryReturnsPendingMetadataAndRejectsUnknownFields() throws Exception {
         String id = UUID.randomUUID().toString();

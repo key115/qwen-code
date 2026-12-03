@@ -3083,10 +3083,13 @@ describe('microcompactHistory evictedReadPaths (issue #4239)', () => {
 
     expect(result.meta!.toolsCleared).toBe(2);
     // /proj/a.ts blanked via both edit and write_file → reported once.
+    // /proj/a.ts は edit と write_file の両方で空にされた → 報告は 1 回だけ。
     expect(result.meta!.evictedReadPaths).toEqual(['/proj/a.ts']);
     expect(result.meta!.unresolvedEvictedReads).toBe(0);
   });
 
+  // 【補足】以下 2 件は「パスを復元できなかった」ケース。unresolvedEvictedReads が 0 でなければ、
+  // 呼び出し側はキャッシュ全体を無効化する安全策（blanket wipe）にフォールバックする。
   it('counts a blanked read it cannot link back as unresolved (forces safe fallback)', () => {
     const history: Content[] = [
       // functionResponse without an id: cannot be linked to a call.
@@ -3094,6 +3097,11 @@ describe('microcompactHistory evictedReadPaths (issue #4239)', () => {
       // skipped, or its fast-path stays armed and serves a dangling
       // placeholder. It is counted so the caller falls back to the
       // blanket wipe.
+      //
+      // 日本語
+      // id の無い functionResponse: 呼び出しと対応付けられない。これは id を付けないプロバイダーの
+      // ケースで、黙って無視してはならない。さもないと高速経路が有効なまま残り、参照先の無い
+      // プレースホルダーを返してしまう。呼び出し側が全体消去にフォールバックするよう数えておく。
       {
         role: 'user',
         parts: [
@@ -3123,6 +3131,8 @@ describe('microcompactHistory evictedReadPaths (issue #4239)', () => {
     const history: Content[] = [
       // functionResponse has an id, but no functionCall carries that
       // id with a file_path (synthetic-id / mismatch case).
+      // functionResponse は id を持つが、その id と file_path を持つ functionCall が存在しない
+      // （合成 id や不一致のケース）。
       fileResult('orphan-id', 'read_file', 'orphan content '.repeat(50)),
       fileCall('c1', 'read_file', '/proj/recent.ts'),
       fileResult('c1', 'read_file', 'recent'),
@@ -3138,6 +3148,7 @@ describe('microcompactHistory evictedReadPaths (issue #4239)', () => {
     expect(result.meta!.unresolvedEvictedReads).toBe(1);
   });
 
+  // 【補足】シェルや grep などファイル系でないツールの結果を消しても、パス報告も未解決カウントもしない。
   it('does not report non-file tools (shell/grep) as evicted reads', () => {
     const history: Content[] = [
       fileCall('c0', 'run_shell_command', 'unused'),
@@ -3154,6 +3165,7 @@ describe('microcompactHistory evictedReadPaths (issue #4239)', () => {
     expect(result.meta!.toolsCleared).toBe(1);
     expect(result.meta!.evictedReadPaths).toEqual([]);
     // Shell is not a file tool — not counted as an unresolved read.
+    // シェルはファイル系ツールではない ― 未解決の読み込みとしては数えない。
     expect(result.meta!.unresolvedEvictedReads).toBe(0);
   });
 
@@ -3169,16 +3181,28 @@ describe('microcompactHistory evictedReadPaths (issue #4239)', () => {
     });
 
     // No trigger → no meta at all (and therefore no eviction data).
+    // トリガーなし → meta 自体が無い（したがって消去データも無い）。
     expect(result.meta).toBeUndefined();
   });
 });
 
+// 【補足】search_memory で取得したメモリ本文（memory body）の追い出し報告のテスト群。
+// ファイルの evictedReadPaths と同じ発想で、「どのメモリ本文（ref + version=mtimeMs）が
+// 履歴から完全に消えたか」を evictedMemoryBodies で報告し、メモリ管理側（MemoryManager）が
+// 「この本文はもうモデルのコンテキストに無い」と認識できるようにする。
+// ポイント:
+// - 同じ ref・同じ version の完全な本文が履歴に残っていれば「常駐」とみなし報告しない
+// - version（mtimeMs）が違えば別物、search モードの抜粋や一部だけの fetch は「完全な本文」ではない
+// - 確定前の pendingContent は常駐の根拠にしない
+// - 出力 JSON が壊れていて ref を復元できなければ unresolvedEvictedMemoryBodies に数える
+// collectResidentMemoryBodies() は履歴中に完全な形で残っている本文の一覧を返す関数。
 describe('microcompactHistory memory body eviction', () => {
   const settings: ClearContextOnIdleSettings = {
     toolResultsThresholdMinutes: 60,
     toolResultsNumToKeep: 1,
   };
 
+  // 【補足】通常形式とブリッジ形式（bridged=true）の両方で、消去した古いメモリ結果の ref が報告されることを検証する。
   it.each([false, true])(
     'reports a cleared memory ref through the tool bridge: %s',
     (bridged) => {
@@ -3212,6 +3236,8 @@ describe('microcompactHistory memory body eviction', () => {
     },
   );
 
+  // 【補足】出力末尾に <system-reminder> などが追記されて JSON として解析できなくなった場合、
+  // 未解決（unresolvedEvictedMemoryBodies）として数える。
   it('reports an unresolved memory body when result JSON is not intact', () => {
     const corrupted = makeMemoryResult('project:old.md', 'old body');
     const response = corrupted.parts?.[0]?.functionResponse?.response;
@@ -3314,6 +3340,8 @@ describe('microcompactHistory memory body eviction', () => {
     ]);
   });
 
+  // 【補足】本文を分割して取得した場合、範囲（range）が隙間なく連続して全体（0〜total）を覆えば
+  // 「完全な本文が常駐」とみなす。隙間がある（4〜5 が欠けている）場合はみなさない。
   it('combines contiguous fetch windows into a resident body', () => {
     const history = [
       makeMemoryResult('project:same.md', 'first', 1, {
@@ -3351,6 +3379,8 @@ describe('microcompactHistory memory body eviction', () => {
   });
 });
 
+// 【補足】force オプション（/compress-fast などからの強制実行）のテスト群。
+// 時間トリガーの判定を飛ばし、閾値が -1（無効）でも実行される。消せるものが無ければ何もしない。
 describe('microcompactHistory — force option', () => {
   afterEach(clearEnv);
 
@@ -3364,6 +3394,8 @@ describe('microcompactHistory — force option', () => {
 
     // Date.now() would normally prevent the trigger from firing,
     // but force: true bypasses the check entirely.
+    // 通常なら Date.now()（直前に応答があった）ではトリガーは発火しないが、
+    // force: true はその判定を完全に飛ばす。
     const result = microcompactHistory(history, Date.now(), DEFAULT_SETTINGS, {
       force: true,
     });
@@ -3415,6 +3447,7 @@ describe('microcompactHistory — force option', () => {
     });
 
     // No compactable tools → no meta
+    // 圧縮可能なツール結果が無い → meta も無い
     expect(result.meta).toBeUndefined();
     expect(result.history).toEqual(history);
   });

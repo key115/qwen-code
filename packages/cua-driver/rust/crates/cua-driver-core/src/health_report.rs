@@ -50,6 +50,16 @@
 //! 状態の集約、include/skip による選択、JSON-RPC で
 //! のツール呼び出し、テキスト要約を共通に扱う。
 
+// 【補足】このファイルの役割: MCP ツール `health_report`（ドライバーの健康診断）の OS 共通部分。
+// - 各 OS の検査本体は crates/platform-macos/src/tools/health_report.rs、
+//   crates/platform-windows/src/health_report.rs、crates/platform-linux/src/health_report.rs が
+//   HealthCheckProvider トレイトを実装して提供し、各 OS のツール登録処理
+//   （platform-*/src/tools/mod.rs や impl_.rs）で HealthReportTool::new(provider) として登録される。
+// - 処理の流れ: (1) include/skip 引数を解析 → (2) select_checks で実行対象を決定 →
+//   (3) 対象はプロバイダーで実行、対象外は skip 項目にする → (4) compute_overall で全体判定 →
+//   (5) JSON（structuredContent）と人間向けテキストを返す。
+// - 権限不足など「診断結果が悪い」ことはツールのエラー（isError）ではなく、正常な応答の中身で表す。
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -96,6 +106,8 @@ pub const NAME_SCREEN_CAPTURE_CAPABILITY: &str = "screen_capture_capability";
 /// この一覧は全プラットフォームで共通。その OS で
 /// 対象外となる必須検査は `names` のベクターに
 /// 含まれないため、全体の判定にも影響しない。
+// 【補足】`&'static [&'static str]` は「プログラム終了まで有効な文字列スライスの配列への参照」。
+// 定数配列をコピーせずに返すための Rust の型表記（Java の static final String[] に相当）。
 pub fn core_check_names() -> &'static [&'static str] {
     &[
         NAME_BINARY_VERSION,
@@ -110,6 +122,9 @@ pub fn core_check_names() -> &'static [&'static str] {
 /// Per-check status. Serialized lowercase to match the documented contract.
 ///
 /// 検査ごとの状態。文書の契約に合わせ、小文字でシリアライズする。
+// 【補足】`#[derive(...)]` はトレイト実装の自動生成（Java の Lombok の @Data などに近い）。
+// Serialize / Deserialize は serde ライブラリによる JSON 変換、
+// `#[serde(rename_all = "lowercase")]` で Pass → "pass" のように小文字で出力する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CheckStatus {
@@ -140,6 +155,7 @@ pub enum Overall {
 /// 表す。`schema_version="1"` のまま省略可能フィールドを
 /// 追加できるが、文書化済みのフィールドを削除すれば互換性を
 /// 失うため、バージョンを上げる必要がある。
+// 【補足】`skip_serializing_if = "Option::is_none"` により、None のフィールドは JSON に出力しない。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CheckData {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -198,6 +214,7 @@ impl CheckEntry {
     /// Build a `Pass` entry with no hint and no structured data.
     ///
     /// ヒントも構造化データも持たない `Pass` 項目を構築する。
+    // 【補足】`impl Into<String>` を引数に取ると、&str でも String でもそのまま渡せる（呼び出し側の変換を省ける）。
     pub fn pass(name: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -341,6 +358,8 @@ pub trait HealthCheckProvider: Send + Sync {
 /// 検査名を知っている場合に備えるためである。
 ///   - それ以外は正規の全検査から `skip` に該当するものを除外する。
 ///   - どのフィルターも空ならすべて実行する。
+// 【補足】`BTreeSet` は要素を順序付きで保持する集合（Java の TreeSet に相当）。
+// intersection（積集合）/ difference（差集合）で include / skip を適用する。
 pub fn select_checks(
     all_checks: &[&str],
     include: &BTreeSet<String>,
@@ -359,6 +378,8 @@ pub fn select_checks(
 /// Roll per-check statuses up into the documented overall verdict.
 ///
 /// 検査ごとの状態を集約し、文書で規定した全体の判定を求める。
+// 【補足】判定規則: 必須検査（core_check_names）が 1 つでも fail → Failed、
+// それ以外の検査だけが fail → Degraded、fail が無ければ（skip のみでも）Ok。
 pub fn compute_overall(checks: &[CheckEntry]) -> Overall {
     let core: BTreeSet<&str> = core_check_names().iter().copied().collect();
     let mut any_fail = false;
@@ -390,6 +411,8 @@ pub fn compute_overall(checks: &[CheckEntry]) -> Overall {
 /// 省略可能な `include` と `skip` の解析に使う。
 pub fn parse_string_set(v: Option<&Value>) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
+    // 【補足】`let Some(Value::Array(items)) = v else { ... };` は let-else 構文。
+    // パターンに一致しなければ else ブロックで早期 return する（Java のガード節に相当）。
     let Some(Value::Array(items)) = v else {
         return out;
     };
@@ -544,6 +567,8 @@ impl Tool for HealthReportTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        // 【補足】`self.provider.check_names()` は OS ごとの検査名一覧。
+        // ここでの並び順がそのまま出力 checks[] の順になる。
         let include = parse_string_set(args.get("include"));
         let skip = parse_string_set(args.get("skip"));
 
@@ -563,6 +588,7 @@ impl Tool for HealthReportTool {
             checks.push(self.provider.run_check(name).await);
         }
 
+        // 【補足】`env!("CARGO_PKG_VERSION")` はコンパイル時に Cargo.toml のバージョン文字列を埋め込むマクロ。
         let report = Report {
             schema_version: "1".to_owned(),
             platform: self.provider.platform().to_owned(),
@@ -572,6 +598,7 @@ impl Tool for HealthReportTool {
         };
 
         let text = text_summary(&report);
+        // 【補足】シリアライズ失敗はほぼ起こらないが、念のためエラー情報を含む最小限の JSON を返す。
         let structured = serde_json::to_value(&report)
             .unwrap_or_else(|_| json!({ "schema_version": "1", "error": "serialize_failed" }));
 
@@ -608,6 +635,9 @@ mod tests {
         // a vanilla Pass with the canonical name.
         // 名前別の上書き。Some なら指定の項目を、
         // None なら正規の名前を持つ標準の Pass 項目を返す。
+        // 【注意: 実装との差異】上の英語コメントは「Some なら指定の項目を返す」という Option 型の上書きを
+        // 説明しているが、実際のフィールドは名前の集合（BTreeSet）で、含まれる名前は fail、
+        // それ以外は pass を返すだけの実装になっている。
         fail_names: BTreeSet<String>,
     }
 
@@ -628,6 +658,7 @@ mod tests {
         }
     }
 
+    // 【補足】macOS の全検査名。select_checks / compute_overall のテスト入力として使う。
     fn macos_names() -> &'static [&'static str] {
         &[
             NAME_BINARY_VERSION,
@@ -649,7 +680,9 @@ mod tests {
     }
 
     // ── select_checks ────────────────────────────────────────────────
+    // ── select_checks（実行する検査の選択）のテスト ──
 
+    // 【補足】include と skip の両方に同じ名前があるとき、include が優先されることを確認する。
     #[test]
     fn include_wins_over_skip() {
         let mut include = BTreeSet::new();
@@ -663,6 +696,7 @@ mod tests {
         );
     }
 
+    // 【補足】include に未知の検査名（新しいドライバーの名前など）があってもエラーにせず無視することを確認する。
     #[test]
     fn include_filters_out_unknowns_silently() {
         let mut include = BTreeSet::new();
@@ -675,6 +709,7 @@ mod tests {
         );
     }
 
+    // 【補足】include も skip も空なら全検査を実行することを確認する。
     #[test]
     fn empty_filters_runs_everything() {
         let chosen = select_checks(macos_names(), &BTreeSet::new(), &BTreeSet::new());
@@ -682,6 +717,7 @@ mod tests {
         assert_eq!(chosen, expected);
     }
 
+    // 【補足】skip に指定した検査だけが除外されることを確認する。
     #[test]
     fn skip_removes_named() {
         let mut skip = BTreeSet::new();
@@ -692,7 +728,9 @@ mod tests {
     }
 
     // ── compute_overall ──────────────────────────────────────────────
+    // ── compute_overall（全体判定の集約）のテスト ──
 
+    // 【補足】全検査が pass なら ok。
     #[test]
     fn all_pass_is_ok() {
         let checks: Vec<_> = macos_names()
@@ -702,6 +740,7 @@ mod tests {
         assert_eq!(compute_overall(&checks), Overall::Ok);
     }
 
+    // 【補足】全検査が skip でも fail が無いので ok 扱いになることを確認する。
     #[test]
     fn all_skip_is_ok() {
         let checks: Vec<_> = macos_names()
@@ -711,6 +750,7 @@ mod tests {
         assert_eq!(compute_overall(&checks), Overall::Ok);
     }
 
+    // 【補足】必須でない検査（bundle_identity）の失敗は degraded にとどまることを確認する。
     #[test]
     fn non_core_fail_is_degraded() {
         // bundle_identity is non-core.
@@ -728,6 +768,7 @@ mod tests {
         assert_eq!(compute_overall(&checks), Overall::Degraded);
     }
 
+    // 【補足】必須検査（binary_version）が失敗すると failed になることを確認する。
     #[test]
     fn core_fail_is_failed() {
         let checks: Vec<_> = macos_names()
@@ -744,7 +785,9 @@ mod tests {
     }
 
     // ── parse_string_set ─────────────────────────────────────────────
+    // ── parse_string_set（include/skip 引数の解析）のテスト ──
 
+    // 【補足】配列中の数値や真偽値は無視し、文字列だけを取り出すことを確認する。
     #[test]
     fn parse_string_set_ignores_non_string_items() {
         let v = json!(["a", 7, true, "b"]);
@@ -753,6 +796,7 @@ mod tests {
         assert_eq!(parsed, expected);
     }
 
+    // 【補足】引数なし（None）や配列でない値は空集合として扱うことを確認する。
     #[test]
     fn parse_string_set_handles_nil_and_scalars() {
         assert!(parse_string_set(None).is_empty());
@@ -763,6 +807,7 @@ mod tests {
     // ── invoke end-to-end via the fixture provider ───────────────────
     // ── テストプロバイダー経由で invoke を通しで検証 ──
 
+    // 【補足】引数なしで呼んだとき、出力 JSON が文書化された schema_version="1" の形をしていることを確認する。
     #[tokio::test]
     async fn invoke_no_args_produces_documented_schema() {
         let provider = Arc::new(FixtureProvider {
@@ -793,6 +838,7 @@ mod tests {
         }
     }
 
+    // 【補足】skip で除外した検査も checks[] から消えず、status="skip" として現れることを確認する。
     #[tokio::test]
     async fn skip_filter_marks_check_as_skip_end_to_end() {
         let provider = Arc::new(FixtureProvider {
@@ -813,6 +859,7 @@ mod tests {
         assert_eq!(entry["status"], "skip");
     }
 
+    // 【補足】include を指定すると、その検査だけが実行され他は skip になることを確認する。
     #[tokio::test]
     async fn include_filter_runs_only_named_check() {
         let provider = Arc::new(FixtureProvider {
@@ -834,6 +881,7 @@ mod tests {
         assert_eq!(ran, vec![NAME_BINARY_VERSION]);
     }
 
+    // 【補足】全検査が失敗しても isError は付かず、overall=failed と各項目の hint で問題を伝えることを確認する。
     #[tokio::test]
     async fn fail_mode_does_not_set_is_error() {
         // Every check fails — overall should be Failed but the tool
@@ -869,6 +917,7 @@ mod tests {
     // ── tool description contract ────────────────────────────────────
     // ── ツール説明の契約 ──
 
+    // 【補足】ツール説明文に schema_version="1" の約束が書かれ続けていることを確認する契約テスト。
     #[test]
     fn description_commits_to_schema_version_1() {
         // The PR description and downstream consumers bake

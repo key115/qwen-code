@@ -12,10 +12,18 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
 
+// 【補足】このファイルの役割: ワークスペースの保守・復旧操作が作る「証拠（proof / evidence）」のバイト列を、
+// ma_resource に MySQL インライン（kind = managed-workspace-proof）として保存・読み出すユーティリティ。
+// 保存時に ma_resource_ref で操作作業（OPERATION_WORK）からの参照を張るため、GC で消されない。
+// 主な呼び出し元: WorkspaceMaintenanceRecovery（手順ごとの証拠の保存・読み戻し）、WorkspaceOperatorRecoveryStore。
 final class WorkspaceEvidenceResources {
     private WorkspaceEvidenceResources() {
     }
 
+    // 【補足】証拠を保存し、参照用のリソース参照文字列（resourceRef）を返す。
+    // resource_id は「所有者キー + 内容の SHA-256」なので、同じ内容の再保存は既存行の確認だけで済む（冪等）。
+    // 既存行がある場合は FOR UPDATE でロックし、所有テナント・状態・ハッシュ・内容がすべて一致することを確認する
+    // （一致しなければ別内容での上書きを意味するので例外）。参照行は ON DUPLICATE KEY UPDATE で重複挿入を無害化。
     static String publish(JdbcTemplate jdbc, String tenant, String workspace, String session,
             String ownerKey, byte[] bytes) {
         String digest = digest(bytes);
@@ -41,6 +49,8 @@ final class WorkspaceEvidenceResources {
         return resourceRef;
     }
 
+    // 【補足】resourceRef を (tenant, session, resourceId) に分解して証拠を読み、状態・種類・長さ・SHA-256 を検証して返す。
+    // 改ざんや削除済みのデータで復旧判断をしないための検証。
     static byte[] read(JdbcTemplate jdbc, String resourceRef, String expectedDigest) {
         List<String> identity;
         try {

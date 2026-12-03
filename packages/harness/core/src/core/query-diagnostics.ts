@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: エージェントループの各段階（プロンプト送信、ターン開始／終了、
+// ループ（モデル要求 1 回分）開始／終了、ツール要求／結果、モデルリクエスト開始／失敗）を
+// 診断イベントとして記録する薄いラッパー関数群。実際の送信は ../utils/diagnosticInterceptors.js の emit* が行う。
+// 用語: turnId = promptId（ユーザーの 1 プロンプト）、loopId = 「promptId:何回目のモデル要求か」。
+// プロンプト本文やツール結果の中身そのものは記録せず、文字数・件数などの要約だけを出すのがポイント。
 import type { ModelToolUseBlock } from '../provider/event/modelCompleteEvent.js';
 import type { ToolResultBlock } from './tool-result.js';
 import type { Terminal } from './query-event.js';
@@ -20,6 +25,7 @@ import {
   emitModelRequestAttemptFailed,
 } from '../utils/diagnosticInterceptors.js';
 
+// 【補足】ループ ID を「promptId:requestIndex」の形式で作る（例: "abc123:2" は 3 回目のモデル要求）。
 export function makeLoopId(promptId: string, requestIndex: number): string {
   return `${promptId}:${requestIndex}`;
 }
@@ -44,6 +50,8 @@ export function logInputPromptSubmitted(params: {
   });
 }
 
+// 【補足】ツール結果の中身を、記録用の要約（テキスト文字数・パーツ数・画像数）に変換する。
+// 中身そのものをログに残さないことで、機密情報の漏えいとログ肥大化を防ぐ。
 function summarizeToolResultContent(content: ToolResultBlock['content']): {
   content_type: 'text' | 'parts';
   text_chars: number;
@@ -94,6 +102,8 @@ export function logTurnStarted(params: {
   });
 }
 
+// 【補足】ターン終了を記録し、受け取った terminal をそのまま返す（return terminalFn(...) の形で
+// 呼び出し側が記録と返却を 1 行で書けるようにするため）。
 export function logTurnFinished(params: {
   sessionId: string;
   promptId: string;
@@ -182,6 +192,7 @@ export function logToolRequested(params: {
   });
 }
 
+// 【補足】各ツール結果について、拒否（denied：権限で拒否）/ error / success の状態と内容の要約を記録する。
 export function logToolResults(params: {
   sessionId: string;
   promptId: string;
@@ -237,6 +248,9 @@ export function logModelRequestStarted(params: {
   });
 }
 
+// 【補足】モデルリクエストの 1 回の試行が失敗したことを記録する。再試行するか（willRetry）、
+// 既にデータを受け取っていたか（attemptHadPayload。受信済みなら再送が安全でない場合がある）などを含め、
+// 失敗原因の調査に必要な情報を残す。
 export function logModelRequestAttemptFailed(params: {
   sessionId: string;
   promptId: string;

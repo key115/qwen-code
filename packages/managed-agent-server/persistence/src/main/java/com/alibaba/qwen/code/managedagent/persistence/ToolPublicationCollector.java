@@ -25,12 +25,26 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+// 【補足】このファイルの役割: 廃止対象（retention_state = RETIRING）になったツール出力キャプチャ（ma_output_capture）の
+// データを、オブジェクトストレージと DB の両方から回収（GC）するワーカー。台帳は ma_operation の CAPTURE_GC 行
+// （公開 publication 1 件につき 1 行）。SessionResourceCollectionCollector の「公開（publication）単位」版にあたる。
+// 処理の流れ（runOnce）:
+// 1) ensureOperations(): ma_output_capture を少しずつ走査し、RETIRING なのに台帳が無いものに CAPTURE_GC 行を作る。
+// 2) claim(): 台帳行をリース。RETIRING なら ToolPublicationRetentionStore.candidate() で保留理由（blocker）を確認し、
+//    無ければリソースに削除操作 ID を刻んで DELETING へ遷移させる。
+// 3) ma_resource を slot_key 順に最大 100 件読み、オブジェクトストレージ上の実体を削除（DB トランザクション外で行う）。
+//    1 件ごとに renew() でリースを延長し、失っていたら中断。
+// 4) confirm(): DB トランザクションでカーソルを進める。全スロット完了なら参照削除・COLLECTED 化・容量の解放・SUCCEEDED。
+// 台帳追加の外部入口: enqueue()（SessionResourceCollectionCollector.enqueueCollections() などから呼ばれる）。
+
 /** One bounded page per tick; storage deletion never holds a database transaction.
  * 定期処理 1 回につき上限のある 1 ページを処理する。ストレージの削除中に
  * データベーストランザクションを保持しない。
  */
 public final class ToolPublicationCollector {
     private static final Logger LOG = LoggerFactory.getLogger(ToolPublicationCollector.class);
+    // 【補足】CLAIM_MILLIS はリース期間、SCAN_ROWS は 1 回の走査行数、ENQUEUE_ROWS は一括 INSERT の 1 文あたり件数、
+    // PROTECTED_RECHECK_MILLIS は長期保留理由の再確認間隔（24 時間）。
     private static final long CLAIM_MILLIS = 60_000;
     private static final int SCAN_ROWS = 32;
     private static final int ENQUEUE_ROWS = 32;
@@ -47,6 +61,7 @@ public final class ToolPublicationCollector {
     private final ToolPublicationObjectStore objects;
     private final ManagedAgentSettings properties;
     private final String owner = UUID.randomUUID().toString();
+    // 【補足】ensureOperations() の走査カーソル（ma_output_capture.id）と、1 巡の終端 id。
     private long operationScanId;
     private long operationScanRoundEnd;
 
@@ -70,6 +85,10 @@ public final class ToolPublicationCollector {
         }
     }
 
+    // 【補足】1 回分の回収処理。ストレージ削除は時間がかかりうるため DB トランザクションの外で行い、
+    // その代わりに 1 オブジェクトごとに renew() でリースが自分のままかを確認する（他者と二重処理しないため）。
+    // 削除は deleteIfPresent（存在しなければ何もしない）なので、途中で中断して再実行しても安全（冪等）。
+    // 失敗・リース喪失時は defer() で PENDING に戻し、CLAIM_MILLIS 後に再試行させる。
     public synchronized boolean runOnce() {
         if (!properties.getToolPublication().isGcEnabled()) {
             return false;
@@ -134,6 +153,10 @@ public final class ToolPublicationCollector {
                 : JdbcManagedToolResultStore.parse((String) row.get("result_json"));
     }
 
+    // 【補足】ma_output_capture を id 順に SCAN_ROWS 件ずつ見て、RETIRING かつ CAPTURE_GC 台帳が無いものに台帳を作る。
+    // 1 巡の終端に達するか、ページが短ければカーソルを 0 に戻して次の巡回を始める。
+    // SQL 中の `/*! FORCE INDEX (PRIMARY) */` は MySQL だけが解釈する実行可能コメント（インデックス指定のヒント）で、
+    // 他の DB（テスト用 H2 等）ではただのコメントとして無視される。
     private void ensureOperations() {
         if (operationScanId == 0) {
             Long roundEnd = jdbc.queryForObject("SELECT MAX(id) FROM ma_output_capture", Long.class);
@@ -170,6 +193,7 @@ public final class ToolPublicationCollector {
     // トランザクションと先に取得したロックは呼び出し元が所有する。呼び出し元の操作行よりも前に取るべき
     // ロックを、ここで再取得しない。
     static void enqueue(JdbcTemplate jdbc, List<Map<String, Object>> captures, long now) {
+        // 【補足】ENQUEUE_ROWS 件ずつ複数行 VALUES の INSERT IGNORE にまとめる（既存行は無視されるので冪等）。
         for (int start = 0; start < captures.size(); start += ENQUEUE_ROWS) {
             var batch = captures.subList(start, Math.min(start + ENQUEUE_ROWS, captures.size()));
             var args = new ArrayList<Object>(batch.size() * 12);
@@ -193,6 +217,7 @@ public final class ToolPublicationCollector {
         }
     }
 
+    // 【補足】自分のリース（所有者・世代一致・期限内）であれば期限を延長して true。そうでなければ false。
     private boolean renew(Claim claim) {
         return transactions.execute(
                 status -> {
@@ -211,6 +236,7 @@ public final class ToolPublicationCollector {
                 });
     }
 
+    // 【補足】リースを手放して PENDING に戻す。所有者と世代が一致する場合のみ更新するため、既に奪われていれば何もしない。
     private void defer(Claim claim) {
         transactions.executeWithoutResult(
                 status -> {
@@ -228,6 +254,13 @@ public final class ToolPublicationCollector {
                 });
     }
 
+    // 【補足】実行可能な台帳候補を最大 32 件取り、1 件ずつトランザクション内でロックしてリース取得を試みる。
+    // 1) Session ロック → キャプチャ行 → 台帳行（FOR UPDATE）の順にロック。
+    // 2) 完了済み・期限前・他者のリース有効なら次の候補へ。
+    // 3) RETIRING なら保留理由を確認。理由があれば次回時刻を書いて保留。無ければ ma_resource に削除操作 ID を刻み、
+    //    キャプチャを DELETING にする（以後は新しい参照が付かない）。
+    // 4) DELETING でもなければ対象外。
+    // 5) 世代 +1 で LEASED にし、進捗カーソル付きの Claim を返す。
     private Claim claim() {
         long time = ToolPublicationRetentionStore.now(jdbc);
         var candidates =
@@ -334,6 +367,8 @@ public final class ToolPublicationCollector {
         return null;
     }
 
+    // 【補足】保留理由ごとに次回の試行時刻を決める。長期的な理由は 24 時間後、猶予期間は「廃止時刻 + 猶予」、
+    // 読み取り中はリース失効時刻、Session 側の回収待ち（引き継ぎ中）は 5 秒後、それ以外はリース間隔後。
     private long nextAttempt(String blocker, String tenant, String session, long now,
             Duration grace) {
         return switch (blocker) {
@@ -361,12 +396,18 @@ public final class ToolPublicationCollector {
         };
     }
 
+    // 【補足】Session 単位の回収（SessionResourceCollectionCollector）がまだ完了していないか。
     private boolean sessionCollectionPending(String tenant, String session) {
         return !Boolean.TRUE.equals(jdbc.queryForObject(
                 "SELECT is_resource_gc_completed FROM ma_session WHERE tenant_id = ? AND session_id"
                         + " = ?", Boolean.class, tenant, session));
     }
 
+    // 【補足】ストレージ削除後に DB 側を確定させる（runOnce() からトランザクション内で呼ばれる）。
+    // 1) 台帳行がまだ自分のリースか（状態・所有者・世代・期限・カーソル）を確認。違えば false（defer される）。
+    // 2) まだ後続のスロットがあればカーソルだけ保存して true（次回続きから）。
+    // 3) 全部終わったら、キャプチャの参照行を削除、リソースを COLLECTED（本体 NULL）、キャプチャの使用量/確保量を 0 にして
+    //    回収バイト数を記録、台帳を SUCCEEDED、期限切れの読み取りリースも掃除する。
     private boolean confirm(Claim claim, List<ObjectKey> page) {
         ToolPublicationRetentionStore.lockGenericSession(jdbc, claim.tenant(), claim.session());
         var row = jdbc.query(
@@ -445,6 +486,8 @@ public final class ToolPublicationCollector {
         return true;
     }
 
+    // 【補足】Claim: リース取得結果（generation はフェンシング用の世代、cursor は処理済みの最後の slot_key）。
+    // ObjectKey: リソースのスロットキーと、オブジェクトストレージ上のキー（null ならストレージに実体なし）。
     private record Claim(String scope, String publication, String tenant, String session, long generation, String cursor) {}
     private record ObjectKey(String slot, String key) {}
 }
