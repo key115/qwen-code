@@ -63,6 +63,11 @@ describe('TUI product evidence', () => {
     // dispatch case a populated one would keep this suite green if the
     // `context.payload.pull_request` read were ever hoisted above the
     // eventName guard, while every real dispatch then throws.
+    //
+    // 日本語
+    // 実際の workflow_dispatch のペイロードには `pull_request` キーが無い。dispatch のケースに値入りのものを渡すと、
+    // `context.payload.pull_request` の読み取りが eventName のガードより前に移動されてもこのスイートは緑のままになり、
+    // 一方で本物の dispatch はすべて例外を投げるようになってしまう。だから dispatch では空オブジェクトを渡す。
     const payload =
       eventName === 'pull_request'
         ? { pull_request: { number: 15261, changed_files: count } }
@@ -677,6 +682,9 @@ describe('TUI product evidence', () => {
 
   // Parse by value, not by literal spelling: a trailing comment or an
   // `!integrations/...` negation is lint-legal and must still be reconciled.
+  // リテラルの綴りではなく値でパースする: 末尾コメントや `!integrations/...` の否定は lint 上も正当であり、
+  // それでも突き合わせ（reconcile）できなければならない。
+  // 【補足】excludedTrees は pnpm-workspace.yaml の packages から `!` で除外された（グロブ文字を含まない）ディレクトリを取り出す。
   const excludedTrees = (yamlText) =>
     parse(yamlText)
       .packages.filter((entry) => entry.startsWith('!'))
@@ -778,6 +786,11 @@ describe('TUI product evidence', () => {
       // `docs/**` entry, so a docs-only PR never starts this workflow. The row
       // still earns its place — the arm must keep skipping a docs rename that
       // rides alongside package changes.
+      //
+      // 日本語
+      // 混在した PR の中でしか到達しない: `on.pull_request.paths` に `docs/**` は無いので、docs だけの PR では
+      // このワークフロー自体が始まらない。それでもこの行には意味がある —— パッケージの変更と一緒に入った
+      // docs のリネームを、この分岐は引き続きスキップしなければならない。
       'both ends under docs/',
       'docs/design/runtime.md',
       'docs/design/old-runtime.md',
@@ -846,6 +859,12 @@ describe('TUI product evidence', () => {
       // restructure. Every excluded subtree needs its own row: a mutation
       // confined to the arm (narrowing it to one prefix) leaves the shared
       // `unrelated()` predicate and every single-file case green.
+      //
+      // 日本語
+      // 否定側の分岐を固定する: `previous_filename` はあるが、それ自体も無関係なパス。これが無いと、その分岐を
+      // 「存在するかどうか」だけの判定に弱めてもスイートは緑のまま、無関係な再構成のたびに両方のゲートが再実行されてしまう。
+      // 除外対象のサブツリーごとに 1 行ずつ必要: 分岐だけに限られた変更（1 つの接頭辞に絞るなど）では、
+      // 共有の `unrelated()` 述語と単一ファイルのケースはすべて緑のままになるため。
       expect(
         await required([{ filename, previous_filename: previousFilename }]),
       ).toBe(false);
@@ -913,6 +932,11 @@ describe('TUI product evidence', () => {
     // drops a trigger, and the three entries it hides are load-bearing —
     // esbuild.config.js drives the bundle step, package.json drives the
     // --cli-only filter, tui-parity.yml is this workflow's own self-trigger.
+    //
+    // 日本語
+    // arrayContaining ではなく完全一致の集合で比較する: 下限だけの比較だと、後の PR がトリガーを 1 つ消しても通ってしまう。
+    // そして隠れてしまう 3 つのエントリは重要な役割を担う —— esbuild.config.js はバンドル手順を、package.json は
+    // --cli-only フィルターを決め、tui-parity.yml はこのワークフロー自身を起動するトリガーである。
     expect([...workflow.on.pull_request.paths].sort()).toEqual(
       [
         '.github/actions/**',
@@ -1014,6 +1038,12 @@ describe('e2e workflow', () => {
     // only 25 ever reported. Runs on main must finish; dev branches still cancel
     // superseded runs. A future simplification back to `event_name == 'push'`
     // would silently reintroduce the starvation, so the guard is asserted.
+    //
+    // 日本語
+    // フル実行は約 40 分かかる一方、マージは約 18 分ごとに入るため、マージのたびにキャンセルするとスイートが
+    // 飢餓状態になった —— 100 回超の push 実行のうち 67 回がキャンセルされ、結果を報告できたのは 25 回だけだった。
+    // main での実行は最後まで完了させ、開発ブランチでは古くなった実行を引き続きキャンセルする。
+    // 将来 `event_name == 'push'` に単純化し直すと、この飢餓状態が黙って再発するので、ガードをアサーションで固定する。
     const cancel = yml.concurrency['cancel-in-progress'];
     expect(cancel).toContain(
       "github.event_name == 'push' && github.ref_name != 'main'",
@@ -1060,11 +1090,18 @@ describe('e2e workflow', () => {
     // or after. Counts and substrings are order- and backgrounding-blind;
     // the pattern tolerates formatting-only rewrites (continuations, comment
     // lines, trailing spaces) so a benign edit cannot turn CI red.
+    //
+    // 日本語
+    // この並びには重要な意味がある: バッチを先に、隔離スイートを後に実行し、間にも後にも他のコマンドを挟まず
+    // `&&` でつなぐこと。個数や部分文字列のチェックでは順序やバックグラウンド実行を見分けられない。
+    // パターンは書式だけの書き換え（行継続、コメント行、末尾空白）は許容するので、無害な編集で CI が赤になることはない。
     expect(e2eRunScript).toMatch(
       /run_vitest "\$\{bulk_args\[@\]\}"[ \t]*&&[ \t]*\\?\n?(?:[ \t]*#[^\n]*\n)*[ \t]*run_vitest sdk-typescript cli\/qwen-serve-routes\.test\.ts cli\/qwen-serve-liveness-grace\.test\.ts --poolOptions\.forks\.maxForks=1[ \t]*\n\}/,
     );
     // Text pins never touch the tree: renaming the file or directory these
     // filters name silently returns the suites to the three-fork batch.
+    // 文字列のピンは実ファイルツリーには触れない: これらのフィルターが指すファイルやディレクトリをリネームすると、
+    // 該当スイートが黙って 3 フォークのバッチに戻ってしまう。（だから下で existsSync による実在確認も行う）
     expect(existsSync('integration-tests/cli/qwen-serve-routes.test.ts')).toBe(
       true,
     );
@@ -1083,6 +1120,11 @@ describe('e2e workflow', () => {
     // out of it would rejoin the three-fork batch through the dead exclude,
     // while vitest silently ignores a positional filter that matches nothing
     // as long as a sibling filter still matches.
+    //
+    // 日本語
+    // existsSync が固定するのはディレクトリの名前であって中身ではない: そこから移動したスイートは、
+    // 効かなくなった除外指定を通じて 3 フォークのバッチに戻ってしまう。一方 vitest は、兄弟のフィルターが
+    // 何かに一致している限り、何にも一致しない位置引数のフィルターを黙って無視する。
     expect(
       readdirSync('integration-tests/sdk-typescript').some((file) =>
         file.endsWith('.test.ts'),
@@ -1097,6 +1139,13 @@ describe('e2e workflow', () => {
     // keep the current loop only. These pins evaluate the workflow's actual
     // matrix and env expressions — a substring pin would pass on a leg that
     // exists but wires the wrong switch.
+    //
+    // 日本語
+    // 各機能の既定値切り替えが待っている夜間のシグナル: Linux の sandbox:none の脚と OpenTUI の脚で共有ループを
+    // 有効にしたもの、そして同じ 2 つの脚で両方のスイッチを有効にしたもの（イベントバスのカーネル）。push では
+    // 現行のループだけを動かす。これらのピンはワークフローの実際の matrix 式と env 式を評価する ——
+    // 部分文字列のピンだと、脚は存在するが間違ったスイッチを配線している場合でも通ってしまう。
+    // 【補足】arms の 'current' / 'unified' / 'kernel' はエージェントループ（LLM 呼び出しとツール実行を回す中心処理）の実装の種類。
     const jobs = ['e2e-test-linux', 'e2e-interactive-opentui'];
     const runStepName = {
       'e2e-test-linux': 'Run E2E tests',
@@ -1107,6 +1156,11 @@ describe('e2e workflow', () => {
     // Like the macOS shard guard below: an unmodeled term must throw, not
     // evaluate as undefined — a leg that wires an unmodeled github.* / matrix
     // term would otherwise pass these pins while running the wrong switch.
+    //
+    // 日本語
+    // 下の macOS シャードのガードと同様: モデル化していない項は undefined として評価せず例外にしなければならない ——
+    // さもないと、モデル化していない github.* / matrix の項を配線した脚が、間違ったスイッチで動きながらこれらのピンを通過してしまう。
+    // 【補足】strict は Proxy（プロパティアクセスを横取りする仕組み）で、存在しないプロパティを読むと例外を投げる。
     const strict = (value) =>
       value && typeof value === 'object'
         ? new Proxy(value, {
@@ -1124,6 +1178,8 @@ describe('e2e workflow', () => {
         ...Object.keys(context),
         // GitHub expressions allow hyphenated property names
         // (matrix.agent-loop); JavaScript reads that as subtraction.
+        // GitHub の式はハイフン入りのプロパティ名（matrix.agent-loop）を許すが、JavaScript では引き算として読まれてしまう。
+        // 【補足】そのため正規表現で `matrix['agent-loop']` のブラケット記法に書き換えてから評価する。
         `return (${expression.replace(/(\w+)\.([\w-]*-[\w-]*)/g, "$1['$2']")});`,
       )(...Object.values(context).map(strict));
     const agentLoopValues = (job, eventName) =>
@@ -1161,6 +1217,7 @@ describe('e2e workflow', () => {
     it('keeps both jobs on the identical matrix expression', () => {
       // One expression, two jobs: a divergence would let one surface's
       // nightly signal accrue on arms the other never runs.
+      // 1 つの式を 2 つのジョブで使う: 食い違うと、ある機能の夜間シグナルが、もう一方では動かない arm で集計されてしまう。
       expect(String(yml.jobs[jobs[0]].strategy.matrix['agent-loop'])).toBe(
         String(yml.jobs[jobs[1]].strategy.matrix['agent-loop']),
       );
@@ -1205,6 +1262,8 @@ describe('e2e workflow', () => {
     it('keeps the OpenTUI leg on the opentui renderer in every arm', () => {
       // The matrix adds loop arms, not renderer arms: a leg that silently
       // fell back to ink would pass as a false OpenTUI signal.
+      // matrix が追加するのはループの arm であってレンダラーの arm ではない: 黙って ink にフォールバックした脚は、
+      // 偽の OpenTUI シグナルとして通ってしまう。
       const step = yml.jobs['e2e-interactive-opentui'].steps.find(
         (candidate) =>
           candidate.name === runStepName['e2e-interactive-opentui'],
@@ -1287,6 +1346,14 @@ describe('e2e workflow', () => {
       // selects the same source; the VPC intranet mirror bypasses the capped
       // public egress (the maven script's rationale) and, unreachable off-VPC,
       // measures 0 and loses — no host map needed.
+      //
+      // 日本語
+      // #16214: deb.debian.org はこのプールに対し、香港からは MB/s で配信するが、中国本土のホストからは 11〜45 kB/s しか出ず、
+      // そこでは 2 つの apt レイヤーがジョブの実行上限時間を超えてしまう。したがって単一のミラーもホスト名ごとの対応表も正しくない ——
+      // ビルドは計測（probe）を行い、明確に速い場合にだけ上書きするので、健全なホストは組み込みのソースのままになる。
+      // プローブは共有スクリプトに置かれ、リリース用 docker レーン（#16271）も同じソースを選ぶ。VPC 内部ミラーは
+      // 帯域制限のある公開出口（egress）を迂回し（maven スクリプトと同じ理由）、VPC 外からは到達できないので 0 と計測されて負ける
+      // —— ホストの対応表は不要である。
       const aptProbeScript = readFileSync(
         '.github/scripts/apt-mirror-probe.sh',
         'utf8',
@@ -1294,6 +1361,10 @@ describe('e2e workflow', () => {
       // Pin the candidate loop itself, not a substring: the mirrors are also
       // named in the comments, so a toContain would survive removing a
       // candidate from the actual `for` list.
+      //
+      // 日本語
+      // 部分文字列ではなく候補ループそのものを固定する: ミラー名はコメントにも書かれているので、toContain だと
+      // 実際の `for` リストから候補を消しても通ってしまう。
       expect(aptProbeScript).toMatch(
         /for mirror in mirrors\.cloud\.aliyuncs\.com mirrors\.aliyun\.com mirrors\.tuna\.tsinghua\.edu\.cn; do/,
       );
@@ -1302,6 +1373,11 @@ describe('e2e workflow', () => {
       // before its own FROM, so one declaration per stage is the contract.
       // Counting (not toMatch) catches deleting either one — R1-1 witnessed
       // the runtime-stage removal surviving a single-match assertion.
+      //
+      // 日本語
+      // 両方のステージに ARG が必要: ステージは自分の FROM より前に宣言された ARG を継承できないので、
+      // ステージごとに 1 つ宣言するのが約束である。toMatch ではなく個数を数えることで、どちらかの削除を検出する ——
+      // R1-1 では、ランタイムステージ側の削除が 1 件一致のアサーションをすり抜けるのが確認された。
       expect(
         readFileSync('Dockerfile', 'utf8').match(/^ARG APT_MIRROR=$/gm),
       ).toHaveLength(2);
@@ -1310,6 +1386,11 @@ describe('e2e workflow', () => {
       // consumes the flag, otherwise the mirror is decided after the layer it
       // was meant to speed up. Match the source statement, not a substring —
       // the shellcheck directive above it also names the file.
+      //
+      // 日本語
+      // E2E の脚は共有プローブを source し、ビルドがフラグを使う前に適用する。そうしないと、高速化したかった
+      // レイヤーの後でミラーが決まってしまう。部分文字列ではなく source 文に一致させる ——
+      // その上の shellcheck ディレクティブもファイル名を含んでいるため。
       expect(e2eRunScript).toMatch(/^source .*apt-mirror-probe\.sh"$/m);
       const applyIndex = e2eRunScript.indexOf('apply_apt_mirror');
       expect(applyIndex).toBeGreaterThan(-1);
@@ -1322,19 +1403,34 @@ describe('e2e workflow', () => {
       // pinned, not just the names: a 10x mutation of the floor flips the
       // both-slow shape onto a still-slow mirror. \b, not toContain, so the
       // 10x-up mutation 'fast_mirror=10000000' cannot satisfy the pin.
+      //
+      // 日本語
+      // 上書きを抑える 2 つのゲートがあり、どちらもミラー側の条件である: 絶対的な下限（「遅い vs もっと遅い」では
+      // 上書きしない）と 4 倍という比率（本当に速い既定のソース —— 香港のホスト —— はそのソースを保つ）。
+      // 名前だけでなくリテラルの値も固定する: 下限を 10 倍にする変更では、両方遅い状況でまだ遅いミラーに切り替わってしまう。
+      // toContain ではなく \b を使うので、10 倍に上げた 'fast_mirror=10000000' はピンを満たせない。
       expect(aptProbeScript).toMatch(/fast_mirror=1000000\b/);
       expect(aptProbeScript).toMatch(/-gt "\$\{fast_mirror\}" \]/);
       expect(aptProbeScript).toMatch(/-gt \$\(\(default_rate \* 4\)\)/);
       // There must be NO "default looks healthy" gate: the mainland paths are
       // bimodal, so a short probe of the default cannot veto the override
       // (#16214 recurrence on hz4-2, run 41743539611). Pin its absence.
+      //
+      // 日本語
+      // 「既定のソースが健全に見える」というゲートがあってはならない: 中国本土の経路は二峰性（速いときと遅いときがある）なので、
+      // 既定ソースの短い計測で上書きを拒否してはいけない（hz4-2、実行 41743539611 での #16214 の再発）。その不在を固定する。
       expect(aptProbeScript).not.toContain('slow_default');
       // The probe must bypass host proxy env vars because `docker build`
       // containers do not inherit them; measuring deb.debian.org through a
       // host egress proxy hides direct-path throttling inside the build.
+      //
+      // 日本語
+      // `docker build` のコンテナはホストのプロキシ環境変数を継承しないので、プローブもそれを迂回しなければならない。
+      // ホストの出口プロキシ経由で deb.debian.org を計測すると、ビルド内の直接経路で起きる帯域制限が見えなくなる。
       expect(aptProbeScript).toMatch(/reply="\$\(curl[^\n]*--noproxy '\*'/);
       // The measurements have to reach the log, or the next slow build is
       // another manual investigation.
+      // 計測値はログに残さなければならない。そうしないと、次に遅いビルドが起きたときにまた手作業の調査になる。
       expect(aptProbeScript).toContain('apt probe:');
     });
 
@@ -1437,6 +1533,11 @@ describe('e2e workflow', () => {
       // "no override" and would let both legs follow the
       // `experimental.unifiedAgentLoop` default, so the scheduled signal that
       // gates the default flip would report green while comparing nothing.
+      //
+      // 日本語
+      // 2 つの matrix の脚は反対の arm を固定しなければならない。空の値は「上書きなし」を意味し、
+      // 両方の脚が `experimental.unifiedAgentLoop` の既定値に従ってしまう。すると既定値切り替えを判断する
+      // 定期実行のシグナルは、何も比較していないのに緑を報告することになる。
       expect(runStep.env.QWEN_CODE_ENABLE_UNIFIED_AGENT_LOOP).toContain("'0'");
     });
 
@@ -1472,6 +1573,12 @@ describe('e2e workflow', () => {
       // kept shared through its whole test phase, then shard 2/3 timed out
       // behind the coordinator lock shard 1/3 was still holding. Image
       // preparation may only ever wait on locks bounded by a build.
+      //
+      // 日本語
+      // 実行 33637097713 では、#10605 のプロトコルにより 1 台のホスト上で Docker シャードを 2 つ失った:
+      // シャード 1/3 はコミットごとのコーディネーターロックを保持したまま、実行 33638984513 のシャードがテスト期間中
+      // ずっと共有で保持していたデーモンの排他ロックを 30 分ポーリングし、続いてシャード 2/3 が、1/3 がまだ保持していた
+      // コーディネーターロックの後ろでタイムアウトした。イメージ準備は、ビルドで期限が区切られたロックしか待ってはならない。
       const sharedIndex = e2eRunScript.indexOf('flock --shared --wait 1800 9');
       const buildLockIndex = e2eRunScript.indexOf('flock --wait 1800 7');
       const releaseIndex = e2eRunScript.indexOf('flock --unlock 7');
@@ -1493,6 +1600,11 @@ describe('e2e workflow', () => {
       // inherits the descriptor and outlives its job keeps holding the lock
       // on the host. This shell keeps its own copy of the descriptor, so
       // closing it in children costs nothing.
+      //
+      // 日本語
+      // flock はオープンファイル記述（open file description）に紐づくので、記述子を継承してジョブより長生きした子孫プロセスは
+      // ホスト上でロックを持ち続けてしまう。このシェル自身は記述子のコピーを持っているので、子プロセス側で閉じても困らない。
+      // 【補足】シェルの `9>&-` のような記述が、子プロセスに渡すファイル記述子 9 を閉じる指定。
       expect(e2eRunScript).toContain('-i "$sandbox_image" 7>&- 8>&- 9>&-');
       expect(e2eRunScript).toContain(
         'vitest run --root ./integration-tests "$@" 9>&-',
@@ -1513,6 +1625,13 @@ describe('e2e workflow', () => {
     // with sibling shards of the same runs green and the shard green on
     // re-run. The bounded retry absorbs one such transient death; a
     // deterministic test failure fails both attempts and keeps the job red.
+    //
+    // 日本語
+    // 実行 33293739505、33302550436、33317457036 はいずれも、sandbox:none の脚の 'Run E2E tests' ステップで
+    // vitest の FAIL 行が 0 件のまま失敗した —— 共有ホストの負荷の下で、全テスト緑のシャードが赤で終了した。
+    // 同じ実行の兄弟シャードは緑で、そのシャードも再実行では緑だった。上限付きの再試行はこうした一時的な死を 1 回だけ吸収し、
+    // 決定的なテスト失敗は 2 回とも失敗してジョブを赤のままにする。
+    // 【補足】ここでは run-e2e-tests.sh とワークフローの「形」を固定し、実際の bash 上の挙動は e2e-shard-retry.test.js が検証する。
     const steps = yml.jobs['e2e-test-linux'].steps;
     const runStep = steps.find((step) => step.name === 'Run E2E tests');
     const epochStep = steps.find(
@@ -1522,6 +1641,8 @@ describe('e2e workflow', () => {
     it('records the job start epoch before the expensive setup steps', () => {
       // The retry gate budgets against the whole 60-minute job; an epoch
       // recorded at the test step would hide ~30 minutes of setup spend.
+      // 再試行のゲートは 60 分のジョブ全体を予算として計算する。テストステップの時点で時刻を記録すると、
+      // 約 30 分のセットアップ時間が見えなくなってしまう。
       expect(epochStep.run).toContain(
         'echo "E2E_JOB_START_EPOCH=$(date +%s)" >> "${GITHUB_ENV}"',
       );
@@ -1533,6 +1654,10 @@ describe('e2e workflow', () => {
       // An `if:` here would skip the record on one leg, where the gate's
       // ${E2E_JOB_START_EPOCH:-0} fallback then always takes the ::error::
       // branch and the retry never fires on the leg it exists for.
+      //
+      // 日本語
+      // ここに `if:` があると一方の脚で記録がスキップされ、そこではゲートの ${E2E_JOB_START_EPOCH:-0} フォールバックにより
+      // 常に ::error:: 側の分岐に入るため、再試行が本来必要な脚で一度も発動しなくなる。
       expect(epochStep.if).toBeUndefined();
     });
 
@@ -1551,6 +1676,9 @@ describe('e2e workflow', () => {
       // Definition + first attempt + one retry: the second attempt's exit
       // status is the step's, and a third attempt would burn pool time for
       // nothing.
+      //
+      // 日本語
+      // 関数定義 + 1 回目 + 再試行 1 回: 2 回目の終了ステータスがステップの結果になる。3 回目はプールの時間を無駄に使うだけである。
       const retryBranch = e2eRunScript.slice(
         e2eRunScript.lastIndexOf('if [ "$sandbox" = \'sandbox:docker\' ]'),
       );
@@ -1558,6 +1686,10 @@ describe('e2e workflow', () => {
       // End-anchored scope: the retry is the group's last command and the
       // group is the script's last statement. A retry moved outside the
       // `|| { ... }` would run unconditionally, re-running green shards too.
+      //
+      // 日本語
+      // 末尾に固定した範囲: 再試行はグループ内の最後のコマンドで、グループはスクリプトの最後の文である。
+      // 再試行が `|| { ... }` の外へ移動すると無条件に実行され、緑のシャードまで再実行してしまう。
       expect(e2eRunScript).toMatch(/run_shard\s*\n\s*\}\s*\n\s*fi\s*$/);
     });
 
@@ -1566,6 +1698,10 @@ describe('e2e workflow', () => {
       // that exits the step when the job cannot fit another shard. Shape
       // only — bash itself witnesses the execution semantics in
       // e2e-shard-retry.test.js.
+      //
+      // 日本語
+      // 再試行の run_shard は、ジョブにもう 1 シャード分の時間が残っていなければステップを終了させる経過時間チェックの
+      // 後ろでしか到達できない。ここで見るのは形だけ —— 実行時の意味は e2e-shard-retry.test.js で bash 自身が確かめる。
       const group = e2eRunScript.slice(e2eRunScript.indexOf('run_shard || {'));
       expect(group).toMatch(/elapsed[\s\S]*exit 1[\s\S]*run_shard\s*\n\s*\}/);
     });
@@ -1574,6 +1710,10 @@ describe('e2e workflow', () => {
       // The 2100s threshold is 3600s minus a 25-minute reserve; the 3600s
       // comes from this timeout. Editing one without the other mis-budgets
       // the retry in both directions with every other witness green.
+      //
+      // 日本語
+      // 2100 秒のしきい値は 3600 秒から 25 分の予備を引いた値で、その 3600 秒はこのタイムアウトから来ている。
+      // 一方だけを編集すると、他の検証はすべて緑のまま、再試行の予算がどちらかの方向に狂う。
       expect(yml.jobs['e2e-test-linux']['timeout-minutes']).toBe(60);
     });
 
@@ -1584,6 +1724,12 @@ describe('e2e workflow', () => {
       // whatever the run step exits. The sandbox-image build step's
       // deliberate step-level key and isolated-nightly's deliberate job-level
       // key stay untouched — this pins the run step and e2e-test-linux only.
+      //
+      // 日本語
+      // continue-on-error は、他のすべての検証が観測するスクリプトの終了コードより上の層にある: これがあると、
+      // 2 回失敗しても緑と報告される。両方の層を固定する —— ジョブレベルのキーは、run ステップの終了コードに関係なく
+      // ジョブの結論を緑にする。サンドボックスイメージのビルドステップにある意図的なステップレベルのキーと、
+      // isolated-nightly にある意図的なジョブレベルのキーはそのまま —— ここで固定するのは run ステップと e2e-test-linux だけ。
       expect(runStep['continue-on-error']).toBeUndefined();
       expect(yml.jobs['e2e-test-linux']['continue-on-error']).toBeUndefined();
     });
@@ -1613,6 +1759,11 @@ describe('e2e workflow', () => {
       // ended with five green legs and a verdict lost to a slot-starved
       // second shard. One unsharded leg keeps full coverage at the same
       // runner-minute cost while halving slot acquisitions per main push.
+      //
+      // 日本語
+      // macos-latest は #15052 で計測された組織全体のボトルネックである: main への push ごとの 2 シャードが
+      // 枠の少ない状況で直列化し、実行は 5 つの脚が緑のまま、枠を得られなかった 2 つ目のシャードのせいで判定が失われた。
+      // シャード分割しない 1 つの脚なら、同じランナー時間のコストで全範囲をカバーしつつ、main への push ごとの枠の確保回数を半減できる。
       const shard = macosJob().strategy.matrix.shard;
       const matrixFor = (eventName, refName) => {
         if (Array.isArray(shard)) return shard;
@@ -1623,6 +1774,8 @@ describe('e2e workflow', () => {
           .replace(/github\.ref_name/g, JSON.stringify(refName));
         // Anything this guard does not model must throw, not evaluate as
         // undefined — the failure is the contract, not a guess.
+        // このガードがモデル化していないものはすべて undefined と評価せず例外にしなければならない ——
+        // 失敗することこそが約束であり、推測で進めてはならない。
         if (/github\.|\?[^:]/.test(expression)) {
           throw new Error(
             `macOS shard matrix carries an unmodeled term: ${expression}`,
@@ -1642,6 +1795,10 @@ describe('e2e workflow', () => {
       // Unsharding changes matrix cardinality only: the runner label, the
       // fork gate, and the vitest --shard plumbing stay exactly as pinned
       // elsewhere, so the suite the leg runs is identical.
+      //
+      // 日本語
+      // シャード分割をやめても変わるのは matrix の要素数だけ: ランナーのラベル、フォークのゲート、vitest の --shard の
+      // 受け渡しは他所で固定したとおりのままなので、その脚が実行するスイートは同一である。
       expect(macosJob()['runs-on']).toBe('macos-latest');
       const runStep = macosJob().steps.find((step) =>
         String(step.run ?? '').includes('--shard='),
@@ -1659,6 +1816,14 @@ describe('e2e workflow', () => {
     // root-owned leftover sits in the runner's home, and both steps die
     // on the same file. The workspace heal only chowns $GITHUB_WORKSPACE;
     // the lock directory lives outside it, so the heal must reach it too.
+    //
+    // 日本語
+    // 実行 35054004633（#11990）は、~/.cache/qwen-code-ci/docker-sandbox-daemon.lock を開く 2 つのステップ ——
+    // 'Run E2E tests'（run-e2e-tests.sh 経由）と 'Prune dangling docker images' —— だけがちょうど失敗し、
+    // コンテナランタイムの事前チェックは通っていた。実行 35039618620（#11973）がその理由を示した:
+    // root 所有の残骸がランナーのホームにあると、そのロックに対する `exec 9>` が EACCES で失敗し、両ステップが同じファイルで落ちる。
+    // ワークスペースの修復（heal）は $GITHUB_WORKSPACE しか chown しないが、ロックのディレクトリはその外にあるので、
+    // 修復はそこにも及ばなければならない。
     const steps = yml.jobs['e2e-test-linux'].steps;
     const heal = steps.find(
       (step) => step.name === 'Restore workspace ownership',
@@ -1671,6 +1836,11 @@ describe('e2e workflow', () => {
       // contains the short pin, so dropping `-R` from the unprivileged
       // attempt or dropping the `sudo -n` fallback leaves a substring pin
       // green while the heal dies on the pool.
+      //
+      // 日本語
+      // フォールバックの連鎖全体を 1 つの連続したピンにする: それぞれの半分だけでも短いピンを含むので、
+      // 非特権での試行から `-R` を落としたり `sudo -n` のフォールバックを落としたりしても、部分文字列のピンは緑のまま、
+      // プール上では修復が失敗してしまう。
       expect(heal.run).toContain(
         'chown -R "$RUNNER_UID:$RUNNER_GID" "${HOME}/.cache/qwen-code-ci" 2>/dev/null || sudo -n chown -R "$RUNNER_UID:$RUNNER_GID" "${HOME}/.cache/qwen-code-ci"',
       );
@@ -1696,6 +1866,13 @@ describe('e2e workflow', () => {
     // the pool-routed E2E leg went without. The gate fails the job fast
     // with a DISKFLOOR sample naming the runner, and a re-run lands on an
     // instance with headroom.
+    //
+    // 日本語
+    // #10035 のうち E2E レーンに関する部分（#12764）: 実行 36241138248 では、飽和したプールホストのランナーワーカーが
+    // 自身の診断ログを書く際に ENOSPC（ディスク容量不足）で死に、sandbox:none の脚を失った —— 失敗したステップもテスト結果もなく、
+    // コミットごとの issue が 1 件立っただけだった。ci.yml は #10035 以降、リリースレーンは #11972 以降、
+    // 重いジョブを check-disk-floor.sh でゲートしてきたが、プールに振り分けられる E2E の脚にはそれが無かった。
+    // このゲートはランナー名入りの DISKFLOOR サンプルを出してジョブを素早く失敗させ、再実行は空きのあるインスタンスに着地する。
     const steps = yml.jobs['e2e-test-linux'].steps;
     const names = steps.map((step) => step.name);
     const gateIndex = names.indexOf('Disk floor gate (self-hosted)');
@@ -1707,6 +1884,10 @@ describe('e2e workflow', () => {
       // The same direct call as ci.yml: this workflow only ever runs the
       // pushed or current ref, so unlike the release lane the script always
       // exists in the checkout and needs no presence guard.
+      //
+      // 日本語
+      // ci.yml と同じ直接呼び出し: このワークフローは push された ref か現在の ref しか実行しないので、
+      // リリースレーンと違ってスクリプトは常にチェックアウト内に存在し、存在確認のガードは不要である。
       expect(gate.run).toBe(
         'bash .github/scripts/check-disk-floor.sh "${GITHUB_WORKSPACE}" "${RUNNER_TEMP:-/tmp}"',
       );
@@ -1715,6 +1896,8 @@ describe('e2e workflow', () => {
       );
       // The script rides the checkout, so the gate can only stand between
       // it and the install that turns a near-full disk into a dead runner.
+      // スクリプトはチェックアウトに乗ってくるので、ゲートを置けるのはチェックアウトと、
+      // ほぼ満杯のディスクを死んだランナーに変えてしまうインストールとの間だけである。
       expect(gateIndex).toBeGreaterThan(checkoutIndex);
       expect(gateIndex).toBeLessThan(names.indexOf('Install dependencies'));
     });
@@ -1725,6 +1908,11 @@ describe('e2e workflow', () => {
       // holds for the Node preflight (nodejs.org may be unreachable through
       // the pool's egress proxy) and the ownership heal (docker shards leave
       // root-owned files on the runners).
+      //
+      // 日本語
+      // ゲートの無いプール向けの脚が新しく追加されると、飽和したホスト上ではなくここで赤になる。
+      // GitHub ホストの脚は新しい VM で動くのでゲート不要。Node の事前チェック（プールの出口プロキシ経由では nodejs.org に
+      // 到達できないことがある）と所有権の修復（docker のシャードはランナー上に root 所有のファイルを残す）についても同様。
       const poolJobs = Object.entries(yml.jobs).filter(([, job]) =>
         String(job['runs-on'] ?? '').includes('ecs-qwen'),
       );
@@ -1735,6 +1923,8 @@ describe('e2e workflow', () => {
       ]);
       // Keep the build aligned with the leg, and pin the workspace fallback
       // chains below so editing both copies cannot silently remove them.
+      // ビルドを脚と揃えておき、下のワークスペースのフォールバック連鎖も固定する。両方のコピーを編集しても、
+      // 黙って削除されることがないようにするため。
       const pinnedHeal = yml.jobs['e2e-test-linux'].steps.find(
         (step) => step.name === 'Restore workspace ownership',
       );
@@ -1749,6 +1939,11 @@ describe('e2e workflow', () => {
         // checkout, the gate must sit between checkout and install, and the
         // preflight must be the pool's own action — a reordered or
         // re-pointed step fails here instead of on a runner.
+        //
+        // 日本語
+        // 存在するだけでは約束を満たさない: 修復はチェックアウトより前、ゲートはチェックアウトとインストールの間、
+        // 事前チェックはプール専用のアクションでなければならない —— 順序を変えたり別の参照先に向けたりしたステップは、
+        // ランナー上ではなくここで失敗する。
         const heal = steps.find(
           (step) => step.name === 'Restore workspace ownership',
         );
@@ -1783,6 +1978,11 @@ describe('e2e workflow', () => {
         // the pool re-downloads through the slow egress this step avoids, and
         // without the `if:` the hosted lane points npm at a directory no cache
         // step ever restores.
+        //
+        // 日本語
+        // ここでも存在するだけでは約束を満たさない: インストールより下にあると、npm がすでにキャッシュを選んだ後で
+        // NPM_CONFIG_CACHE を export することになり、プールはこのステップが避けたい遅い出口経由で再ダウンロードしてしまう。
+        // また `if:` が無いと、GitHub ホストのレーンは、どのキャッシュステップも復元しないディレクトリを npm に指定してしまう。
         expect(npmCacheIndex, id).toBeGreaterThanOrEqual(0);
         expect(npmCacheIndex, id).toBeLessThan(installIndex);
         expect(steps[npmCacheIndex]?.if, id).toBe(
@@ -1810,6 +2010,11 @@ describe('e2e workflow', () => {
     // from the retry that only fires when the first attempt failed. Only the
     // first attempt was time-boxed, so a stalling retry held its runner with
     // no ceiling at all, and two legs had no job-level ceiling either.
+    //
+    // 日本語
+    // #12132: 各脚は共有アーカイブを 2 回ダウンロードする —— 1 回目と、1 回目が失敗したときだけ動く再試行。
+    // 時間制限が付いていたのは 1 回目だけだったので、止まった再試行は上限なしにランナーを占有し続け、
+    // さらに 2 つの脚にはジョブレベルの上限も無かった。
     const legs = [
       'e2e-test-linux',
       'e2e-test-macos',
@@ -1825,6 +2030,10 @@ describe('e2e workflow', () => {
       // 60 is the ceiling e2e-test-linux and e2e-interactive-opentui already
       // carried; the other two legs consume the same archive on the same
       // runners, so they get that budget instead of a new number.
+      //
+      // 日本語
+      // 60 は e2e-test-linux と e2e-interactive-opentui がすでに持っていた上限。他の 2 つの脚も同じランナーで
+      // 同じアーカイブを使うので、新しい数値ではなく同じ予算にする。
       for (const leg of legs) {
         expect(yml.jobs[leg]['timeout-minutes'], leg).toBe(60);
       }
@@ -1834,6 +2043,10 @@ describe('e2e workflow', () => {
       // 10 is the value every first-attempt download already pins. Without it
       // the retry — the step that exists precisely because the first attempt
       // misbehaved — was the only unbounded step in the download leg.
+      //
+      // 日本語
+      // 10 は 1 回目のダウンロードがすでに固定している値。これが無いと、再試行 —— まさに 1 回目がおかしくなったときのために
+      // 存在するステップ —— が、ダウンロードの脚で唯一上限の無いステップになっていた。
       for (const leg of legs) {
         const steps = downloads(leg);
         expect(
@@ -1854,6 +2067,10 @@ describe('e2e workflow', () => {
       // reachable. Copying it onto the retry would leave a stalled download
       // invisible: the leg would go on to unpack a missing archive and report
       // a failure with the wrong cause.
+      //
+      // 日本語
+      // 1 回目の continue-on-error があるからこそ再試行に到達できる。それを再試行にもコピーすると、止まったダウンロードが
+      // 見えなくなる: 脚はそのまま存在しないアーカイブを展開しにいき、間違った原因の失敗を報告してしまう。
       for (const leg of legs) {
         const retry = downloads(leg)[1];
         expect(retry.name, leg).toBe('Download build artifact (retry)');
@@ -1868,6 +2085,11 @@ describe('e2e workflow', () => {
       // reserve out of. A later pass that "unifies" these values would move
       // either the producer's ceiling or the retry arithmetic with every
       // other witness green.
+      //
+      // 日本語
+      // 回帰防止。`build` は 30 分の予算でアーカイブを作り、脚は 60 分の予算でそれを使う。そして 60 は、
+      // run-e2e-tests.sh のシャード再試行の予算ゲートが 25 分の予備を差し引く元の数値でもある。
+      // 後の作業でこれらの値を「統一」すると、他の検証はすべて緑のまま、作る側の上限か再試行の計算のどちらかが動いてしまう。
       expect(yml.jobs.build['timeout-minutes']).toBe(30);
       expect(yml.jobs['e2e-test-linux']['timeout-minutes']).toBe(60);
       expect(yml.jobs['e2e-interactive-opentui']['timeout-minutes']).toBe(60);
@@ -1884,6 +2106,11 @@ describe('e2e workflow', () => {
     // hosted VM, 10–17 on a busy pool host, eleven times per run. The `build`
     // job does it once and the legs unpack its archive; these pins keep a leg
     // from quietly growing its own build back.
+    //
+    // 日本語
+    // 以前は各脚が自分のランナーでビルドとバンドルをしていた —— ホスト型 VM で 4〜8 分、混雑したプールホストで 10〜17 分、
+    // それを 1 回の実行で 11 回。今は `build` ジョブが 1 回だけ行い、脚はそのアーカイブを展開する。
+    // これらのピンは、脚がこっそり自前のビルドを復活させるのを防ぐ。
     const build = yml.jobs.build;
     const legs = [
       'e2e-test-linux',
@@ -1897,6 +2124,10 @@ describe('e2e workflow', () => {
       // Hosted ubuntu jobs queued for hours while the pool idled
       // (2026-10-28), so the build rides the exact routing expression every
       // other pool job uses instead of pinning a hosted-only label.
+      //
+      // 日本語
+      // GitHub ホストの ubuntu ジョブがプールの空いている間に何時間も待たされた（2026-10-28）ので、ビルドは
+      // ホスト専用ラベルに固定せず、他のプールジョブと全く同じルーティング式に乗る。
       expect(build['runs-on']).toBe(yml.jobs['e2e-test-linux']['runs-on']);
       expect(String(build['runs-on'])).toContain('ecs-qwen');
       const names = build.steps.map((step) => step.name);
@@ -1909,6 +2140,10 @@ describe('e2e workflow', () => {
       // The same "the install must not build" premise as on the legs: without
       // it the install runs prepare (a full build and bundle) and the explicit
       // build steps below then do it a second time on the critical path.
+      //
+      // 日本語
+      // 脚と同じ「インストールでビルドしてはならない」という前提: これが無いとインストールが prepare（フルビルドとバンドル）を
+      // 実行し、下の明示的なビルドステップがクリティカルパス上で同じことをもう一度行ってしまう。
       const install = build.steps.find(
         (step) => step.name === 'Install dependencies',
       );
@@ -1924,6 +2159,7 @@ describe('e2e workflow', () => {
     it('gates the build like the legs, so a skipped build skips them', () => {
       // The three fork-gated legs carry the build's exact gate; the nightly
       // legs are narrower (schedule/dispatch only), which is a subset.
+      // フォークのゲートを持つ 3 つの脚は、ビルドと全く同じゲートを持つ。夜間の脚はより狭い（schedule/dispatch のみ）ので、その部分集合になる。
       for (const job of [
         'e2e-test-linux',
         'e2e-test-macos',
@@ -1935,6 +2171,11 @@ describe('e2e workflow', () => {
       // pull_request trigger, so the `event_name != 'pull_request' ||`
       // prefix is the only clause that is ever true. Dropping it would skip
       // the build — and every leg behind it — on every real event, green.
+      //
+      // 日本語
+      // 部分文字列ではなく式全体を比較する: このワークフローは pull_request トリガーを宣言していないので、
+      // `event_name != 'pull_request' ||` の接頭部分だけが常に真になる唯一の節である。これを落とすと、
+      // 実際のすべてのイベントでビルド —— とその後ろの全脚 —— がスキップされ、しかも緑になる。
       expect(build.if).toBe(
         "${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}",
       );
@@ -1944,6 +2185,10 @@ describe('e2e workflow', () => {
       // That job has no build step of its own: its tree comes solely from
       // the prepare script that the install runs, so it must not carry the skip
       // the artifact-fed legs carry.
+      //
+      // 日本語
+      // そのジョブには自前のビルドステップが無い: そのツリーはインストールが実行する prepare スクリプトだけから作られるので、
+      // アーティファクトを受け取る脚が持つスキップ指定を持ってはならない。
       const install = yml.jobs['web-shell-browser-regression'].steps.find(
         (step) => step.name === 'Install dependencies',
       );
@@ -1965,6 +2210,7 @@ describe('e2e workflow', () => {
       );
       expect(unpack.run).toContain('.github/scripts/e2e-build-unpack.sh');
       // Unpack before anything runs the CLI, after node_modules exist.
+      // CLI を実行するものより前、かつ node_modules ができた後に展開する。
       expect(names.indexOf('Install dependencies')).toBeLessThan(
         names.indexOf('Unpack build artifact'),
       );
@@ -1980,6 +2226,7 @@ describe('e2e workflow', () => {
     it('keeps the docker sandbox image build on the leg', () => {
       // The image builds inside Docker from the checkout, so it is not part
       // of the archive; the leg still prepares it under the host locks.
+      // イメージはチェックアウトから Docker 内でビルドされるのでアーカイブには含まれない。脚は引き続きホストのロックの下でそれを準備する。
       expect(e2eRunScript).toContain('npm run build:sandbox');
     });
   });
@@ -1992,6 +2239,13 @@ describe('e2e workflow', () => {
     // qwen-autofix.yml already wrap their installs in this exact bounded
     // retry; a regression to a bare unretried install is silent until the next
     // transient reddens a main run, so pin the shape on every install step.
+    //
+    // 日本語
+    // 実行 34700339334 は、テストが走る前にビルドジョブの素の `npm ci` で死んだ —— そのコミットで同じインストールを
+    // 再現すると問題なく通ったので、ツリーでは説明できない一時的な失敗だった —— そして `needs: [build]` の後ろの全脚が道連れになった。
+    // repo-hygiene.yml と qwen-autofix.yml はすでにインストールをこれと全く同じ上限付き再試行で包んでいる。
+    // 再試行なしの素のインストールへの退行は、次の一時的失敗が main の実行を赤くするまで気付かれないので、
+    // すべてのインストールステップでその形を固定する。
     const installSteps = Object.entries(yml.jobs).flatMap(([jobName, job]) =>
       (job.steps ?? [])
         .filter((step) => step.name === 'Install dependencies')
@@ -2002,6 +2256,10 @@ describe('e2e workflow', () => {
       // Six jobs install: the build, the three artifact-fed legs, the
       // nightly legs, and the web-shell browser gate. A new job adding a
       // bare install must fail here, not in a main-branch run.
+      //
+      // 日本語
+      // インストールを行うジョブは 6 つ: ビルド、アーティファクトを受け取る 3 つの脚、夜間の脚、そして web-shell のブラウザゲート。
+      // 素のインストールを追加した新しいジョブは、main ブランチの実行ではなくここで失敗しなければならない。
       expect(installSteps.map(([jobName]) => jobName).sort()).toEqual([
         'build',
         'e2e-interactive-opentui',
@@ -2014,6 +2272,11 @@ describe('e2e workflow', () => {
       // a post-install line appended after `done` must stay green (the repo
       // pins this same recipe in qwen-autofix.yml by fragment), while
       // dropping the loop, the backoff, or the failure exit still reddens.
+      //
+      // 日本語
+      // バイト単位で一致する本文ではなく断片で固定する: 書式だけの書き換えや、`done` の後に追加されたインストール後の行は
+      // 緑のままでなければならない（リポジトリは qwen-autofix.yml でも同じレシピを断片で固定している）。一方で、
+      // ループ・バックオフ・失敗時の exit のどれかを落とすと赤になる。
       for (const [jobName, step] of installSteps) {
         expect(step.run, jobName).toContain('for attempt in 1 2 3; do');
         expect(step.run, jobName).toContain(
@@ -2032,10 +2295,15 @@ describe('e2e workflow', () => {
         // though the recovered job concludes green — the same rule the
         // upload-artifact retry's announce step follows. Deleting the echo
         // from any one copy must red this loop.
+        //
+        // 日本語
+        // ::warning:: があるので、吸収された一時的なインストール失敗は、回復したジョブが緑で終わっても数えられる ——
+        // upload-artifact の再試行の告知ステップと同じルール。どれか 1 つのコピーから echo を消すとこのループが赤になる。
         expect(step.run, jobName).toContain(
           'echo "::warning::corepack pnpm install',
         );
         // The defect under test is a bare `corepack pnpm install` line outside the loop.
+        // テスト対象の不具合は、ループの外にある素の `corepack pnpm install` 行である。
         expect(step.run, jobName).not.toMatch(/^\s*corepack pnpm install/m);
       }
     });
@@ -2053,6 +2321,16 @@ describe('e2e workflow', () => {
     // so an unrecognised shape reddens the suite for a human to judge
     // instead of passing silently. Full-line `#` comments never execute, so
     // a body quoting the recipe in prose is excluded rather than flagged.
+    //
+    // 日本語
+    // 認識できた綴りではなく「言及」があることで安全側に失敗させる: シェルで 1 つのコマンドを書く方法は正規表現で
+    // 列挙しきれない。以前の正規表現の組は、何らかの再試行ループを含む本文全体を免除していたため、末尾の素のインストールが
+    // その免除に便乗できた。また行頭で始まるインストールしか見ていなかったので、`cd … && pnpm install` や
+    // `time pnpm install` は見えなかった。免除は行の形をキーにし、ステップ名は決してキーにしない: 名前をキーにすると、
+    // 固定済みの 6 つの本文が丸ごと免除され、`done` の後に追加された素のインストールが、本文を一度も読まれないまま
+    // ステップの名前に便乗してしまう。`pnpm install` に言及する実行可能な行はすべて、上で固定した 2 つの再試行ループの行の
+    // どちらかで始まることを要求する。これにより、認識できない形は黙って通らず、スイートを赤にして人間の判断に回す。
+    // 行全体が `#` コメントの行は実行されないので、レシピを文章として引用している本文はフラグを立てずに除外する。
     const retriedInstallLines = [
       'if corepack pnpm install --frozen-lockfile --prefer-offline --reporter=append-only; then',
       'echo "::warning::corepack pnpm install',
@@ -2081,6 +2359,10 @@ describe('e2e workflow', () => {
       // The name-keyed collection above misses an install hiding under any
       // other step name — repo-hygiene.yml and qwen-autofix.yml call theirs
       // 'Install dependencies and build' — so scan the command itself.
+      //
+      // 日本語
+      // 上の名前をキーにした収集は、他のステップ名の下に隠れたインストールを見逃す —— repo-hygiene.yml と
+      // qwen-autofix.yml はそれを 'Install dependencies and build' と呼んでいる —— ので、コマンド自体を走査する。
       expect(findUnretriedInstalls(yml.jobs)).toEqual([]);
     });
 
@@ -2092,6 +2374,13 @@ describe('e2e workflow', () => {
       // and `build` is overridden by a copy carrying a bare install appended
       // after `done` — the shape a name-keyed exemption pardons unread. A
       // comment-only mention stays unflagged because it never executes.
+      //
+      // 日本語
+      // それぞれの人工的な本文は、古い正規表現の組をすり抜けたものである —— 末尾の素のインストールを免除してしまうループが
+      // 報告された抜け道で、残りはインストールの行頭がそもそもインストールで始まらない。実際の本文も自分のキーで
+      // 一緒に検査し、許可リストがちょうど 2 つの再試行付きの行を認識することを固定する。また `build` は、
+      // `done` の後に素のインストールを追加したコピーで上書きしている —— 名前をキーにした免除なら読まずに見逃す形である。
+      // コメントだけの言及は実行されないので、フラグは立たないままである。
       const jobs = {
         ...Object.fromEntries(
           installSteps.map(([jobName, step]) => [jobName, { steps: [step] }]),

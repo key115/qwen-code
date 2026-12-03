@@ -46,6 +46,19 @@ import { isRecord } from '../../utils/markdownUtils.js';
 import { countResumeEntryItems } from './resume-read-budget.js';
 import type { AppendChannelLease } from './append-coordinator.js';
 
+// 【補足】このファイルの役割: 1 セッション分の会話履歴をトランスクリプト（JSONL ファイル）へ書き込む
+// SessionTranscriptWriter と、実行時メッセージ（Message）を保存用の形（TranscriptMessage）に変換する関数群。
+// - 実行時の Message[] を受け取り、保存すべきものだけに絞り（isLoggableMessage）、書き込み済みの UUID を除き、
+//   parentUuid（親メッセージ）を付けて親子チェーンとして追記する
+// - タイトル・最後のプロンプト・タグ・作業ディレクトリ等のメタデータをメモリに保持し、ファイル末尾へ書き直す
+//   （session-catalog.ts が末尾 64KiB だけ読んで一覧表示できるようにするため）
+// - 最初の実メッセージが来るまではファイルを作らず、エントリをバッファする（「実体化（materialize）」の遅延）
+// - 書き込み操作はすべて enqueueOperation() で直列化される
+// 生成・管理は store.ts の TranscriptStore が行い、利用側は writer-handle.ts の TranscriptWriterHandle 経由で呼ぶ。
+// 実際のファイル追記は AppendChannelLease（append-coordinator.ts / append-channel.ts）が担当する。
+
+// 【補足】Writer 生成時の引数。channel=書き込み先ファイルの追記チャネル、cwd/entrypoint/version 等は
+// 各メッセージに刻印される実行コンテキスト。
 export interface SessionTranscriptWriterOptions {
   channel: AppendChannelLease;
   sessionId: string;
@@ -63,18 +76,26 @@ export interface RelocateSessionTranscriptOptions {
   readonly worktreeSession: TranscriptWorktreeSession | null;
 }
 
+// 【補足】relocate() 時に呼び出し側（store.ts の relocateWriter）が渡すコールバックの型。
+// 移動先のチャネル確保とファイル移動を行い、新しいチャネルを返す。
+// sourceFileMayBeMissing=true は「まだ実体化前なので移動元ファイルが無くてもよい」という意味。
 export type PrepareTranscriptRelocation = (
   sourceFilePath: string,
   targetFilePath: string,
   sourceFileMayBeMissing: boolean,
 ) => Promise<AppendChannelLease>;
 
+// 【補足】active-leaf（現在の会話の末端メッセージ）記録のオプション。explicit=ユーザー操作（巻き戻し等）による明示的な指定、
+// rewound=巻き戻しによるもの、durable=即座にディスクへ確定させる（バッチ待ちしない）。
 export interface RecordActiveLeafOptions {
   explicit: boolean;
   rewound?: boolean;
   durable?: boolean;
 }
 
+// 【補足】Writer がメモリに保持するメタデータのスナップショット。resume 時の復元（hydrateSessionMetadata）や
+// fork 時のコピー（createForkSnapshot）で使う。`ContentReplacementEntry['replacements'][number]` は
+// 「replacements 配列の要素の型」を取り出すインデックスアクセス型。
 export interface SessionWriterMetadataSnapshot {
   readonly customTitle?: string;
   readonly aiTitle?: string;
@@ -93,6 +114,8 @@ export interface SessionWriterForkSnapshot
   readonly transcriptChain: readonly TranscriptMessage[];
 }
 
+// 【補足】projectMessagesForTranscript() の入力。startingParentUuid=最初のメッセージの親、
+// preserveTimestamps=元のタイムスタンプを残すか（fork では true、通常書き込みでは現在時刻で上書き）。
 export interface TranscriptMessageProjectionOptions {
   readonly sessionId: string;
   readonly cwd: string;
@@ -112,11 +135,14 @@ export interface TranscriptMessageProjection {
   readonly latestCompactBoundaryUuid?: string;
 }
 
+// 【補足】ストリーミング中の assistant メッセージ断片（stop_reason がまだ無いもの）の保留バッファ。
+// 最終的な assistant メッセージが来るまで書き込みを保留する（下の stageAssistantFragmentsForInsert 参照）。
 interface PendingAssistantFragments {
   messages: Message[];
   startingParentUuid: string | null;
 }
 
+// 【補足】タスクの進捗通知など、一時的で保存不要な system メッセージの subtype。
 const TRANSIENT_TASK_SYSTEM_SUBTYPES = new Set([
   'task_started',
   'task_progress',

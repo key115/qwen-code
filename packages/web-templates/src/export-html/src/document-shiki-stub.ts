@@ -25,6 +25,25 @@
  * delete the `stripDocumentDeadModules` plugin in `build.mjs` instead of making
  * this stub work — and re-measure the runtime budget, because doing so puts
  * those megabytes back into every exported file.
+ *
+ * 日本語
+ * `/export html` 用ドキュメントバンドルで `shiki`（シンタックスハイライター）をビルド時に差し替えるスタブ。
+ *
+ * ドキュメント用レンダラーは `WebShellTranscript` を `renderMode="document"` で動かし、
+ * `packages/web-shell/client/components/messages/Markdown.tsx` の `CodeBlock` はこのモードでは
+ * ハイライターに触れる前に return して、全フェンスを素の `<pre>` で描画する。したがって Shiki は
+ * エクスポートでは到達不能なコードだが、`codeHighlighter.ts` から静的 import されているため
+ * esbuild は取り除けない。インライン化されたランタイムの中で最大の入力だった（圧縮前ソース約 9.7 MB。
+ * Shiki 同梱の全文法・全テーマと、インライン化された Oniguruma（正規表現エンジン）の WASM を含む）。
+ * そもそもエクスポートの CSP（`script-src 'nonce-…'`、`'wasm-unsafe-eval'` 無し）では、
+ * その WASM エンジンは起動自体がブロックされる。
+ *
+ * `packages/web-templates/src/export-html/build.mjs` が `shiki` と `@shikijs/*` をこのモジュールに
+ * 解決させ、esbuild の metafile から Shiki の入力がバンドルに入っていないことを検証する。
+ *
+ * 実行時にこれを呼ぶものは無い。ドキュメントモードで本当にハイライトが必要になったら、
+ * このスタブを動かすのではなく `build.mjs` の `stripDocumentDeadModules` プラグインを削除すること。
+ * その際はランタイムのサイズ予算も測り直すこと（全エクスポートファイルに数 MB が戻るため）。
  */
 export function createHighlighter(): Promise<never> {
   return Promise.reject(

@@ -4,6 +4,11 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import process from 'node:process';
 
+// 【補足】このファイルの役割: @qwen-code/web-templates パッケージのビルド入口（package.json の build から実行）。
+// src/insight/build.mjs と src/export-html/build.mjs をそれぞれ子プロセス（node）として並列実行し、
+// src/generated/ に「HTML/JS/CSS を文字列として埋め込んだ TS モジュール」を生成させる。
+// 生成物は src/index.ts から再エクスポートされ、CLI（packages/cli）が利用する。
+
 const assetsDir = join(dirname(fileURLToPath(import.meta.url)), 'src');
 
 await mkdir(join(assetsDir, 'generated'), { recursive: true });
@@ -21,10 +26,13 @@ const assetBuilds = [
   },
 ];
 
+// 【補足】子プロセスを起動し、終了コード 0 なら resolve、それ以外や起動失敗なら reject する
+// Promise を返す。stdio: 'inherit' で子の出力をそのまま親のコンソールに流す。
 const runCommand = ({ command, args, cwd, label }) =>
   new Promise((resolve, reject) => {
     const useShell = process.platform === 'win32';
     // On Windows, quote the command path to handle spaces (e.g., "C:\Program Files\nodejs\node.exe")
+    // Windows ではパスに空白が含まれる場合に備えてコマンドパスを引用符で囲む（例: "C:\Program Files\nodejs\node.exe"）。
     const quotedCommand = useShell ? `"${command}"` : command;
 
     const child = spawn(quotedCommand, args, {

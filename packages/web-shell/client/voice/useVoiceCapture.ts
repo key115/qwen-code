@@ -22,6 +22,7 @@ import {
 } from './capture-utils';
 
 // Re-exported: existing callers and tests import it from this module.
+// 再エクスポート: 既存の呼び出し元やテストがこのモジュールから import しているため。
 export { toVoiceWebSocketUrl };
 
 /**
@@ -30,6 +31,21 @@ export { toVoiceWebSocketUrl };
  * browser-to-daemon transport; transcription stays server-side. The bearer
  * subprotocol is verified by the daemon's ACP upgrade listener in
  * `serve/acp-http/index.ts`.
+ *
+ * 日本語
+ * ブラウザで 16 kHz モノラルの PCM を録音し、録音開始時に選ばれた（以後変わらない）ワークスペース
+ * 所有者へストリーム送信する。認証情報はブラウザ→デーモン間の通信にだけ使われ、文字起こしは
+ * サーバー側で行う。bearer サブプロトコルはデーモンの ACP アップグレードリスナー
+ * （`serve/acp-http/index.ts`）が検証する。
+ * 【補足】この JSDoc はモジュール全体（useVoiceCapture フック）の説明だが、位置の都合で直後の
+ * VoiceCaptureStatus 型に付いている。状態遷移の基本形:
+ *   idle → connecting（マイク取得・WebSocket 接続中）→ recording（録音・送信中）
+ *        → transcribing（停止して最終結果待ち）→ idle（onFinal で結果通知）
+ *   どこからでも失敗すれば error、abort() で idle に戻る。error から再度 start() できる。
+ * WebSocket のやり取り（JSON 制御メッセージ + バイナリ PCM）:
+ *   送信: {type:'start'} → PCM バイナリ… → {type:'stop'}（確定）または {type:'abort'}（破棄）
+ *   受信: {type:'interim', text}（途中結果）/ {type:'final', text}（確定）/ {type:'error', message}
+ * 呼び出し元: voice/VoiceButton.tsx。
  */
 export type VoiceCaptureStatus =
   | 'idle'
@@ -38,11 +54,14 @@ export type VoiceCaptureStatus =
   | 'transcribing'
   | 'error';
 
+// 【補足】送信先。ownerKey は所有者（ワークスペース+セッション）の識別キー、streamPath は
+// WebSocket のパス（例: 'voice/stream' や 'workspaces/<id>/voice/stream'）。
 export interface VoiceCaptureTarget {
   ownerKey: string;
   streamPath: string;
 }
 
+// 【補足】最終結果を受け取る前に WebSocket が閉じたときの close コードと理由。
 export interface VoiceUnexpectedClose {
   code: number;
   reason: string;
@@ -52,7 +71,7 @@ export interface UseVoiceCaptureOptions {
   baseUrl: string;
   token?: string;
   target: VoiceCaptureTarget | undefined;
-  /** Called with the final transcript (may be empty). */
+  /** Called with the final transcript (may be empty). （確定した文字起こし結果で呼ばれる。空文字のこともある） */
   onFinal: (text: string) => void;
   onError?: (message: string) => void;
   onUnexpectedClose?: (event: VoiceUnexpectedClose) => void;
@@ -61,7 +80,7 @@ export interface UseVoiceCaptureOptions {
 export interface UseVoiceCaptureReturn {
   status: VoiceCaptureStatus;
   interimText: string;
-  /** Recent input level, 0..1, for a live meter. */
+  /** Recent input level, 0..1, for a live meter. （直近の入力音量 0〜1。音量メーター表示用） */
   audioLevel: number;
   errorMessage: string | undefined;
   start: () => void;
@@ -73,6 +92,11 @@ export interface UseVoiceCaptureReturn {
    * is pending the final transcript is delivered only through this promise —
    * `onFinal` is suppressed so the caller owns insertion (e.g. a send that
    * must include the dictation).
+   *
+   * 日本語
+   * 進行中の録音を停止し、サーバーが確定した時点の最終結果で解決する（待機中・空・失敗・中断時は ''）。
+   * flush の処理中は最終結果をこの Promise 経由でのみ渡す。呼び出し側が挿入を担当できるよう
+   * `onFinal` は抑制される（例: 音声入力の内容を含めて送信したい場合）。
    */
   flush: () => Promise<string>;
 }
@@ -81,9 +105,18 @@ const SAMPLE_RATE = 16_000;
 const FRAME_SIZE = 4096;
 const START_TIMEOUT_MS = 60_000;
 const TRANSCRIPTION_TIMEOUT_MS = 60_000;
+// 【補足】定数:
+//   SAMPLE_RATE      … ASR サーバーが要求するサンプリングレート（16kHz）
+//   FRAME_SIZE       … ScriptProcessor が 1 回に渡すサンプル数（16kHz で約 256ms）
+//   START_TIMEOUT_MS … 録音開始（マイク許可＋接続）を待つ上限
+//   TRANSCRIPTION_TIMEOUT_MS … サーバー応答（途中結果・最終結果）を待つ上限
+//   MAX_BUFFERED_PCM_BYTES … WebSocket 接続前に録れた音声を一時保管する上限
+//     （16000 サンプル × 2 バイト × 60 秒 ≒ 1.9MB）。接続を待つ間の発話も取りこぼさないためのバッファ。
 const MAX_BUFFERED_PCM_BYTES =
   SAMPLE_RATE * Int16Array.BYTES_PER_ELEMENT * (START_TIMEOUT_MS / 1000);
 
+// 【補足】録音 1 回分のブラウザ資源。cleanup() でまとめて解放する。
+// 音声経路: マイク(MediaStream) → source → processor（PCM 化して送信）→ sink（音量 0）→ スピーカー出力
 interface CaptureResources {
   ws?: WebSocket;
   stream?: MediaStream;
@@ -92,11 +125,17 @@ interface CaptureResources {
   // ScriptProcessorNode (not AudioWorklet): the Web Shell CSP `script-src`
   // omits `blob:`, which blocks a Blob-URL worklet module. ScriptProcessor
   // needs no module load, so it sidesteps CSP entirely.
+  // AudioWorklet ではなく ScriptProcessorNode を使う理由: Web Shell の CSP（コンテンツセキュリティ
+  // ポリシー）の `script-src` に `blob:` が含まれないため、Blob URL で読み込む worklet モジュールは
+  // ブロックされる。ScriptProcessor はモジュール読み込みが不要なので CSP を完全に回避できる。
   processor?: ScriptProcessorNode;
   sink?: GainNode;
   transcribeTimeout?: ReturnType<typeof setTimeout>;
 }
 
+// 【補足】録音開始時点の情報を固定した「スナップショット」。録音中に props（target やコールバック）が
+// 変わっても、この録音は開始時の送信先・コールバックで完結させる。generation と組み合わせて、
+// 非同期コールバックが「今の録音」のものかを判定する（snapshotIsCurrent）。
 interface CaptureSnapshot {
   generation: number;
   ownerKey: string;
@@ -106,12 +145,16 @@ interface CaptureSnapshot {
   onUnexpectedClose?: (event: VoiceUnexpectedClose) => void;
 }
 
+// 【補足】flush() 待ちの状態。Promise と、それを外から解決するための resolve 関数、タイムアウトを保持する。
 interface PendingFlush {
   promise: Promise<string>;
   resolve: (text: string) => void;
   timeout?: ReturnType<typeof setTimeout>;
 }
 
+// 【補足】音声録音・送信を管理する React フック。状態（status 等）は useState で UI に公開し、
+// 非同期コールバックから即座に参照したい値は useRef に持つ（useState の値はクロージャに古い値が
+// 残るため、statusRef のように ref と二重管理している）。
 export function useVoiceCapture({
   baseUrl,
   token,
@@ -126,6 +169,12 @@ export function useVoiceCapture({
   const [errorMessage, setErrorMessage] = useState<string>();
   const availability = useDaemonAvailabilityController();
 
+  // 【補足】ref の役割:
+  //   generationRef        … 録音ごと・cleanup ごとに増える世代番号（古い非同期処理の無効化）
+  //   stopWhenConnectedRef … 接続中に停止要求が来たことを記録し、接続完了時に即確定させる
+  //   statusRef            … status の最新値（非同期コールバック用）
+  //   snapshotRef          … 現在の録音のスナップショット（無ければ録音していない）
+  //   flushRef             … 進行中の flush()
   const resourcesRef = useRef<CaptureResources>({});
   const mountedRef = useRef(true);
   const generationRef = useRef(0);
@@ -146,6 +195,7 @@ export function useVoiceCapture({
     resources.transcribeTimeout = undefined;
   }, []);
 
+  // 【補足】待っている flush() があれば text で解決して片付ける。
   const settleFlush = useCallback((text: string) => {
     const pending = flushRef.current;
     if (!pending) return;
@@ -154,6 +204,8 @@ export function useVoiceCapture({
     pending.resolve(text);
   }, []);
 
+  // 【補足】音声系の資源だけを解放する（WebSocket は残す）。マイクのトラックを stop() しないと
+  // ブラウザのマイク使用中表示が消えない。
   const teardownAudio = useCallback(() => {
     const resources = resourcesRef.current;
     if (resources.processor) resources.processor.onaudioprocess = null;
@@ -166,6 +218,7 @@ export function useVoiceCapture({
         node?.disconnect();
       } catch {
         // Best-effort browser resource cleanup.
+        // ブラウザ資源の解放はベストエフォート（失敗しても無視）。
       }
     }
     resources.stream?.getTracks().forEach((track) => track.stop());
@@ -179,6 +232,8 @@ export function useVoiceCapture({
     resources.context = undefined;
   }, []);
 
+  // 【補足】録音に関する資源をすべて解放する。世代番号を進めるので、実行中の非同期処理は以後無視される。
+  // WebSocket はハンドラーを外してから close するので、この close で onclose（エラー扱い）は呼ばれない。
   const cleanup = useCallback(() => {
     generationRef.current++;
     snapshotRef.current = undefined;
@@ -195,11 +250,13 @@ export function useVoiceCapture({
         resources.ws.close();
       } catch {
         // Best-effort browser resource cleanup.
+        // ブラウザ資源の解放はベストエフォート（失敗しても無視）。
       }
       resources.ws = undefined;
     }
   }, [clearTranscribeTimeout, teardownAudio]);
 
+  // 【補足】そのスナップショットが今も有効な録音か（マウント中・世代一致・同一オブジェクト）。
   const snapshotIsCurrent = useCallback(
     (snapshot: CaptureSnapshot): boolean =>
       mountedRef.current &&
@@ -208,6 +265,8 @@ export function useVoiceCapture({
     [],
   );
 
+  // 【補足】失敗処理: 資源を解放し、flush 待ちを '' で解決し、error 状態とメッセージを設定する。
+  // デーモンに到達できないエラーは統一メッセージに置き換える（voice-error.ts で翻訳される）。
   const fail = useCallback(
     (error: unknown, snapshot: CaptureSnapshot) => {
       if (!snapshotIsCurrent(snapshot)) return;
@@ -228,6 +287,7 @@ export function useVoiceCapture({
     [applyStatus, cleanup, settleFlush, snapshotIsCurrent],
   );
 
+  // 【補足】正常完了処理: 最終結果 text で flush 待ちを解決し、idle に戻して onFinal を呼ぶ。
   const finishWith = useCallback(
     (text: string, snapshot: CaptureSnapshot) => {
       if (!snapshotIsCurrent(snapshot)) return;
@@ -241,11 +301,15 @@ export function useVoiceCapture({
       // A pending flush owns the transcript: its caller inserts the text
       // (e.g. into the composer right before a send), so onFinal must not
       // insert it a second time.
+      // flush 待ちがある場合、文字起こし結果の所有者はその flush。呼び出し側が文字を挿入する
+      // （例: 送信直前に入力欄へ）ので、onFinal で 2 回目の挿入をしてはならない。
       if (!flushing) snapshot.onFinal(text);
     },
     [applyStatus, cleanup, settleFlush, snapshotIsCurrent],
   );
 
+  // 【補足】録音を破棄する。接続中ならサーバーに {type:'abort'} を送って文字起こしを中止させ、
+  // エラー表示も含めて idle に戻す。
   const abort = useCallback(() => {
     const resources = resourcesRef.current;
     if (resources.ws?.readyState === WebSocket.OPEN) {
@@ -253,6 +317,7 @@ export function useVoiceCapture({
         resources.ws.send(JSON.stringify({ type: 'abort' }));
       } catch {
         // The socket may have closed between the readyState check and send.
+        // readyState の確認から send までの間にソケットが閉じている可能性がある。
       }
     }
     cleanup();
@@ -264,6 +329,8 @@ export function useVoiceCapture({
     setErrorMessage(undefined);
   }, [applyStatus, cleanup, settleFlush]);
 
+  // 【補足】録音を止めて確定させる: マイクを解放して transcribing 状態にし、{type:'stop'} を送って
+  // 最終結果を待つ。一定時間内に final が来なければタイムアウト失敗にする。
   const finalize = useCallback(
     (ws: WebSocket, snapshot: CaptureSnapshot) => {
       teardownAudio();
@@ -293,6 +360,8 @@ export function useVoiceCapture({
     ],
   );
 
+  // 【補足】送信先（所有者・パス）が変わったら、進行中の録音は破棄し、そうでなければ表示状態をリセットする。
+  // 別のワークスペース/セッションへ音声が混ざって送られるのを防ぐ。
   const targetIdentity = target
     ? JSON.stringify([target.ownerKey, target.streamPath])
     : undefined;
@@ -309,6 +378,14 @@ export function useVoiceCapture({
     }
   }, [abort, applyStatus, targetIdentity]);
 
+  // 【補足】録音開始。手順:
+  //   1. idle/error 以外なら何もしない。スナップショットを作り connecting にする。
+  //   2. デーモン到達可能性・getUserMedia の有無（非セキュアコンテキストでは使えない）を確認。
+  //   3. 16kHz の AudioContext を作る（ブラウザが別レートを強制したらエラー）。
+  //   4. 開始タイムアウトを仕掛け、非同期でマイク許可を取りつつ AudioContext の resume を待つ。
+  //   5. 音声経路を組み、WebSocket を開く。接続前に録れた PCM は bufferedPcm に貯める。
+  //   6. onopen で {type:'start'} とバッファ済み PCM を送り recording へ。以後は録音しながら送信。
+  //   7. onmessage で interim/final/error を処理、onclose（最終結果前）は失敗として扱う。
   const start = useCallback(() => {
     if (
       !target ||
@@ -400,6 +477,8 @@ export function useVoiceCapture({
         const processor = context.createScriptProcessor(FRAME_SIZE, 1, 1);
         // ScriptProcessor fires only while connected to a destination. A muted
         // gain node keeps the microphone out of the speakers.
+        // ScriptProcessor は出力先（destination）に接続されている間しか発火しない。
+        // 音量 0 の gain ノードを挟むことで、マイク音声がスピーカーから出ないようにする。
         const sink = context.createGain();
         sink.gain.value = 0;
         resourcesRef.current.source = source;
@@ -417,6 +496,8 @@ export function useVoiceCapture({
         let bufferedPcmBytes = 0;
         let streamStarted = false;
 
+        // 【補足】FRAME_SIZE サンプルごとに呼ばれる。PCM16 に変換して、接続済みなら即送信、
+        // 未接続ならバッファに貯める（上限を超えたら失敗）。
         processor.onaudioprocess = (event: AudioProcessingEvent) => {
           if (!snapshotIsCurrent(snapshot)) return;
           const { pcm, level } = floatToPcm16(
@@ -437,6 +518,7 @@ export function useVoiceCapture({
             bufferedPcmBytes += pcm.byteLength;
           }
         };
+        // 【補足】接続中に既に停止要求が来ていれば、音声経路をつながず録音しない。
         if (!stopWhenConnectedRef.current) {
           source.connect(processor);
           processor.connect(sink);
@@ -449,6 +531,7 @@ export function useVoiceCapture({
               ws.close();
             } catch {
               // The stale socket may already be closed.
+              // 古くなったソケットは既に閉じている可能性がある。
             }
             return;
           }
@@ -463,6 +546,7 @@ export function useVoiceCapture({
             finalize(ws, snapshot);
             return;
           }
+          // 【補足】録音中にサーバーから何の応答も無い場合の監視。メッセージを受信するたびに解除される。
           resourcesRef.current.transcribeTimeout = setTimeout(() => {
             if (
               snapshotIsCurrent(snapshot) &&
@@ -505,9 +589,14 @@ export function useVoiceCapture({
 
         ws.onerror = () => {
           // The close event carries the useful code and reason.
+          // 有用なコードと理由は close イベントに含まれるので、ここでは何もしない。
         };
         ws.onclose = (event) => {
           // A close before a final result is never successful completion.
+          // 最終結果より前の切断は、決して正常完了ではない。
+          // 【補足】4000 未満（標準の close コード）かつ 1013（混雑）以外なら、デーモン自体が落ちて
+          // いないか到達可能性チェックを走らせる。コード 0 は異常切断 1006 として扱う。
+          // 1013 は理由文字列をそのまま（無ければ定型文を）エラーメッセージにする。
           if (
             !snapshotIsCurrent(snapshot) ||
             !(
@@ -526,6 +615,7 @@ export function useVoiceCapture({
             snapshot.onUnexpectedClose?.({ code, reason });
           } catch {
             // An observer must not prevent capture cleanup.
+            // 監視側のコールバックが例外を投げても、録音の後片付けを妨げてはならない。
           }
           fail(
             code === 1013
@@ -556,6 +646,10 @@ export function useVoiceCapture({
     token,
   ]);
 
+  // 【補足】録音停止（確定）。
+  //   - WebSocket が開いていて録音中なら finalize() で最終結果を待つ。
+  //   - まだ接続中なら、マイクを止めて「接続したら即確定」フラグを立てる（それまでの音声は送られる）。
+  //   - それ以外（録音していない等）は abort()。
   const stop = useCallback(() => {
     const snapshot = snapshotRef.current;
     const ws = resourcesRef.current.ws;
@@ -586,6 +680,13 @@ export function useVoiceCapture({
     // needs its own bound. Route the expiry through fail() like the regular
     // transcribe timeout: the send proceeds without the dictation, but the
     // user sees why instead of a silent abort that also clears the error.
+    //
+    // 日本語
+    // 接続中に stop() すると開始タイムアウトが解除されるため、flush には独自の上限時間が必要。
+    // 期限切れは通常の文字起こしタイムアウトと同じく fail() を通す。送信は音声入力の内容なしで進むが、
+    // エラーまで消してしまう無言の中断ではなく、ユーザーに理由が見えるようにする。
+    // 【補足】`let resolve!: ...` の `!` は「後で必ず代入される」と型チェッカーに伝える確定代入アサーション。
+    // Promise のコンストラクタ内で resolve を外へ取り出す定番パターン（Java の CompletableFuture に近い使い方）。
     pending.timeout = setTimeout(() => {
       const snapshot = snapshotRef.current;
       if (snapshot) fail('Transcription timed out.', snapshot);
@@ -595,6 +696,8 @@ export function useVoiceCapture({
     return promise;
   }, [fail, settleFlush, stop]);
 
+  // 【補足】デーモンの到達可能性を購読し、録音中に到達不能になったら失敗させる。
+  // アンマウントや availability の切り替え時は購読解除し、録音中なら破棄する。
   useEffect(() => {
     const unsubscribe = availability?.subscribe(() => {
       const snapshot = snapshotRef.current;
@@ -608,6 +711,7 @@ export function useVoiceCapture({
     };
   }, [availability, abort, fail]);
 
+  // 【補足】アンマウント時は flush 待ちを '' で解決し、資源をすべて解放する。
   useEffect(() => {
     mountedRef.current = true;
     return () => {
