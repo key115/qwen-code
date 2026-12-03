@@ -25,6 +25,14 @@
 // 除外リストを人が覚えて追加することに頼らず、含めた全ファイルが本番コードから到達でき、到達できるファイルが漏れていないことを検証する。
 // 実際の作業ツリーをたどるので完全なチェックアウトが必要。
 // 部分クローンでは製品に問題がなくてもこのテストは失敗する。
+//
+// 【補足】このファイルの役割: stale-bundle.ts が計算する「レビュー用ソースのダイジェスト（SHA-256）」の対象範囲を検証するテスト。
+// stale-bundle.ts は、/review が実行するビルド済みバンドル（dist/cli.js）が作業ツリーのレビュー用ソースからビルドされたものかを、
+// packages/cli/src/commands/review/ 配下などのソースのハッシュで判定し、古ければ警告する。対象の絞り込みには
+// DIGESTED_EXTENSIONS（拡張子の許可リスト。.DS_Store などはここで落ちる）、NOT_BUNDLED_RE（.test. / .spec. のファイル名）、
+// NOT_BUNDLED_DIR（__fixtures__ / __snapshots__）、NOT_BUNDLED_FILE（test-utils.ts）を使う。このテストは、それらで選んだ集合が
+// 「review.ts から import をたどって到達できるファイル（＝esbuild がバンドルに入れるもの）」と一致することを、
+// 簡易的な import スキャナー（localImports()）で双方向に検証する。
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
@@ -52,6 +60,8 @@ import {
 } from './stale-bundle.js';
 import { stripComments } from './js-source.js';
 
+// 【補足】import.meta.dirname は ESM で現在のファイルのディレクトリを表す（CommonJS の __dirname 相当）。
+// lib/ から 6 階層上がリポジトリのルート。
 const repoRoot = resolve(
   import.meta.dirname,
   '..',
@@ -72,6 +82,8 @@ const reviewDir = join(
 
 /** Every file under `dir`, tests and fixtures included. */
 // テストやフィクスチャを含む dir 配下の全ファイル。
+// 【補足】function* はジェネレーター関数で、yield で 1 件ずつ値を返す（Java の Iterator を手書きせずに書ける）。
+// yield* は再帰呼び出しの結果をそのまま流す。呼び出し側は [...allFiles(dir)] で配列にしている。
 function* allFiles(dir: string): Generator<string> {
   for (const e of readdirSync(dir, { withFileTypes: true })) {
     const full = join(dir, e.name);
@@ -100,6 +112,8 @@ function isTypeOnlyClause(clause: string): boolean {
   return /^\s*type\s+(?:[{*]|[A-Za-z_$][\w$]*\s*$)/.test(clause);
 }
 
+// 【補足】isTest はテストファイル名（.test. / .spec.）、isFixture は review/ からの相対パスのどこかに
+// __fixtures__ などの除外ディレクトリを含むかを判定する。stale-bundle.ts の除外規則をそのまま使う。
 const isTest = (f: string) => NOT_BUNDLED_RE.test(basename(f));
 const isFixture = (f: string) =>
   relative(reviewDir, f)
@@ -134,6 +148,9 @@ function localImports(f: string): string[] {
   // 一方、文全体が型専用なら esbuild が完全に消すため数えない。
   // 指定子単位の type は文が残るので経路になる。
   // 詳細は isTypeOnlyClause を参照する。
+  // 【補足】3 つの正規表現: (1) `import/export … from '<相対パス>'`（m[2] が節、m[3] が指定子）、
+  // (2) `import('<相対パス>')` の動的 import、(3) `import '<相対パス>'` の副作用 import。いずれも '.' で始まる単一引用符の相対パスだけを対象とし、
+  // パッケージ名の import（外部依存）は数えない。
   for (const m of src.matchAll(
     /\b(import|export)\b([^;'"]*)\bfrom\s+'(\.[^']+)'/g,
   )) {
@@ -208,6 +225,8 @@ describe('the staleness digest covers only what the bundle can contain', () => {
   // 全サブコマンドを登録する review.ts はこのディレクトリの外にあり、初稿のように除くと各コマンドがテスト専用に見える。
   // 探索の起点は review/ と review.ts。
   // その範囲外からレビュー用ライブラリを参照するようになったら、到達不能の指摘を採用する前に探索範囲を広げる。
+  // 【補足】キューを使った幅優先探索（BFS）。review.ts から始め、localImports() で得た依存を順に追加し、
+  // 訪問済み（reachable に入っているもの）は飛ばす。結果は本番から到達可能な全ファイルの集合。
   const reachable = new Set<string>();
   {
     const queue = [join(reviewDir, '..', 'review.ts')];
@@ -253,6 +272,8 @@ describe('the staleness digest covers only what the bundle can contain', () => {
     });
     afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
+    // 【補足】一時ディレクトリに `<statement> from './b.js';` だけを書いた a.ts を作り、localImports() が b.ts への経路を
+    // 返すかどうかを調べるヘルパー。戻り値が [b] なら経路あり、[] なら経路なし。
     const edgesOf = (statement: string): string[] => {
       const importer = join(dir, 'a.ts');
       writeFileSync(importer, `${statement} from './b.js';\n`);

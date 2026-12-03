@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: FG6e「切断した SSE 観測者が、ツールを再実行せずに再開できる」ゲートのドライバースクリプト。
+// HostedWorkspaceToolTurnIT.disconnectedObserversResumeWithoutReplayingTheToolOnMySql()（Java）が
+// runDriver(["sse-gap"], "sse-gap") で起動する。Java 側の HostedSseGapProbe（statusGateUrl の /sse-gap/{phase}）が
+// daemon のイベントを Spring のストアへ中継（relay）し、終端イベントの書き込みを release まで保留する。
+// 流れ:
+// 1. 最初の観測者（public 面と web 面の SSE）を接続し、編集ツール（edit: proof.txt の x → xx）の実行中に
+//    （hosted-file-read-gate.mjs の read-gate で読み取りを止めて）切断する。
+// 2. ツールとターンを完了させ、切断時点の最後の sequence から 2 番目の観測者で再接続（カーソル再開）する。
+// 3. 再開した観測者が欠落・重複なく残りのイベントを受け取り、全フレームが DB（SQL 台帳）の射影と完全一致すること、
+//    REST のイベント一覧・WebShell のトランスクリプトとも一致すること、モデル呼び出しは 2 回・Broker 操作は各 1 回
+//    （再接続で推論やツールが再実行されていない）ことを確認する。
+// 成功時は HOSTED_SSE_GAP_OK と <config>.results を出力する。
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -40,6 +52,8 @@ const headers = {
   'Content-Type': 'application/json',
 };
 
+// 【補足】privateJson: daemon（非公開の Harness API）を呼ぶヘルパー。api: Spring 側の公開 API（テナントヘッダー付き）を呼ぶ。
+// evidence: Java の HostedSseGapProbe に段階（start / entered / held / finished / release / ledger）を通知し結果を得る。
 async function privateJson(route: string, body?: unknown, expected = 200) {
   const response = await cli.request(route, {
     method: body === undefined ? 'GET' : 'POST',
@@ -78,6 +92,9 @@ async function evidence(phase: string, body = {}) {
   return JSON.parse(text);
 }
 
+// 【補足】Broker 用の中継プロキシ（ストアは daemon から直接 Spring に繋ぐ）。操作名を operations に記録し、
+// start 操作（ツール実行開始）の直前に proof.txt.read-gate を作って、ワーカー内の edit ツールの読み取りを止める。
+// 応答は 200 固定のヘッダーで返す（上流ヘッダーは中継しない）。
 const proxy = createServer(async (req, res) => {
   try {
     const chunks: Buffer[] = [];
@@ -109,6 +126,8 @@ const proxy = createServer(async (req, res) => {
 await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
 const address = proxy.address();
 assert(address && typeof address !== 'string');
+// 【補足】フェイクモデル: 1 回目は edit ツール呼び出し（ID 'effect'）、2 回目は最終テキスト。3 回目以上は
+// 「SSE 再接続で推論がやり直された」ことになるので失敗させる。
 const model = await startFakeOpenAIServer(() => {
   modelCalls++;
   assert(modelCalls <= 2, 'SSE reconnect must not restart inference');
@@ -135,6 +154,7 @@ const observerOpts = {
   tenantId: config.tenantId,
   timeoutMs: 45_000,
 };
+// 【補足】Before は最初の接続（途中で切断する側）、After は切断位置から再開する側。public/web の 2 面それぞれ。
 const observers = [
   new SseObserver({ ...observerOpts, surface: 'public' }),
   new SseObserver({ ...observerOpts, surface: 'web' }),
@@ -184,6 +204,8 @@ try {
     },
     202,
   );
+  // 【補足】edit ツールが read-gate で止まった合図（read-entered）を待つ。この時点でファイルは未変更（'x'）で、
+  // ターンはまだ実行中。
   await waitUntil(() => {
     if (proxyFailure) throw proxyFailure;
     return existsSync(`${proof}.read-entered`);
@@ -197,6 +219,8 @@ try {
   await evidence('entered');
   // The committed tool intent publishes the in-progress tool update before
   // the tool body runs.
+  // （コミット済みのツール意図（intent）が、ツール本体の実行前に「実行中」のツール更新イベントを公開する。）
+  // 【補足】sequence 1 = session.created、2 = item.tool_call.updated（in_progress）。ここで最初の観測者を切断する。
   await Promise.all([publicBefore.through(2), webBefore.through(2)]);
   await Promise.all([publicBefore.close(), webBefore.close()]);
   assert.deepEqual(
@@ -207,6 +231,7 @@ try {
     webBefore.frames.map((frame) => frame.id),
     [1, 2],
   );
+  // 【補足】ゲートを外してツールを進め、ターン終了 → Java 側が終端イベントを保留したこと（held）→ 検査（finished）を待つ。
   await unlink(`${proof}.read-gate`);
   await waitUntil(
     async () =>
@@ -216,6 +241,8 @@ try {
   await evidence('finished');
   assert.equal(await readFile(proof, 'utf8'), 'xx');
   assert.equal(modelCalls, 2);
+  // 【補足】切断前の最後の id（= 2）から再接続し、3・4 が再送されることを確認。その後 release で保留中の
+  // 終端イベント（5）を書かせ、届くことを確認する。
   await Promise.all([
     publicAfter.start(publicBefore.frames.at(-1)!.id),
     webAfter.start(webBefore.frames.at(-1)!.id),
@@ -234,6 +261,8 @@ try {
   await evidence('release');
   await Promise.all([publicAfter.through(5), webAfter.through(5)]);
   await Promise.all([publicAfter.close(), webAfter.close()]);
+  // 【補足】SQL 台帳（DB のイベント行）を取得し、ツール進捗が in_progress → completed の 2 件で同じ itemId であること、
+  // 両面のフレームが 1〜5 で欠落・重複なく、projectEvents() による射影と完全一致することを確認する。
   const ledger: Array<Record<string, unknown>> = await evidence('ledger');
   const publicFrames = [...publicBefore.frames, ...publicAfter.frames];
   const webFrames = [...webBefore.frames, ...webAfter.frames];
@@ -306,6 +335,7 @@ try {
   );
   // Message pages carry selected Turn control events; full Session history
   // and progress frames are checked against the SQL ledger above.
+  // （メッセージページには選ばれたターン制御イベントだけが載る。Session の全履歴と進捗フレームは上で SQL 台帳と照合済み。）
   assert.deepEqual(
     transcript.events,
     webFrames
@@ -317,6 +347,8 @@ try {
     'decoy',
   );
   assert.equal(modelCalls, 2);
+  // 【補足】daemon のルートの decoy が変わっていない（ツールは正しいワークスペースで実行された）こと、
+  // Broker 操作が各 1 回で cancel が無いこと（再接続でツールが再実行・中断されていない）を確認する。
   for (const operation of ['acquire', 'prepare', 'start', 'release'])
     assert.equal(
       operations.filter((value) => value === operation).length,

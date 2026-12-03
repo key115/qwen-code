@@ -1,3 +1,12 @@
+// 【補足】このファイルの役割: workspace-skill-management.ts の installWorkspaceSkill /
+// deleteWorkspaceSkill（Web Shell 等からのスキル管理 API の実体）の単体テスト。
+// 4 種類のインストール元（フォルダ / base64 ZIP / GitHub URL / prepared-zip のうち前 3 つ）について、
+// - 入力検証（スキル名・パス・URL・ref・base64）をディスクや通信に触れる前に行うこと
+// - サイズ・ファイル数上限（1 ファイル 32MiB / 合計 64MiB / 2000 件 / ZIP 本体 7,864,071 バイト）
+// - エラーの分類（利用者入力の問題 = 400 系、サーバー側障害 = 500 skill_staging_failed、GitHub 障害 = 502）
+// - 置き換え時のバックアップ/ロールバック、世代（generation）終了時の中断
+// を検証する。呼び出し元は workspace-service/index.ts（installWorkspaceSkill / deleteWorkspaceSkill）。
+// prepared-zip 経路は workspace-skill-archive.test.ts、回復系は workspace-skill-management-recovery.test.ts。
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -17,6 +26,9 @@ import {
   MAX_ZIP_ARCHIVE_BYTES,
 } from './workspace-skill-management.js';
 
+// 【補足】stream/promises の pipeline をラップし、failNextPipeline を true にすると次の 1 回だけ
+// ENOSPC（ディスク容量不足）で失敗させる。ステージング書き込み障害の再現に使う。
+// vi.hoisted で作った共有オブジェクトなので、vi.mock のファクトリ内からも参照できる。
 const streamPromises = vi.hoisted(() => ({ failNextPipeline: false }));
 vi.mock('node:stream/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:stream/promises')>();
@@ -40,10 +52,12 @@ vi.mock('node:stream/promises', async (importOriginal) => {
 
 const temporaryDirectories: string[] = [];
 
+// 【補足】指定名の SKILL.md 本文（YAML フロントマター付き Markdown）を返す。
 function skillMarkdown(name: string): string {
   return `---\nname: ${name}\ndescription: Test skill\n---\n\nInstructions.\n`;
 }
 
+// 【補足】ファイル名→内容のマップから ZIP を作り、base64 文字列で返す（zip ソース用）。
 async function zip(files: Record<string, string>): Promise<string> {
   const output = new PassThrough();
   const chunks: Buffer[] = [];
@@ -63,6 +77,7 @@ async function zip(files: Record<string, string>): Promise<string> {
   return Buffer.concat(chunks).toString('base64');
 }
 
+// 【補足】指定バイト数のゼロ埋めデータを 64KiB ずつ供給する読み取りストリーム（巨大データをメモリに載せない）。
 function zeroStream(bytes: number): Readable {
   let remaining = bytes;
   return new Readable({
@@ -78,6 +93,8 @@ function zeroStream(bytes: number): Readable {
   });
 }
 
+// 【補足】サイズ指定（bytes）付きのエントリで ZIP を作る。最大圧縮（level 9）でゼロ埋めデータを
+// 小さく圧縮し、「圧縮後は小さいが展開すると巨大」な ZIP を作れる（上限検査のテスト用）。
 async function zipSized(
   files: Array<{ name: string; content?: string; bytes?: number }>,
 ): Promise<string> {
@@ -102,6 +119,9 @@ async function zipSized(
   return Buffer.concat(chunks).toString('base64');
 }
 
+// 【補足】ZIP の各構造（ローカルファイルヘッダー 0x04034b50 / 中央ディレクトリ 0x02014b50 /
+// 終端レコード 0x06054b50）を手で組み立て、圧縮方式 deflate（8）なのに中身が 0xff の
+// 不正なデータという、展開時に必ず失敗する ZIP を作る。
 function zipWithInvalidDeflate(name: string): string {
   const fileName = Buffer.from(name);
   const payload = Buffer.alloc(64, 0xff);
@@ -136,6 +156,8 @@ function zipWithInvalidDeflate(name: string): string {
   ]).toString('base64');
 }
 
+// 【補足】truncate で実データを書かずに見かけのサイズだけ大きいスパースファイルを作る
+// （上限超えファイルをディスク消費なしで用意するため）。
 async function createSparseFile(filePath: string, size: number): Promise<void> {
   const handle = await fs.open(filePath, 'w');
   try {
@@ -145,6 +167,7 @@ async function createSparseFile(filePath: string, size: number): Promise<void> {
   }
 }
 
+// 【補足】GitHub Contents API のレスポンス（SKILL.md 1 件だけの一覧）を模した Response。
 function githubSkillListing(): Response {
   return new Response(
     JSON.stringify([
@@ -160,6 +183,8 @@ function githubSkillListing(): Response {
   );
 }
 
+// 【補足】失敗したインストールの痕跡（.installing- / .backup- ディレクトリや
+// スキルディレクトリ本体）が残っていないことを確認する共通アサーション。
 async function expectNoPartialInstall(
   workspace: string,
   skillName: string,
@@ -187,6 +212,7 @@ async function temporaryDirectory(label: string): Promise<string> {
   return directory;
 }
 
+// 【補足】各テスト後にグローバルスタブ（fetch 等）・スパイを元に戻し、一時ディレクトリを削除する。
 afterEach(async () => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -199,6 +225,7 @@ afterEach(async () => {
 });
 
 describe('workspace Skill management', () => {
+  // 【補足】フォルダからの基本的なインストール（サブディレクトリ含む）と削除の往復を検証する。
   it('installs folder files into the workspace and deletes them', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const source = await temporaryDirectory('qwen-skill-source-');
@@ -246,6 +273,8 @@ describe('workspace Skill management', () => {
     ).rejects.toThrow();
   });
 
+  // 【補足】ワークスペース自体をインストール元フォルダにした場合に、インストール処理が作る
+  // .qwen 配下のステージングディレクトリを自分自身にコピーしてしまわない（自己コピー防止）ことを検証する。
   it('does not copy its own staging directory into a folder package', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     await fs.writeFile(path.join(workspace, 'SKILL.md'), skillMarkdown('self'));
@@ -253,6 +282,10 @@ describe('workspace Skill management', () => {
 
     // Force the source walk to descend into .qwen after the two root files
     // are staged, which is the order that exposes the self-copy.
+    //
+    // 日本語
+    // ルートの 2 ファイルがステージングされた後でソース走査が .qwen に降りるよう強制する。
+    // この順序が自己コピーの問題を露呈させる。
     const nativeReaddir = fs.readdir.bind(fs);
     const readdirSpy = vi.spyOn(fs, 'readdir').mockImplementation(((
       ...args: Parameters<typeof fs.readdir>
@@ -292,6 +325,8 @@ describe('workspace Skill management', () => {
     expect(entries.sort()).toEqual(['A0.txt', 'SKILL.md']);
   });
 
+  // 【補足】3 回目の世代チェックで世代が閉じた場合、.qwen ディレクトリすら作らずに中断する
+  // （退役したランタイムがディスクに書き込まない）ことを検証する。
   it('does not create Skill directories after the generation closes', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const source = await temporaryDirectory('qwen-skill-source-');
@@ -320,6 +355,9 @@ describe('workspace Skill management', () => {
     await expect(fs.access(path.join(workspace, '.qwen'))).rejects.toThrow();
   });
 
+  // 【補足】global スコープの ZIP インストール先がグローバル Qwen ディレクトリ（Storage.getGlobalQwenDir
+  // をスパイで差し替え）配下になること、ZIP 内の単一ラッパーディレクトリ（zip-skill/）が剥がされ、
+  // __MACOSX や .DS_Store などの macOS メタデータが無視されることを検証する。
   it('installs a ZIP into the global Skill directory', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const globalDirectory = await temporaryDirectory('qwen-skill-global-');
@@ -347,6 +385,8 @@ describe('workspace Skill management', () => {
     );
   });
 
+  // 【補足】GitHub の SKILL.md URL からのインストール。Contents API で一覧を取得し（トークンは
+  // Authorization: Bearer ヘッダーで送る）、download_url から本文を取得する 2 回の fetch を検証する。
   it('installs a Skill from a GitHub SKILL.md URL', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     vi.stubGlobal(
@@ -400,6 +440,7 @@ describe('workspace Skill management', () => {
     );
   });
 
+  // 【補足】Contents API が 404 のとき、URL・ブランチ・パスの確認を促すメッセージで 404 を返すこと。
   it('explains when a GitHub Skill path does not exist', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     vi.stubGlobal(
@@ -423,6 +464,7 @@ describe('workspace Skill management', () => {
     });
   });
 
+  // 【補足】ファイル本文の取得が 403 のとき、「非公開か API レート制限」の可能性を説明し 502 を返すこと。
   it('explains when GitHub denies access to a Skill file', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     vi.stubGlobal(
@@ -462,6 +504,7 @@ describe('workspace Skill management', () => {
     });
   });
 
+  // 【補足】ファイル本文の取得が 401 / 429 のとき、それぞれ認証失敗・レート制限超過と説明し 502 を返すこと。
   it.each([
     [401, 'authentication failed'],
     [429, 'rate limit exceeded'],
@@ -507,6 +550,7 @@ describe('workspace Skill management', () => {
     },
   );
 
+  // 【補足】257 文字のスキル名は、ソースを読む前に invalid_skill_name で拒否されること（上限 256 文字）。
   it('rejects an oversized Skill name before reading its source', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const source = await temporaryDirectory('qwen-skill-source-');
@@ -521,6 +565,8 @@ describe('workspace Skill management', () => {
     ).rejects.toMatchObject({ code: 'invalid_skill_name' });
   });
 
+  // 【補足】再インストール時の作業用ディレクトリ名（.backup-<pid>-<token> / .installing-…）と
+  // 同じ形のスキル名は拒否されること。ソースは存在しないパスなので、ソースを読む前に検証していることも分かる。
   it('rejects install-artifact-shaped Skill names before reading their source', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const source = path.join(workspace, 'missing-source');
@@ -528,6 +574,11 @@ describe('workspace Skill management', () => {
     // Names shaped exactly like reinstall artifacts are skipped by the
     // skill loaders, so creating one must fail loudly instead of reporting
     // success for a skill that would never load.
+    //
+    // 日本語
+    // 再インストール時の成果物とまったく同じ形の名前はスキルローダーにスキップされるので、
+    // そうしたスキルを作成しようとした場合は、決して読み込まれないスキルを「成功」と報告するのではなく、
+    // はっきりと失敗させなければならない。
     for (const name of [
       'foo.backup-1-2',
       'foo.installing-12345-67890',
@@ -547,6 +598,8 @@ describe('workspace Skill management', () => {
     }
   });
 
+  // 【補足】予約サフィックスに似ているが成果物の形ではない名前（区切りが違う、末尾に余分な部分がある等）は
+  // 誤って拒否せず、正常にインストールできること（過剰な拒否の防止）。
   it('accepts non-artifact Skill names near the reserved install suffix', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const source = await temporaryDirectory('qwen-skill-source-');
@@ -572,6 +625,8 @@ describe('workspace Skill management', () => {
     }
   });
 
+  // 【補足】成果物形の名前（.probe.installing-123456）を拒否した後でも、元の名前（probe）の
+  // インストールが完全に行われ、skills 配下に余計なディレクトリが残らないことを検証する。
   it('keeps the base Skill install whole after rejecting an artifact-shaped name', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const artifact = await temporaryDirectory('qwen-skill-source-');
@@ -603,6 +658,7 @@ describe('workspace Skill management', () => {
     ).toEqual(['probe']);
   });
 
+  // 【補足】相対パスのフォルダ指定は、ファイルを読む前に拒否されること（パス解決の曖昧さ・トラバーサル対策）。
   it('rejects relative folder paths before reading files', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
 
@@ -615,6 +671,7 @@ describe('workspace Skill management', () => {
     ).rejects.toThrow('must be absolute');
   });
 
+  // 【補足】不正文字を含む/空の base64 は、スキルディレクトリを作る前に invalid_skill_source で拒否されること。
   it.each([
     ['invalid characters', 'not base64!'],
     ['an empty string', ''],
@@ -635,6 +692,7 @@ describe('workspace Skill management', () => {
     },
   );
 
+  // 【補足】URL として解釈できない文字列は invalid_skill_source として報告されること。
   it('reports malformed GitHub URLs as invalid sources', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
 
@@ -647,6 +705,8 @@ describe('workspace Skill management', () => {
     ).rejects.toMatchObject({ code: 'invalid_skill_source' });
   });
 
+  // 【補足】`--upload-pack` のようにハイフンで始まる ref（git のオプションとして解釈され得る、
+  // 引数インジェクション）は、通信前に拒否されること。URL エンコードされた空白入りも同様。
   it.each(['--upload-pack', 'main%20--upload-pack'])(
     'rejects unsafe GitHub ref %s before making a request',
     async (ref) => {
@@ -668,6 +728,7 @@ describe('workspace Skill management', () => {
     },
   );
 
+  // 【補足】GitHub パス中の `..%2F..`（エンコードされたパストラバーサル）は通信前に拒否されること。
   it('rejects traversal in a GitHub Skill path before making a request', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const fetchMock = vi.fn();
@@ -686,6 +747,8 @@ describe('workspace Skill management', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】GitHub からの 1 ファイルが旧上限 2MiB を超えていても（現在の上限 32MiB 以内なら）
+  // インストールできること。
   it('installs a GitHub Skill file above the previous 2 MiB cap', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const payload = Buffer.from(
@@ -719,6 +782,9 @@ describe('workspace Skill management', () => {
     });
   });
 
+  // 【補足】content-length ヘッダーが上限（32MiB）を超えていれば、本文を読む（getReader）前に
+  // 413 で拒否し、途中のインストール痕跡も残さないことを検証する（無駄な受信の防止）。
+  // fetch の戻り値は必要なプロパティだけを持つ簡易オブジェクトで代用している。
   it('rejects a GitHub Skill file from content-length before reading it', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     let read = false;
@@ -764,6 +830,8 @@ describe('workspace Skill management', () => {
     await expectNoPartialInstall(workspace, 'large-github-skill');
   });
 
+  // 【補足】content-length が無く、受信中に 1 ファイル上限を 1 バイト超えた場合、本文ストリームを
+  // キャンセル（cancel）して 413 で拒否することを検証する（境界値 + 受信中断）。
   it('cancels a GitHub Skill file one byte over the per-file cap', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     let cancelled = false;
@@ -802,6 +870,8 @@ describe('workspace Skill management', () => {
     await expectNoPartialInstall(workspace, 'large-github-skill');
   });
 
+  // 【補足】インストール元フォルダ自体がシンボリックリンクの場合は invalid_skill_folder で拒否すること
+  // （リンク経由で意図しない場所を読み込むのを防ぐ）。
   it('rejects a symbolic link as the source folder', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const source = await temporaryDirectory('qwen-skill-source-');
@@ -818,6 +888,8 @@ describe('workspace Skill management', () => {
     ).rejects.toMatchObject({ code: 'invalid_skill_folder' });
   });
 
+  // 【補足】ステージング先（コピー先 dest）への書き込みが ENOSPC で失敗した場合は、
+  // 利用者の入力の問題ではないので 500 skill_staging_failed になることを検証する。
   it('reports a staging disk fault as a server error', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const source = await temporaryDirectory('qwen-skill-source-');
@@ -844,6 +916,8 @@ describe('workspace Skill management', () => {
     });
   });
 
+  // 【補足】エラーの path がコピー元（ソース側）を指す EIO は、利用者が指定したフォルダの問題として
+  // 400 invalid_skill_folder のまま扱うことを検証する（エラーの責任分界）。
   it('keeps a source-side errno on the invalid-input path', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const source = await temporaryDirectory('qwen-skill-source-');
@@ -866,6 +940,8 @@ describe('workspace Skill management', () => {
     ).rejects.toMatchObject({ code: 'invalid_skill_folder', statusCode: 400 });
   });
 
+  // 【補足】ステージング側の EACCES / EPERM（権限不足）は 500 skill_staging_failed になること。
+  // ここでは path がソースを指していても、ソースへの access が成功するのでステージング側の問題と判定される【推測】。
   it.each(['EACCES', 'EPERM'])(
     'reports a staging permission fault (%s) as a server error',
     async (code) => {
@@ -898,6 +974,8 @@ describe('workspace Skill management', () => {
     },
   );
 
+  // 【補足】ソースへの access も EACCES で失敗する（ソースが読めない）場合は、権限エラーでも
+  // 400 invalid_skill_folder として利用者側の問題に分類することを検証する。
   it('keeps a source-side permission errno on the invalid-input path', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const source = await temporaryDirectory('qwen-skill-source-');
@@ -923,6 +1001,8 @@ describe('workspace Skill management', () => {
     ).rejects.toMatchObject({ code: 'invalid_skill_folder', statusCode: 400 });
   });
 
+  // 【補足】権限ビットが効く環境（root 実行や Windows でない）でのみ実行。実際に chmod 000 で
+  // 読めないソースファイルを作り、400 invalid_skill_folder になることを検証する。
   it.skipIf(!arePermissionBitsEnforced())(
     'keeps an existing but unreadable source file on the invalid-input path',
     async () => {
@@ -945,6 +1025,7 @@ describe('workspace Skill management', () => {
     },
   );
 
+  // 【補足】GitHub 経路でステージングファイルのオープン（fs.open）が権限エラーなら 500 になること。
   it.each(['EACCES', 'EPERM'])(
     'reports a staging open permission fault (%s) on the GitHub path',
     async (code) => {
@@ -976,6 +1057,8 @@ describe('workspace Skill management', () => {
     },
   );
 
+  // 【補足】GitHub 経路で、path を持たない書き込みエラー（ENOSPC）でも 500 に分類し、
+  // 受信中の本文ストリームをキャンセルし、痕跡を残さないことを検証する。
   it('reports a path-less staging write fault on the GitHub path', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     let cancelled = false;
@@ -1020,6 +1103,7 @@ describe('workspace Skill management', () => {
     await expectNoPartialInstall(workspace, 'pathless-fault');
   });
 
+  // 【補足】本文が空（null）の GitHub ファイルを writeFile で作る経路でも、書き込み失敗を 500 に分類すること。
   it('reports a path-less staging fault when writing an empty GitHub file', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     vi.stubGlobal(
@@ -1049,6 +1133,8 @@ describe('workspace Skill management', () => {
     await expectNoPartialInstall(workspace, 'empty-fault');
   });
 
+  // 【補足】ステージング配下のサブディレクトリ作成（2 回目の mkdir）が ENOSPC で失敗した場合も
+  // 500 に分類し、痕跡を残さないこと（1 回目はステージングディレクトリ自体の作成）。
   it('reports a path-less staging fault when creating a staging subdirectory', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const source = await temporaryDirectory('qwen-skill-source-');
@@ -1087,6 +1173,8 @@ describe('workspace Skill management', () => {
     await expectNoPartialInstall(workspace, 'mkdir-fault');
   });
 
+  // 【補足】ZIP 経路で、エントリ展開の pipeline が ENOSPC で失敗した場合も 500 に分類すること
+  // （ファイル先頭の vi.mock('node:stream/promises') の failNextPipeline を使用）。
   it('reports a path-less staging write fault on the ZIP path', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     streamPromises.failNextPipeline = true;
@@ -1109,6 +1197,8 @@ describe('workspace Skill management', () => {
     await expectNoPartialInstall(workspace, 'zip-staging-fault');
   });
 
+  // 【補足】壊れた deflate データの ZIP エントリは、zlib のエラー（invalid block type）を 400
+  // invalid_skill_package として報告し、処理が固まらず（wedge せず）痕跡も残さないことを検証する。
   it('reports an invalid ZIP entry stream without wedging the install', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
 
@@ -1129,6 +1219,10 @@ describe('workspace Skill management', () => {
     await expectNoPartialInstall(workspace, 'zip-invalid-deflate');
   });
 
+  // 【補足】ZIP 展開中にステージングディレクトリを読み取り専用（0o555）にして書き込みを失敗させ、
+  // 500 skill_staging_failed になること、読み取り中のエントリストリームが destroy されること
+  // （ストリームの漏れで処理が固まらないこと）、痕跡が残らないことを検証する。
+  // finally で権限を戻すのは、後片付け（一時ディレクトリ削除）を可能にするため。
   it.skipIf(!arePermissionBitsEnforced())(
     'reports a ZIP staging write fault without wedging the install',
     async () => {
@@ -1197,6 +1291,8 @@ describe('workspace Skill management', () => {
     },
   );
 
+  // 【補足】同じパスがファイルとディレクトリの両方として現れる ZIP（順序はどちらでも）を
+  // invalid_skill_package で拒否すること。[first] のような計算されたプロパティ名で動的にキーを作っている。
   it.each([
     ['a file after its directory', 'a/b.md', 'a'],
     ['a directory after its file', 'a', 'a/b.md'],
@@ -1221,6 +1317,7 @@ describe('workspace Skill management', () => {
     await expectNoPartialInstall(workspace, 'zip-path-conflict');
   });
 
+  // 【補足】同じパスのエントリが 2 回現れる ZIP を拒否すること（後勝ちで黙って上書きしない）。
   it('rejects a ZIP that repeats one path', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
 
@@ -1244,6 +1341,8 @@ describe('workspace Skill management', () => {
     await expectNoPartialInstall(workspace, 'zip-duplicate');
   });
 
+  // 【補足】ファイル本文の fetch 完了直後に世代が閉じた場合、本文を読まずにストリームを
+  // キャンセルして WorkspaceGenerationClosedError で中断することを検証する（接続・リソースの解放）。
   it('cancels a GitHub file body when the generation closes before the read', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     let cancelled = false;
@@ -1293,6 +1392,8 @@ describe('workspace Skill management', () => {
     expect(cancelled).toBe(true);
   });
 
+  // 【補足】ステージングファイルのオープンが EMFILE（ファイルディスクリプタ枯渇）で失敗した場合、
+  // 500 に分類し、受信待ちの本文ストリームをキャンセルし、痕跡を残さないことを検証する。
   it('cancels a GitHub file body when the staging file cannot be opened', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     let cancelled = false;
@@ -1332,6 +1433,7 @@ describe('workspace Skill management', () => {
     await expectNoPartialInstall(workspace, 'open-fault');
   });
 
+  // 【補足】ZIP 内の 1 ファイルが旧上限 2MiB を超えていてもインストールできること（上限緩和の回帰テスト）。
   it('installs a ZIP entry larger than the previous 2 MiB file cap', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const asset = 'x'.repeat(2 * 1024 * 1024 + 1);
@@ -1353,6 +1455,7 @@ describe('workspace Skill management', () => {
     ).resolves.toMatchObject({ size: asset.length });
   });
 
+  // 【補足】ZIP の展開後合計が旧上限 6MiB を超えていても（現在の 64MiB 以内なら）インストールできること。
   it('installs a ZIP whose expanded content exceeds the previous 6 MiB cap', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const largeFile = 'x'.repeat(1_600_000);
@@ -1377,6 +1480,7 @@ describe('workspace Skill management', () => {
     ).resolves.toMatchObject({ size: largeFile.length });
   });
 
+  // 【補足】置き換え用のソースが検証（スキル名の一致）で失敗した場合、既存のスキルはそのまま残ること。
   it('keeps the existing Skill when replacement validation fails', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const source = await temporaryDirectory('qwen-skill-source-');
@@ -1407,6 +1511,8 @@ describe('workspace Skill management', () => {
     ).resolves.toContain('name: stable-skill');
   });
 
+  // 【補足】過去に作られた成果物形の名前（foo.backup-1-2）のスキルも、削除だけはできること
+  // （新規作成は拒否するが、既存のものを消せないと利用者が困るため）。
   it('deletes legacy install-artifact-shaped Skill directories', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const name = 'foo.backup-1-2';
@@ -1425,6 +1531,8 @@ describe('workspace Skill management', () => {
     await expect(fs.stat(skillDir)).rejects.toThrow();
   });
 
+  // 【補足】置き換えのコミット後にバックアップ削除（fs.rm）が失敗しても、置き換え自体は成功扱いとし、
+  // 新しい内容が有効になることを検証する（後片付けの失敗でコミットを取り消さない）。
   it('keeps a committed replacement when backup cleanup fails', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const source = await temporaryDirectory('qwen-skill-source-');
@@ -1458,6 +1566,8 @@ describe('workspace Skill management', () => {
     ).resolves.toEqual(['stable-skill']);
   });
 
+  // 【補足】失敗時のステージング削除も失敗した場合、後片付けのエラーで上書きせず、
+  // 本来のインストールエラー（名前不一致）を報告することを検証する。
   it('preserves the install error when staging cleanup fails', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const source = await temporaryDirectory('qwen-skill-source-');
@@ -1479,6 +1589,10 @@ describe('workspace Skill management', () => {
     ).resolves.toEqual([]);
   });
 
+  // 【補足】インストール前の残骸掃除の対象範囲を検証する。
+  // - 所有者の pid を持たない（＝生存していない）ステージング（.installing-sdk0Bp）は削除する
+  // - バックアップ（.backup-…）は復旧用データの可能性があるので、形式を問わず残す
+  // - 想定外の名前（.backup-my_data.txt）も利用者のデータかもしれないので残す
   it('removes abandoned staging but preserves recovery backups before installing', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const source = await temporaryDirectory('qwen-skill-source-');
@@ -1527,6 +1641,8 @@ describe('workspace Skill management', () => {
     await expect(fs.access(foreignBackup)).resolves.toBeUndefined();
   });
 
+  // 【補足】ステージングを本番位置へ rename（コミット）する段階で失敗した場合、
+  // バックアップから既存スキルを復元し、置き換え内容が反映されていないことを検証する。
   it('restores the existing Skill when committing a replacement fails', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const source = await temporaryDirectory('qwen-skill-source-');
@@ -1566,6 +1682,7 @@ describe('workspace Skill management', () => {
     ).resolves.not.toContain('Replacement instructions.');
   });
 
+  // 【補足】コミット（rename）成功直後に世代が閉じた場合も、置き換えを巻き戻して既存スキルに戻すこと。
   it('rolls back a replacement when the generation closes at commit', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const source = await temporaryDirectory('qwen-skill-source-');
@@ -1613,6 +1730,9 @@ describe('workspace Skill management', () => {
     ).resolves.not.toContain('Replacement instructions.');
   });
 
+  // 【補足】MAX_ZIP_ARCHIVE_BYTES の算出根拠を検証する。最大長のスキル名（256 文字）を含む JSON の
+  // 外枠が 330 バイトで、base64 化（3 バイト → 4 文字）した最大 ZIP がちょうど 10MiB の
+  // JSON ボディ上限に収まり、1 バイト増やすと超えることを確認する。
   it('fits the largest ZIP archive in the 10 MiB JSON body', () => {
     const jsonLimit = 10 * 1024 * 1024;
     const envelope = JSON.stringify({
@@ -1634,6 +1754,7 @@ describe('workspace Skill management', () => {
     ).toBeGreaterThan(jsonLimit);
   });
 
+  // 【補足】ZIP 本体が転送上限を 1 バイト超えた場合、413 で拒否し痕跡を残さないこと。
   it('rejects a ZIP archive one byte over the transport ceiling', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
 
@@ -1656,6 +1777,8 @@ describe('workspace Skill management', () => {
     await expectNoPartialInstall(workspace, 'archive-skill');
   });
 
+  // 【補足】転送上限ちょうどの大きさは、サイズ検査を通過して展開処理まで進むこと（中身はゼロ埋めで
+  // ZIP として不正なので invalid_skill_package になる）を検証する。つまりサイズ上限は「以下なら許可」。
   it('accepts a ZIP archive at the transport ceiling before unzipping', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
 
@@ -1672,6 +1795,8 @@ describe('workspace Skill management', () => {
     await expectNoPartialInstall(workspace, 'archive-skill');
   });
 
+  // 【補足】展開後に 1 ファイル上限（32MiB）を 1 バイト超える ZIP エントリ（圧縮で小さく見せた
+  // ZIP 爆弾）を 413 で拒否し、痕跡を残さないこと。
   it('rejects a ZIP entry one byte over the per-file cap', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
 
@@ -1698,6 +1823,8 @@ describe('workspace Skill management', () => {
     await expectNoPartialInstall(workspace, 'bomb-skill');
   });
 
+  // 【補足】各ファイルは上限内だが、展開後の合計がパッケージ上限（64MiB）を 1 バイト超える ZIP を
+  // 413 で拒否すること。
   it('rejects a ZIP that expands past the package cap', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const skill = skillMarkdown('bomb-skill');
@@ -1730,6 +1857,7 @@ describe('workspace Skill management', () => {
     await expectNoPartialInstall(workspace, 'bomb-skill');
   });
 
+  // 【補足】フォルダ内の 1 ファイルが旧上限 2MiB を超えていてもインストールできること。
   it('installs a folder file above the previous 2 MiB cap', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const source = await temporaryDirectory('qwen-skill-source-');
@@ -1751,6 +1879,7 @@ describe('workspace Skill management', () => {
     ).resolves.toMatchObject({ size: asset.length });
   });
 
+  // 【補足】1 ファイル上限ちょうど（32MiB、スパースファイル）のファイルはインストールできること（境界値）。
   it('installs a folder file at the per-file cap', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const source = await temporaryDirectory('qwen-skill-source-');
@@ -1771,6 +1900,7 @@ describe('workspace Skill management', () => {
     ).resolves.toMatchObject({ size: MAX_FILE_BYTES });
   });
 
+  // 【補足】1 ファイル上限を 1 バイト超えるファイルは、ファイル名付きのメッセージで 413 になること。
   it('rejects a sparse folder file one byte over the per-file cap', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const source = await temporaryDirectory('qwen-skill-source-');
@@ -1794,6 +1924,7 @@ describe('workspace Skill management', () => {
     await expectNoPartialInstall(workspace, 'cap-skill');
   });
 
+  // 【補足】合計がパッケージ上限を 1 バイト超えるフォルダは 413 で拒否されること。
   it('rejects sparse folder files one byte over the package cap', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const source = await temporaryDirectory('qwen-skill-source-');
@@ -1820,6 +1951,7 @@ describe('workspace Skill management', () => {
     await expectNoPartialInstall(workspace, 'budget-skill');
   });
 
+  // 【補足】128 を超えるファイル数（SKILL.md + 128 = 129）もインストールできること【推測】旧上限 128 件の回帰テスト。
   it('installs 129 folder files', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const source = await temporaryDirectory('qwen-skill-source-');
@@ -1841,6 +1973,8 @@ describe('workspace Skill management', () => {
     expect(installed).toHaveLength(129);
   });
 
+  // 【補足】フォルダのファイル数上限（SKILL.md を含め 2000 件）ちょうどは成功し、2001 件で
+  // 400 skill_too_many_files になること（境界値）。
   it('installs a folder of 2000 files and rejects 2001', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const accepted = await temporaryDirectory('qwen-skill-source-');
@@ -1880,6 +2014,9 @@ describe('workspace Skill management', () => {
     });
   });
 
+  // 【補足】ZIP でも 2000 件ちょうどは成功し、macOS メタデータ（__MACOSX / .DS_Store / ._ で始まる
+  // AppleDouble）は件数に数えず展開もしないこと、2001 件では拒否され、既存インストールが残り、
+  // 作業用ディレクトリの痕跡も残らないことを検証する。
   it('rejects a ZIP with 2001 files and ignores platform metadata', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const accepted: Record<string, string> = {
@@ -1924,6 +2061,7 @@ describe('workspace Skill management', () => {
     ).toEqual([]);
   });
 
+  // 【補足】空のフォルダはファイル数不正として invalid_skill_package で拒否されること。
   it('rejects an empty folder', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const source = await temporaryDirectory('qwen-skill-source-');
@@ -1941,6 +2079,7 @@ describe('workspace Skill management', () => {
     await expectNoPartialInstall(workspace, 'empty-skill');
   });
 
+  // 【補足】ルートにファイルしかなく SKILL.md が無い場合は skill_manifest_missing（400）になること。
   it('rejects a file-only root as a missing manifest', async () => {
     const workspace = await temporaryDirectory('qwen-skill-workspace-');
     const source = await temporaryDirectory('qwen-skill-source-');

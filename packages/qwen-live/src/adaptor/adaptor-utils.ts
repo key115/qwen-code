@@ -17,10 +17,10 @@
  * 長さを制限した要約を提供する。qwen-code-adaptor.ts からそのまま抽出したもので、
  * 両アダプターとも規則を独自に作り直さず、ここから import し続けること。
  * 【補足】このファイルの役割: 上記のとおり。主な利用元は acp-adaptor.ts。
- * 【注意: 実装との差異】qwen-code-adaptor.ts は isRecord / stripControlSequences 等の一部をここから
- * import しているが、classifyOption / pickLeastEscalating / describeToolCall / clampTail /
- * MAX_SUMMARY_CHARS / MAX_DETAIL_CHARS は同ファイル内に独自のコピーを持っており、
- * 「両アダプターともここから import する」という方針と完全には一致していない。
+ * 【注意: 実装との差異】現状 qwen-code-adaptor.ts はこのファイルを import しておらず、isRecord /
+ * classifyOption / pickLeastEscalating / describeToolCall / stripControlSequences / tailSlice / clampTail /
+ * sanitizeTitleLine と MAX_* 定数の独自コピーを持っている。さらに qwen-code-adaptor.ts 側の classifyOption には
+ * 単語ヒューリスティックが残っており、ここの版（常に 'other'）とは挙動が異なるため「そのまま抽出」でもない。
  */
 
 import type { PermissionOption } from './types.js';

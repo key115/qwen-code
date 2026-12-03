@@ -1,7 +1,22 @@
+// 【補足】このファイルの役割: ユーザーが入力欄にタイプ中のテキストを LLM で分類し、
+// 「新しいセッションで始めた方がよい（new_session）」または「本筋と無関係な短い質問なので
+// /btw（横道の質問）で聞くとよい（btw）」という提案バナーを出すかを決めるフック。
+// - 呼び出し元: client/App.tsx（useNewSessionSuggestion）
+// - LLM 呼び出し: daemon-react-sdk の generateSessionContent（ストリーミングで JSON を生成させる）
+// 処理の流れ: 入力変化 → 事前条件（長さ・会話量・コンテキスト使用率など）で絞り込み →
+// 700ms のデバウンス → LLM に分類させる → 信頼度 0.75 以上なら提案を表示。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Message } from '../adapters/types';
 import type { DaemonSessionActions } from '@qwen-code/web-shell/daemon-react-sdk';
 
+// 【補足】しきい値:
+// MIN_PROMPT_LENGTH: 分類する入力の最小文字数 / MIN_BTW_MESSAGE_COUNT: btw を許可する最小メッセージ数
+// MIN_MESSAGE_COUNT・MIN_CONTEXT_USAGE_RATIO: new_session を許可する会話量またはコンテキスト使用率
+// MIN_EXPLICIT_CUE_*: 「新しいタスク」等の明示的な合図がある場合の緩い条件
+// REQUEST_DEBOUNCE_MS: 入力が止まってから LLM を呼ぶまでの待ち時間
+// SUPPRESS_MS: ユーザーが提案を抑止した後に再表示しない時間（10 分）
+// MIN_CONFIDENCE: 提案を表示する最低の信頼度
+// MAX_RECENT_MESSAGES・MAX_MESSAGE_TEXT_CHARS: プロンプトに含める直近メッセージ数と 1 件の最大文字数
 const MIN_PROMPT_LENGTH = 12;
 const MIN_BTW_MESSAGE_COUNT = 2;
 const MIN_MESSAGE_COUNT = 8;
@@ -14,6 +29,8 @@ const MIN_CONFIDENCE = 0.75;
 const MAX_RECENT_MESSAGES = 8;
 const MAX_MESSAGE_TEXT_CHARS = 280;
 
+// 【補足】「続けて」「OK」「テストを走らせて」など、明らかに現在の作業の続きである入力のパターン
+// （中国語・英語）。これらに一致したら new_session を提案しない。
 const FOLLOWUP_LIKE_PATTERNS = [
   /^继续[吧呢]?$/,
   /^行[吧吗]?$/,
@@ -37,6 +54,8 @@ const FOLLOWUP_LIKE_PATTERNS = [
   /^run (?:the )?tests?/i,
 ];
 
+// 【補足】「新しい機能/タスク」「設計文書を書いて」「ブレインストーム」など、新しい作業の明示的な合図。
+// 一致した場合は new_session を許可する条件を緩める。
 const EXPLICIT_NEW_TASK_PATTERNS = [
   /新的?(功能|任务|方向|话题)/,
   /写(一篇)?(设计文档|文档|spec|方案)/i,
@@ -58,6 +77,8 @@ interface ComposerSuggestionDecision {
   confidence: number;
 }
 
+// 【補足】表示中の提案。Exclude<T, 'none'> はユニオン型から 'none' を除いた型（'btw' | 'new_session'）。
+// classifiedInput は分類対象になった入力、sourceSessionId は分類時のセッション ID。
 export interface NewSessionSuggestionState {
   suggestion: Exclude<SuggestionKind, 'none'>;
   classifiedInput: string;
@@ -99,6 +120,9 @@ type VisibleConversationMessage = Extract<
   content: string;
 };
 
+// 【補足】表示中の user/assistant メッセージのうち直近 MAX_RECENT_MESSAGES 件を、
+// 1 件あたり MAX_MESSAGE_TEXT_CHARS 文字に切り詰めて返す（プロンプトのトークン量を抑えるため）。
+// filter に型ガード（`message is VisibleConversationMessage`）を渡すことで、結果の配列の型も絞り込まれる。
 function summarizeMessages(
   messages: Message[],
 ): Array<{ role: 'user' | 'assistant'; text: string }> {
@@ -114,6 +138,8 @@ function summarizeMessages(
   }));
 }
 
+// 【補足】分類用の LLM プロンプトを組み立てる。保守的に判断し、迷ったら "none" を選ぶよう指示し、
+// 許可されていない選択肢は選ばないよう明示する。出力は JSON のみを要求する。
 function buildPrompt(params: {
   recentMessages: Array<{ role: 'user' | 'assistant'; text: string }>;
   currentInput: string;
@@ -145,6 +171,7 @@ function buildPrompt(params: {
   ].join('\n');
 }
 
+// 【補足】LLM の出力を JSON として解析し、suggestion と confidence（0〜1）を検証する。不正なら null。
 function tryParseDecision(text: string): ComposerSuggestionDecision | null {
   try {
     const parsed = JSON.parse(text) as Partial<ComposerSuggestionDecision>;
@@ -182,6 +209,12 @@ function parseDecision(text: string): ComposerSuggestionDecision | null {
   // from the first '{' to the last '}' and re-parsing; anything still
   // unparseable or mis-shaped stays null, so the gate remains fail-closed
   // (the banner can only ever be under-shown, never mis-shown).
+  // JSON のみという指示にもかかわらず、モデルは完全に有効な判定を文章やコードフェンスで
+  // 包むことがある（実際に観測: 約 3 回に 1 回、前置きの文章 + むき出しの JSON）。素の JSON.parse は
+  // 例外を投げ、出すべき提案が黙って捨てられる — 純粋な再現率（recall）の損失である。
+  // 最初の '{' から最後の '}' までを切り出して再解析することで回復する。それでも解析できない、
+  // あるいは形が不正なものは null のままなので、判定は安全側に倒れる（fail-closed）
+  // （バナーは出なさすぎることはあっても、誤って出ることはない）。
   const start = text.indexOf('{');
   const end = text.lastIndexOf('}');
   if (start === -1 || end <= start) return null;
@@ -210,6 +243,7 @@ export function useNewSessionSuggestion({
   const latestSessionIdRef = useRef(sessionId);
 
   const recentMessages = useMemo(() => summarizeMessages(messages), [messages]);
+  // 【補足】最新のオプションを ref に保持し、scheduleInput が依存配列なしで常に最新値を読めるようにする。
   const optionsRef = useRef({
     enabled,
     recentMessages,
@@ -251,12 +285,20 @@ export function useNewSessionSuggestion({
     clearPending();
   }, [clearPending, clearSuggestion]);
 
+  // 【補足】提案を閉じ、さらに SUPPRESS_MS（10 分）の間は新しい提案を出さない。
   const suppress = useCallback(() => {
     suppressUntilRef.current = Date.now() + SUPPRESS_MS;
     clearSuggestion();
     clearPending();
   }, [clearPending, clearSuggestion]);
 
+  // 【補足】入力ごとに呼ばれる。手順:
+  // 1) 保留中のタイマー/LLM 要求を取り消す
+  // 2) 無効・短すぎ・実行中・ダイアログ表示中・抑止期間中なら提案を消して終了
+  // 3) btw（添付なし・会話が少しある）と new_session（続きの入力でない・会話量/使用率が十分）の可否を判定
+  // 4) デバウンス後に LLM へストリーミング要求し、delta を連結して最後に判定を解析
+  // 5) 許可された種類で信頼度が十分なら提案を設定、それ以外は消す
+  // abortRef.current !== controller のチェックで、新しい入力に置き換えられた古い要求の結果を無視する。
   const scheduleInput = useCallback(
     (inputText: string) => {
       clearPending();
@@ -373,6 +415,8 @@ export function useNewSessionSuggestion({
     [scheduleInput],
   );
 
+  // 【補足】セッション切替時は提案を破棄する。条件（実行状態・会話内容など）が変わるたびに、
+  // 現在の入力で判定をやり直す。
   useEffect(() => {
     if (latestSessionIdRef.current !== sessionId) {
       latestSessionIdRef.current = sessionId;

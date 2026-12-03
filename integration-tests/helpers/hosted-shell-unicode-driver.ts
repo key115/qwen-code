@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 「不正な Unicode を含むシェル引数」ゲートのドライバースクリプト。
+// HostedWorkspaceToolTurnIT.malformedShellUnicodeIsCorrectableBeforeAcquisition()（Java）が runDriver(["local"|"o2"],
+// "shell-unicode") として起動する（fault の o2 は出力キャプチャ上限 captureBytes=1 MiB を指定する版）。
+// 検証したいこと:
+// - モデルが対になっていない UTF-16 サロゲート（unpaired surrogate。例: '\ud800' 単独）を含む command / description で
+//   run_shell_command を要求したとき、daemon が Broker でのランタイム取得（acquire）より前に拒否し、ファイルを作らず、
+//   同じ応答内の兄弟ツール呼び出し（write_file）も「未実行」として拒否すること。
+// - 拒否結果（エラーのツール結果）が永続化され、セッションの detach → load 後もモデルに同じ履歴として渡ること。
+// - 同一ターン内でモデルが正しい Unicode のコマンドに修正すれば実行できること。2 つ目のセッションでも正常に動くこと。
+// 構成: daemon → このファイルの中継プロキシ → Spring 製ストア/Broker。プロキシは Broker 要求と
+// ツール公開（managed-tool-publications）要求を記録するだけで、障害は注入しない。
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { access, readFile } from 'node:fs/promises';
@@ -30,6 +41,9 @@ const config = JSON.parse(await readFile(process.argv[2], 'utf8')) as {
     fault: string;
   }>;
 };
+// 【補足】controls: プロキシを通った Broker 要求 URL の記録、publications: ツール公開要求 URL の記録。
+// 拒否シナリオの前後で比較し、warm（ランタイムの予熱）以外の Broker 操作や公開が起きていないことを確認する。
+// プロキシは /internal/runtime-broker/ を brokerUrl へ、それ以外を storeUrl へ転送し、例外時は 503 を返す。
 const controls: string[] = [];
 const publications: string[] = [];
 const proxy = createServer(async (req, res) => {
@@ -72,6 +86,11 @@ const address = proxy.address();
 assert(address && typeof address !== 'string');
 
 const validText = '中文😀é\\ud800';
+// 【補足】validText は正しい Unicode（中文・絵文字・é）と、バックスラッシュ付きの文字列 "\ud800"（6 文字の普通の文字。
+// サロゲートそのものではない）の組み合わせ。修正後のコマンドがこれをそのままファイルに書けることを確認する。
+// 状態変数: scenario は現在の不正値シナリオ（どのフィールドにどの値を入れるか）、corrected は 2 つ目のセッションで
+// 最初から正しいコマンドを返すモード、repairInTurn は拒否後に同じターン内で修正コマンドを返すモード。
+// refused はツール呼び出し ID → 元の呼び出しとその拒否結果（reload 後の履歴比較用）。
 let scenario: { field: string; value: string } | undefined;
 let corrected = false;
 let repairInTurn = false;
@@ -86,6 +105,7 @@ const refused = new Map<
   { call: FakeOpenAIToolCall; result?: Message }
 >();
 let correctedCallId = '';
+// 【補足】正しい Unicode でファイルを書く run_shell_command を返す（セッションごとに出力ファイル名を変える）。
 const correction = () => {
   const file =
     sessionId === config.secondarySessionId
@@ -98,6 +118,13 @@ const correction = () => {
   correctedCallId = call.id;
   return { toolCalls: [call] };
 };
+// 【補足】フェイクモデルの応答ロジック。最後の user メッセージ以降の tool メッセージ（ツール結果）の有無で分岐する:
+// - ツール結果あり（2 回目の呼び出し）: scenario 中なら、2 件の結果が直前に返した 2 つの呼び出しに対応し、
+//   1 件目が「unpaired UTF-16 surrogate」エラー、2 件目が「not executed」であることを確認する。
+//   repairInTurn なら修正コマンドを返し、その結果（3 件目）がエラーでないことを確認して UNICODE_DONE で終える。
+// - ツール結果なし（ターン開始）: scenario 中なら不正値入りの run_shell_command と write_file を同時に返す。
+//   corrected なら修正コマンドを返す。どちらでもなければ（reload 後の確認ターン）、履歴中の元の呼び出しと拒否結果が
+//   記録時と完全に一致することを確認して HISTORY_RELOADED を返す。
 const model = await startFakeOpenAIServer(({ body }) => {
   const messages = (body.messages ?? []) as Message[];
   const start = messages.findLastIndex((entry) => entry.role === 'user');
@@ -173,6 +200,7 @@ const model = await startFakeOpenAIServer(({ body }) => {
 const cli = new HostedHarnessProcess();
 let sessionId = '';
 let clientId = '';
+// 【補足】daemon の HTTP API を呼んで期待ステータスを確認し JSON を返すヘルパー。
 async function json(route: string, body?: unknown, expected = 200) {
   const response = await cli.request(route, {
     method: body === undefined ? 'GET' : 'POST',
@@ -183,6 +211,9 @@ async function json(route: string, body?: unknown, expected = 200) {
   assert.equal(response.status, expected, text);
   return text ? JSON.parse(text) : undefined;
 }
+// 【補足】1 ターン実行する: プロンプトを送り（202）、ターン終了まで status をポーリング（recoveryBlocked にならないこと
+// を毎回確認）し、最後にトランスクリプトにこの promptId の turn_complete があることを確認する。
+// タイムアウト時は診断情報（シナリオ・Broker 要求・daemon 出力）を標準エラーに出す。
 async function prompt() {
   const promptId = randomUUID();
   const prompt = [{ type: 'text', text: 'UNICODE_' + promptId }];
@@ -241,6 +272,13 @@ try {
       'hosted-tools-broker-token',
     ],
   });
+  // 【補足】ケースごとの流れ:
+  // 1. セッション作成。command / description の 2 フィールド × 不正値 4 種 = 8 回、拒否シナリオのターンを実行し、
+  //    各回で warm 以外の Broker 操作・ツール公開・ファイル作成が無いことを確認する。
+  // 2. detach → load して、拒否履歴が変わらずモデルに渡ることを確認（HISTORY_RELOADED）。
+  // 3. repairInTurn で拒否 → 同一ターン内修正を行い、unicode-ok.txt が validText になることを確認（拒否は計 9 回）。
+  // 4. もう一度 detach → load → 確認ターン。
+  // 5. 2 つ目のセッション（secondarySessionId）で最初から正しいコマンドが実行できることを確認する。
   for (const session of config.sessions) {
     refused.clear();
     sessionId = session.sessionId;

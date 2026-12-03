@@ -8,45 +8,67 @@
 /**
  * Shared brand constants with Qwen Code defaults.
  * Release builds inline product values; unbundled code reads launch environment.
+ *
+ * 日本語
+ * Qwen Code を既定値とする、共有のブランド定数群。
+ * リリースビルドでは製品ごとの値がインライン展開され、バンドルしていないコードは起動時の環境変数を読む。
+ *
+ * 【補足】このファイルの役割: 製品名・CLI 名・設定ディレクトリ名・環境変数名の接頭辞など、「ブランド」に依存する
+ * 文字列を 1 か所に集約する。同じソースから Qwen Code 以外の製品（例: Qoder）をビルドできるよう、
+ * 各値は `process.env['BRAND_...'] || 既定値` の形になっている（`||` なので空文字列も既定値扱い）。
+ * 値はモジュール読み込み時に 1 度だけ評価される定数。リポジトリ全体から広く import される
+ * （例: config-service/env-config-service.ts の BRAND_FIXED_ENV_PREFIX、services/autoDream/config.ts の
+ * getAutoMemoryHeadlessDreamEnvOverride など）。
+ * 接頭辞は 3 種類ある:
+ * - BRAND_ENV_PREFIX（E()）: 製品ごとに変わる環境変数名
+ * - BRAND_FIXED_ENV_PREFIX（Q()）: 製品（サイト）によらず固定の環境変数名（フック・プラグイン等の外部プロトコル用）
+ * - BRAND_LEGACY_ENV_PREFIX: ブランド中立化以前に出荷済みの外部契約用
  */
 
 // Identity
+// 識別情報
 
-/** Qwen Code display name, used in copy and titles. */
+/** Qwen Code display name, used in copy and titles. （Qwen Code の表示名。文言やタイトルで使う） */
 export const BRAND_NAME = process.env['BRAND_NAME'] || 'Qwen Code';
 
-/** CLI name shown in headers, help text, and dialog titles. */
+/** CLI name shown in headers, help text, and dialog titles. （ヘッダー、ヘルプテキスト、ダイアログタイトルに表示される CLI 名） */
 export const BRAND_CLI_NAME = process.env['BRAND_CLI_NAME'] || BRAND_NAME;
 
-/** Lowercase slug, for file paths, tmp directories, package names */
+/** Lowercase slug, for file paths, tmp directories, package names （小文字のスラッグ。ファイルパス、一時ディレクトリ、パッケージ名に使う） */
 export const BRAND_CLI_SLUG = process.env['BRAND_CLI_SLUG'] || 'qwen-code';
 
-/** Slug used for temporary paths. */
+/** Slug used for temporary paths. （一時パスに使うスラッグ） */
 export const BRAND_TEMP_PATH_SLUG =
   process.env['BRAND_TEMP_PATH_SLUG'] || BRAND_CLI_SLUG;
 
-/** CLI executable / binary name (the thing users type in their shell) */
+/** CLI executable / binary name (the thing users type in their shell) （CLI の実行ファイル名。ユーザーがシェルで入力するもの） */
 export const BRAND_CLI_BIN = process.env['BRAND_CLI_BIN'] || 'qwen';
 
 /**
  * Site-independent CLI identifier for cross-process metadata that must stay
  * identical across editions (e.g. SDK MCP client identity).
+ *
+ * 日本語
+ * エディション間で同一でなければならないプロセス間メタデータ用の、サイトに依存しない CLI 識別子
+ * （例: SDK の MCP クライアント識別）。
  */
 export const BRAND_FIXED_CLI_BIN =
   process.env['BRAND_FIXED_CLI_BIN'] || BRAND_CLI_BIN;
 
-/** Stem of the run-scoped process log file. Defaults to `qwen`. */
+/** Stem of the run-scoped process log file. Defaults to `qwen`. （実行単位のプロセスログファイル名の語幹。既定は `qwen`） */
 export const BRAND_PROCESS_LOG_STEM =
   process.env['BRAND_PROCESS_LOG_STEM'] || 'qwen';
 
-/** npm package used by updates and platform dependencies. */
+/** npm package used by updates and platform dependencies. （更新やプラットフォーム依存関係で使う npm パッケージ） */
 export const BRAND_NPM_PACKAGE =
   process.env['BRAND_NPM_PACKAGE'] || '@qwen-code/qwen-code';
 
-/** Package identities recognized by installation-source detection. */
+/** Package identities recognized by installation-source detection. （インストール元の検出で認識するパッケージ名の一覧） */
+// 【補足】環境変数ではカンマ区切りで複数指定できる。Object.freeze で実行時にも変更不可にしている。
 export const BRAND_NPM_PACKAGES: readonly string[] = Object.freeze(
   (process.env['BRAND_NPM_PACKAGES'] || '@qwen-code/qwen-code').split(','),
 );
+// 【補足】Homebrew でのパッケージ（formula/cask）名。インストール元の検出や更新案内に使うと思われる【推測】。
 export const BRAND_HOMEBREW_TOKEN =
   process.env['BRAND_HOMEBREW_TOKEN'] || 'qwen-code';
 
@@ -55,37 +77,45 @@ export const BRAND_HOMEBREW_TOKEN =
  * name types derive from this constant as literals, so the build value is
  * asserted to the default's literal type: a plain `string` would collapse the
  * discriminated event-name types.
+ *
+ * 日本語
+ * ブランド付きイベント名の名前空間。属性名やイベント名の型はこの定数からリテラル型として導出されるので、
+ * ビルド時の値は既定値のリテラル型（'qwen'）であると型アサーションしている。単なる `string` 型だと、
+ * イベント名で区別しているユニオン型（判別可能ユニオン）が string に潰れてしまうため。
+ * 【補足】実行時には別ブランドの値（例: 'qoder'）が入りうるが、型の上では常に 'qwen' として扱われる。
  */
 const DEFAULT_EVENT_NAMESPACE = 'qwen' as const;
 export const BRAND_EVENT_NAMESPACE = (process.env['BRAND_EVENT_NAMESPACE'] ||
   DEFAULT_EVENT_NAMESPACE) as typeof DEFAULT_EVENT_NAMESPACE;
 
-/** Prefix for branded event names */
+/** Prefix for branded event names （ブランド付きイベント名の接頭辞。例: 'qwen_'） */
 export const BRAND_EVENT_PREFIX = `${BRAND_EVENT_NAMESPACE}_` as const;
 
 // File names
+// ファイル名
 
-/** Default user config directory name; release builds inline the product value. */
+/** Default user config directory name; release builds inline the product value. （ユーザー設定ディレクトリの既定名。リリースビルドでは製品の値がインライン展開される） */
 export const BRAND_USER_CONFIG_DIR_NAME =
   process.env['BRAND_USER_CONFIG_DIR_NAME'] || '.qwen';
 
-/** Default project config directory name; independent of the user directory. */
+/** Default project config directory name; independent of the user directory. （プロジェクト設定ディレクトリの既定名。ユーザー側のディレクトリ名とは独立） */
 export const BRAND_PROJECT_CONFIG_DIR_NAME =
   process.env['BRAND_PROJECT_CONFIG_DIR_NAME'] || '.qwen';
 
-/** Ignore file name (analogous to .gitignore) */
+/** Ignore file name (analogous to .gitignore) （無視リストのファイル名。.gitignore に相当） */
 export const BRAND_IGNORE_FILE = process.env['BRAND_IGNORE_FILE'] || '.qwenignore';
 
-/** Directory containing plugin and marketplace manifests. */
+/** Directory containing plugin and marketplace manifests. （プラグインとマーケットプレイスのマニフェストを置くディレクトリ） */
 export const BRAND_PLUGIN_META_DIR =
   process.env['BRAND_PLUGIN_META_DIR'] || '.qwen-plugin';
 
 // Environment variable names
+// 環境変数名
 
-/** Environment variable prefix. Defaults to `QWEN_`. */
+/** Environment variable prefix. Defaults to `QWEN_`. （環境変数名の接頭辞。既定は `QWEN_`） */
 export const BRAND_ENV_PREFIX = process.env['BRAND_ENV_PREFIX'] || 'QWEN_';
 
-/** Site-independent environment variable prefix. */
+/** Site-independent environment variable prefix. （サイトに依存しない環境変数名の接頭辞） */
 export const BRAND_FIXED_ENV_PREFIX =
   process.env['BRAND_FIXED_ENV_PREFIX'] || 'QWEN_';
 
@@ -94,21 +124,28 @@ export const BRAND_FIXED_ENV_PREFIX =
  * neutralization. Products inject the prefix they shipped (Qoder: QODERCLI_);
  * names derived from it are set by CI and hosts and must not be rebranded
  * within a product line.
+ *
+ * 日本語
+ * ブランド中立化より前に出荷された、外部との環境変数の契約用の接頭辞。各製品は出荷済みの接頭辞を注入する
+ * （Qoder の場合は QODERCLI_）。ここから派生した名前は CI やホスト側で設定されるものなので、
+ * 同じ製品ラインの中で名前を変えてはならない。
  */
 export const BRAND_LEGACY_ENV_PREFIX =
   process.env['BRAND_LEGACY_ENV_PREFIX'] || 'QWEN_';
 
-/** Builds an environment variable name using BRAND_ENV_PREFIX. */
+/** Builds an environment variable name using BRAND_ENV_PREFIX. （BRAND_ENV_PREFIX を使って環境変数名を組み立てる。例: E('MODEL') → 'QWEN_MODEL'） */
 function E(suffix: string): string {
   return `${BRAND_ENV_PREFIX}${suffix}`;
 }
 
-/** Builds a site-independent variable name using BRAND_FIXED_ENV_PREFIX. */
+/** Builds a site-independent variable name using BRAND_FIXED_ENV_PREFIX. （BRAND_FIXED_ENV_PREFIX を使って、サイトに依存しない変数名を組み立てる） */
 function Q(suffix: string): string {
   return `${BRAND_FIXED_ENV_PREFIX}${suffix}`;
 }
 
-/** Stable namespace for cross-site filesystem and protocol identifiers. */
+/** Stable namespace for cross-site filesystem and protocol identifiers. （サイトをまたいで使うファイルシステム・プロトコル識別子用の安定した名前空間） */
+// 【補足】固定接頭辞から末尾の '_' を除いて小文字化したもの。既定では 'QWEN_' → 'qwen'。
+// 下の 3 定数は Git worktree（作業ツリー）の所有者情報ファイル名・ベース記録・ロック用ディレクトリ名。
 export const BRAND_PROTOCOL_NAMESPACE = BRAND_FIXED_ENV_PREFIX.replace(
   /_$/,
   '',
@@ -117,26 +154,34 @@ export const BRAND_WORKTREE_OWNER_FILE = `${BRAND_PROTOCOL_NAMESPACE}-worktree.j
 export const BRAND_WORKTREE_BASE_FILE = Q('BASE');
 export const BRAND_WORKTREE_LOCK_DIR_NAME = `.${BRAND_PROTOCOL_NAMESPACE}`;
 
-/** Site-independent hook/plugin protocol variable names. */
+/** Site-independent hook/plugin protocol variable names. （サイトに依存しない、フック/プラグインのプロトコル用の変数名） */
+// 【補足】フックやプラグインのスクリプトを子プロセスとして実行するときに渡す環境変数名（プロジェクトのディレクトリ、
+// プラグインのルート・データ保存先）。外部スクリプトとの契約なので製品によらず固定接頭辞（Q）を使う。
 export const ENV_PROJECT_DIR = Q('PROJECT_DIR');
 export const ENV_PLUGIN_ROOT = Q('PLUGIN_ROOT');
 export const ENV_PLUGIN_DATA = Q('PLUGIN_DATA');
-/** Skill template names; the session variable is distinct from launch overrides. */
+/** Skill template names; the session variable is distinct from launch overrides. （スキルのテンプレート変数名。セッション用の変数は起動時の上書き用変数とは別物） */
 export const ENV_SKILL_DIR = Q('SKILL_DIR');
 export const ENV_SKILL_SESSION_ID = Q('SESSION_ID');
-/** Skill body placeholders; these do not read configuration-root env overrides. */
+/** Skill body placeholders; these do not read configuration-root env overrides. （スキル本文のプレースホルダー。設定ルートを上書きする環境変数は読まない） */
 export const ENV_SKILL_CONFIG_DIR = Q('CONFIG_DIR');
 export const ENV_SKILL_USER_CONFIG_DIR = Q('USER_CONFIG_DIR');
 
 /**
  * Overrides the OS home that `homedir()` resolves to; the user config root
  * becomes `<this>/${GLOBAL_CONFIG_DIR}`.
+ *
+ * 日本語
+ * `homedir()` が返す OS のホームディレクトリを上書きする。ユーザー設定のルートは
+ * `<この値>/${GLOBAL_CONFIG_DIR}` になる。
  */
 export const ENV_CLI_HOME = E('CLI_HOME');
 
+// 【補足】設定ディレクトリのパス、またはディレクトリ名を上書きする環境変数。
 export const ENV_CONFIG_DIR = E('CONFIG_DIR');
 export const ENV_CONFIG_DIR_NAME = E('CONFIG_DIR_NAME');
 
+// 【補足】MCP ツールの出力を何トークンまで許容するかの上限を上書きする環境変数。
 export const ENV_MAX_MCP_OUTPUT_TOKENS = E('CLI_MAX_MCP_OUTPUT_TOKENS');
 
 /**
@@ -145,30 +190,43 @@ export const ENV_MAX_MCP_OUTPUT_TOKENS = E('CLI_MAX_MCP_OUTPUT_TOKENS');
  * Pinned to the historical name instead of following the product prefix: it is
  * an external contract set by CI and hosts, so renaming it silently drops
  * existing configuration.
+ *
+ * 日本語
+ * 起動時に MCP サーバーの準備を待つ時間の上限（ミリ秒）。
+ *
+ * 製品の接頭辞に従わず、歴史的な名前に固定している。CI やホストが設定する外部との契約なので、
+ * 名前を変えると既存の設定が黙って無視されてしまうため。
+ * 【補足】BRAND_LEGACY_ENV_PREFIX は使わず、'QODERCLI_' を直接書いている。
  */
 export const ENV_MCP_INIT_BUDGET_MS = 'QODERCLI_MCP_INIT_BUDGET_MS';
 
+// 【補足】統合テスト実行中であることを示すフラグ用の環境変数。
 export const ENV_INTEGRATION_TEST = E('CLI_INTEGRATION_TEST');
 
-/** Parent CLI pid inherited by managed shells for self-termination guards. */
+/** Parent CLI pid inherited by managed shells for self-termination guards. （管理下のシェルが継承する親 CLI のプロセス ID。自己終了ガードに使う） */
 export const ENV_PID = E('PID');
 
+// 【補足】システムプロンプトを Markdown ファイルとして書き出す（デバッグ用）指定と思われる【推測】。
 export const ENV_WRITE_SYSTEM_MD = E('WRITE_SYSTEM_MD');
 
+// 【補足】Git worktree の処理が済んでいるか・その情報を、子プロセス（再起動した CLI 等）へ引き継ぐための環境変数。
 export const ENV_WORKTREE_HANDLED = E('CLI_WORKTREE_HANDLED');
 
 export const ENV_WORKTREE_INFO = E('CLI_WORKTREE_INFO');
 
+// 【補足】使用するモデルを指定する環境変数。
 export const ENV_MODEL = E('MODEL');
 
-/** Prefix executable for supported local command entry points. */
+/** Prefix executable for supported local command entry points. （対応するローカルコマンドのエントリーポイントの前に付ける実行ファイル） */
 export const ENV_SHELL_PREFIX = E('SHELL_PREFIX');
 
-/** Fallback shell-prefix variable. */
+/** Fallback shell-prefix variable. （シェル接頭辞のフォールバック用の変数） */
+// 【補足】Claude Code と同名の変数も互換のために読む。
 export const ENV_SHELL_PREFIX_COMPAT = 'CLAUDE_CODE_SHELL_PREFIX';
 
 export const ENV_TEST_VAR = E('CLI_TEST_VAR');
 
+// 【補足】認証情報などの保存先を OS のキーチェーンではなくファイル（または暗号化ファイル）に強制する環境変数。
 export const ENV_FORCE_FILE_STORAGE = E('FORCE_FILE_STORAGE');
 
 export const ENV_FORCE_ENCRYPTED_FILE_STORAGE = E(
@@ -176,40 +234,49 @@ export const ENV_FORCE_ENCRYPTED_FILE_STORAGE = E(
 );
 
 // Session and runtime environment variables
+// セッションと実行時の環境変数
 
-/** Home directory used by inbound uploads. */
+/** Home directory used by inbound uploads. （受信したアップロードで使うホームディレクトリ） */
 export const ENV_PRODUCT_HOME = E('HOME');
+// 【補足】実行環境の種別、フォーク型サブエージェント・エージェントチーム・エージェントセッションの有効化フラグ。
 export const ENV_RUNNING_ENV = E('RUNNING_ENV');
 export const ENV_FORK_SUBAGENT = E('FORK_SUBAGENT');
 export const ENV_AGENT_TEAMS = E('AGENT_TEAMS');
 export const ENV_ENABLE_AGENT_SESSIONS = E('ENABLE_AGENT_SESSIONS');
-/** Maximum Agent-tool nesting depth before spawning is refused. */
+/** Maximum Agent-tool nesting depth before spawning is refused. （起動を拒否するまでに許す、Agent ツールの入れ子の最大深さ） */
 export const ENV_MAX_SUBAGENT_SPAWN_DEPTH = E(
   'CLI_MAX_SUBAGENT_SPAWN_DEPTH',
 );
-/** Maximum number of subagent runs that may hold a slot at the same time. */
+/** Maximum number of subagent runs that may hold a slot at the same time. （同時に実行枠を確保できるサブエージェント実行の最大数） */
 export const ENV_MAX_CONCURRENT_SUBAGENTS = E(
   'CLI_MAX_CONCURRENT_SUBAGENTS',
 );
-/** Maximum images in one vision-model request before older ones are trimmed. */
+/** Maximum images in one vision-model request before older ones are trimmed. （画像対応モデルへの 1 リクエストに含める画像の最大数。超えると古いものから削る） */
 export const ENV_MAX_REQUEST_IMAGES = E('MAX_REQUEST_IMAGES');
 
 /**
  * Independent master switch for the cross-session auto-memory pipeline in
  * ordinary headless CLI sessions. SDK memory requests use their explicit
  * query options instead.
+ *
+ * 日本語
+ * 通常のヘッドレス（非対話）CLI セッションにおける、セッション横断の自動メモリ処理全体を有効にする独立したマスタースイッチ。
+ * SDK からのメモリ要求は、代わりにクエリの明示的なオプションを使う。
  */
 export const ENV_MEMORY_HEADLESS = E('MEMORY_HEADLESS');
 
-/** Project-scope Auto Memory override for ordinary headless sessions. */
+/** Project-scope Auto Memory override for ordinary headless sessions. （通常のヘッドレスセッション向けの、プロジェクト単位 Auto Memory の上書き） */
 export const ENV_MEMORY_PROJECT = E('MEMORY_PROJECT');
 
-/** User-scope Auto Memory override for ordinary headless sessions. */
+/** User-scope Auto Memory override for ordinary headless sessions. （通常のヘッドレスセッション向けの、ユーザー単位 Auto Memory の上書き） */
 export const ENV_MEMORY_USER = E('MEMORY_USER');
 
-/** Dream override for ordinary headless sessions. */
+/** Dream override for ordinary headless sessions. （通常のヘッドレスセッション向けの Dream の上書き） */
 export const ENV_DREAM = E('DREAM');
 
+// 【補足】環境変数を 3 値（true / false / 未指定 undefined）で解釈する。前後空白と大文字小文字は無視し、
+// '1'/'true'/'yes'/'on' → true、'0'/'false'/'no'/'off' → false、それ以外・未設定・空文字 → undefined。
+// `process.env[name]?.trim()` のオプショナルチェーンで、未設定（undefined）なら trim を呼ばずに undefined になる。
 function parseOptionalBooleanEnv(name: string): boolean | undefined {
   const raw = process.env[name]?.trim().toLowerCase();
   if (raw === undefined || raw === '') return undefined;
@@ -225,50 +292,58 @@ function parseOptionalBooleanEnv(name: string): boolean | undefined {
 /**
  * Headless-mode master switch for Auto Memory. Truthy: `1` / `true` / `yes` /
  * `on`.
+ *
+ * 日本語
+ * ヘッドレスモードにおける Auto Memory のマスタースイッチ。真とみなす値: `1` / `true` / `yes` / `on`。
  */
 export function isAutoMemoryHeadlessEnvEnabled(): boolean {
   return parseOptionalBooleanEnv(ENV_MEMORY_HEADLESS) === true;
 }
 
-/** Optional Project-scope override for ordinary headless sessions. */
+/** Optional Project-scope override for ordinary headless sessions. （通常のヘッドレスセッション向けの、任意のプロジェクト単位の上書き。未指定なら undefined） */
 export function getAutoMemoryHeadlessProjectEnvOverride(): boolean | undefined {
   return parseOptionalBooleanEnv(ENV_MEMORY_PROJECT);
 }
 
-/** Optional User-scope override for ordinary headless sessions. */
+/** Optional User-scope override for ordinary headless sessions. （通常のヘッドレスセッション向けの、任意のユーザー単位の上書き。未指定なら undefined） */
 export function getAutoMemoryHeadlessUserEnvOverride(): boolean | undefined {
   return parseOptionalBooleanEnv(ENV_MEMORY_USER);
 }
 
-/** Optional Dream override for ordinary headless sessions. */
+/** Optional Dream override for ordinary headless sessions. （通常のヘッドレスセッション向けの、任意の Dream の上書き。未指定なら undefined） */
+// 【補足】呼び出し元: packages/harness/core/src/services/autoDream/config.ts。
 export function getAutoMemoryHeadlessDreamEnvOverride(): boolean | undefined {
   return parseOptionalBooleanEnv(ENV_DREAM);
 }
 
 // Variables shared across product sites
-/** Enables lightweight startup profiling. */
+// 製品サイト間で共通の変数（固定接頭辞 Q() を使う）
+/** Enables lightweight startup profiling. （軽量な起動時プロファイリングを有効にする） */
 export const ENV_PROFILING = Q('PROFILING');
 
-/** Profile output directory; defaults to the logs/profile directory. */
+/** Profile output directory; defaults to the logs/profile directory. （プロファイルの出力ディレクトリ。既定は logs/profile ディレクトリ） */
 export const ENV_PROFILE_DIR = Q('PROFILE_DIR');
 
-/** Overrides the profiling log interval, in milliseconds. */
+/** Overrides the profiling log interval, in milliseconds. （プロファイリングのログ出力間隔を上書きする。単位はミリ秒） */
 export const ENV_PROFILE_LOG_INTERVAL_MS = Q('PROFILE_LOG_INTERVAL_MS');
 
-/** Set to `1` to write `startup-trace.json` (marks, milestones, memory) into the run log directory. */
+/** Set to `1` to write `startup-trace.json` (marks, milestones, memory) into the run log directory. （`1` にすると、実行ログディレクトリに `startup-trace.json`（マーク、マイルストーン、メモリ）を書き出す） */
 export const ENV_STARTUP_TRACE = Q('STARTUP_TRACE');
 
-/** Test-only pacing interval for fake response streams, in milliseconds. */
+/** Test-only pacing interval for fake response streams, in milliseconds. （テスト専用。偽の応答ストリームの送出間隔。単位はミリ秒） */
 export const ENV_FAKE_STREAM_DELAY_MS = Q('FAKE_STREAM_DELAY_MS');
 
+// 【補足】Agent SDK 経由の起動元、セキュリティスキャンの設定 JSON / ルールファイル、業務上のサブタスク識別子を渡す環境変数。
 export const ENV_AGENT_SDK_ENTRYPOINT = Q('AGENT_SDK_ENTRYPOINT');
 export const ENV_SECURITY_SCAN_SETTINGS_JSON = Q('SECURITY_SCAN_SETTINGS_JSON');
 export const ENV_SECURITY_SCAN_RULES_FILE = Q('SECURITY_SCAN_RULES_FILE');
 export const ENV_BUSINESS_SUB_TASK = Q('BUSINESS_SUB_TASK');
-/** Set by the JetBrains plugin wrapper with IDE name/version. */
+/** Set by the JetBrains plugin wrapper with IDE name/version. （JetBrains プラグインのラッパーが IDE 名/バージョンを設定する） */
 export const ENV_JB_IDE = 'JB_IDE';
 
 // Client identity metadata
+// クライアント識別メタデータ
+// 【補足】バックエンドへ送るクライアント識別情報（getClientMetadata() 参照）を環境変数で上書きするための名前。
 
 export const ENV_CLIENT_TYPE = E('CLIENT_TYPE');
 export const ENV_CLIENT_VERSION = E('CLIENT_VERSION');
@@ -277,6 +352,9 @@ export const ENV_BUSINESS_TYPE = E('BUSINESS_TYPE');
 export const ENV_SCENE = E('SCENE');
 
 // Internal environment variables
+// 内部用の環境変数
+// 【補足】主に開発・検証用の上書き（サブエージェントのモデル、plan モードの各種パラメーター、プラグイン取得、
+// セッション状態の出力、Glob ツールの挙動、自動圧縮のしきい値、同一ツール呼び出しの繰り返し検出しきい値など）。
 export const ENV_SUBAGENT_MODEL = E('SUBAGENT_MODEL');
 export const ENV_PLAN_MODE_INTERVIEW_PHASE = E('PLAN_MODE_INTERVIEW_PHASE');
 export const ENV_PLAN_PHASE4_VARIANT = E('PLAN_PHASE4_VARIANT');

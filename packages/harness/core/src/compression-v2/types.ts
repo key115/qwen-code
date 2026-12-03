@@ -129,9 +129,9 @@ export interface PartialCompactOptions {
 }
 
 // 【補足】履歴中の「直近の圧縮境界」の位置情報（compression-v2/boundary.ts の findCompressionBoundary() が作る）。
-// - startIndex: 圧縮対象の範囲が始まる履歴上の位置
-// - prefixContents: 境界より前（既に要約済みの部分や初期アナウンス等）
-// - contents: 境界以降で、今回の圧縮で扱う部分
+// - startIndex: 圧縮対象の範囲が始まる履歴上の位置（マーカーの直後。マーカーが無ければ 0）
+// - prefixContents: 境界マーカーまで（マーカー自身を含む。前回の要約がここに入る）
+// - contents: マーカー直後からの、今回の圧縮で扱う部分
 // - source: 境界が履歴の先頭（'initial_history'）か、過去の圧縮マーカー（'compact_boundary'）か
 export interface CompressionBoundary {
   startIndex: number;
@@ -238,6 +238,15 @@ export function isBlockingCompactionFailureReason(
  * This state deliberately lives outside {@link CompressionPipelinePersistedState}:
  * the breaker protects repeated attempts inside one user query, not future turns
  * or resumed sessions.
+ *
+ * 日本語
+ * クエリ単位の自動圧縮サーキット（遮断器）の状態。
+ *
+ * この状態は意図的に {@link CompressionPipelinePersistedState} の外に置いている。
+ * ブレーカーが守るのは 1 つのユーザークエリ内での繰り返しの試行であって、今後のターンや
+ * 再開（resume）したセッションではないため。
+ * 【補足】consecutiveFailures: 連続失敗回数、lastFailureReason: 直近の失敗理由、
+ * blockedReason: 設定されていれば、このクエリの残りでは自動圧縮を試みない理由。
  */
 export interface AutoCompactTrackingState {
   consecutiveFailures: number;
@@ -245,39 +254,51 @@ export interface AutoCompactTrackingState {
   blockedReason?: BlockingCompactionFailureReason;
 }
 
+// 【補足】クエリ開始時の初期状態を作る。呼び出し元: core/query-runtime-state.ts、compression-v2/pipeline.ts。
 export function createAutoCompactTrackingState(): AutoCompactTrackingState {
   return { consecutiveFailures: 0 };
 }
 
+// 【補足】圧縮用モデル選択の結果（選択内容・ポリシーラベル・選択元）。resolveCompactSelection アダプターの戻り値。
 export interface CompactSelectionResult {
   selection: ModelSelection;
   policyLabels?: ModelPolicyLabels;
   source?: CompactModelSource;
 }
 
+// 【補足】圧縮パイプライン（CompressionPipeline.compress()）への入力。メインエージェント・サブエージェント共通。
+// 履歴とトークン数、モデル選択、フォーク（要約用の分岐リクエスト）でプロンプトキャッシュを再利用するための
+// 親リクエスト情報（systemPrompt / tools / requestPrefixMessages）、各種コールバック、識別子類を持つ。
+// `?:` の付いたプロパティは省略可能（Java でいう null 許容フィールドに近いが、キー自体が無くてもよい）。
 export interface CompressionPipelineInput {
   modelResolution: ModelSelection;
-  /** Session-owned provider manager; borrowed without changing its lifecycle. */
+  /** Session-owned provider manager; borrowed without changing its lifecycle. （セッションが所有するプロバイダーマネージャー。ライフサイクルを変えずに借用する） */
   modelProviderManager: ModelProviderManager;
-  /** One compact selection shared by hooks, the summary and request retries. */
+  /** One compact selection shared by hooks, the summary and request retries. （フック・要約・リクエストのリトライで共有される単一の圧縮用モデル選択） */
   compactModelSelection?: Promise<ModelSelection>;
+  // 【補足】圧縮用モデルが決まったときに呼ばれるコールバック（UI 表示や計測用）。
   onCompactModelSelected?: (
     resolution: ModelSelection,
     source?: CompactModelSource,
   ) => void;
-  /** Lazy session-policy adapter; returns the Provider's final selection. */
+  /** Lazy session-policy adapter; returns the Provider's final selection. （遅延評価されるセッションポリシーのアダプター。プロバイダーの最終的な選択を返す） */
   resolveCompactSelection?: () => Promise<CompactSelectionResult>;
   compactModelSource?: CompactModelSource;
   policyLabels?: ModelPolicyLabels;
-  /** Full conversation history (Anthropic format). */
+  /** Full conversation history (Anthropic format). （会話履歴全体。Anthropic 形式） */
   history: readonly Message[];
   /**
    * Exact ephemeral runtime messages prepended to the parent provider request.
    * Compression forks normalize this prefix together with their selected
    * history so prompt-cache identity does not depend on mutable Config state.
+   *
+   * 日本語
+   * 親のプロバイダーリクエストの先頭に付加された、一時的なランタイムメッセージそのもの。
+   * 圧縮フォークはこのプレフィックスを選択した履歴と一緒に正規化するので、プロンプトキャッシュの
+   * 同一性が変更可能な Config の状態に依存しない。
    */
   requestPrefixMessages: readonly Message[];
-  /** Estimated token count of the current prompt. */
+  /** Estimated token count of the current prompt. （現在のプロンプトの推定トークン数） */
   promptTokenCount: number;
   /**
    * How `promptTokenCount` was derived. Logged by the auto-compact stage so a
@@ -285,60 +306,90 @@ export interface CompressionPipelineInput {
    * - `usage`          — anchored on server-reported usage (most accurate)
    * - `staged-estimate`— re-estimated after tool-result budget
    * - `estimate`       — no usage anchor available, pure local estimation
+   *
+   * 日本語
+   * `promptTokenCount` をどう求めたか。自動圧縮ステージがログに出すので、しきい値判定の数値が
+   * 系統的に低い場合に実行ログから診断できる:
+   * - `usage`          — サーバーが報告した使用量（usage）を基準にしたもの（最も正確）
+   * - `staged-estimate`— ツール結果予算の適用後に再推定したもの
+   * - `estimate`       — 基準となる使用量が無く、純粋にローカルで推定したもの
    */
   promptTokenSource?: 'usage' | 'staged-estimate' | 'estimate';
-  /** Exact parent system prompt content used to preserve fork cache identity. */
+  /** Exact parent system prompt content used to preserve fork cache identity. （フォークのキャッシュ同一性を保つために使う、親のシステムプロンプトの内容そのもの） */
   systemPrompt?: SystemPrompt;
-  /** Opaque SDK context inherited by compact model requests for this query. */
+  /** Opaque SDK context inherited by compact model requests for this query. （このクエリの圧縮用モデルリクエストに引き継がれる、中身を解釈しない SDK コンテキスト） */
   customContext?: Readonly<Record<string, string>>;
-  /** Tool schemas (for fork context). */
+  /** Tool schemas (for fork context). （ツールのスキーマ。フォークのコンテキスト用） */
   tools?: readonly ModelStreamTool[];
   promptId: string;
+  // 【補足】force: しきい値に関係なく圧縮する（手動・リアクティブ圧縮で true）。trigger: 圧縮のきっかけ。
   force: boolean;
   trigger: CompressionTrigger;
   autoCompactTracking: AutoCompactTrackingState;
-  /** Observes the exact threshold already used by the auto-compact stage. */
+  /** Observes the exact threshold already used by the auto-compact stage. （自動圧縮ステージが実際に使ったしきい値を観測する） */
   onAutoCompactThresholdResolved?: (threshold: number) => void;
   onAutoCompactPolicyResolved?: (
     policy: AutoCompactPolicyObservation,
     threshold: number,
   ) => void;
-  /** Forwarded unchanged to the forked request runner. */
+  /** Forwarded unchanged to the forked request runner. （フォークしたリクエストの実行器へそのまま渡される） */
   onCompactRequestCompleted?: (completion: ForkedAgentCompletion) => void;
   onCompactUsage?: (usage: CompressionUsagePayload) => void;
   config: Config;
+  // 【補足】中断シグナル（AbortSignal）。ユーザーのキャンセル等で圧縮処理を打ち切るために使う。
   abortSignal?: AbortSignal;
   target: CompressionPipelineTarget;
-  /** Root conversation session ID forwarded to every forked model request. */
+  /** Root conversation session ID forwarded to every forked model request. （すべてのフォークしたモデルリクエストに渡される、大元の会話セッション ID） */
   rootSessionId: string;
-  /** Compression state/storage scope; may be a subagent prompt ID. */
+  /** Compression state/storage scope; may be a subagent prompt ID. （圧縮状態・保存のスコープ。サブエージェントのプロンプト ID の場合もある） */
   sessionScopeId: string;
-  /** Agent ID for subagent compression contexts; undefined for the main agent. */
+  /** Agent ID for subagent compression contexts; undefined for the main agent. （サブエージェント圧縮時のエージェント ID。メインエージェントでは undefined） */
   agentId?: string;
   /**
    * User-provided text from a manual `/compact <text>` invocation. Forwarded
    * to PreCompact hooks as `custom_instructions`. Undefined / absent on auto
    * compaction; the hook payload then carries an empty string per spec.
+   *
+   * 日本語
+   * 手動の `/compact <text>` 呼び出しでユーザーが与えたテキスト。PreCompact フックに
+   * `custom_instructions` として渡される。自動圧縮では undefined / 存在せず、その場合フックの
+   * ペイロードには仕様どおり空文字列が入る。
    */
   customInstructions?: string;
   /**
    * Absolute path to the session's JSONL transcript file.
    * Injected into the compact summary message so the model can reference
    * pre-compaction details (exact code, error messages, tool outputs).
+   *
+   * 日本語
+   * セッションの JSONL トランスクリプトファイルの絶対パス。
+   * 圧縮後の要約メッセージに埋め込まれ、モデルが圧縮前の詳細（正確なコード、エラーメッセージ、
+   * ツール出力）を参照できるようにする。
    */
   transcriptPath?: string;
   /**
    * Parent agent's requestSetId for subagent/forked-agent request grouping.
    * Explicitly threaded to avoid AsyncLocalStorage boundary issues.
+   *
+   * 日本語
+   * サブエージェント/フォークしたエージェントのリクエストをグループ化するための、親エージェントの requestSetId。
+   * AsyncLocalStorage（非同期処理をまたいで値を引き継ぐ Node.js の仕組み。Java の ThreadLocal に近い）の
+   * 境界問題を避けるため、明示的に受け渡している。
    */
   parentRequestSetId?: string;
   /**
    * Parent agent's BusinessInfo for lifecycle inheritance.
    * Explicitly threaded so forked agents inside the pipeline inherit it.
+   *
+   * 日本語
+   * ライフサイクルを引き継ぐための、親エージェントの BusinessInfo。
+   * パイプライン内のフォークしたエージェントがそれを引き継げるよう、明示的に受け渡している。
    */
   parentBusinessInfo?: Readonly<BusinessInfo>;
 }
 
+// 【補足】パイプラインの各ステージ（ツール結果予算 → 自動圧縮 → フォーク要約）に渡される共有の文脈。
+// fullHistory は履歴全体、workingHistory は直近の圧縮境界以降で今回処理する部分。
 export interface CompressionStageContext {
   input: CompressionPipelineInput;
   state: CompressionPipelinePersistedState;
@@ -347,16 +398,21 @@ export interface CompressionStageContext {
   workingHistory: readonly Message[];
 }
 
+// 【補足】パイプラインの出力。newHistory が null なら履歴は変更なし（呼び出し側は元の履歴を使い続ける）。
 export interface CompressionPipelineResult {
   newHistory: Message[] | null;
   info: ChatCompressionInfo;
   /**
    * Canonical summary text produced by the fork compactor. Forwarded to PostCompact hooks as `compact_summary`.
    * Populated only when `info.compressionStatus === COMPRESSED`.
+   *
+   * 日本語
+   * フォーク圧縮器が生成した正規の要約テキスト。PostCompact フックに `compact_summary` として渡される。
+   * `info.compressionStatus === COMPRESSED` のときだけ設定される。
    */
   compactSummary?: string;
-  /** Internal response-shape classification reported through failure_reason. */
+  /** Internal response-shape classification reported through failure_reason. （failure_reason を通じて報告される、応答の形の内部分類） */
   summaryParseReason?: SummaryParseReason;
-  /** Internal model identifier to resolve for Pre/PostCompact hook payloads. */
+  /** Internal model identifier to resolve for Pre/PostCompact hook payloads. （Pre/PostCompact フックのペイロード用に解決する内部モデル識別子） */
   hookModel?: string;
 }

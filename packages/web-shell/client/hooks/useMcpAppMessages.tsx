@@ -1,3 +1,11 @@
+// 【補足】このファイルの役割: MCP App（MCP サーバーが提供する埋め込み UI）が
+// 「このテキストをチャットに送信したい」と要求したとき（MCP Apps の ui/message 相当）、
+// ユーザーに確認ダイアログを出し、承認されたらセッションにプロンプトとして送信するフック。
+// 要求ごとに状態遷移（phase）を管理し、結果を MCP App 側へ Promise で返す。
+// - 呼び出し元: client/App.tsx（useMcpAppMessages）
+// - 要求の型・定数: client/mcpAppHostContext.ts（McpAppMessages.requestMessage）
+// - 受理/拒否の判定: client/utils/promptAdmission
+// 組み込みの Generated UI App が送るパラメーターメッセージだけは確認を省略して直接送信する。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DaemonInputAnnotation } from '@qwen-code/sdk/daemon';
 import {
@@ -25,7 +33,7 @@ import {
 } from '../components/ui/dialog';
 
 export interface McpAppPromptSubmission {
-  /** Shows the message as a labelled reference in the transcript. */
+  /** Shows the message as a labelled reference in the transcript. （メッセージをトランスクリプト上でラベル付きの参照として表示する） */
   inputAnnotations?: DaemonInputAnnotation[];
   signal: AbortSignal;
   isCurrent(): boolean;
@@ -39,10 +47,14 @@ interface MessageHost {
   clientId?: string;
   captureOwner(): DaemonSessionOwnerSnapshot;
   submit(text: string, options: McpAppPromptSubmission): Promise<unknown>;
-  /** The host's translator; the hook runs outside its I18nProvider. */
+  /** The host's translator; the hook runs outside its I18nProvider. （ホストの翻訳関数。このフックは I18nProvider の外で動くため渡してもらう） */
   translate?: ReturnType<typeof getTranslator>;
 }
 
+// 【補足】要求の状態遷移:
+// reviewing（確認ダイアログ表示中）→ preparing（送信準備中）→ dispatched（daemon へ送信済み）
+// → accepted（受理された）。途中で cancelled（取消）/expired（90 秒でタイムアウト）/
+// failed（失敗）に分岐する。unknown は送信後に応答を待てなくなり、受理されたか不明な状態。
 type Phase =
   | 'reviewing'
   | 'preparing'
@@ -61,12 +73,19 @@ interface Review extends McpAppMessageRequest {
    * Built-in Generated UI parameter messages are sent by the card's own
    * explicit action, carry only captured values and show in the transcript
    * as a labelled reference, so they skip the review dialog.
+   *
+   * 日本語
+   * 組み込みの Generated UI のパラメーターメッセージは、カード自身の明示的な操作で送られ、
+   * 取り込んだ値だけを含み、トランスクリプトにはラベル付き参照として表示されるので、
+   * 確認ダイアログを省略する。
    */
   direct?: { inputAnnotations: DaemonInputAnnotation[] };
   promptId?: string;
   error?: string;
 }
 
+// 【補足】進行中の要求の内部表現。finish（状態確定）・settle（MCP App への Promise 解決）・
+// startTimeout（90 秒タイマー開始）・cleanup（タイマー/リスナー解除）を持つ。
 interface Pending extends Review {
   controller: AbortController;
   owner: DaemonSessionOwnerSnapshot;
@@ -76,6 +95,7 @@ interface Pending extends Review {
   cleanup(): void;
 }
 
+// 【補足】まだ結果が確定していない状態（確認中・準備中・送信済み）なら true。
 function isPending(phase: Phase): boolean {
   return ['reviewing', 'preparing', 'dispatched'].includes(phase);
 }
@@ -88,6 +108,8 @@ export function useMcpAppMessages(host: MessageHost) {
   const [review, setReview] = useState<Review>();
   const sendRef = useRef<() => void>(() => undefined);
 
+  // 【補足】要求を受けた時点のセッション/クライアント/所有者が今も有効かを確認する。
+  // セッション切替などで無効になった要求は送信してはならない（別セッションへの誤送信防止）。
   const isOwnerCurrent = useCallback((request: Pending) => {
     const current = hostRef.current;
     return (
@@ -99,6 +121,12 @@ export function useMcpAppMessages(host: MessageHost) {
     );
   }, []);
 
+  // 【補足】MCP App から呼ばれる入口。手順:
+  // 1) 無効・中断済み・前の要求が未完了なら即座にエラー結果を返す（同時に 1 件のみ）
+  // 2) Pending を作り、90 秒タイムアウトと呼び出し元の中断シグナルを監視する
+  //    （AbortSignal.any で呼び出し元とこちらの AbortController を合成）
+  // 3) Generated UI のパラメーターメッセージなら参照注釈を付けて確認なしで送信
+  // 4) それ以外は確認ダイアログを表示（review 状態を設定）し、ユーザーの操作を待つ
   const requestMessage = useCallback(
     (
       input: McpAppMessageRequest,
@@ -115,6 +143,7 @@ export function useMcpAppMessages(host: MessageHost) {
           (isPending(previous.phase) || previous.phase === 'unknown'))
       ) {
         // Refused before review: nothing was sent.
+        // 確認前に拒否した: 何も送信していない。
         return Promise.resolve({
           isError: true,
           _meta: {
@@ -136,6 +165,8 @@ export function useMcpAppMessages(host: MessageHost) {
           request.settle();
           // A direct send has no dialog to dismiss: once the App stops
           // waiting, its own warning asks the user to check the session.
+          // 直接送信には閉じるべきダイアログが無い: App が待つのをやめた後は、
+          // App 自身の警告がユーザーにセッションの確認を促す。
           if (request.direct && pendingRef.current === request) {
             pendingRef.current = undefined;
             if (mountedRef.current) setReview(undefined);
@@ -173,6 +204,8 @@ export function useMcpAppMessages(host: MessageHost) {
                     request.phase === 'failed'
                   ? // None of these was accepted, so the App can say nothing
                     // was sent; a failure also carries its reason.
+                    // いずれも受理されていないので、App は「何も送信されなかった」と表示できる。
+                    // 失敗の場合は理由も添える。
                     {
                       isError: true,
                       _meta: {
@@ -197,6 +230,7 @@ export function useMcpAppMessages(host: MessageHost) {
             if (phase !== 'unknown') request.settle();
             if (request.direct && phase !== 'unknown') {
               // No dialog to close: free the slot for the next request.
+              // 閉じるダイアログが無いので、次の要求のために枠を空ける。
               if (pendingRef.current === request)
                 pendingRef.current = undefined;
               if (mountedRef.current) setReview(undefined);
@@ -217,6 +251,7 @@ export function useMcpAppMessages(host: MessageHost) {
             id: generatedUiContextTagId(parameters.documentId),
             kind: GENERATED_UI_CONTEXT_TAG_KIND,
             // References with a kind display their value.
+            // kind を持つ参照は value を表示する。
             value: (hostRef.current.translate ?? getTranslator('en'))(
               'mcpApp.generatedUi.contextTag',
               { title: parameters.title },
@@ -244,6 +279,8 @@ export function useMcpAppMessages(host: MessageHost) {
     [isOwnerCurrent],
   );
 
+  // 【補足】依存配列なしの effect なので毎回の描画後に実行される。
+  // セッション切替などで所有者が変わったら、進行中の要求を取り消す。
   useEffect(() => {
     const request = pendingRef.current;
     if (request && isPending(request.phase) && !isOwnerCurrent(request)) {
@@ -269,6 +306,11 @@ export function useMcpAppMessages(host: MessageHost) {
     };
   }, []);
 
+  // 【補足】確認ダイアログの「送信」ボタン（または直接送信）で呼ばれる。
+  // preparing → host.submit() → onDispatched で dispatched → onAdmitted で accepted。
+  // 例外の種類と現在の phase から cancelled / unknown / failed を決める:
+  // 送信後（dispatched）の失敗は、daemon 側で実行された可能性があるため unknown とする。
+  // Promise.resolve().then() で開始を次のマイクロタスクに遅らせている。
   const send = useCallback(() => {
     const request = pendingRef.current;
     if (!request || request.phase !== 'reviewing') return;
@@ -330,7 +372,9 @@ export function useMcpAppMessages(host: MessageHost) {
       });
   }, [isOwnerCurrent]);
   sendRef.current = send;
+  // 【補足】requestMessage は send より前に定義されているので、ref 経由で send を呼ぶ。
 
+  // 【補足】ダイアログを閉じる。送信済み（dispatched）なら「待つのをやめる」だけで結果は unknown。
   const close = useCallback(() => {
     const request = pendingRef.current;
     if (request?.phase === 'dispatched') {
@@ -371,6 +415,12 @@ interface GeneratedUiParameters {
 /**
  * Recognizes the parameter message the built-in Generated UI App sends for
  * its explicit continue action. Any other message keeps the review dialog.
+ *
+ * 日本語
+ * 組み込みの Generated UI App が明示的な「続行」操作で送るパラメーターメッセージを認識する。
+ * それ以外のメッセージは確認ダイアログを経由する。
+ * 【補足】テキスト中の最初の "\n{" 以降を JSON として解析し、
+ * kind が 'qwen.generated-ui.parameters' で title と snapshot.documentId を持つ場合だけ一致とする。
  */
 export function readGeneratedUiParameters(
   review: Pick<McpAppMessageRequest, 'requiredFeature' | 'text'>,
@@ -401,6 +451,8 @@ export function readGeneratedUiParameters(
   return { title, documentId };
 }
 
+// 【補足】確認ダイアログ本体。送信元サーバー・リソース URI・セッション、送信予定のテキスト、
+// 現在の状態を表示する。ボタン文言は phase に応じて「待つのをやめる/キャンセル/閉じる」に変わる。
 function McpAppMessageReview({
   review,
   onSend,

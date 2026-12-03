@@ -2549,6 +2549,7 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】発行イベントに操作元クライアント ID が載ること（他クライアントの UI 同期と自分起因の判別に使う）。
     it('publishes tool_toggled event with originatorClientId', async () => {
       const publishWorkspaceEvent = vi.fn();
       const svc = createDaemonWorkspaceService(
@@ -2568,6 +2569,7 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】戻り値（HTTP 応答本文になる）がツール名と有効状態であること。
     it('returns the toolName and enabled state', async () => {
       const svc = createDaemonWorkspaceService(makeDeps());
 
@@ -2580,6 +2582,7 @@ describe('createDaemonWorkspaceService', () => {
       expect(result).toEqual({ toolName: 'WebSearch', enabled: false });
     });
 
+    // 【補足】保存に失敗したらエラーを伝播し、実際には変わっていない状態をイベントで通知しないこと。
     it('does not publish toggle event when persistDisabledTools rejects', async () => {
       const persistDisabledTools = vi
         .fn()
@@ -2595,6 +2598,8 @@ describe('createDaemonWorkspaceService', () => {
       expect(publishWorkspaceEvent).not.toHaveBeenCalled();
     });
 
+    // 【補足】保存の await 中にランタイム世代が閉じた（ワークスペースランタイムの停止・入れ替え）場合、
+    // 保存後の世代チェック（assertGenerationOpen）で中断し、閉じた世代のイベントを発行しないこと。
     it('does not publish after persistence closes the runtime generation', async () => {
       let generationOpen = true;
       const assertGenerationOpen = () => {
@@ -2619,7 +2624,15 @@ describe('createDaemonWorkspaceService', () => {
     });
   });
 
+  // 【補足】単一スキルの有効/無効切り替え。処理の流れ（index.ts の setWorkspaceSkillEnabled）:
+  // 1. persistDisabledSkills で設定（skills.disabled / skills.enabled）へ保存
+  // 2. スキル一覧のキャッシュとデーモン側プロバイダーのキャッシュを無効化
+  // 3. 変更があり ACP チャネルが生きていれば 'qwen/control/workspace/skills/refresh' で全セッションへ反映
+  // 4. 反映結果（activation）付きの settings_changed イベントを発行
+  // activation の意味: applied=反映済み / deferred=子プロセスが無く次回起動時に反映 /
+  // reconciling=別のコーディネーターが反映を担当 / partial=一部セッションの反映に失敗。
   describe('setWorkspaceSkillEnabled', () => {
+    // 【補足】ステータス照会用のスキル 1 件を作るヘルパーと、それを返す queryWorkspaceStatus モックのヘルパー。
     const skillStatus = (
       overrides: Record<string, unknown> = {},
     ): Record<string, unknown> => ({
@@ -2639,6 +2652,9 @@ describe('createDaemonWorkspaceService', () => {
         skills: [skill],
       });
 
+    // 【補足】正常系: 要求されたスキル名（大文字小文字混在の 'ReViEw' も正規化せずそのまま）で保存し、
+    // キャッシュを無効化し、全セッションを reason: 'settings' で再読み込みして activation: 'applied' を返し、
+    // 保存後の skills.disabled の値と反映結果を載せたイベントを発行すること。
     it('uses the requested skill name and refreshes every active session', async () => {
       const invalidate = vi.fn();
       const workspaceSkillsStatusProvider = Object.assign(vi.fn(), {
@@ -2701,6 +2717,8 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】refreshRuntime: false の指定時は ACP への再読み込みを自分では行わず（呼び出し元の
+    // コーディネーターに任せ）、activation: 'reconciling' を返して同じ値をイベントにも載せること。
     it('leaves runtime refresh to the coordinator when requested', async () => {
       const invalidate = vi.fn();
       const invokeWorkspaceCommand = vi.fn();
@@ -2734,6 +2752,8 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】設定が変わらなかった（changed: false）場合は、既に反映済みとみなして 'applied' を返し、
+    // 再読み込みもしないこと。
     it('reports a live no-op as applied without refreshing', async () => {
       const invokeWorkspaceCommand = vi.fn();
       const svc = createDaemonWorkspaceService(
@@ -2755,6 +2775,9 @@ describe('createDaemonWorkspaceService', () => {
       expect(invokeWorkspaceCommand).not.toHaveBeenCalled();
     });
 
+    // 【補足】1 回の操作で複数キー（skills.disabled と skills.enabled）が変わると 2 つのイベントが出るが、
+    // それらは同じ mutation.id を共有し、別のリクエストでは新しい ID になること。
+    // クライアントが「同じ操作に由来するイベント」をまとめて扱えるようにするため。
     it('shares mutation ids within a request and renews them across requests', async () => {
       const publishWorkspaceEvent = vi.fn();
       const svc = createDaemonWorkspaceService(
@@ -2785,6 +2808,9 @@ describe('createDaemonWorkspaceService', () => {
       expect(mutationIds[0]).not.toBe(mutationIds[2]);
     });
 
+    // 【補足】セッション再読み込みの最中にステータスを読むと古い一覧（oldStatus）が返るが、それを
+    // キャッシュとして残さないこと。再読み込み完了後の読み取りでは改めて問い合わせて無効化済みの
+    // newStatus を返す。vi.waitFor は条件を満たすまで繰り返し評価して待つヘルパー。
     it('does not retain a status snapshot read while a settings refresh is in flight', async () => {
       const refresh = deferred<{
         sessionsRefreshed: number;
@@ -2850,6 +2876,8 @@ describe('createDaemonWorkspaceService', () => {
       expect(queryWorkspaceStatus).toHaveBeenCalledTimes(2);
     });
 
+    // 【補足】既定で無効なスキルを有効化する場合、skills.disabled から外すだけでなく skills.enabled に
+    // 明示的な上書きとして記録され、そのキーの settings_changed が発行されること。
     it('publishes an explicit enabled override for a default-disabled skill', async () => {
       const publishWorkspaceEvent = vi.fn();
       const svc = createDaemonWorkspaceService(
@@ -2888,6 +2916,8 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】再読み込みで 1 セッション成功・1 セッション失敗なら activation: 'partial' とし、件数を
+    // 結果とイベントの両方に載せること。
     it('reports partial activation when a session refresh fails', async () => {
       const publishWorkspaceEvent = vi.fn();
       const svc = createDaemonWorkspaceService(
@@ -2925,6 +2955,9 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】2 つのケースで 'deferred'（次回起動時に反映）になること:
+    // (1) 子プロセスが無い → 再読み込みコマンド自体を送らない
+    // (2) 再読み込み中にチャネルが閉じた（BridgeChannelClosedError）→ 失敗扱いにしない
     it('defers refresh when no child exists or the child closes mid-refresh', async () => {
       const noChildCommand = vi.fn();
       const noChild = createDaemonWorkspaceService(
@@ -2971,6 +3004,7 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】子プロセスはあるがセッションが無い（SessionNotFoundError）場合も 'deferred' とすること。
     it('defers refresh when the child reports no session', async () => {
       const svc = createDaemonWorkspaceService(
         makeDeps({
@@ -2995,6 +3029,8 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】想定外のエラー（タイムアウト等）では、設定の保存は成功しているので操作全体は失敗させず、
+    // 'partial'（失敗 1 件）として報告すること。
     it('reports partial activation on an unexpected refresh error', async () => {
       const svc = createDaemonWorkspaceService(
         makeDeps({
@@ -3019,6 +3055,7 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】冪等（idempotent）な操作＝既にその状態だった場合は、再読み込みもイベント発行もしないこと。
     it('does not refresh or publish an idempotent mutation', async () => {
       const invokeWorkspaceCommand = vi.fn();
       const publishWorkspaceEvent = vi.fn();
@@ -3042,6 +3079,8 @@ describe('createDaemonWorkspaceService', () => {
       expect(publishWorkspaceEvent).not.toHaveBeenCalled();
     });
 
+    // 【補足】切り替えはランタイムのスキル一覧を参照せず、要求された名前でそのまま保存すること。
+    // まだインストールされていないスキル（future-skill）も事前に無効化でき、ランタイムが落ちていても動く。
     it('persists by requested name without reading the runtime Skill catalog', async () => {
       const queryWorkspaceStatus = vi
         .fn()
@@ -3074,6 +3113,8 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】未知・非表示・非アクティブな拡張機能のスキル名でも検証エラーにせず保存すること
+    // （ステータス照会は一度も呼ばれない）。
     it('does not validate unknown, hidden, or inactive Extension names', async () => {
       const queryWorkspaceStatus = vi.fn();
       const persistDisabledSkills = vi.fn().mockResolvedValue({
@@ -3102,6 +3143,8 @@ describe('createDaemonWorkspaceService', () => {
       ]);
     });
 
+    // 【補足】ランタイム上は disabledReason 無しで disabled の拡張機能スキル（旧形式の「非アクティブ拡張」）でも、
+    // そこから「切り替え不可」と推論して拒否せず、通常どおり保存すること。
     it('does not infer a legacy inactive Extension from runtime status', async () => {
       await withIsolatedWorkspace(async ({ workspace }) => {
         const queryWorkspaceStatus = statusQuery(
@@ -3136,6 +3179,7 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】設定ファイル（skills.disabled）で無効化されている拡張機能スキルを、有効へ戻せること。
     it('allows toggling a legacy extension skill that is disabled by settings', async () => {
       await withIsolatedWorkspace(async ({ workspace }) => {
         await writeJson(
@@ -3177,6 +3221,7 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】保存が失敗したらエラーを伝播し、再読み込みもイベント発行もしないこと。
     it('does not refresh or publish when persistence fails', async () => {
       const invokeWorkspaceCommand = vi.fn();
       const publishWorkspaceEvent = vi.fn();
@@ -3200,7 +3245,14 @@ describe('createDaemonWorkspaceService', () => {
     });
   });
 
+  // 【補足】複数スキルの一括切り替え（setWorkspaceSkillsEnabled）。persistDisabledSkillsBatch で 1 回だけ保存し、
+  // 変更があれば 1 回だけセッション再読み込みを行い、要求順どおりの results（各スキルの結果）と
+  // errors を返す。単一版と同じ activation の規則に従う。
   describe('setWorkspaceSkillsEnabled', () => {
+    // 【補足】ランタイムのスキル一覧の固定データ。通常（review, deploy）、非表示（hidden）、
+    // 非アクティブ拡張（inactive）、ロック済み（locked: ユーザースコープで強制無効）、
+    // 旧形式の非アクティブ拡張（legacy-inactive: disabledReason 無し）を含む。
+    // 各要素の `as const` は文字列をリテラル型として扱わせ、ServeWorkspaceSkillsStatus の型に合わせるため。
     const skills = [
       {
         kind: 'skill' as const,
@@ -3258,6 +3310,8 @@ describe('createDaemonWorkspaceService', () => {
       },
     ];
 
+    // 【補足】未インストールのスキルを有効化する要求は、エラーではなく「変更なし（changed: false）」の
+    // 冪等な結果として受け付けること。
     it('accepts enabling a Skill before installation as an idempotent result', async () => {
       const persistDisabledSkillsBatch = vi.fn().mockResolvedValue({
         outcomes: [{ skillName: 'future-skill', changed: false }],
@@ -3290,6 +3344,7 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】一括版もランタイムのスキル一覧を読まず、要求された全名前をそのまま保存すること。
     it('persists every requested name without reading the runtime Skill catalog', async () => {
       const queryWorkspaceStatus = vi
         .fn()
@@ -3329,6 +3384,9 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】保存結果（outcomes）の順序が要求順と異なっても、results は要求順に並べ直されること。
+    // 保存と再読み込みはそれぞれ 1 回だけ行われ、ランタイム一覧は読まないため locked / missing 等も
+    // エラーにならず、イベントも 1 回だけ（全スキル分をまとめて）発行されることを確認する。
     it('persists and refreshes once while preserving ordered target outcomes', async () => {
       const queryWorkspaceStatus = vi.fn().mockResolvedValue({
         v: 1,
@@ -3435,6 +3493,7 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】一括保存そのものが失敗したら、バッチ全体を失敗させ、再読み込みもイベントもしないこと。
     it('fails the whole batch when persistence fails unexpectedly', async () => {
       const invokeWorkspaceCommand = vi.fn();
       const publishWorkspaceEvent = vi.fn();
@@ -3462,6 +3521,8 @@ describe('createDaemonWorkspaceService', () => {
       expect(publishWorkspaceEvent).not.toHaveBeenCalled();
     });
 
+    // 【補足】保存層が要求した対象（deploy）の結果を返さなかった場合は、内部の不整合として
+    // バッチ全体をエラーにすること（結果を推測で埋めない）。
     it('fails the whole batch when a persisted outcome is missing for a valid target', async () => {
       const invokeWorkspaceCommand = vi.fn();
       const publishWorkspaceEvent = vi.fn();
@@ -3490,6 +3551,7 @@ describe('createDaemonWorkspaceService', () => {
       expect(publishWorkspaceEvent).not.toHaveBeenCalled();
     });
 
+    // 【補足】非表示・非アクティブ拡張のスキル名も検証エラーにせず保存し、チャネルが無いので 'deferred' になること。
     it('persists hidden and inactive Extension names without validation errors', async () => {
       const queryWorkspaceStatus = vi.fn().mockResolvedValue({
         v: 1,
@@ -3533,6 +3595,7 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】旧形式の非アクティブ拡張スキルも、単一切り替えと同じく推論による拒否をせず保存すること。
     it('persists a legacy inactive Extension name like the single-toggle path', async () => {
       await withIsolatedWorkspace(async ({ workspace }) => {
         const queryWorkspaceStatus = vi.fn().mockResolvedValue({
@@ -3575,6 +3638,7 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】設定で無効化された旧形式の拡張スキルを、一括版でも有効へ戻せること。
     it('allows batch-toggling a legacy extension skill disabled by settings', async () => {
       await withIsolatedWorkspace(async ({ workspace }) => {
         await writeJson(
@@ -3617,6 +3681,8 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】enabled: true が保存・結果・イベントの全部に正しく伝わること。skills.disabled の値が
+    // undefined（キー削除）になるケースもそのままイベントに載る。
     it('passes enabled:true through to persistence, results, and events', async () => {
       const publishWorkspaceEvent = vi.fn();
       const persistDisabledSkillsBatch = vi.fn().mockResolvedValue({
@@ -3666,6 +3732,8 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】保存層が返した settingsChanges の各エントリにつき 1 イベントを、その順序どおりに発行し、
+    // 両イベントが同じ mutation.id を共有すること。toHaveBeenNthCalledWith(n, ...) は n 回目の呼び出しを検証する。
     it('publishes one settings_changed event per settingsChanges entry in order', async () => {
       const publishWorkspaceEvent = vi.fn();
       const svc = createDaemonWorkspaceService(
@@ -3725,6 +3793,8 @@ describe('createDaemonWorkspaceService', () => {
       expect(firstMutation?.id).toBe(secondMutation?.id);
     });
 
+    // 【補足】一括版でも、(1) 一部セッションの反映失敗、(2) 想定外の再読み込みエラー、のどちらも
+    // 'partial' として報告し、操作自体は成功扱いにすること。
     it('reports partial activation when the shared batch refresh fails', async () => {
       const publishWorkspaceEvent = vi.fn();
       const failedSessions = createDaemonWorkspaceService(
@@ -3792,6 +3862,8 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】一括版で 'deferred' になる 3 ケース: セッション不在（SessionNotFoundError）、
+    // 再読み込み中のチャネル切断（BridgeChannelClosedError）、最初からチャネル無し（コマンド送信なし）。
     it('defers batch refresh when sessions or the channel disappear', async () => {
       const missingSession = createDaemonWorkspaceService(
         makeDeps({
@@ -3874,6 +3946,7 @@ describe('createDaemonWorkspaceService', () => {
       expect(deadChannelCommand).not.toHaveBeenCalled();
     });
 
+    // 【補足】全対象が変更なしなら、再読み込みもイベントも行わず 'applied' を返すこと。
     it('does not refresh or publish when every batch target is unchanged', async () => {
       const invokeWorkspaceCommand = vi.fn();
       const publishWorkspaceEvent = vi.fn();
@@ -3908,6 +3981,8 @@ describe('createDaemonWorkspaceService', () => {
       expect(publishWorkspaceEvent).not.toHaveBeenCalled();
     });
 
+    // 【補足】1 つでも変更があれば再読み込みとイベント発行を 1 回ずつ行い、イベントの skills には
+    // 実際に変わったスキル（deploy）だけが載ること。
     it('refreshes and publishes when any batch target changed', async () => {
       const invokeWorkspaceCommand = vi.fn().mockResolvedValue({
         sessionsRefreshed: 1,
@@ -3958,6 +4033,8 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】一括切り替えで変更があった後は、単一版と同様にスキル一覧のキャッシュを捨て、
+    // 次の読み取りで再問い合わせして変更後の状態（disabled）を返すこと。
     it('drops the cached skill snapshot after a changed batch like the single-toggle path', async () => {
       const beforeStatus = {
         v: 1,
@@ -4005,6 +4082,7 @@ describe('createDaemonWorkspaceService', () => {
       expect(queryWorkspaceStatus).toHaveBeenCalledTimes(2);
     });
 
+    // 【補足】一括版でも、再読み込み中に読んだ古い一覧をキャッシュとして残さないこと（単一版の同名テストと同じ観点）。
     it('does not retain a status snapshot read while a batch settings refresh is in flight', async () => {
       const refresh = deferred<{
         sessionsRefreshed: number;
@@ -4070,7 +4148,11 @@ describe('createDaemonWorkspaceService', () => {
     });
   });
 
+  // 【補足】リモートクライアントからの信頼状態変更「要求」。デーモンは自分で信頼状態を変えず、
+  // trust_change_requested イベントを発行して運用者（ローカルの利用者）の操作を促すだけ。
   describe('requestWorkspaceTrustChange', () => {
+    // 【補足】イベントに対象ワークスペース・希望状態・理由・発信元が載り、戻り値が
+    // accepted: false / requiresOperatorAction: true（自動では受理しない）であること。
     it('publishes trust_change_requested with originatorClientId', async () => {
       const publishWorkspaceEvent = vi.fn();
       const svc = createDaemonWorkspaceService(
@@ -4099,7 +4181,11 @@ describe('createDaemonWorkspaceService', () => {
     });
   });
 
+  // 【補足】スキルの手動再読み込み。ACP の skills/refresh を reason: 'all' で呼ぶ。
   describe('refreshWorkspaceSkills', () => {
+    // 【補足】対象セッション指定が「省略」「空配列」「選択あり」の 3 通りで、省略時だけ sessionIds キーを
+    // 送らない（空配列は空配列のまま送る）ことを検証する。it.each の $name はオブジェクトのプロパティを
+    // テスト名に埋め込む書式。
     it.each([
       { name: 'omitted', sessionIds: undefined },
       { name: 'empty', sessionIds: [] },
@@ -4130,7 +4216,12 @@ describe('createDaemonWorkspaceService', () => {
     });
   });
 
+  // 【補足】拡張機能の変更（インストール等）を各セッションへ反映させる処理。実処理は依存として注入される
+  // refreshExtensionsForAllSessions コールバックに委ね、ACP コマンド（invokeWorkspaceCommand）は使わない。
   describe('refreshExtensionsForAllSessions', () => {
+    // 【補足】指定セッションが見つからない（SessionNotFoundError）場合は、他のエラーのように
+    // 「失敗 1 件」へ変換せず同じエラーを伝播すること（呼び出し元が 404 として扱えるようにするため【推測】）。
+    // `rejects.toBe(error)` は同一インスタンスであることまで確認する。
     it('propagates a session lookup rejection from the refresh callback', async () => {
       const error = new SessionNotFoundError('session-gone');
       const refreshExtensionsForAllSessions = vi.fn().mockRejectedValue(error);
@@ -4142,6 +4233,7 @@ describe('createDaemonWorkspaceService', () => {
       ).rejects.toBe(error);
     });
 
+    // 【補足】選択したセッション ID 一覧がそのままコールバックへ渡ること。
     it('passes selected sessions to the refresh callback', async () => {
       const refreshExtensionsForAllSessions = vi
         .fn()
@@ -4155,6 +4247,7 @@ describe('createDaemonWorkspaceService', () => {
       ]);
     });
 
+    // 【補足】引数なしなら全セッション対象としてコールバックの結果をそのまま返し、ACP コマンドは送らないこと。
     it('delegates to the all-session refresh callback', async () => {
       const invokeWorkspaceCommand = vi.fn();
       const refreshExtensionsForAllSessions = vi
@@ -4171,6 +4264,7 @@ describe('createDaemonWorkspaceService', () => {
       expect(invokeWorkspaceCommand).not.toHaveBeenCalled();
     });
 
+    // 【補足】コールバックが配線されていない構成では、例外ではなく「失敗 1 件」の結果を返すこと。
     it('returns a failed result when the refresh callback is not wired', async () => {
       const svc = createDaemonWorkspaceService(makeDeps());
 
@@ -4180,6 +4274,7 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】セッション不在以外のエラー（ブリッジ停止など）は「失敗 1 件」の結果に変換すること。
     it('returns a failed result when the refresh callback rejects', async () => {
       const refreshExtensionsForAllSessions = vi
         .fn()
@@ -4195,7 +4290,12 @@ describe('createDaemonWorkspaceService', () => {
     });
   });
 
+  // 【補足】ACP 子プロセスの事前起動（preheat）。最初のプロンプト送信時の待ち時間を減らすため、
+  // クライアントが先に子プロセスを立ち上げておく操作。結果は { ready, channelLive, reason?, error?, durationMs } 形式で返り、
+  // タイムアウト・失敗・並行呼び出し・ログ出力（秘密情報の除去を含む）を検証する。
   describe('preheatAcpChild', () => {
+    // 【補足】preheat 成功後は、子プロセス起動前に取得したスキル一覧（local-review）を捨てて
+    // 子プロセスから取り直す（child-review）こと。既に live だった場合も同様に再取得する。
     it.each([false, true])(
       're-reads the child inventory after successful preheat (already live: %s)',
       async (alreadyLive) => {
@@ -4236,6 +4336,8 @@ describe('createDaemonWorkspaceService', () => {
       },
     );
 
+    // 【補足】preheat ではデーモン側プロバイダーのキャッシュは維持し（ディスク上のスキルは変わらないため）、
+    // 明示的なスキル再読み込みのときにだけ invalidate すること。
     it('keeps the daemon-local cache across a preheat and drops it on refresh', async () => {
       const invalidate = vi.fn();
       const workspaceSkillsStatusProvider = Object.assign(
@@ -4263,6 +4365,8 @@ describe('createDaemonWorkspaceService', () => {
       expect(invalidate).toHaveBeenCalledWith('/workspace');
     });
 
+    // 【補足】preheat 自体はタイムアウト（永遠に解決しない Promise と timeoutMs: 1）でも、その間にチャネルが
+    // 生きた状態になったなら、既存のスキル一覧を捨てずに保持すること。
     it('retains the inventory when preheat times out but the channel comes up', async () => {
       let live = false;
       const query = vi.fn().mockResolvedValue({
@@ -4305,6 +4409,7 @@ describe('createDaemonWorkspaceService', () => {
       expect(query).toHaveBeenCalledOnce();
     });
 
+    // 【補足】getWorkspaceAcpStatus が依存 isChannelLive の現在値をそのまま返すこと。
     it('returns the current ACP channel status', async () => {
       const svc = createDaemonWorkspaceService(
         makeDeps({ isChannelLive: () => true }),
@@ -4315,6 +4420,8 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】既に live でもブリッジの preheat を呼ぶこと。アイドル時間で子プロセスが回収されるまでの
+    // 猶予（idle window）を延長する意味がある。
     it('renews the idle window when the channel is already live', async () => {
       const preheatAcpChild = vi.fn().mockResolvedValue(undefined);
       const svc = createDaemonWorkspaceService(
@@ -4327,6 +4434,7 @@ describe('createDaemonWorkspaceService', () => {
       expect(preheatAcpChild).toHaveBeenCalledOnce();
     });
 
+    // 【補足】preheat 関数が注入されていない構成では、例外ではなく reason: 'error' の結果を返すこと。
     it('returns an error when ACP preheat is unavailable', async () => {
       const svc = createDaemonWorkspaceService(
         makeDeps({ isChannelLive: () => false }),
@@ -4340,6 +4448,7 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】正常系: チャネルが無ければ preheat を呼び、起動後に ready: true を返すこと。
     it('preheats the ACP child when the channel is not live', async () => {
       let live = false;
       const preheatAcpChild = vi.fn().mockImplementation(async () => {
@@ -4355,6 +4464,8 @@ describe('createDaemonWorkspaceService', () => {
       expect(preheatAcpChild).toHaveBeenCalledOnce();
     });
 
+    // 【補足】期限内に終わらなければ reason: 'timeout' を返して stderr に記録し、続く再試行でも
+    // ブリッジへ改めて preheat を依頼する（呼び出し 2 回）こと。
     it('returns timeout when preheat does not finish before the deadline', async () => {
       const preheatAcpChild = vi.fn(() => new Promise<void>(() => undefined));
       const svc = createDaemonWorkspaceService(
@@ -4380,6 +4491,8 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】同時に来た 2 つの preheat 要求は、ファサード側でまとめず両方ともブリッジへ転送すること
+    // （重複排除はブリッジ側の責務【推測】）。両方とも ready: true になる。
     it('forwards every concurrent observer to the bridge', async () => {
       const pending = deferred<void>();
       let live = false;
@@ -4406,6 +4519,8 @@ describe('createDaemonWorkspaceService', () => {
       expect(preheatAcpChild).toHaveBeenNthCalledWith(2);
     });
 
+    // 【補足】一度タイムアウトした後でも、新しい preheat を試みられ成功できること。
+    // `setTimeout(resolve, 0)` でイベントループを 1 周回し、前の試行の後処理を完了させている。
     it('allows a new attempt after a timed-out observer', async () => {
       const firstAttempt = deferred<void>();
       let live = false;
@@ -4429,6 +4544,8 @@ describe('createDaemonWorkspaceService', () => {
       expect(preheatAcpChild).toHaveBeenCalledTimes(2);
     });
 
+    // 【補足】期限切れの時点でチャネルが live になっていれば、タイムアウトではなく成功（reason / error 無し）
+    // として扱うこと。最終判定を実際のチャネル状態で行っていることの確認。
     it('returns ready when the channel becomes live at the timeout boundary', async () => {
       let live = false;
       const preheatAcpChild = vi.fn(() => new Promise<void>(() => undefined));
@@ -4448,6 +4565,7 @@ describe('createDaemonWorkspaceService', () => {
       expect(result).not.toHaveProperty('error');
     });
 
+    // 【補足】preheat が正常終了したのにチャネルが live にならなかった場合は、成功扱いせずエラーとすること。
     it('returns an error when preheat resolves without a live channel', async () => {
       const svc = createDaemonWorkspaceService(
         makeDeps({
@@ -4469,6 +4587,8 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】preheat が失敗したら、クライアントには詳細を含まない定型文 'ACP preheat failed' と
+    // 整数の durationMs を返し、詳細なエラーメッセージは stderr のログにだけ出すこと。
     it('returns error when preheat fails before the deadline', async () => {
       const preheatAcpChild = vi
         .fn()
@@ -4492,6 +4612,8 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】呼び出し元がタイムアウトで先に返った後に preheat が失敗しても、その失敗を取りこぼさず
+    // ログに残すこと（未処理の Promise 拒否にもしない）。
     it('logs a preheat failure that arrives after the observer times out', async () => {
       const pending = deferred<void>();
       const svc = createDaemonWorkspaceService(
@@ -4510,6 +4632,7 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】同じ失敗を複数の呼び出し元が観測しても、ログは 1 回だけ出すこと（ログの重複防止）。
     it('logs a shared preheat failure once for concurrent observers', async () => {
       const pending = deferred<void>();
       const svc = createDaemonWorkspaceService(
@@ -4530,6 +4653,8 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】セキュリティ: ブリッジが同期的に throw した場合も結果に変換し、秘密情報を含みうる
+    // 元のメッセージはクライアントへ返さず（定型文に置換＝サニタイズ）、ログにだけ残すこと。
     it('sanitizes a synchronous bridge failure', async () => {
       const preheatAcpChild = vi.fn(() => {
         throw new Error('child command contained a secret');
@@ -4552,7 +4677,11 @@ describe('createDaemonWorkspaceService', () => {
     });
   });
 
+  // 【補足】MCP サーバーの再起動。ACP 子プロセスへ 'qwen/control/workspace/mcp/restart' を送り、
+  // 結果に応じて mcp_server_restarted / mcp_server_restart_refused イベントを発行し、
+  // 子プロセスが返す errorKind を専用のエラークラスへ変換する。
   describe('restartMcpServer', () => {
+    // 【補足】メソッド名・サーバー名と、再起動用の長い期限（MCP_RESTART_SERVER_DEADLINE_MS = 300,000ms）が渡ること。
     it('calls invokeWorkspaceCommand with correct method and params', async () => {
       const invokeWorkspaceCommand = vi.fn().mockResolvedValue({
         serverName: 'myServer',
@@ -4572,6 +4701,7 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】プール（同名サーバーを複数エントリで動かす構成）の特定エントリだけ再起動する entryIndex が渡ること。
     it('passes entryIndex when provided', async () => {
       const invokeWorkspaceCommand = vi.fn().mockResolvedValue({
         serverName: 's',
@@ -4591,6 +4721,7 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】成功時はサーバー名と所要時間を載せた mcp_server_restarted を発行すること。
     it('publishes mcp_server_restarted event after success', async () => {
       const publishWorkspaceEvent = vi.fn();
       const invokeResult = { serverName: 'x', restarted: true, durationMs: 10 };
@@ -4611,6 +4742,7 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】ACP の結果（スキップ理由などを含む）を加工せずそのまま返すこと。
     it('returns the result from invokeWorkspaceCommand', async () => {
       const invokeResult = {
         serverName: 'srv',
@@ -4628,6 +4760,8 @@ describe('createDaemonWorkspaceService', () => {
       expect(result).toEqual(invokeResult);
     });
 
+    // 【補足】再起動が拒否・スキップされた（restarted: false、例: 既に再起動中 in_flight）場合は
+    // mcp_server_restart_refused を発行すること。
     it('publishes mcp_server_restart_refused event when restarted is false', async () => {
       const publishWorkspaceEvent = vi.fn();
       const invokeResult = {
@@ -4655,6 +4789,8 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】ACP エラーの data.errorKind が mcp_server_not_found なら McpServerNotFoundError に変換すること
+    // （テストではメッセージにサーバー名が含まれることだけを確認している）。
     it('translates mcp_server_not_found errorKind into McpServerNotFoundError', async () => {
       const err = Object.assign(new Error('not found'), {
         data: { errorKind: 'mcp_server_not_found', serverName: 'ghost' },
@@ -4669,6 +4805,7 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】errorKind が mcp_restart_failed なら McpServerRestartFailedError に変換すること（同上、名前で確認）。
     it('translates mcp_restart_failed errorKind into McpServerRestartFailedError', async () => {
       const err = Object.assign(new Error('restart failed'), {
         data: {
@@ -4687,6 +4824,7 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】errorKind を持たないエラーは変換せずそのまま再送出すること。
     it('re-throws non-errorKind errors without translation', async () => {
       const err = new Error('generic boom');
       const invokeWorkspaceCommand = vi.fn().mockRejectedValue(err);
@@ -4699,6 +4837,7 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】SessionNotFoundError はそのまま通し、ルート層で HTTP 404 に変換できるようにすること。
     it('lets SessionNotFoundError pass through for 404 mapping', async () => {
       const err = new SessionNotFoundError('some-session-id');
       const invokeWorkspaceCommand = vi.fn().mockRejectedValue(err);
@@ -4711,6 +4850,7 @@ describe('createDaemonWorkspaceService', () => {
       ).rejects.toThrow(SessionNotFoundError);
     });
 
+    // 【補足】プールモードの結果（entries 配列）では、エントリごとに成功/拒否のイベントを個別に発行すること。
     it('fans out per-entry events in pool-mode', async () => {
       const publishWorkspaceEvent = vi.fn();
       const invokeResult = {
@@ -4745,6 +4885,8 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】子プロセスから届く entries に null や文字列などの不正な要素が混じっても落ちず、
+    // 正しい形のエントリだけイベント化すること（プロセス間通信の入力を信用しない防御的実装の確認）。
     it('skips malformed pool entries without crashing', async () => {
       const publishWorkspaceEvent = vi.fn();
       const invokeResult = {
@@ -4772,7 +4914,11 @@ describe('createDaemonWorkspaceService', () => {
     });
   });
 
+  // 【補足】設定の再読み込み（reload）。手順は (1) デーモン（親プロセス）側の環境変数などを reloadDaemonEnv で
+  // 読み直す → (2) ACP 子プロセスへ再読み込みを依頼 → (3) settings_reloaded イベントを発行。
   describe('reload', () => {
+    // 【補足】親側の環境反映に失敗（runtimeEnvironmentApplied: false）しても、子の再読み込みは行い、
+    // その失敗を結果とイベントの両方に runtimeEnvironmentApplied: false として表面化させること（握りつぶさない）。
     it('surfaces a parent runtime environment reload failure', async () => {
       const publishWorkspaceEvent = vi.fn();
       const invokeWorkspaceCommand = vi.fn().mockResolvedValue({
@@ -4808,6 +4954,8 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】親側の再読み込み中に世代が閉じたら、子の再読み込みとイベント発行に進まず中断すること。
+    // reloadDaemonEnv には世代チェック関数（commitGuard）が渡され、書き込み確定前の確認に使われる。
     it('stops before child reload when the runtime generation closes', async () => {
       let generationClosed = false;
       const assertGenerationOpen = vi.fn(() => {
@@ -4841,7 +4989,12 @@ describe('createDaemonWorkspaceService', () => {
     });
   });
 
+  // 【補足】モデルプロバイダー設定（API キー・モデル一覧など）の再読み込み。親側の環境を先に更新し、
+  // 次に ACP の 'qwen/control/workspace/model-providers/reload'（期限 30 秒）を呼ぶ。
+  // 戻り値 status: applied=反映済み / deferred=子プロセス無しで次回反映 / failed=どこかで劣化・失敗。
   describe('reloadModelProviders', () => {
+    // 【補足】サブスクリプションのログアウト時は、子プロセスを preheat してから subscriptionSignedOut: true を
+    // 付けて通知すること（モデル設定を消すことはせず、イベントも発行しない）。
     it('notifies the selected runtime without clearing model settings on subscription logout', async () => {
       const preheatAcpChild = vi.fn().mockResolvedValue(undefined);
       const invokeWorkspaceCommand = vi
@@ -4866,6 +5019,8 @@ describe('createDaemonWorkspaceService', () => {
       );
       expect(publishWorkspaceEvent).not.toHaveBeenCalled();
     });
+    // 【補足】プロバイダー専用の環境更新関数（reloadModelProvidersDaemonEnv）が注入されていれば、
+    // 汎用の reloadDaemonEnv ではなくそちらを使うこと。
     it('uses the provider-specific environment refresh when configured', async () => {
       const reloadDaemonEnv = vi.fn();
       const reloadModelProvidersDaemonEnv = vi.fn().mockResolvedValue({
@@ -4894,6 +5049,8 @@ describe('createDaemonWorkspaceService', () => {
       expect(reloadDaemonEnv).not.toHaveBeenCalled();
     });
 
+    // 【補足】順序の検証: 親の環境（例: 新しい OPENAI_API_KEY）を先に更新してから子へ通知すること。
+    // mock.invocationCallOrder はモック全体を通した呼び出し通し番号で、呼び出しの前後関係を比較できる。
     it('refreshes the runtime environment before the ACP child', async () => {
       const reloadDaemonEnv = vi.fn().mockResolvedValue({
         updatedKeys: ['OPENAI_API_KEY'],

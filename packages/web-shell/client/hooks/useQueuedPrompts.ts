@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Web Shell のチャット入力欄から送られるプロンプトの「キュー」を管理する
+// React フック useQueuedPrompts() を提供する（ファイルの大半はこの 1 つのフック本体）。
+// - エージェントが応答中（ストリーミング中）に入力されたプロンプトを一時保持し、ターン終了後に順に送る。
+// - デーモン（daemon）側のネイティブなプロンプトキュー（pending prompts）と、ローカルの行を ID で照合
+//   （reconcile）し、リロード・再接続・他クライアントからの操作があっても表示を一致させる。
+// - 実行中のターンへの「途中挿入」（mid-turn message）、その削除・編集、「今すぐ送る」を扱う。
+// - 送信失敗時やキュー消去時には、プロンプトの本文を入力欄（エディタ）へ戻す（mergeRestoredPromptText）。
+// 呼び出し元: components/ChatPane.tsx（useQueuedPrompts({...}) で利用し、結果を QueuedPromptDisplay に渡す）。
+// 関連: components/QueuedPromptDisplay.tsx（QueuedPrompt 型と表示）、midTurnDedup.ts、
+// @qwen-code/web-shell/daemon-react-sdk（デーモン接続・保留プロンプトイベントの購読 API）。
+// テスト: useQueuedPrompts.midTurnReconcile.test.tsx ほか useQueuedPrompts.*.test.tsx。
 import { randomUUID } from '../utils/random-uuid.js';
 import {
   useCallback,
@@ -53,13 +64,20 @@ import {
   sanitizeAttachmentName,
 } from '../utils/imageIngestion';
 
+// 【補足】React の RefObject と同じ形（current プロパティを持つ箱）の最小限の型。
+// useRef() の戻り値をそのまま渡せる。
 interface RefBox<T> {
   current: T;
 }
 
+// 【補足】useQueuedPrompts() の引数。ChatPane.tsx が接続状態・デーモンの機能フラグ（capabilities）・
+// アクション群を渡す。can* 系はデーモンが対応する API を広告（advertise）しているかどうかで、
+// 古いデーモンとの互換のために機能ごとに分岐する。
 interface UseQueuedPromptsArgs {
   /** Synchronous caller policy, checked again immediately before SDK dispatch.
-   * Return a message to reject locally; undefined permits dispatch. */
+   * Return a message to reject locally; undefined permits dispatch.
+   * （呼び出し側の同期的な送信可否ポリシー。SDK へ送り出す直前にも再確認される。
+   * 文字列を返すとローカルで拒否し、undefined なら送信を許可する） */
   getPromptDispatchError?: (text: string) => string | undefined;
   connected: boolean;
   writeBlocked?: boolean;
@@ -72,6 +90,11 @@ interface UseQueuedPromptsArgs {
    * mid-turn delete/edit mutations — including the keyboard path, which the view
    * layer's hidden buttons can't reach — so an older daemon that mints message
    * ids without the route isn't sent a DELETE it answers with a 404.
+   *
+   * 日本語
+   * デーモンが `session_mid_turn_message_mutation` を広告しているか。ターン途中メッセージの
+   * 削除・編集操作をこのフラグで制限する（ビュー層の非表示ボタンでは防げないキーボード操作も含む）。
+   * これにより、メッセージ ID は発行するがこのルートを持たない古いデーモンに、404 が返る DELETE を送らない。
    */
   canMutateMidTurn: boolean;
   /**
@@ -79,22 +102,35 @@ interface UseQueuedPromptsArgs {
    * daemon-owned queue lifecycle. With it, accepted messages are restored and
    * reconciled by id across drain or idle promotion; without it the hook keeps
    * the legacy local fallback used by older daemons.
+   *
+   * 日本語
+   * デーモンが `session_mid_turn_message_query` を広告しているか。デーモン主導のキューのライフサイクルを
+   * このフラグで切り替える。対応していれば、受理されたメッセージは排出（drain）やアイドル時の昇格
+   * （promotion）をまたいで ID により復元・照合される。非対応なら古いデーモン向けのローカルな代替処理を使う。
    */
   canQueryMidTurn: boolean;
   /** Whether `session_prompt` advertises the native prompt queue routes.
-   * OpenAPI hosts can send prompts without exposing the daemon queue. */
+   * OpenAPI hosts can send prompts without exposing the daemon queue.
+   * （`session_prompt` がネイティブなプロンプトキューのルートを広告しているか。
+   * OpenAPI ホストはデーモンのキューを公開せずにプロンプトを送れる） */
   canQueryPendingPrompts: boolean;
   /**
    * Whether the daemon advertises `session_attachments`. With it,
    * attachments travel with a mid-turn message and are injected into the
    * running turn; without it they stay queued for the next turn.
+   *
+   * 日本語
+   * デーモンが `session_attachments` を広告しているか。対応していれば添付ファイルは途中挿入メッセージと
+   * 一緒に送られ、実行中のターンへ注入される。非対応なら次のターンまでキューに残る。
    */
   canInjectMidTurnMedia: boolean;
   workspaceFileActions?: Pick<DaemonWorkspaceActions, 'readFileBytes' | 'stat'>;
   streamingState: DaemonStreamingState;
   sessionHasActivePrompt?: boolean;
   /** Keep ordinary submissions local until the Goal is paused, cleared, or the
-   * user explicitly inserts one into the current turn. */
+   * user explicitly inserts one into the current turn.
+   * （Goal（目標モード）が一時停止・解除されるか、ユーザーが明示的に現在のターンへ挿入するまで、
+   * 通常の送信をローカルに保持する） */
   holdQueuedPromptsLocally?: boolean;
   sessionActions: DaemonSessionActions;
   store: DaemonTranscriptStore;
@@ -103,10 +139,17 @@ interface UseQueuedPromptsArgs {
   t: ReturnType<typeof getTranslator>;
 }
 
+// 【補足】getPromptDispatchError() により送信が拒否されたことを示す専用の例外クラス。
+// instanceof で通常の通信エラーと区別し、エラー報告の仕方を変えるために使う。
 class PromptDispatchBlockedError extends Error {}
 
+// 【補足】完了済みとして記憶しておくプロンプト ID の上限（古いものから捨てる）。
+// 遅れて届いたイベントで完了済みの行を再表示しないための記録が無制限に増えるのを防ぐ。
 const MAX_COMPLETED_PROMPT_IDS = 100;
 
+// 【補足】キューの所有者キー。「ワークスペースのパス + NUL 文字 + セッション ID」を連結した文字列で、
+// セッションごとのキューを Map に退避（stash）する際のキーになる。NUL（\u0000）は通常のパスや ID に
+// 現れないので区切り文字として安全。セッション ID が無ければ undefined。
 function queueOwnerKey(
   workspaceCwd: string | undefined,
   sessionId: string | undefined,
@@ -123,6 +166,15 @@ function queueOwnerKey(
  * gone by the time that insert settles; writing through it would silently drop
  * the update. Session ids are unique (the same invariant the relocation itself
  * relies on), so any stash whose session half matches belongs to this session.
+ *
+ * 日本語
+ * `sessionId` のプロンプトを保持している退避（stash）キーを「今の時点」で解決する。
+ *
+ * 所有者キーのワークスペース部分はいつでも確定したり変わったりしうる。所有者変更の副作用（effect）は
+ * 退避データ全体を新しいキーへ移し、古いキーを削除する。そのため挿入処理の開始時に取得したキーは、
+ * その処理が完了する頃には消えている可能性があり、そのキー経由で書き込むと更新が黙って失われる。
+ * セッション ID は一意（移し替え処理自体が前提にしているのと同じ不変条件）なので、
+ * セッション部分が一致する退避データはこのセッションのものとみなせる。
  */
 function resolveStashKey(
   stash: ReadonlyMap<string, QueuedPrompt[]>,
@@ -138,6 +190,8 @@ function resolveStashKey(
   return capturedKey;
 }
 
+// 【補足】デーモンにまだ一度も送っていない（サーバー側 ID・状態・途中挿入状態がどれも無い）、
+// 純粋にローカルで保持しているだけの行かどうかを判定する。
 function isLocallyHeldPrompt(prompt: QueuedPrompt): boolean {
   return (
     prompt.serverPromptId === undefined &&
@@ -152,6 +206,15 @@ function isLocallyHeldPrompt(prompt: QueuedPrompt): boolean {
  * so "the tail I awaited" and "the tail the chain has now" can differ: when
  * they do, re-arm on the newer tail instead of retiring a chain that still has
  * links to run.
+ *
+ * 日本語
+ * 完了した解放チェーン（release chain）を `ref` から外し、以降の送信がその後ろに並ばないようにする。
+ * チェーンの排出中に入力されたプロンプトは自分を末尾（tail）に追加するので、「待っていた末尾」と
+ * 「チェーンの現在の末尾」が異なることがある。異なる場合は、まだ実行すべきリンクが残っている
+ * チェーンを廃棄せず、新しい末尾に対して改めて待ち受ける。
+ *
+ * 【補足】Promise の連鎖（tail）で送信を直列化している。tail.then(settle, settle) は成功・失敗の
+ * どちらでも settle を呼ぶ（Java の CompletableFuture.whenComplete に近い）。
  */
 function retireChainWhenDrained<T extends { tail: Promise<void> }>(
   ref: { current: T | null },
@@ -169,11 +232,16 @@ function retireChainWhenDrained<T extends { tail: Promise<void> }>(
   void tail.then(settle, settle);
 }
 
+// 【補足】入力注釈（ファイル参照チップ）を取り除いた表示用テキストと、参照されたファイルパスの一覧。
 interface AnnotatedFiles {
   displayText: string;
   paths: string[];
 }
 
+// 【補足】入力テキスト中のファイル参照注釈（@file のようなチップ）を検証して取り出す。
+// 処理: 1. 前後の空白を除いたテキスト基準に注釈の位置を補正し、2. 各注釈がファイル参照で、
+// 位置が昇順・範囲内・テキストが一致しているかを確認し、3. 注釈部分を後ろから削って表示用テキストを作る。
+// どれか 1 つでも不整合があれば undefined を返し、呼び出し側は注釈を信用しない扱いにする。
 function annotatedFiles(
   text: string,
   inputAnnotations: readonly DaemonInputAnnotation[] | undefined,
@@ -219,6 +287,8 @@ function annotatedFiles(
   };
 }
 
+// 【補足】ファイルパスから添付ファイル（PromptFile）の表示情報を作る。MIME タイプは拡張子から
+// 画像→テキストの順に推定し、どちらでもなければ application/octet-stream とする。
 function annotatedFile(filePath: string): PromptFile {
   const name = sanitizeAttachmentName(filePath);
   return {
@@ -238,6 +308,13 @@ function annotatedFile(filePath: string): PromptFile {
  * identical message produces the same text twice. Stacking those copies is
  * what #7128 reports as "inputs concatenated after refresh", so restoring
  * text that is already present at the top of the editor is a no-op.
+ *
+ * 日本語
+ * 復元されたプロンプトの本文をエディタの内容へマージする。復元経路（送信失敗、途中挿入の失敗、
+ * キュー消去）は、ユーザーが現在入力中の内容の上にプロンプトを差し込む。しかし同じプロンプトに対して
+ * 再接続やリフレッシュをまたいで複数の経路が発火することがあり、同一メッセージを再送したユーザーでは
+ * 同じテキストが 2 回現れる。それらを積み重ねてしまうのが #7128 で報告された「リフレッシュ後に入力が
+ * 連結される」問題なので、エディタの先頭に既に同じテキストがあれば何もしない。
  */
 export function mergeRestoredPromptText(current: string, text: string): string {
   if (!current.trim()) return text;
@@ -245,6 +322,10 @@ export function mergeRestoredPromptText(current: string, text: string): string {
   return `${text}\n${current}`;
 }
 
+// 【補足】保留プロンプト一覧の再取得結果。判別共用体（discriminated union）で、status が
+// 'refreshed' のときだけ pendingPrompts を持つ。'skipped'=条件を満たさず実行せず、
+// 'superseded'=より新しい再取得に追い越された、'failed'=取得失敗。
+// Java の sealed interface + record に近く、status で分岐するとその型に絞り込まれる。
 type RefreshPendingPromptsResult =
   | {
       status: 'refreshed';
@@ -252,6 +333,8 @@ type RefreshPendingPromptsResult =
     }
   | { status: 'skipped' | 'superseded' | 'failed' };
 
+// 【補足】2 つのキュー配列が表示上同じかを比較する（浅い比較）。同じなら setState を省略して
+// 無駄な再描画を避けるために使う。添付類は件数だけを比較している。
 function areQueuedPromptsEqual(
   left: readonly QueuedPrompt[],
   right: readonly QueuedPrompt[],
@@ -282,6 +365,7 @@ function areQueuedPromptsEqual(
   });
 }
 
+// 【補足】キューの画像をトランスクリプトストア（DaemonTranscriptStore）に書き込む形式へ変換する。
 function toStoreImages(
   images: readonly PromptImage[] | undefined,
 ): Array<{ data: string; mimeType: string }> | undefined {
@@ -296,6 +380,11 @@ function toStoreImages(
  * Recover queued-row images from a reconciliation snapshot's media blocks.
  * After a page refresh the in-memory pending admission is gone, so the daemon
  * snapshot is the only source left for the attachments.
+ *
+ * 日本語
+ * 照合用スナップショットのメディアブロックから、キュー行の画像を復元する。
+ * ページをリフレッシュした後はメモリ上の保留中の受理情報が失われているため、
+ * 添付を取り戻せる情報源はデーモンのスナップショットしか残っていない。
  */
 function contentToImages(
   content: readonly PromptContentBlock[] | undefined,
@@ -318,6 +407,8 @@ function contentToImages(
   return images.length > 0 ? images : undefined;
 }
 
+// 【補足】contentToImages() のファイル版。attachmentId を持つ resource ブロックを PromptFile に戻す。
+// 名前の情報は無いので attachmentId を名前として使う。
 function contentToFiles(
   content: readonly PromptContentBlock[] | undefined,
 ): PromptFile[] | undefined {
@@ -347,8 +438,12 @@ function contentToFiles(
 
 // The SDK substitutes this text block for a attachment reference it could not
 // hydrate (DaemonSessionClient.hydrateBlock); keep in sync with the SDK.
+// SDK は、実体を取得（hydrate）できなかった添付参照の代わりにこのテキストブロックを置く
+// （DaemonSessionClient.hydrateBlock）。SDK 側と文字列を一致させておくこと。
 const MEDIA_UNAVAILABLE_PLACEHOLDER = '[Attachment is no longer available]';
 
+// 【補足】スナップショットに「添付が既に利用できない」プレースホルダーが含まれるか。
+// 含まれる場合、その行は元の添付を完全には再現できない（劣化した）状態とみなす。
 function contentHasDegradedMedia(
   content: readonly PromptContentBlock[] | undefined,
 ): boolean {
@@ -368,6 +463,10 @@ function contentHasDegradedMedia(
 // the placeholder (DaemonSessionClient.hydrateBlock). Treat it as provisional
 // degradation: the daemon still holds the blob, so a later hydrated snapshot
 // upgrades the row back, while editing it must stay blocked.
+// 一時的な取得失敗（404/410 以外）の場合は、プレースホルダーではなく生の参照ブロック
+// （文字列の `data` を持たない画像型のブロック）が返される（DaemonSessionClient.hydrateBlock）。
+// これを暫定的な劣化として扱う: デーモンはまだ実体（blob）を保持しているので、後で取得済みの
+// スナップショットが来れば行は元に戻るが、それまで編集は禁止のままにしておく必要がある。
 function contentHasUnhydratedMedia(
   content: readonly PromptContentBlock[] | undefined,
 ): boolean {
@@ -383,6 +482,7 @@ function contentHasUnhydratedMedia(
   });
 }
 
+// 【補足】キューの添付ファイルをトランスクリプトストアに書き込む形式（名前と MIME タイプ）へ変換する。
 function toStoreFiles(
   files: readonly PromptFile[] | undefined,
 ): Array<{ name: string; mimeType: string }> | undefined {
@@ -396,6 +496,9 @@ function toStoreFiles(
 // The daemon renders a text-less prompt with an image block as this
 // placeholder (`extractPromptText` in packages/acp-bridge/src/bridge.ts); a
 // text-less prompt without one renders as ''.
+// デーモンは、本文が無く画像ブロックだけのプロンプトをこのプレースホルダーとして描画する
+// （packages/acp-bridge/src/bridge.ts の `extractPromptText`）。画像ブロックも無い場合は '' になる。
+// 【補足】そのためローカルの本文が空でサーバー側が IMAGE_ONLY_PROMPT_TEXT なら一致とみなす。
 function pendingPromptTextsMatch(localText: string, serverText: string) {
   return (
     localText === serverText ||
@@ -409,6 +512,12 @@ function pendingPromptTextsMatch(localText: string, serverText: string) {
  * payload, so every route that owes it a transcript copy keeps it under the
  * daemon's id — and the mid-turn insert route, which sends text only, refuses
  * such a row rather than drop what it cannot carry.
+ *
+ * 日本語
+ * ペイロードが描画テキスト以上のもの（添付、または描画時に落ちる参照チップ）を含むかどうか。
+ * 開始イベント（started event）ではそのようなペイロードを再現できないため、トランスクリプトへの
+ * 写しが必要な経路はすべてデーモンの ID のもとでそれを保持する。また、テキストしか送れない
+ * 途中挿入ルートは、運べないものを捨てるよりも、そのような行を拒否する。
  */
 function eventCannotReproducePayload(prompt: QueuedPrompt): boolean {
   return (
@@ -429,6 +538,16 @@ function eventCannotReproducePayload(prompt: QueuedPrompt): boolean {
  * placeholder route: stamped with this client's id, rendered text-less, and
  * carrying fully hydrated media identical to the row's — anything that
  * cannot be compared is refused.
+ *
+ * 日本語
+ * まだ処理中のローカル行が、サーバー側のプロンプトと同じメッセージかどうか。描画テキストは同一性の
+ * 根拠にならない: デーモンは本文が無く画像ブロックを持つプロンプトをすべて同じ '[image]'
+ * プレースホルダーで描画し、画像ブロックも無ければ '' で描画する。添付の無い行は本文の完全一致で
+ * 紐づける。送信者にクライアント ID が無かった場合デーモンは送信元（originator）を省略するが、
+ * それでも自分の送信である可能性があるので、この経路は「許可側に倒す（fail open）」。添付を持つ行が
+ * サーバー側プロンプトを自分のものとできるのは、ガード付きのプレースホルダー経路だけ: このクライアントの
+ * ID が付与され、本文無しで描画され、行と同一の完全に取得済みのメディアを持つこと。
+ * 比較できないものはすべて拒否する。
  */
 function matchesUnboundSubmittingRow(
   item: QueuedPrompt,
@@ -457,6 +576,8 @@ function matchesUnboundSubmittingRow(
   }
   // A prompt with text renders that text, so only a text-less row can own a
   // placeholder rendering.
+  // 本文を持つプロンプトはその本文で描画されるので、プレースホルダー表示を自分のものとできるのは
+  // 本文の無い行だけである。
   if (item.text.trim().length > 0) return false;
   if (server.text !== IMAGE_ONLY_PROMPT_TEXT && server.text !== '') {
     return false;
@@ -466,6 +587,9 @@ function matchesUnboundSubmittingRow(
     // attachment row can prove ownership here. An ordinary submission's echo
     // waits for its own admission id, and a resubmitted row binds in the
     // submit body's id arm.
+    // 開始イベントにはメディアを比較するための内容（content）が無いので、ここでは添付付きの行は
+    // 所有を証明できない。通常の送信のエコーは自身の受理 ID を待ち、再送信された行は
+    // 送信処理本体の「ID による紐づけ」の分岐で紐づけられる。
     return false;
   }
   if ((item.files?.length ?? 0) > 0) return false;
@@ -473,6 +597,9 @@ function matchesUnboundSubmittingRow(
   // degrades to a text placeholder and a transient failure stays a raw
   // reference, and contentToImages collects neither — so only fully hydrated
   // images can prove ownership.
+  // 部分的にしか取得できていないペイロードは黙って短くなっている可能性がある（失われた画像は
+  // テキストのプレースホルダーに劣化し、一時的な失敗は生の参照のまま残り、contentToImages は
+  // どちらも拾わない）。そのため、完全に取得済みの画像だけが所有を証明できる。
   if (
     contentHasDegradedMedia(server.content) ||
     contentHasUnhydratedMedia(server.content)
@@ -488,6 +615,11 @@ function matchesUnboundSubmittingRow(
   );
 }
 
+// 【補足】useQueuedPrompts() の戻り値。ChatPane.tsx が受け取り、QueuedPromptDisplay や入力欄に渡す。
+// - queuedPrompts / queuedTexts: 表示用のキュー行とその本文一覧
+// - enqueuePrompt: 新しいプロンプトをキューに積む（または即送信する）。受け付けたら true
+// - removeQueuedPrompt / insertQueuedPrompt / editQueuedPrompt: 行 ID 指定の削除・途中挿入・編集
+// - editLastQueuedPrompt / clearQueuedPrompts: キーボード操作（↑ キーや Esc 等）向けの一括操作
 export interface UseQueuedPromptsResult {
   queuedPrompts: QueuedPrompt[];
   queuedTexts: string[];
@@ -502,13 +634,23 @@ export interface UseQueuedPromptsResult {
   ) => boolean;
   removeQueuedPrompt: (id: number) => void;
   insertQueuedPrompt: (id: number) => Promise<void>;
-  /** Ask the daemon to deliver the queued mid-turn messages now. */
+  /** Ask the daemon to deliver the queued mid-turn messages now. （キュー済みの途中挿入メッセージを今すぐ配送するようデーモンに依頼する） */
   sendQueuedPromptNow: (id: number) => Promise<void>;
   editQueuedPrompt: (id: number) => Promise<void>;
   editLastQueuedPrompt: () => boolean;
   clearQueuedPrompts: () => boolean;
 }
 
+// 【補足】プロンプトキュー管理フック本体。大まかな構成:
+// 1. 多数の useRef で「描画をまたいで保持する可変状態」を持つ（非同期処理の途中でも最新値を読むため）。
+//    useState の queuedPrompts は表示用で、queuedPromptsRef と常に同期させる。
+// 2. 所有者トークン（ownerToken）でセッション/ワークスペース/ランタイム停止の切り替えを検出し、
+//    古いセッション向けの非同期処理の結果を捨てる。
+// 3. デーモンの保留プロンプト一覧（pending prompts）や途中挿入メッセージ一覧を取得し、
+//    syncServerQueuedPrompts() などでローカル行と照合（reconcile）する。
+// 4. 送信・途中挿入・削除・編集・消去の各操作を useCallback で公開する。
+// 引数の分割代入（{ a, b = false, sessionActions: unguardedSessionActions }）は、
+// 既定値の指定と別名へのリネームを同時に行う TypeScript/JavaScript の構文。
 export function useQueuedPrompts({
   getPromptDispatchError,
   connected,
@@ -531,10 +673,15 @@ export function useQueuedPrompts({
   reportError,
   t,
 }: UseQueuedPromptsArgs): UseQueuedPromptsResult {
+  // 【補足】「最新の props を ref に毎描画で書き写す」パターン。useCallback で固定した関数の中から
+  // 古いクロージャ（stale closure）に捕まらず、常に最新値を参照するために使う。
   const canQueryPendingPromptsRef = useRef(canQueryPendingPrompts);
   canQueryPendingPromptsRef.current = canQueryPendingPrompts;
   const dispatchPolicyRef = useRef(getPromptDispatchError);
   dispatchPolicyRef.current = getPromptDispatchError;
+  // 【補足】submitPrompt / enqueueMidTurnMessage を、送信直前に dispatchPolicyRef（呼び出し側の
+  // 送信可否ポリシー）を再確認するラッパーに差し替えたアクション群。拒否時は
+  // PromptDispatchBlockedError で reject する。スプレッド構文 `...` で他のアクションはそのまま引き継ぐ。
   const sessionActions = useMemo<DaemonSessionActions>(
     () => ({
       ...unguardedSessionActions,
@@ -560,6 +707,9 @@ export function useQueuedPrompts({
   const sessionOwnerGuard = useDaemonSessionOwnerGuard();
   const [queuedPrompts, setQueuedPrompts] = useState<QueuedPrompt[]>([]);
   const queuedPromptsRef = useRef<QueuedPrompt[]>([]);
+  // 【補足】所有者トークン。セッション ID・ワークスペース・ランタイム停止状態・セッション所有者ガードの
+  // スナップショットのいずれかが変わったら新しいオブジェクトに差し替える。非同期処理は開始時の
+  // トークンを保持し、完了時に isCurrentOwnerTokenRef で「まだ同じ所有者か」を参照の同一性で確認する。
   const ownerTokenRef = useRef({
     sessionId,
     workspaceCwd,
@@ -584,12 +734,19 @@ export function useQueuedPrompts({
     (token: typeof ownerToken) =>
       ownerTokenRef.current === token && token.snapshot.isCurrent(),
   );
+  // 【補足】queuedPrompts（state）がどの所有者のものか。所有者が変わった直後の描画では、
+  // 前のセッションの行を見せないよう visibleQueuedPrompts を空にする判定に使う。
   const queuedPromptsOwnerRef = useRef(ownerToken);
   /**
    * Prompts the serial release chain has stamped `submitting` but not yet
    * handed to `submitPendingPrompt`. Each link drops its own id as it fires,
    * and the owner-change effect empties the set after reading it, so at any
    * owner change it holds exactly the rows the chain never got to POST.
+   *
+   * 日本語
+   * 直列の解放チェーンが `submitting` を付けたが、まだ `submitPendingPrompt` に渡していないプロンプト。
+   * 各リンクは発火時に自分の ID を取り除き、所有者変更の副作用はこの集合を読んだ後に空にする。
+   * そのため所有者変更の時点では、チェーンが POST できなかった行だけがちょうど入っている。
    */
   const unreleasedPromptIdsRef = useRef<Set<number>>(new Set());
   /**
@@ -598,11 +755,28 @@ export function useQueuedPrompts({
    * carrying media from being overtaken, and a prompt typed inside that window
    * was typed AFTER the rows still waiting on it, so POSTing it immediately
    * would land it ahead of them.
+   *
+   * 日本語
+   * 排出（drain）処理中であれば、現在動いている直列の解放チェーン。`enqueuePrompt` がその末尾に
+   * 追加できるように公開している。チェーンの目的はメディア付きのプロンプトが追い越されないように
+   * することであり、その間に入力されたプロンプトは、まだ待っている行より「後に」入力されたものなので、
+   * すぐ POST すると先行する行より前に届いてしまう。
    */
   const releaseChainRef = useRef<{
     owner: typeof ownerToken;
     tail: Promise<void>;
   } | null>(null);
+  // 【補足】以下はフック全体で共有する可変状態（ref）。主なもの:
+  // - heldPromptsByOwnerRef: 所有者キー（queueOwnerKey）ごとに退避したローカル保持中のキュー。
+  //   セッションを切り替えて戻ってきたときに復元する。
+  // - stoppedHeldOwnersRef: ランタイム停止中に退避した所有者キー。
+  // - nextQueuedPromptIdRef: ローカル行 ID の採番カウンタ。
+  // - midTurnEnqueueAbortRef / submitAbortControllersRef: 送信中リクエストの中断用 AbortController。
+  // - removingServerPromptIdsRef: 削除リクエスト送信中のサーバー側プロンプト ID。
+  // - displayedServerPromptIdsRef: 既にトランスクリプトに表示（エコー）済みの ID。
+  // - settledServerPromptIdsRef: 完了・取消などで決着済みの ID（以後キューに戻さない）。
+  // - completionCallbacksRef / completedPromptIds*: 完了コールバックの登録と、先に完了した ID の記録。
+  // - pendingMidTurnAdmissionsRef: 途中挿入として受理待ちのメッセージ。
   const heldPromptsByOwnerRef = useRef<Map<string, QueuedPrompt[]>>(new Map());
   const stoppedHeldOwnersRef = useRef(new Set<string>());
   const nextQueuedPromptIdRef = useRef(1);
@@ -632,6 +806,8 @@ export function useQueuedPrompts({
   const holdQueuedPromptsLocallyRef = useRef(holdQueuedPromptsLocally);
   const hostHoldQueuedPromptsRef = useRef(holdQueuedPromptsLocally);
   hostHoldQueuedPromptsRef.current = holdQueuedPromptsLocally;
+  // 【補足】保留プロンプト一覧の取得リクエストの通番。古い応答で新しい状態を上書きしない
+  // （stale-response fence）ための単調増加カウンタ。
   const refreshRequestSeqRef = useRef(0);
   /**
    * The tracked in-flight pending-prompts GET, if any. A caller that finds its
@@ -645,6 +821,17 @@ export function useQueuedPrompts({
    * ref, is what stops that older flight from syncing a stale snapshot. `seq`
    * is the dispatch sequence: the wait path joins only a newer flight, and the
    * `finally` clears this ref only while it still holds that dispatch.
+   *
+   * 日本語
+   * 追跡中の、処理中（in-flight）の保留プロンプト GET があればそれを保持する。自分のセッションの
+   * リクエストが現在の所有者トークンのもとで処理中だと分かった呼び出し元は、並行して送るのではなく
+   * それが終わるのを待ち、その後ちょうど 1 回だけ新しいスナップショットを取る。あるいは自分の
+   * `notBefore` 基準点より後に送られたリクエストに相乗りする。これにより、待ち直しを行う 2 つの
+   * 送信処理本体が互いを永遠に無効化し合うことを防ぐ。枠は 1 つなので、別セッション向けの送信や
+   * 所有者トークン無効化後の送信では、以前のリクエストは追跡されないまま同じセッションへの 2 本目の
+   * GET が並行して走る。その古いリクエストが古いスナップショットで同期してしまうのを止めるのは、
+   * この ref ではなく送信通番による柵（fence）である。`seq` は送信通番で、待機経路はより新しい
+   * リクエストにのみ相乗りし、`finally` はこの ref がまだその送信を保持しているときだけクリアする。
    */
   const inflightRefreshRef = useRef<{
     sessionId: string;
@@ -652,9 +839,11 @@ export function useQueuedPrompts({
     seq: number;
     promise: Promise<RefreshPendingPromptsResult>;
   } | null>(null);
-  /** Stale-response fence for `getMidTurnMessages` reconciliation calls. */
+  /** Stale-response fence for `getMidTurnMessages` reconciliation calls. （`getMidTurnMessages` による照合呼び出しで古い応答を無視するための柵） */
   const midTurnReconcileSeqRef = useRef(0);
   const restoredPromptIdsRef = useRef<Set<number>>(new Set());
+  // 【補足】開始イベント（prompt started）を受け取ったが、まだ対応するローカル行を確定できていない
+  // プロンプト ID ごとの情報。rowIdFrontier はその時点の行 ID 採番値で、それ以降に作られた行を候補から外す。
   const pendingStartedByPromptIdRef = useRef<
     Map<
       string,
@@ -667,6 +856,12 @@ export function useQueuedPrompts({
          * after the daemon started the prompt is the only holder of that
          * row's payload; this is what lets it hand the payload to the right
          * park rather than guess between two that render alike.
+         *
+         * 日本語
+         * 候補になりうるローカル行がちょうど 1 つだけで、何もエコーされていないときの、その行。
+         * デーモンがプロンプトを開始した後に受理処理が失敗した送信処理本体は、その行のペイロードを
+         * 持つ唯一の存在である。これがあることで、同じように描画される 2 つの行のどちらかを推測せず、
+         * 正しい退避先へペイロードを渡せる。
          */
         soleCandidateRowId?: number;
       }
@@ -678,6 +873,12 @@ export function useQueuedPrompts({
    * body that finds its row gone after the confirmation refresh reads this
    * to tell "the sync claimed the row" apart from "the user cleared it" —
    * only the latter licenses a DELETE.
+   *
+   * 日本語
+   * 既に表示済みのサーバー側プロンプトが描画テキストで一致したため、確認用の同期処理が取り除いた
+   * 未紐づけの `submitting` 行。確認用リフレッシュの後で自分の行が消えていることに気づいた送信処理本体は、
+   * これを読んで「同期処理が行を引き取った」のか「ユーザーが消した」のかを区別する。
+   * DELETE を送ってよいのは後者の場合だけである。
    */
   const syncClaimedSubmittingRowIdsRef = useRef<Set<number>>(new Set());
   /**
@@ -688,6 +889,13 @@ export function useQueuedPrompts({
    * issues a removal, and by the duplicate-drop arm whose row a materialized
    * copy replaced — so when no payload-complete local row remains, the echo
    * comes from here instead of the event's rendering.
+   *
+   * 日本語
+   * 開始イベントでは再現できないペイロード（添付、または描画テキストでは落ちる参照チップ）を、
+   * デーモンが返した ID をキーにして保持する。書き込むのは、再送信の確認処理の冒頭、同期処理が行を
+   * 取り除いた両方の引き取り分岐、削除要求を出す前の通常の破棄分岐、そして実体化されたコピーに
+   * 行が置き換えられた重複除去分岐。こうしておくことで、ペイロードが完全なローカル行が残っていない場合でも、
+   * イベントの描画ではなくここからエコーを作れる。
    */
   const pendingEchoByPromptIdRef = useRef<Map<string, QueuedPrompt>>(new Map());
   /**
@@ -696,6 +904,12 @@ export function useQueuedPrompts({
    * listed the prompt. Removing needs positive evidence that the prompt is
    * still queued, so the clear is applied by the next snapshot that carries it
    * instead of being dropped on the floor.
+   *
+   * 日本語
+   * デーモンがそれをどう扱っているかを示す情報が手元に無い状態で、ユーザーが消去したプロンプト
+   * （スナップショットがまだ届いていない、または届いたスナップショットにそのプロンプトが無かった）。
+   * 削除にはプロンプトがまだキューにあるという積極的な証拠が必要なので、消去要求は捨てずに、
+   * そのプロンプトを含む次のスナップショットが来たときに適用する。
    */
   const clearedUnconfirmedPromptIdsRef = useRef<Map<string, number>>(new Map());
   /**
@@ -707,6 +921,14 @@ export function useQueuedPrompts({
    * runs on to settle), so every removal failure arm — submit-body,
    * discard, deferred-clear and both user-action paths — replays from here
    * instead of dropping the message from the transcript.
+   *
+   * 日本語
+   * プロンプトの削除リクエストが処理中の間に届いた開始イベント。このイベントはまだ反映できない:
+   * 削除が成功したなら、デーモンはそのプロンプトをそもそも送り出していないか、ユーザーが取消を
+   * 求めたターンを中断したかのどちらかだからである。一方で削除が「削除されなかった」として返ってくる
+   * こともある（ID が存在しない、または消される予定のプロンプトが実行を続ける間に別クライアントが
+   * 既に削除した）。そのため削除失敗のすべての分岐（送信処理本体、破棄、遅延消去、2 つのユーザー操作経路）は、
+   * メッセージをトランスクリプトから落とすのではなく、ここから再生する。
    */
   const startedDuringRemovalRef = useRef<Map<string, string>>(new Map());
   /**
@@ -722,9 +944,23 @@ export function useQueuedPrompts({
    * that rebind, by the settle, or by an owner or session change — and never
    * by a size bound, which could delete the only holder of the id while the
    * row it names is still alive.
+   *
+   * 日本語
+   * 確認用スナップショットが一度も届かなかったため、行が未紐づけのまま送信処理本体が返ってきた
+   * プロンプトと、その行の ID の対応。その時点以降、処理中の受理処理がそのメッセージをエコーすることは
+   * ないので、決着時の「最後の機会」のエコーは、単に同じテキストを描画するだけの行に譲ってはならない。
+   * この ID により、決着時にまだ未紐づけの行を取り除くこともできる。
+   * これはその行に残された唯一の同一性でもある: 画像やファイルを持つ行はプレースホルダーとして描画され、
+   * 内容比較で所有を判定できないため、後でこの ID を含むスナップショットが来たら、幽霊行（phantom）として
+   * 残さずこの行そのものに再び紐づける。したがってこの対応は使い切ったとき（その再紐づけ、決着、
+   * 所有者またはセッションの変更）にだけ削除し、サイズ上限では決して削除しない。上限で削除すると、
+   * それが指す行がまだ生きているのに ID の唯一の保持者を消してしまいかねないからである。
    */
   const returnedUnboundPromptIdsRef = useRef<Map<string, number>>(new Map());
 
+  // 【補足】完了済みのプロンプト ID を記録する（Set で存在判定、配列で挿入順を管理する簡易 LRU）。
+  // 上限 MAX_COMPLETED_PROMPT_IDS を超えたら古いものから削除する。
+  // useCallback(fn, []) は依存が無いので、関数の参照が描画をまたいで不変になる。
   const rememberCompletedPromptId = useCallback((promptId: string) => {
     if (completedPromptIdsRef.current.has(promptId)) return;
     completedPromptIdsRef.current.add(promptId);
@@ -738,6 +974,8 @@ export function useQueuedPrompts({
     }
   }, []);
 
+  // 【補足】デーモン側 ID（serverPromptId または midTurnMessageId）が一致する行をキューから除く。
+  // 編集中・削除中の行はユーザー操作が進行中なので残す。変化が無ければ setState しない。
   const removeDaemonOwnedPrompt = useCallback((promptId: string) => {
     const next = queuedPromptsRef.current.filter(
       (prompt) =>
@@ -754,16 +992,23 @@ export function useQueuedPrompts({
   latestSessionIdRef.current = sessionId;
   latestWorkspaceCwdRef.current = workspaceCwd;
   latestConnectedRef.current = connected;
+  // 【補足】sessionActive: ストリーミング中、またはデーモン側で実行中のプロンプトがある状態。
+  // holdForLocalQueue: キューをローカルに保持すべきか。Goal による保持指定があるか、
+  // デーモンのネイティブキューが使えず（canQueryPendingPrompts=false）セッションが実行中の場合。
   const sessionActive = streamingState !== 'idle' || sessionHasActivePrompt;
   const holdForLocalQueue =
     holdQueuedPromptsLocally || (!canQueryPendingPrompts && sessionActive);
   holdQueuedPromptsLocallyRef.current = holdForLocalQueue;
+  // 【補足】実行状態が切り替わったら途中挿入照合の通番を進め、切り替え前に発行した照合結果を無効にする。
+  // useLayoutEffect は描画の確定直後・ブラウザ描画前に同期実行されるため、通常の useEffect より早く反映される。
   useLayoutEffect(() => {
     midTurnReconcileSeqRef.current += 1;
   }, [sessionActive]);
   latestRawStreamingStateRef.current = streamingState;
   latestSessionActiveRef.current = sessionActive;
 
+  // 【補足】所有者が切り替わった直後は state に前セッションの行が残っている可能性があるため、
+  // 所有者が一致するときだけ表示する。
   const visibleQueuedPrompts =
     queuedPromptsOwnerRef.current === ownerToken ? queuedPrompts : [];
   const queuedTexts = visibleQueuedPrompts.map((prompt) => prompt.text);
@@ -772,6 +1017,8 @@ export function useQueuedPrompts({
     queuedPromptsRef.current = queuedPrompts;
   }, [queuedPrompts]);
 
+  // 【補足】プロンプト完了時のコールバック（onComplete）を登録する。既に完了済みとして記録されていれば
+  // 即座に呼び、まだなら completionCallbacksRef に登録して終端イベントの到着時に呼ぶ。
   const settleCompletionCallback = useCallback(
     (promptId: string, onComplete: () => void) => {
       if (completedPromptIdsRef.current.delete(promptId)) {
@@ -784,12 +1031,22 @@ export function useQueuedPrompts({
       // deliberately not remembered as completed: a registration arriving
       // after that settle could only ever fire again on a duplicate
       // terminal event.
+      // 登録済みのコールバックを終端イベントが発火させた決着は、意図的に「完了済み」として記憶しない。
+      // その決着より後に届いた登録が再び発火するのは、重複した終端イベントのときだけになるからである。
       if (settledServerPromptIdsRef.current.has(promptId)) return;
       completionCallbacksRef.current.set(promptId, onComplete);
     },
     [],
   );
 
+  // 【補足】デーモンの保留プロンプト一覧（serverQueued）をローカルのキュー行と照合する中核処理。
+  // 処理の流れ:
+  // 1. サーバー側 ID を持つが一覧に無くなった行（実行開始・削除済み）を除外する。ただし編集中/削除中の行や、
+  //    この取得より後に紐づけた行（boundAtSeq）は残す。
+  // 2. サーバー側の各プロンプトについて、既に紐づいた行・送信処理本体が返した未紐づけ行・
+  //    本文などで一致する送信中の行を探し、見つかれば紐づけ、見つからなければ他クライアントの
+  //    プロンプトとして新しい行を実体化（materialize）する。
+  // 3. 結果が変わっていれば state を更新する。
   const syncServerQueuedPrompts = useCallback(
     (
       serverQueued: DaemonPendingPromptSummary[],
@@ -817,6 +1074,11 @@ export function useQueuedPrompts({
         // counter live is safe here and equals the pass's own dispatch
         // sequence: nothing awaits between that sequence's fence and this
         // filter, so no dispatch can land in between.
+        // 送信処理本体がこの行を紐づける前に送り出された取得リクエストは、デーモンがプロンプトを受理する前に
+        // 処理された可能性がある（クライアントの送信順はデーモンの処理順ではない）。そのため
+        // スナップショットに無いことは何の証明にもならない: 紐づけ時点がこのスナップショットを生んだ送信より
+        // 古くない行は残す。ここでカウンタを直接読むのは安全で、その値はこの処理自体の送信通番と等しい:
+        // その通番の柵からこのフィルタまでの間に await が無く、別の送信が割り込む余地が無いからである。
         if ((p.boundAtSeq ?? 0) >= refreshRequestSeqRef.current) return true;
         return serverQueued.some(
           (server) => server.promptId === p.serverPromptId,
@@ -827,6 +1089,9 @@ export function useQueuedPrompts({
       // placeholder no content comparison can own. The daemon-issued id is the
       // stronger identity, so a still-unbound row it points at is bound here
       // rather than left a phantom.
+      // 送信処理本体が既にこの ID を返した行は、その行がどう描画されていようと、この ID が指すプロンプトである:
+      // 添付付きの行はプレースホルダーとして描画され、内容比較では所有を判定できない。デーモンが発行した ID の方が
+      // 強い同一性なので、それが指す未紐づけの行は幽霊行として残さず、ここで紐づける。
       const returnedUnboundRowId = (serverPromptId: string) => {
         const rowId = returnedUnboundPromptIdsRef.current.get(serverPromptId);
         if (rowId === undefined) return undefined;
@@ -845,6 +1110,9 @@ export function useQueuedPrompts({
       // binds it counts as an in-flight attachment submission, and that count
       // suppresses every other possibly-ours prompt in the same snapshot from
       // materializing.
+      // 再紐づけの可能性がある項目を先に処理する: その行が紐づくまでは、それは処理中の添付付き送信として
+      // 数えられ、その件数によって同じスナップショット内の「自分のものかもしれない」他のプロンプトが
+      // 実体化されるのを抑止するからである。
       const reboundable: DaemonPendingPromptSummary[] = [];
       const rest: DaemonPendingPromptSummary[] = [];
       for (const serverPrompt of serverQueued) {

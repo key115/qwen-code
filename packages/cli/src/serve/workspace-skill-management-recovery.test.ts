@@ -1,15 +1,26 @@
+// 【補足】このファイルの役割: workspace-skill-management.ts の installWorkspaceSkill について、
+// 障害からの回復（recovery）と並行インストール時の安全性を検証するテスト。
+// - GitHub ソース: Contents API（fetch をスタブ）が失敗/1000 件上限に達したときの
+//   git clone フォールバック（child_process.execFile をモック）と、その際の秘密情報の扱い
+// - ステージング/バックアップ領域（.installing- / .backup-）の後片付けが、生きている別の
+//   インストール（同一プロセス内の並行処理や別デーモン）の成果物を消さないこと
+// - コピー失敗・ファイル消失などのステージング障害を 500 skill_staging_failed として報告すること
+// 呼び出し元は server.ts / routes/workspace-skills.ts 経由の workspace-service/index.ts installWorkspaceSkill。
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { installWorkspaceSkill } from './workspace-skill-management.js';
 
+// 【補足】git コマンド実行（execFile）だけをモックに差し替え、他の child_process 機能は本物を使う。
+// importOriginal で元モジュールを読み、スプレッド構文 `...` で全エクスポートをコピーしてから上書きする。
 const { execFileMock } = vi.hoisted(() => ({ execFileMock: vi.fn() }));
 vi.mock('node:child_process', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:child_process')>()),
   execFile: execFileMock,
 }));
 
+// 【補足】roots は作成した一時ディレクトリ（afterEach で削除）、markdown は指定名の SKILL.md 本文を作る。
 const roots: string[] = [];
 const markdown = (name: string) =>
   `---\nname: ${name}\ndescription: Reproduction fixture\n---\nInstructions.\n`;
@@ -30,6 +41,11 @@ afterEach(async () => {
 });
 
 describe('workspace Skill install recovery', () => {
+  // 【補足】Contents API でサブディレクトリ（references）の一覧取得が 429 で失敗した場合、
+  // API で途中まで取得した内容（api-only.txt）を破棄し、git clone フォールバックで取得した
+  // 完全な内容（SKILL.md と references/guide.md）だけがインストールされることを検証する。
+  // .qwen 直下に作業用ディレクトリが残らないことも確認する。
+  // 【補足】execFile モックは 'clone' のとき fixture をクローン先（引数の最後）へコピーして代用する。
   it('installs every file after a nested Contents API request fails', async () => {
     const workspace = await temporary();
     const fixture = await temporary();
@@ -116,6 +132,9 @@ describe('workspace Skill install recovery', () => {
     expect(await fs.readdir(path.join(workspace, '.qwen'))).toEqual(['skills']);
   });
 
+  // 【補足】名前が 'foo.' で始まる別スキル（例: foo.reference-1）のインストールが GitHub 取得中で
+  // 停止している間に 'foo' をインストールしても、'foo' の残骸掃除がそのステージング領域を
+  // 誤って消さないことを検証する。pause/ready の Promise で victim を SKILL.md 取得時点に止めている。
   it.each(['foo.reference-1', 'foo.notes-abc123', 'bar.reference-1'])(
     'preserves all staged files while installing another skill (%s)',
     async (name) => {
@@ -193,6 +212,9 @@ describe('workspace Skill install recovery', () => {
     },
   );
 
+  // 【補足】Contents API の一覧がちょうど 1000 件（GitHub が黙って切り詰める上限）の場合、
+  // 不完全な可能性があるので git clone にフォールバックすることを検証する。クローン内の
+  // .git（トークン入り config）はインストールされず、qwen-skill-git- 一時ディレクトリも残らない。
   it('falls back to git when a Contents API listing reaches the page limit', async () => {
     const workspace = await temporary();
     const fixture = await temporary();
@@ -272,6 +294,9 @@ describe('workspace Skill install recovery', () => {
     ).toEqual([]);
   });
 
+  // 【補足】git フォールバック中のステージング段階で copyFile が ENOSPC（ディスク容量不足）で
+  // 失敗した場合、クライアント入力の問題ではなくサーバー側の障害として 500 skill_staging_failed を
+  // 返すことを検証する。
   it('reports a staging fault during the git fallback as a server error', async () => {
     const workspace = await temporary();
     const fixture = await temporary();
@@ -330,6 +355,8 @@ describe('workspace Skill install recovery', () => {
     }
   });
 
+  // 【補足】フォルダからのインストールでは、ルート直下の .git ディレクトリ（認証情報を含み得る）を
+  // コピーしないことを検証する。
   it('excludes a root-level .git directory from a folder install', async () => {
     const workspace = await temporary();
     const source = await temporary();
@@ -350,6 +377,10 @@ describe('workspace Skill install recovery', () => {
     ).toEqual(['SKILL.md', 'a.txt']);
   });
 
+  // 【補足】QWEN_HOME をワークスペースの .qwen にすると、global スコープと workspace スコープの
+  // スキル置き場が同じディレクトリになる。その状態で workspace の 'foo' インストール中に
+  // global の 'foo' インストール（名前不一致で失敗する）が走っても、生きているステージング領域を
+  // 掃除で消さず、先行インストールが a.txt を含めて完了することを検証する。
   it('keeps a live staging directory when another scope shares the base directory', async () => {
     const workspace = await temporary();
     const source = await temporary();
@@ -428,6 +459,8 @@ describe('workspace Skill install recovery', () => {
     }
   });
 
+  // 【補足】Contents API 呼び出しの後に世代（generation）が閉じた場合、git clone を開始せずに
+  // WorkspaceGenerationClosedError で中断することを検証する（退役済みランタイムで外部プロセスを起こさない）。
   it('does not start git when the generation is already closed', async () => {
     const workspace = await temporary();
     let closed = false;
@@ -471,6 +504,8 @@ describe('workspace Skill install recovery', () => {
     expect(execFileMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】git clone 完了直後に世代が閉じた場合、クローン結果（qwen-skill-git- 一時ディレクトリ）を
+  // readdir で走査する前に中断することを検証する。fs.readdir をスパイして走査先を記録している。
   it('stops the git fallback when the generation closes during the clone', async () => {
     const workspace = await temporary();
     const fixture = await temporary();
@@ -547,6 +582,10 @@ describe('workspace Skill install recovery', () => {
     }
   });
 
+  // 【補足】API トークンが 401 で拒否されても、公開リポジトリとして git フォールバックで取得できること、
+  // そして git の引数・環境変数にトークンを渡さず、QWEN_SERVER_TOKEN 等のサーバー秘密情報も
+  // 子プロセス環境から除外する一方、PATH / HOME / プロキシ設定と GIT_TERMINAL_PROMPT=0
+  // （対話的な認証プロンプトを出さない）は渡すことを検証する。
   it('keeps public git fallback independent of a rejected API token', async () => {
     const workspace = await temporary();
     const fixture = await temporary();
@@ -611,6 +650,9 @@ describe('workspace Skill install recovery', () => {
     }
   });
 
+  // 【補足】Date.now を固定して、同じスキル名（スコープ違いだが同じ置き場）のインストールが
+  // 同一タイムスタンプのバックアップ名を共有しても、失敗したインストールの巻き戻しで
+  // 元のスキルが正しく復元されることを検証する（バックアップ名の衝突による取り違えの防止）。
   it('restores the original Skill when aliased installs share a backup timestamp', async () => {
     const workspace = await temporary();
     const source = await temporary();
@@ -679,6 +721,8 @@ describe('workspace Skill install recovery', () => {
     }
   });
 
+  // 【補足】ディレクトリ名に埋め込まれた pid で所有者の生死を判定し、死んだプロセス（ESRCH）の
+  // 残骸は回収、生きているプロセスの成果物は残すことを検証する。process.kill をスパイして判定を制御する。
   it('reclaims dead-owner install artifacts and keeps a live peer artifact', async () => {
     const workspace = await temporary();
     const source = await temporary();
@@ -709,6 +753,9 @@ describe('workspace Skill install recovery', () => {
     }
   });
 
+  // 【補足】ステージングディレクトリは mkdir 完了「前」に生存中の成果物として登録される必要がある。
+  // mkdir 直後で処理を止め、その間に別インストールの掃除が走ってもステージングが消されず、
+  // 先行インストールが正常に完了することを検証する（登録と作成の間の競合状態の防止）。
   it('registers the staging directory before it exists on disk', async () => {
     const workspace = await temporary();
     const source = await temporary();
@@ -770,6 +817,8 @@ describe('workspace Skill install recovery', () => {
     }
   });
 
+  // 【補足】ステージング中に先にコピーしたファイルが消えた（2 つ目のコピー時に 1 つ目を削除）場合、
+  // 不完全なパッケージを公開せず 500 skill_staging_failed で拒否し、インストール先も作らないことを検証する。
   it('rejects a package whose staged file disappears before commit', async () => {
     const workspace = await temporary();
     const source = await temporary();

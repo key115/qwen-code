@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: lib/stale-bundle.ts の単体テスト。
+// `qwen review` は dist/cli.js（esbuild のバンドル）から実行されるため、作業ツリーのソースを編集しても
+// 再バンドルしなければ古い挙動のまま動く。stale-bundle.ts はレビュー関連ソースの SHA-256 ダイジェストを
+// 求め、ビルド時に dist/ に記録したスタンプと比べて「バンドルが古い」ことを警告する。
+// 呼び出し元: parse-args.ts（冒頭で詳細な警告）、drive.ts / ab-drive.ts（1 行の繰り返し通知）。
+// ここでは 1) ダイジェストが内容・パスにだけ依存し時刻や列挙順に依存しないこと、2) 測定不能時に
+// 誤って「古い」と言わないこと、3) 警告文言と同梱スキル SKILL.md の引用が一致すること、を検証する。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   mkdirSync,
@@ -22,12 +29,18 @@ import { tmpdir } from 'node:os';
 // walk. Everything else passes through to the real fs.
 // 探索中にツリーが変わる場合を検証するため、列挙済みの1ファイルの読み取りと、1ディレクトリの一覧取得を失敗させられるようにする。
 // それ以外は実際の fs に委ねる。
+// 【補足】vi.hoisted() は vi.mock() より前（モジュール読み込み時）に評価される値を作る。
+// vi.mock のファクトリはファイル先頭へ巻き上げられるため、通常の const は参照できない。
+// 各テストはこのオブジェクトのフィールドを書き換えて、障害の注入先を切り替える。
 const unreadable = vi.hoisted(() => ({
   path: '',
   dir: '',
   dirCode: 'EACCES',
   reverse: false,
 }));
+// 【補足】node:fs を部分的にモックする。importOriginal() で本物を取得し、readFileSync / readdirSync /
+// statSync だけを差し替える。ESM の名前付きインポートと default インポートの両方に効くよう、
+// 戻り値の default にも同じ関数を入れている。
 vi.mock('node:fs', async (importOriginal) => {
   const real = (await importOriginal()) as typeof import('node:fs');
   const fault = (code: string, what: string): never => {
@@ -97,9 +110,12 @@ import {
 // パッケージのビルド前に動くため、このモジュールはインポートできない。
 // 両方を参照できる scripts/tests/review-source-digest.test.ts で2つの実装の一致を検証する。
 
+// 【補足】ルートの種類を作るヘルパー。'code' は .ts 等のソース拡張子だけ、'skill' は Markdown だけを対象にする。
 const code = (path: string): ReviewSourceRoot => ({ path, kind: 'code' });
 const skill = (path: string): ReviewSourceRoot => ({ path, kind: 'skill' });
 
+// 【補足】reviewSourcesDigest(repoRoot, roots): ルート群の下の対象ファイルを相対パス順に並べ、
+// パスと内容をまとめてハッシュする。1 つでも読めなければ undefined（測定不能）を返す。
 describe('reviewSourcesDigest', () => {
   let root: string;
   let dir: string;
@@ -111,6 +127,7 @@ describe('reviewSourcesDigest', () => {
   });
   afterEach(() => rmSync(root, { recursive: true, force: true }));
 
+  // 【補足】基本ケース: ソースの内容が変わればダイジェストも変わる。
   it('changes when a source changes', () => {
     writeFileSync(join(dir, 'drive.ts'), 'before');
     const before = reviewSourcesDigest(root, [code(dir)]);
@@ -134,6 +151,7 @@ describe('reviewSourcesDigest', () => {
     expect(reviewSourcesDigest(root, [code(dir)])).toBe(before);
   });
 
+  // 【補足】ファイルの追加で値が変わり、削除すると元の値に戻る（状態だけに依存し履歴に依存しない）。
   it('changes when a source is added, and comes back when it is removed', () => {
     writeFileSync(join(dir, 'a.ts'), 'x');
     const one = reviewSourcesDigest(root, [code(dir)]);
@@ -170,6 +188,7 @@ describe('reviewSourcesDigest', () => {
     rmSync(other, { recursive: true, force: true });
   });
 
+  // 【補足】ルート直下だけでなく、サブディレクトリを再帰的に探索していること。
   it('finds a source nested below the root', () => {
     writeFileSync(join(dir, 'a.ts'), 'x');
     const flat = reviewSourcesDigest(root, [code(dir)]);
@@ -260,6 +279,7 @@ describe('reviewSourcesDigest', () => {
     expect(reviewSourcesDigest(root, [code(dir)])).toBe(before);
   });
 
+  // 【補足】テストファイル自体をルートに指定しても除外され、対象なし（undefined）になること。
   it('ignores a test file passed as a root in its own right', () => {
     const lone = join(root, 'review.test.ts');
     writeFileSync(lone, 'x');
@@ -293,6 +313,7 @@ describe('reviewSourcesDigest', () => {
     // ここでは測定できなかったと返す。
     writeFileSync(join(dir, 'a.ts'), 'x');
     writeFileSync(join(dir, 'b.ts'), 'y');
+    // 【補足】モックに b.ts の読み取り失敗（ENOENT）を注入する。finally で必ず元に戻し、他テストへ漏らさない。
     unreadable.path = join(dir, 'b.ts');
     try {
       expect(reviewSourcesDigest(root, [code(dir)])).toBeUndefined();
@@ -347,6 +368,7 @@ describe('reviewSourcesDigest', () => {
     }
   });
 
+  // 【補足】存在しないルートだけなら、ハッシュ対象がなく undefined を返す。
   it('yields nothing when there are no sources to hash', () => {
     expect(
       reviewSourcesDigest(root, [code(join(root, 'nope'))]),
@@ -401,7 +423,10 @@ describe('reviewSourcesDigest', () => {
   });
 });
 
+// 【補足】bundleStaleness(stamped, current): スタンプ（ビルド時の値）と現在の値を比べ、
+// { stale, unmeasured? } を返す。どちらかが不明なら stale=false で unmeasured に理由を入れる。
 describe('bundleStaleness', () => {
+  // 【補足】両方が分かっていて異なる場合だけ stale=true。一致なら unmeasured も付かない。
   it('is stale only when both digests are known and differ', () => {
     expect(bundleStaleness('aaa', 'bbb').stale).toBe(true);
     expect(bundleStaleness('aaa', 'aaa').stale).toBe(false);
@@ -443,6 +468,7 @@ describe('bundleStaleness', () => {
   );
 });
 
+// 【補足】staleBundleWarning(staleness, repeat?): 古い場合の警告文を作る。第 2 引数 true で 1 行の短縮版。
 describe('staleBundleWarning', () => {
   it('says what runs from the bundle, not just that it is old', () => {
     // "Rebuild" alone leaves a reader to guess what is at risk; the whole
@@ -450,6 +476,8 @@ describe('staleBundleWarning', () => {
     // build's.
     // 再ビルドするようにだけ伝えても、何が問題なのか読者に分からない。
     // 信頼しようとしている結果が古いビルドによる可能性を示す。
+    // 【補足】末尾の `!` は非 null アサーション（non-null assertion）。戻り値の型が string | undefined なので、
+    // 「ここでは必ず値がある」とコンパイラーに伝えている（実行時の検査はない）。
     const w = staleBundleWarning({ stale: true })!;
     expect(w).toContain('NOT built from the review sources in this tree');
     expect(w).toContain('runs the BUILT bundle, not the working tree');
@@ -479,6 +507,7 @@ describe('staleBundleWarning', () => {
     expect(w).not.toContain('\n');
   });
 
+  // 【補足】古くなければ警告文は undefined（何も表示しない）。
   it('says nothing when nothing is wrong', () => {
     expect(staleBundleWarning({ stale: false })).toBeUndefined();
   });
@@ -492,6 +521,8 @@ describe('staleBundleWarning', () => {
 // 同梱スキルはこのモジュールが出す特定の文に一致したときに停止して利用者に伝える。
 // 引用と実際の出力の対応を検証するのはここだけ。
 // 同時にビルドし直すとスタンプも更新され、文言がずれてエージェントが止まらなくなっても古さの検査自体は検出できない。
+// 【補足】import.meta.dirname は ESM で現在ファイルのディレクトリを得る方法（CommonJS の __dirname 相当）。
+// lib/ から 6 階層上がってリポジトリのルートに到達する。
 const repoRoot = resolve(
   import.meta.dirname,
   '..',
@@ -503,6 +534,8 @@ const repoRoot = resolve(
 );
 
 describe('the bundled skill stops on what this module prints', () => {
+  // 【補足】SKILL.md 内のバッククォートで囲まれた `review: ...` の引用をすべて抜き出し、
+  // このモジュールが実際に出力する 6 種類の文言と、双方向に「接頭辞として一致する」ことを検証する。
   it('the SKILL.md quotes and the live notices are prefixes of each other', () => {
     const skillPath = join(
       repoRoot,
@@ -633,6 +666,8 @@ describe('the bundled skill stops on what this module prints', () => {
   });
 });
 
+// 【補足】reviewSourceRoots(repoRoot): ダイジェスト対象のルート一覧（順序・種類を含む）を固定する。
+// scripts/copy_bundle_assets.js 側の一覧と一致している必要がある。
 describe('reviewSourceRoots', () => {
   it('covers the directory, the registration file beside it, the lease and lifted helpers outside it, and the skill', () => {
     // Built with the platform's `join`, so the expectation is too — a literal

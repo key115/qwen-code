@@ -16,6 +16,14 @@
 // 計画の mtime はプロンプト記録の有効期間を示すが、差分との対応までは保証しなかった。
 // 実行中に差分が書き換わると、すべての区画 ID が同じでも行の中身は移動し、エージェントが別のものを読んだのに区画7を確認済みと報告してしまう。
 
+// 【補足】このファイルの役割: lib/selection.ts の単体テスト。
+// selection.ts は「計画（plan）がどの差分テキストのどの行範囲を区画（chunk）として選んだか」を
+// SHA-256 ダイジェストで記録・照合する。書き込みは lib/report.ts の buildPlanReport() が
+// buildSelectionIdentity() を呼び、読み取りは lib/coverage.ts が selectionDrift() で照合する
+// （結果は check-coverage.ts が NOTE として表示）。
+// ここでは 1) ダイジェストの正規形式と安定性、2) ずれ（drift）検出のメッセージ内容と優先順位、
+// 3) 識別情報オブジェクトの形、を検証する。
+
 import { describe, it, expect } from 'vitest';
 import {
   buildSelectionIdentity,
@@ -25,6 +33,8 @@ import {
 } from './selection.js';
 import type { DiffChunk } from './diff-plan.js';
 
+// 【補足】テスト用の DiffChunk を作るヘルパー。ダイジェストに関係する id/startLine/endLine 以外は
+// ダミー値で埋める（TypeScript のアロー関数を const に代入した形で、Java のラムダに近い）。
 const chunk = (id: number, startLine: number, endLine: number): DiffChunk => ({
   id,
   startLine,
@@ -36,9 +46,11 @@ const chunk = (id: number, startLine: number, endLine: number): DiffChunk => ({
   files: [],
 });
 
+// 【補足】基準となる 2 区画と、その区画が指す差分テキスト。各テストはこれを少しだけ変えて比較する。
 const CHUNKS = [chunk(1, 1, 100), chunk(2, 101, 200)];
 const DIFF = 'diff --git a/a.ts b/a.ts\n@@ -1,1 +1,1 @@\n+x\n';
 
+// 【補足】selectionDigest(): 区画一覧（id と開始・終了行）を JSON 正規形式にしてハッシュする関数。
 describe('selectionDigest', () => {
   it('is this exact digest for this chunk list, under this schema version', () => {
     // Every other test here compares a digest with another digest, so none of
@@ -67,6 +79,7 @@ describe('selectionDigest', () => {
     );
   });
 
+  // 【補足】終了行が 1 行ずれただけでもダイジェストが変わる（境界の変化を検出できる）ことを確認する。
   it('changes when a boundary moves', () => {
     expect(selectionDigest([chunk(1, 1, 100), chunk(2, 101, 201)])).not.toBe(
       selectionDigest(CHUNKS),
@@ -96,6 +109,8 @@ describe('selectionDigest', () => {
     // carry the separator itself and fold two chunks into one.
     // 読み取り側は解析済みの計画からダイジェストを求める。
     // この段階では `endLine` が数値かは未検証なので、文字列自体に区切り文字を含められ、区切りを設けても二つの区画を一つと区別できなくなる。
+    // 【補足】`as unknown as DiffChunk[]` は型を強制的に読み替える二段キャスト。
+    // 型検査を通らない「壊れた JSON 由来の値」をわざと作るために使う（Java のキャストと違い実行時検査はない）。
     const two = [chunk(1, 1, 100), chunk(2, 101, 200)];
     const folded = [
       { id: 1, startLine: 1, endLine: '100\u00002:101-200' },
@@ -103,6 +118,7 @@ describe('selectionDigest', () => {
     expect(selectionDigest(folded)).not.toBe(selectionDigest(two));
   });
 
+  // 【補足】開始行だけの変化も検出できること（終了行だけハッシュする誤実装を防ぐ）。
   it('changes when only a start moves', () => {
     expect(selectionDigest([chunk(1, 1, 100), chunk(2, 101, 200)])).not.toBe(
       selectionDigest([chunk(1, 1, 100), chunk(2, 102, 200)]),
@@ -115,9 +131,12 @@ describe('selectionDigest', () => {
     const odd = [
       { id: 1, startLine: { toString: 1 }, endLine: 100 },
     ] as unknown as DiffChunk[];
+    // 【補足】テンプレートリテラルで連結すると toString が関数でないため例外になる。
+    // JSON.stringify ベースの正規形式なら例外にならないことを確かめている。
     expect(() => selectionDigest(odd)).not.toThrow();
   });
 
+  // 【補足】1〜200 行を 1 区画で覆う計画と、2 区画に分けて覆う計画は別物として扱われること。
   it('distinguishes one chunk from two that tile the same lines', () => {
     expect(selectionDigest([chunk(1, 1, 200)])).not.toBe(
       selectionDigest(CHUNKS),
@@ -125,9 +144,12 @@ describe('selectionDigest', () => {
   });
 });
 
+// 【補足】selectionDrift(): 記録済みの識別情報と現在の差分・区画を比べ、ずれがあれば理由の文字列、
+// なければ null を返す（例外は投げない）。メッセージの文言と、修復方法（re-capture / re-plan）を検証する。
 describe('selectionDrift', () => {
   const identity = buildSelectionIdentity(DIFF, CHUNKS);
 
+  // 【補足】記録時と同じ入力なら null（ずれなし）を返す基本ケース。
   it('reports nothing when the diff and the chunks are unchanged', () => {
     expect(selectionDrift(identity, DIFF, CHUNKS)).toBeNull();
   });
@@ -188,6 +210,8 @@ describe('selectionDrift', () => {
     // that never did.
     // 手編集や途中までの書き込みで識別情報が不完全でも、差分が変わった証拠にはならない。
     // `undefined` と実際のハッシュを比較すると「差分ファイルが変わった」と誤認し、変わっていない差分を運用者に取得し直させてしまう。
+    // 【補足】分割代入（destructuring）と残余パターン `...halfWritten` で、
+    // sourceArtifactSha256 だけを取り除いたコピーを作っている。
     const { sourceArtifactSha256: _dropped, ...halfWritten } = identity;
     const said = selectionDrift(halfWritten, DIFF, CHUNKS);
     expect(said).toMatch(/missing its digests/);
@@ -205,6 +229,8 @@ describe('selectionDrift', () => {
     );
   });
 
+  // 【補足】it.each はパラメータ化テスト（JUnit の @ParameterizedTest に相当）。
+  // 各行が [形の名前, 不正なダイジェスト文字列] で、%s に名前が入る。
   it.each([
     ['empty', ''],
     ['truncated', 'abc123'],
@@ -232,6 +258,7 @@ describe('selectionDrift', () => {
     },
   );
 
+  // 【補足】selectionSha256 の側が欠けた場合も「ずれ」ではなく「読めない」と報告されること。
   it('names a missing boundary digest as unreadable too', () => {
     const { selectionSha256: _dropped, ...half } = identity;
     expect(selectionDrift(half, DIFF, CHUNKS)).toMatch(/missing its digests/);
@@ -261,6 +288,8 @@ describe('selectionDrift', () => {
     }
   });
 
+  // 【補足】文字列や配列など、オブジェクトでない selection フィールドを拒否し、修復方法 re-plan を示すこと。
+  // typeof [] は 'object' になるため、配列は別途判定が必要である点に注意。
   it('refuses a `selection` that is not an object', () => {
     expect(selectionDrift('nope', DIFF, CHUNKS)).toMatch(/not an object/);
     expect(selectionDrift([identity], DIFF, CHUNKS)).toMatch(/not an object/);
@@ -270,6 +299,7 @@ describe('selectionDrift', () => {
   });
 });
 
+// 【補足】buildSelectionIdentity(): 計画作成時に plan JSON の `selection` に書き込む識別情報を作る。
 describe('buildSelectionIdentity', () => {
   it('records the schema and the two digests, and nothing else', () => {
     // Nothing else, on purpose: a count cannot disagree once the boundary

@@ -4,6 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: FG6f「シェル出力障害ゲート」のドライバースクリプト。
+// managed-agent-server の HostedWorkspaceToolTurnIT.shellOutputFailuresNeverReplayEffectsOnMySql()（Java）が
+// runDriver(cases, "shell-output") で `node --import tsx integration-tests/helpers/hosted-shell-output-driver.ts <config.json>`
+// として起動する。ケース（fault）は publisher-kill / worker-kill / receipt-failure / receipt-reply の 4 つ。
+// 構成:
+//   daemon（HostedHarnessProcess = qwen serve の Hosted Harness）
+//     → このファイルの中継プロキシ（proxy）→ Spring 製の managed セッションストア / Runtime Broker
+//   フェイク OpenAI サーバーは 1 回目の呼び出しで run_shell_command（1 MiB の stdout を書く Node スクリプト）を返す。
+// プロキシは通過する要求を検査・記録し、ケースに応じて障害を注入する（daemon の SIGKILL、ワーカーの kill、
+// ツール受領（tool.receipt）コミットの失敗・応答喪失）。Java 側の HostedShellOutputProbe が statusGateUrl の
+// /shell-output/{sessionId}/{phase} で DB 状態を検査し、ワーカー kill も行う。
+// 検証したいこと: どの障害でもシェルの副作用（proof.txt への追記）がちょうど 1 回だけで、再起動後のコールドロードは
+// 「回復が必要」（hosted_turn_recovery_required）として止まり、ツールを再実行しないこと。
+// 成功時は HOSTED_SHELL_OUTPUT_FAULTS_OK を出力し、<config>.results に各ケースのレポートを書く。
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -18,6 +32,8 @@ import { relayUpstream } from './hosted-relay-headers.js';
 import { isLegitimateMountRelease } from './hosted-mount-release.js';
 import { quotePosix } from './hosted-shell-quote.js';
 
+// 【補足】設定 JSON（Java 側が書き出す）: テナント、ストア/Broker の URL、Java 側検査エンドポイント、
+// ケースごとのセッション（ID・ワークスペース ID・作業ディレクトリ・障害名）。
 const configPath = process.argv[2];
 const config = JSON.parse(await readFile(configPath, 'utf8')) as {
   tenantId: string;
@@ -35,6 +51,11 @@ type Transaction = {
   transactionId: string;
   recordBytesBase64: string;
 };
+// 【補足】ケースごとの観測記録。promptId はこのターンの ID、executionCallId は Broker の prepare 応答で決まる実行 ID、
+// modelCalls はフェイクモデルの呼び出し回数、injections は障害注入回数、operations はプロキシを通った
+// Broker 操作名の列、prefix は保存された 1 MiB 出力プレフィックスのリソース、target/targetDigest は
+// tool.receipt を含むコミット要求（再試行で同一内容が送られることの照合用）、restoreTransactions は
+// コールドロード時に読まれたトランザクション。`undefined as T | undefined` は型を広げるための書き方。
 const reports = config.sessions.map((session) => ({
   ...session,
   promptId: randomUUID(),
@@ -56,6 +77,7 @@ let clientId = '';
 let restoring = false;
 let proxyFailure: unknown;
 
+// 【補足】トランザクションのレコード本体（Base64 の JSONL）から managed セッションイベントだけを取り出す。
 function events(transaction: Transaction) {
   return Buffer.from(transaction.recordBytesBase64, 'base64')
     .toString()
@@ -66,6 +88,8 @@ function events(transaction: Transaction) {
     .map((record) => record.managedSession);
 }
 
+// 【補足】Java 側の HostedShellOutputProbe に段階（prepared / prefix / kill-worker / state / finished）を通知し、
+// DB 状態の検査（とワーカー kill）をさせる。200 以外は Java 側の検査失敗を意味する。
 async function control(phase: string) {
   if (proxyFailure) throw proxyFailure;
   const response = await fetch(
@@ -80,6 +104,7 @@ async function control(phase: string) {
   return JSON.parse(text);
 }
 
+// 【補足】daemon プロセスを SIGKILL で強制終了し、シグナルで終了したことを確認して記録する。
 async function killHarness() {
   assert(cli.child?.pid);
   const pid = cli.child.pid;
@@ -91,6 +116,9 @@ async function killHarness() {
   current.signals.push({ process: 'harness', pid, signal });
 }
 
+// 【補足】*-kill ケースでは、シェルが実行する生成スクリプトが名前付きパイプ（FIFO）output-gate の読み取りで
+// 1 MiB 出力後にブロックしている。FIFO を非ブロッキングの書き込みで開き（読み手がまだいなければ ENXIO なので再試行）、
+// "finish" を書いて生成スクリプトを最後まで進めさせる。
 async function finishProducer() {
   let writer: FileHandle | undefined;
   try {
@@ -113,6 +141,16 @@ async function finishProducer() {
   }
 }
 
+// 【補足】中継プロキシ本体。/internal/managed-session-store/ で始まる要求はストアへ、それ以外は Broker へ転送する。
+// 処理の流れ:
+// 1. ボディ（またはクエリ）を読み、対象セッションが現在のケースであることを確認する。
+// 2. Broker 要求なら操作名を記録し、コールドロード中に実行系の操作が来ていないこと、acknowledge/release が
+//    呼ばれないこと（回復が必要な状態のまま解放しない）などを検査する。
+// 3. tool.receipt を含むコミット（target）を検出し、receipt-* ケースの注入回数を数える（再試行は最大 3 回、内容同一）。
+// 4. 上流へ転送し、障害ケースに応じてステータスを検査する（receipt-failure は 500、409 は想定した回復系コードのみ）。
+// 5. prepare 応答で executionCallId を記録、1 MiB プレフィックス公開時に Java 検査と kill 系の障害を注入する。
+// 6. receipt-reply では応答をクライアントに返さず接続を切る（応答喪失）。それ以外は relayUpstream で返す。
+// 例外は proxyFailure に保存し、メインの流れで投げ直す（リクエストハンドラー内の例外はプロセスを落とさないため）。
 const proxy = createServer(async (req, res) => {
   try {
     const store = req.url!.startsWith('/internal/managed-session-store/');
@@ -255,6 +293,7 @@ const proxy = createServer(async (req, res) => {
         assert.deepEqual(json, { ...current.receipt, replayed: true });
       else current.receipt = json;
       // Lose every bounded retry's reply to retain the unknown-write probe.
+      // （上限付きの再試行すべてで応答を失わせ、「書き込み結果不明」のプローブ状態を保つ。）
       res.destroy();
       return;
     }
@@ -270,6 +309,11 @@ await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
 const address = proxy.address();
 assert(address && typeof address !== 'string');
 const proxyUrl = 'http://127.0.0.1:' + address.port;
+// 【補足】フェイク OpenAI モデル。1 回目は run_shell_command のツール呼び出しを返し、2 回目以降（＝ツール結果を
+// 受けた続き）は来てはならないので UNEXPECTED_CONTINUATION を返す（modelCalls === 1 を後で検証）。
+// 生成スクリプト: 自分の PID を shell.pid に書き、proof.txt に 'x' を追記（副作用の回数計測）、1 MiB の 'a' を
+// stdout に書いた後（*-kill なら FIFO を読んで待機）、stdout/stderr に末尾マーカーを書く。
+// quotePosix() で Node のパスとスクリプトをシェル用にクォートする。
 const model = await startFakeOpenAIServer(() => {
   current.modelCalls++;
   if (current.modelCalls > 1) return { content: 'UNEXPECTED_CONTINUATION' };
@@ -297,6 +341,7 @@ const model = await startFakeOpenAIServer(() => {
   };
 });
 
+// 【補足】daemon の HTTP API を呼び、期待ステータスを確認して JSON を返す小さなヘルパー（body があれば POST）。
 async function json(route: string, body?: unknown, expected = 200) {
   if (proxyFailure) throw proxyFailure;
   const response = await cli.request(route, {
@@ -310,6 +355,8 @@ async function json(route: string, body?: unknown, expected = 200) {
   return text ? JSON.parse(text) : undefined;
 }
 
+// 【補足】セッション作成/ロード時に daemon へ渡す接続設定。ストアの URL にはプロキシを指定し、ライター ID には
+// daemon の bootId（起動ごとに変わる）を、リースは 5 秒にする（再起動後に前ライターのリース切れを待てるように短く）。
 function connection() {
   return {
     managedSessionStore: {
@@ -323,6 +370,8 @@ function connection() {
   };
 }
 
+// 【補足】daemon を起動する。Broker の URL もプロキシに向ける。daemon のルート（cwd）に proof.txt=decoy を置き、
+// シェルが誤ってセッションのワークスペースではなく daemon のルートで実行されていないかを assertEffect() で確かめる。
 async function start() {
   cli = new HostedHarnessProcess();
   await cli.start(model.baseUrl, {
@@ -347,6 +396,15 @@ async function assertEffect() {
   );
 }
 
+// 【補足】メインの流れ（ケースごと）:
+// 1. *-kill なら FIFO を作り、daemon を起動してセッション作成 → プロンプト送信（202 Accepted）。
+// 2. 障害が注入されるまで待つ。publisher-kill は daemon が SIGKILL されるのを待って生成スクリプトを完了させる。
+//    それ以外はターンが終わるのを待ち、recoveryBlocked=true で新しいプロンプトが 409 で拒否される（Broker 操作も
+//    増えない）ことを確認してから daemon を kill する。
+// 3. Broker 側の実行状態が EXECUTING を抜けるまで待ち、Java 検査（finished）と副作用 1 回を確認する
+//    （Java 側が proof.txt に 'x' を事前に書いておくので、1 回だけ追記されていれば 'xx'）。
+// 4. リース（5 秒）切れを待って daemon を再起動し、/load が 409 hosted_turn_recovery_required になること、
+//    復元したイベントにツール結果メッセージやターン確定が無いこと、Broker 操作もモデル呼び出しも増えないことを確認する。
 try {
   for (current of reports) {
     restoring = false;

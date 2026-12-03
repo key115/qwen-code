@@ -42,8 +42,9 @@ export interface ThreadForkRequest {
   readonly targetWorktreeSession?: TranscriptWorktreeSession | null;
   /** 新会话标题；缺省沿用源标题。 （新セッションのタイトル。省略時は fork 元のタイトルを引き継ぐ。） */
   readonly targetTitle?: string;
-  // 【補足】resumeSessionAt / resumeDropsTurn は transcript のどの位置（メッセージ uuid）まで
-  // 引き継ぐか、どのターンを落とすかの指定【推測】。open/createForkTranscript.ts で使われる。
+  // 【補足】resumeSessionAt / resumeDropsTurn は CLI の --resume-session-at / --resume-drops-turn に対応し、
+  // fork 元の履歴をどの entry UUID まで引き継ぐか、切り詰めで捨てるターンが想定どおりかを指定する。
+  // 詳細は open/createForkTranscript.ts の createForkTranscript() の引数コメントを参照。
   readonly resumeSessionAt?: string;
   readonly resumeDropsTurn?: string;
   /** checkpoint 迁移的严格模式。 （checkpoint（ファイル履歴スナップショット）移行の厳格モード。） */

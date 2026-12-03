@@ -1,3 +1,13 @@
+// 【補足】このファイルの役割: daemon から届くトランスクリプトブロック（DaemonTranscriptBlock の列）を、
+// 画面表示用のメッセージ（Message の列）に変換（射影 / projection）するフック群。
+// 主な処理は 2 つ:
+//   1) 射影の高速化: ストリーミング中は末尾ブロックのテキストが伸びるだけなので、
+//      全体を再変換せず末尾メッセージだけを更新する（projectStreamingTailMessages）。
+//   2) バックグラウンドのサブエージェントの状態補正（reconciliation）: 実行中のまま表示されている
+//      バックグラウンドエージェントについて daemon に終了状態を問い合わせ、指数バックオフで再試行する。
+// - 呼び出し元: client/App.tsx、client/components/ChatPane.tsx、
+//   client/components/artifacts/SubagentDetail.tsx、client/daemon/useDaemonChatController.ts
+// - 実際のブロック→メッセージ変換: client/adapters/localizedMessages.ts
 import {
   useDaemonAvailability,
   useDaemonAvailabilityController,
@@ -31,11 +41,15 @@ import {
 // Re-exported for existing callers. The projection itself lives in a leaf module
 // so the read-only transcript entry does not pull this file's daemon imports —
 // see adapters/localizedMessages.ts.
+// 既存の呼び出し元のための再エクスポート。射影処理そのものは末端のモジュールにあり、
+// 読み取り専用のトランスクリプト用エントリがこのファイルの daemon 関連 import を
+// 引き込まないようにしている — adapters/localizedMessages.ts を参照。
 export {
   transcriptBlocksToLocalizedMessages,
   type Translator,
 } from '../adapters/localizedMessages';
 
+// 【補足】再試行の待ち時間は 3 秒から倍々に増え、最大 60 秒（3→6→12→24→48→60…）。
 const BACKGROUND_AGENT_RECONCILIATION_RETRY_BASE_MS = 3_000;
 const BACKGROUND_AGENT_RECONCILIATION_RETRY_MAX_MS = 60_000;
 // Cap on consecutive transient-error rounds for one pending agent. An agent
@@ -43,15 +57,25 @@ const BACKGROUND_AGENT_RECONCILIATION_RETRY_MAX_MS = 60_000;
 // while healthy siblings keep polling. Healthy non-terminal responses back
 // off on the same delay ladder but do not consume this budget, so a
 // long-running agent's completion query keeps its retry tolerance.
+// 1 つの保留中エージェントについて、連続した一時的エラーのラウンド数の上限。自身のエラー回数が
+// 上限に達したエージェントは失敗扱いにして UI のブロックを解除し、健全な兄弟エージェントは
+// ポーリングを続ける。正常だがまだ終了していない応答も同じ待ち時間の段階でバックオフするが、
+// この予算は消費しないので、長時間動くエージェントの完了確認は再試行の許容量を保てる。
 const BACKGROUND_AGENT_RECONCILIATION_MAX_ATTEMPTS = 8;
 // The daemon registers a launched background task shortly after the tool
 // call appears in the transcript, so a first `session_not_found` can race
 // registration. Require repeated misses before treating the agent as gone.
+// daemon は起動されたバックグラウンドタスクを、ツール呼び出しがトランスクリプトに現れた少し後に
+// 登録するので、最初の `session_not_found` は登録との競合（race）の可能性がある。
+// エージェントが消えたとみなす前に、複数回の不在を要求する。
 const MISSING_BACKGROUND_AGENT_GRACE_MISSES = 2;
 // Insight JSON can split one growing text block into multiple projected
 // messages, so the tail needs a full projection once its marker appears.
+// Insight の JSON は伸び続ける 1 つのテキストブロックを複数の射影メッセージに分割することがあるので、
+// このマーカーが現れたら末尾は完全な射影が必要になる。
 const INSIGHT_CONTENT_MARKER = '"insight_';
 
+// 【補足】前回の射影結果。blocks/t（翻訳関数）が同一参照かどうかで差分更新の可否を判定する。
 interface MessageProjection {
   blocks: readonly DaemonTranscriptBlock[];
   messages: Message[];
@@ -77,6 +101,10 @@ interface ReconciliationRound {
   succeeded: ReadonlyArray<string>;
 }
 
+// 【補足】全体を再射影した結果について、末尾以外のメッセージが前回と同じなら前回のオブジェクトを
+// 再利用する（参照が同じなら React.memo 等で再描画を省略できる）。
+// 条件: 末尾以外のブロックが同一参照で、末尾がストリーミング中の assistant/thought ブロックで
+// テキストが前回の続き（前方一致）であること。条件を外れたら新しい結果をそのまま返す。
 function reuseUnchangedProjectedPrefix(
   previous: MessageProjection | undefined,
   blocks: readonly DaemonTranscriptBlock[],
@@ -144,6 +172,16 @@ function reuseUnchangedProjectedPrefix(
   return result;
 }
 
+// 【補足】ストリーミング中の差分射影。全体を変換せず、末尾メッセージに追加テキストだけを連結する。
+// 戻り値 undefined は「高速経路が使えないので全体を射影せよ」の意味。
+// 手順:
+// 1) 末尾にある mod_log ステータスブロックは変化していなければ読み飛ばす
+// 2) blockChangeSummary があれば「末尾追記のみ」の証明に使い（リビジョンが進み、境界リビジョンが同じ）、
+//    無ければ末尾より前のブロックがすべて同一参照であることを確認する
+// 3) 末尾ブロックが同じ ID のストリーミング中 assistant/thought で、テキスト以外の属性が不変か確認
+// 4) Insight マーカーを含む場合は全体を射影し、末尾より前のメッセージは前回のものを再利用
+// 5) 通常は前回の末尾メッセージに差分テキストを連結した新オブジェクトを作る
+// App.tsx からも直接呼ばれる。
 export function projectStreamingTailMessages(
   previous: MessageProjection | undefined,
   blocks: readonly DaemonTranscriptBlock[],
@@ -269,6 +307,7 @@ function getRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+// 【補足】ログ用にエラーを短い文字列にする（HTTP エラーならステータスとエラーコード）。
 function describeReconciliationError(error: unknown): string {
   if (error instanceof DaemonHttpError) {
     const code = getRecord(error.body)?.['code'];
@@ -279,6 +318,8 @@ function describeReconciliationError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+// 【補足】最新の「バックグラウンドエージェント終了通知」ブロックを表すキー（"ブロックID:状態"）。
+// 通知が届いたら補正処理をすぐ再実行するためのトリガーとして使う。
 export function getBackgroundAgentNotificationKey(
   blocks: readonly DaemonTranscriptBlock[],
 ): string {
@@ -300,6 +341,8 @@ export function getBackgroundAgentNotificationKey(
   return '';
 }
 
+// 【補足】まだ実行中表示のバックグラウンドサブエージェントの callId を '|' で連結したキー。
+// 空文字なら補正対象なし。文字列にすることで effect の依存として値比較できる。
 export function getPendingBackgroundAgentKey(
   messages: readonly Message[],
 ): string {
@@ -318,6 +361,8 @@ export function getPendingBackgroundAgentKey(
   return callIds.join('|');
 }
 
+// 【補足】Extract<Union, 条件> はユニオン型から条件に合うメンバーだけを取り出す型ユーティリティ。
+// ここでは kind が 'permission' のブロック型を得ている。
 type DaemonPermissionTranscriptBlock = Extract<
   DaemonTranscriptBlock,
   { kind: 'permission' }
@@ -327,6 +372,11 @@ type DaemonPermissionTranscriptBlock = Extract<
  * CallIds whose permission request is still unanswered. Such an agent has not
  * spawned yet, so its subagent session legitimately does not exist and the
  * reconciliation 404 probe must not count toward the missing-agent grace.
+ *
+ * 日本語
+ * 権限要求（permission）にまだ回答されていない callId の集合。そのようなエージェントはまだ
+ * 起動していないので、サブエージェントのセッションが存在しないのは正当であり、
+ * 補正処理の 404 確認を「エージェント不在」の猶予回数に数えてはならない。
  */
 function getPendingPermissionCallIds(
   blocks: readonly DaemonTranscriptBlock[],
@@ -348,6 +398,8 @@ function getPendingPermissionCallIds(
   return ids;
 }
 
+// 【補足】daemon から得た終了状態（resolutions）を、実行中表示のツール呼び出しに反映する。
+// 変化が無ければ元の配列・オブジェクトをそのまま返し（参照を保つ）、不要な再描画を避ける。
 export function reconcileBackgroundAgentResolutions(
   messages: Message[],
   resolutions: ReadonlyMap<string, BackgroundAgentResolution>,
@@ -388,6 +440,8 @@ export function reconcileBackgroundAgentResolutions(
   return changed ? reconciled : messages;
 }
 
+// 【補足】フック本体。ブロック列を Message 列に射影し、バックグラウンドエージェントの状態補正を適用して返す。
+// useLayoutEffect で「確定した射影結果」を ref に保存し、次回の差分射影の基準にする。
 export function useMessagesFromBlocks(
   t: Translator,
   blocks: readonly DaemonTranscriptBlock[],
@@ -466,6 +520,8 @@ export function useMessagesFromBlocks(
     resolutionSnapshot,
     t,
   ]);
+  // 【補足】補正処理のトリガーとなるキー群をキャッシュする。blockChangeSummary から
+  // 「末尾追記のみ」と分かる間は再計算を省略する（ストリーミング中に全メッセージを走査しないため）。
   const reconciliationKeysRef = useRef<
     | {
         source?: object;
@@ -528,6 +584,10 @@ export function useMessagesFromBlocks(
   // agents' notifications cannot reset the backoff and keep the retry delay
   // pinned at its base. `attempts` drives the backoff delay; `errorAttempts`
   // tracks consecutive transient-error rounds per callId toward the budget.
+  // キーはセッション + 保留中エージェントの集合（通知キーではない）。これにより他のエージェントの
+  // 通知がバックオフをリセットし、再試行の待ち時間を基準値に張り付かせることを防ぐ。
+  // `attempts` はバックオフの待ち時間を決め、`errorAttempts` は callId ごとの連続した
+  // 一時的エラーのラウンド数を予算に向けて数える。
   const retryBackoffRef = useRef<{
     key: string;
     attempts: number;
@@ -543,6 +603,10 @@ export function useMessagesFromBlocks(
   // the previous miss, so a re-probe triggered by an unrelated transcript
   // change (for example another permission appearing) cannot collapse the
   // retry ladder into two immediate misses.
+  // callId ごとの最後の 404 の時刻。猶予の段階は実時間で刻まれる: 前回の不在から基準の待ち時間が
+  // 経過して初めて不在が猶予回数に数えられるので、無関係なトランスクリプト変化
+  // （例えば別の権限要求が現れた）で起きた再確認が、再試行の段階を即座の 2 回の不在に
+  // 縮めてしまうことはない。
   const missTimestampsRef = useRef(new Map<string, number>());
   const errorTimestampsRef = useRef(new Map<string, number>());
   const lastConnectionKeyRef = useRef<string | undefined>(undefined);
@@ -552,6 +616,9 @@ export function useMessagesFromBlocks(
     // a post-reconnect 404 is a fresh race with registration, and a restarted
     // daemon deserves a fresh retry ladder rather than the pre-disconnect
     // attempt count.
+    // 不在回数と再試行予算は接続の切り替わりをまたいではならない: 再接続後の 404 は
+    // 登録との新たな競合であり、再起動した daemon には切断前の試行回数ではなく
+    // 新しい再試行の段階を与えるべきである。
     const connectionKey = `${connection.sessionId}:${connection.status}`;
     if (lastConnectionKeyRef.current !== connectionKey) {
       lastConnectionKeyRef.current = connectionKey;
@@ -598,6 +665,10 @@ export function useMessagesFromBlocks(
     // membership from the stable key — the effect depends on the key, not the
     // Set, so a transcript delta with unchanged permission content does not
     // re-run this effect.
+    // 承認待ちのエージェントはまだサブエージェントのセッションを起動していない: それらを除外し、
+    // ダイアログに回答されていない間に 404 確認が不在回数を積み上げて失敗表示を出さないようにする。
+    // 集合は安定したキーから作り直す — effect は Set ではなくキーに依存しているので、
+    // 権限内容が変わらないトランスクリプト差分ではこの effect は再実行されない。
     const pendingPermissionCallIds = new Set(
       pendingPermissionKey ? pendingPermissionKey.split('|') : [],
     );
@@ -618,6 +689,10 @@ export function useMessagesFromBlocks(
     // A settled round that was already processed must not be reused: a
     // re-run (for example a client identity swap) would attach a second
     // handler and count the same round against the retry budget twice.
+    // 決着済みで処理済みのラウンドは再利用してはならない: 再実行（例えばクライアント識別子の
+    // 入れ替わり）で 2 つ目のハンドラーが付き、同じラウンドを再試行予算に二重に数えてしまう。
+    // 【補足】全 callId について resolveSubagentSession() を並行に呼び、Promise.allSettled で
+    // 成功/失敗をまとめて ReconciliationRound に集約する。
     const roundIsReusable =
       !!cachedRound && cachedRound.key === requestKey && !cachedRound.processed;
     const request = roundIsReusable
@@ -639,6 +714,9 @@ export function useMessagesFromBlocks(
                 // registration or the owning workspace runtime is
                 // transiently inactive, so the active round's handler alone
                 // counts them against the missing-agent grace.
+                // どちらの形の 404 も、daemon が登録と競合している間や、所有するワークスペースの
+                // ランタイムが一時的に非アクティブな間にも起こる。そのため、アクティブなラウンドの
+                // ハンドラーだけがそれらを不在の猶予回数に数える。
                 roundNotFounds.push(callId);
               } else if (
                 error instanceof DaemonHttpError &&
@@ -651,6 +729,9 @@ export function useMessagesFromBlocks(
                 // card terminal so it can stop gating the UI. A 429 is the
                 // daemon's rate-limit signal and unrecognized 404 shapes
                 // stay transient, so neither may fail the agent.
+                // 恒久的なクライアントエラー（4xx）は再試行しても回復しない。カードを終了状態にして
+                // UI のブロックをやめさせる。429 は daemon のレート制限の合図であり、
+                // 認識できない形の 404 は一時的なものとして扱うので、どちらもエージェントを失敗にしてはならない。
                 return [callId, { status: 'failed' }] as const;
               }
               roundErrors.push({ callId, error });
@@ -699,6 +780,11 @@ export function useMessagesFromBlocks(
         // probe set: a round that straddles a permission transition settles
         // with misses for an agent that is now excluded, and those must not
         // be counted (or re-added after the exclusion cleanup ran).
+        // 猶予の不在回数の集計は、呼び出しごとのクロージャではなくアクティブなハンドラーで行う:
+        // 置き換えられたラウンドの遅れて届いた 404 が、現在のラウンドの猶予を消費してはならない。
+        // ハンドラーは現在の確認対象集合も再確認する: 権限状態の遷移をまたいだラウンドは、
+        // 今は除外されたエージェントの不在を含んで決着するので、それらは数えてはならない
+        // （除外の掃除が済んだ後に再追加してもならない）。
         for (const callId of succeeded) {
           missingAgentMissesRef.current.delete(callId);
           missTimestampsRef.current.delete(callId);
@@ -739,6 +825,10 @@ export function useMessagesFromBlocks(
           // healthy sibling; a callId absent from this round's errors
           // resets implicitly. Healthy non-terminal responses back off but
           // never consume the budget.
+          // 連続エラーのラウンド数は callId ごとに追跡する。1 つのエージェントの持続的なエラーが
+          // 共有予算を使い切り、健全な兄弟エージェントを失敗させることがないようにするためである。
+          // このラウンドのエラーに含まれない callId は暗黙にリセットされる。
+          // 正常だが未終了の応答はバックオフするが、予算は消費しない。
           const errorAttempts = new Map<string, number>();
           for (const entry of errors) {
             if (!callIds.includes(entry.callId)) continue;
@@ -806,6 +896,8 @@ export function useMessagesFromBlocks(
             },
           );
         }
+        // 【補足】未解決が残れば待ち時間後に reconciliationAttempt を進め、effect を再実行させる。
+        // effect のクリーンアップ（active=false, タイマー解除）で古いラウンドの処理は無効化される。
         retryTimer = setTimeout(() => {
           if (reconciliationRequestRef.current?.request === request) {
             reconciliationRequestRef.current = undefined;
@@ -839,6 +931,7 @@ export function useMessagesFromBlocks(
   return reconciledMessages;
 }
 
+// 【補足】現在のセッションのトランスクリプトブロックを取得して射影する簡易版。
 export function useMessages(t: Translator): Message[] {
   const blocks = useTranscriptBlocks();
   return useMessagesFromBlocks(t, blocks);

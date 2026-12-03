@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// - Live デーモンの「ディスカバリーファイル」（<baseDir>/live/daemon.json、既定は ~/.qwen/live/daemon.json）
+//   を安全に読み書き・削除する。Host（macOS ネイティブアプリ等）はこのファイルをポーリングして、
+//   デーモンの URL・Bearer トークン・プロトコルバージョンを知る。
+// - 同じファイルを qwen serve の組み込み Live 連携（packages/cli/src/serve/live/discovery.ts、ほぼ同内容の移植元）
+//   も使うため、pid と instanceNonce で「所有者」を識別し、同時に 2 つのデーモンが Host を奪い合わないようにする。
+// - 呼び出し元: packages/qwen-live/src/daemon.ts の publishDiscovery()（write/handoff）と removeDiscovery()（remove）、
+//   packages/qwen-live/src/config.ts（getStableLiveDiscoveryBaseDir で既定ディレクトリを決める）。
+// - セキュリティ上の工夫: ファイルは 0600・ディレクトリは 0700 かつ自ユーザー所有であることを確認し、
+//   シンボリックリンクやハードリンク、途中でのディレクトリ差し替え（dev/ino の比較）を拒否する。
+//   書き込みは proper-lockfile によるディレクトリロック下で、一時ファイル → rename のアトミック置換で行う。
+// - テスト: packages/qwen-live/src/host/discovery.test.ts
+
 import { randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import * as fs from 'node:fs/promises';
@@ -13,6 +26,12 @@ import * as path from 'node:path';
 import type { LockOptions } from 'proper-lockfile';
 import { LIVE_HOST_PROTOCOL_VERSION } from './types.js';
 
+// 【補足】定数:
+// - MAX_DISCOVERY_BYTES: ディスカバリーファイルの最大サイズ（16KiB）。異常に大きいファイルの読み込みを防ぐ
+// - NONCE_PATTERN: instanceNonce として許可する形式（英数字・_・- の 16〜256 文字。randomUUID は 36 文字）
+// - DEFAULT_HANDOFF_GRACE_MS: 古い所有者を回収した後に待つ猶予時間（Host が切り替えに気付く時間）【推測】
+// - LOCK_OPTIONS: proper-lockfile の設定。stale=10 秒でロックを放置されたものとみなし、
+//   update=2 秒ごとにロックの mtime を更新して生存を示す。retries は取得失敗時の再試行（最大 120 回、10〜100ms）
 export const LIVE_DISCOVERY_RELATIVE_PATH = path.join('live', 'daemon.json');
 const MAX_DISCOVERY_BYTES = 16 * 1024;
 const NONCE_PATTERN = /^[A-Za-z0-9_-]{16,256}$/;
@@ -30,6 +49,9 @@ const LOCK_OPTIONS: LockOptions = {
   },
 };
 
+// 【補足】書き込むディスカバリーレコードの形。protocolVersion は `typeof LIVE_HOST_PROTOCOL_VERSION`
+// （= リテラル型 9）なので、現在のプロトコルバージョン以外は型レベルで書けない。
+// configPath は qwen-live 固有の項目（cli 側の移植元には無い）で、Host が設定ファイルの場所を知るため【推測】。
 export interface LiveDiscoveryRecord {
   url: string;
   token?: string;
@@ -39,11 +61,15 @@ export interface LiveDiscoveryRecord {
   instanceNonce: string;
 }
 
+// 【補足】ディスカバリーファイルの所有者を識別する組（プロセス ID + インスタンスごとの乱数）。
+// pid だけだと PID 再利用で誤認するため nonce と組み合わせる。
 export interface LiveDiscoveryOwner {
   pid: number;
   instanceNonce: string;
 }
 
+// 【補足】既存ファイルから読んだレコード。他のバージョンのデーモンが書いた可能性があるため、
+// protocolVersion は任意の number として扱う。
 interface ExistingLiveDiscoveryRecord {
   url: string;
   token?: string;
@@ -52,12 +78,17 @@ interface ExistingLiveDiscoveryRecord {
   instanceNonce: string;
 }
 
+// 【補足】ディレクトリの同一性（デバイス番号 dev + inode 番号 ino）。処理の途中で同じパスが
+// 別のディレクトリ（シンボリックリンク等）に差し替えられていないかを後で確認するために保持する。
 interface LiveDiscoveryDirectory {
   directory: string;
   dev: number | bigint;
   ino: number | bigint;
 }
 
+// 【補足】生きている別のデーモンがディスカバリーファイルを所有しているときのエラー。
+// daemon.ts の publishDiscovery() はこれを受けて「別の Live デーモンが動いている」旨のメッセージで起動を中止する。
+// `readonly ownerPid` はコンストラクタ引数に付けたパラメータプロパティ（フィールド宣言を兼ねる）。
 export class LiveDiscoveryOwnerActiveError extends Error {
   constructor(readonly ownerPid: number) {
     super(`Live discovery is owned by active daemon pid ${ownerPid}.`);
@@ -65,6 +96,8 @@ export class LiveDiscoveryOwnerActiveError extends Error {
   }
 }
 
+// 【補足】ファイル/ディレクトリ/ロックの状態が想定外（権限・所有者・形式不正、差し替え検出など）のときのエラー。
+// 原因を cause に保持する（ES2022 の Error cause）。
 export class LiveDiscoveryStateError extends Error {
   constructor(cause?: unknown) {
     super('Existing Live discovery record is invalid.', { cause });
@@ -72,6 +105,8 @@ export class LiveDiscoveryStateError extends Error {
   }
 }
 
+// 【補足】ファイル自体の公開（rename）は完了したが、その後の後片付け（ロック解放等）で失敗したときのエラー。
+// published = true で「ファイルはもう公開済み」であることを呼び出し側に伝える。
 export class LiveDiscoveryPublicationError extends Error {
   readonly published = true;
 
@@ -83,6 +118,8 @@ export class LiveDiscoveryPublicationError extends Error {
   }
 }
 
+// 【補足】ディスカバリーファイルの既定ベースディレクトリ（~/.qwen）。config.ts の loadConfig() が
+// discoveryDir の既定値として使う。引数でホームディレクトリを差し替えられるのはテスト用。
 export function getStableLiveDiscoveryBaseDir(
   homeDirectory = homedir(),
 ): string {
@@ -93,6 +130,11 @@ export function getLiveDiscoveryPath(runtimeBaseDir: string): string {
   return path.join(runtimeBaseDir, LIVE_DISCOVERY_RELATIVE_PATH);
 }
 
+// 【補足】レコードの内容を検証する（バージョンは問わない）。主なチェック:
+// - url はループバック（localhost / ::1 / 127.x.x.x）の http/https で、ユーザー名・パスワードを含まない
+//   （トークンを外部ホストに送らされる攻撃を防ぐ）
+// - protocolVersion・pid は正の安全な整数、instanceNonce は NONCE_PATTERN、token は 1〜4096 文字
+// IPv6 アドレスは URL 上で [::1] のように角括弧付きなので、それを取り除いてから比較する。
 function assertSafeRecord(record: ExistingLiveDiscoveryRecord): void {
   if (
     typeof record.url !== 'string' ||
@@ -133,6 +175,7 @@ function assertSafeRecord(record: ExistingLiveDiscoveryRecord): void {
   }
 }
 
+// 【補足】書き込み用の検証。assertSafeRecord に加えて、現在のプロトコルバージョンであることを要求する。
 function assertRecord(record: LiveDiscoveryRecord): void {
   assertSafeRecord(record);
   if (record.protocolVersion !== LIVE_HOST_PROTOCOL_VERSION) {
@@ -144,6 +187,11 @@ function processIsAlive(pid: number): boolean {
   // PID reuse is intentionally fail-closed. The locator has no independent
   // authenticated nonce probe, so a live replacement process must not be
   // mistaken for proof that the recorded daemon is stale.
+  // PID の再利用に対しては意図的に安全側（fail-closed）に倒す。ロケーターには独立した認証付きの
+  // nonce 確認手段が無いため、同じ PID の別プロセスが生きていても、それを「記録されたデーモンは
+  // もう古い」証拠と誤認してはならない（つまり PID が生きていれば所有者は生きているとみなす）。
+  // 【補足】process.kill(pid, 0) はシグナルを送らずに存在確認だけを行う。ESRCH（該当プロセスなし）の
+  // 場合のみ「死んでいる」と判断し、EPERM（権限なし＝存在はする）などは生きているとみなす。
   try {
     process.kill(pid, 0);
     return true;
@@ -158,6 +206,15 @@ function delay(milliseconds: number): Promise<void> {
   });
 }
 
+// 【補足】既存のディスカバリーファイルを安全に読む。存在しなければ undefined。手順:
+// 1. lstat で、通常ファイル・シンボリックリンクでない・ハードリンク数 1・権限 0600・自ユーザー所有・
+//    サイズが 1〜16KiB であることを確認（Windows では権限/所有者チェックを省く）
+// 2. O_NOFOLLOW（シンボリックリンクを辿らない）で開く。リンクなら ELOOP になり状態エラー扱い
+// 3. 開いたハンドルの stat が lstat の結果（dev/ino/size 等）と一致することを確認
+//    → lstat と open の間にファイルを差し替える TOCTOU（確認と使用の時間差）攻撃を防ぐ
+// 4. JSON として解析し、オブジェクトであることと assertSafeRecord を確認
+// どれかに失敗したら LiveDiscoveryStateError を投げる。
+// Awaited<ReturnType<typeof fs.lstat>> は「fs.lstat が返す Promise の中身の型」を取り出す型演算。
 async function readExistingRecord(
   filePath: string,
 ): Promise<ExistingLiveDiscoveryRecord | undefined> {
@@ -236,6 +293,8 @@ async function readExistingRecord(
   }
 }
 
+// 【補足】ディレクトリが実在のディレクトリ（シンボリックリンクでない）で自ユーザー所有か、
+// requirePrivateMode が true なら権限 0700 かを確認し、その同一性（dev/ino）を返す。
 async function inspectDirectory(
   directory: string,
   requirePrivateMode = true,
@@ -254,6 +313,8 @@ async function inspectDirectory(
   return { directory, dev: stat.dev, ino: stat.ino };
 }
 
+// 【補足】以前に記録したディレクトリと現在のディレクトリが同じもの（dev/ino 一致）かを確認する。
+// 途中で別ディレクトリに差し替えられていたら LiveDiscoveryStateError。
 async function assertDirectoryIdentity(
   expected: LiveDiscoveryDirectory,
   requirePrivateMode = true,
@@ -267,6 +328,9 @@ async function assertDirectoryIdentity(
   }
 }
 
+// 【補足】ディレクトリが無ければ親から順に再帰的に作成する（mkdir -p 相当だが各段階で安全確認する）。
+// 既に存在するが検査に失敗した場合は、作り直さずにそのエラーを投げる。
+// mkdir の mode は umask の影響を受けるため、作成後に chmod で 0700 を明示している。
 async function ensureDirectory(
   directory: string,
   requirePrivateMode: boolean,
@@ -300,6 +364,8 @@ async function ensureDirectory(
   return inspectDirectory(directory, requirePrivateMode);
 }
 
+// 【補足】ロックファイル（proper-lockfile はディレクトリとして作る）が存在する場合、
+// シンボリックリンクでない自ユーザー所有のディレクトリであることを確認する。
 async function assertLockShapeIfPresent(lockPath: string): Promise<void> {
   let stat: Awaited<ReturnType<typeof fs.lstat>>;
   try {
@@ -319,6 +385,10 @@ async function assertLockShapeIfPresent(lockPath: string): Promise<void> {
   }
 }
 
+// 【補足】<runtimeBaseDir>/live ディレクトリを準備し、その同一性を返す。
+// create=false の場合はディレクトリが無ければ作らずに undefined を返す（削除/ハンドオフ時に使う）。
+// runtimeBaseDir（~/.qwen など）自体は 0700 を要求しないが、live ディレクトリは 0700 を要求する。
+// 各段階で親ディレクトリの同一性を再確認し、途中での差し替えを検出する。
 async function prepareDirectory(
   runtimeBaseDir: string,
   create = true,
@@ -365,6 +435,13 @@ async function prepareDirectory(
   return inspectDirectory(directory);
 }
 
+// 【補足】live ディレクトリ内の .daemon.lock を使って排他ロックを取る（複数プロセス間の排他）。
+// proper-lockfile は動的 import（await import(...)）で、ロックが必要になった時点で読み込む。
+// 戻り値:
+// - release: ロック解放
+// - assertHealthy: ロックが奪われた/失効した（onCompromised が呼ばれた）なら例外を投げる。
+//   長い処理の各段階で呼び、ロックを失った状態でファイルを書き換えないようにする。
+// ロック取得後にロックの形状検査に失敗したら、ロックを解放してから状態エラーを投げる。
 async function lockDirectory(target: LiveDiscoveryDirectory): Promise<{
   release: () => Promise<void>;
   assertHealthy: () => void;
@@ -404,6 +481,8 @@ async function lockDirectory(target: LiveDiscoveryDirectory): Promise<{
   };
 }
 
+// 【補足】ディレクトリを fsync して、rename/unlink（ディレクトリエントリの変更）をディスクに確実に反映させる。
+// Windows ではディレクトリを開いて sync できないため何もしない。
 async function syncDirectory(directory: string): Promise<void> {
   if (process.platform === 'win32') return;
   const handle = await fs.open(directory, 'r');
@@ -414,6 +493,17 @@ async function syncDirectory(directory: string): Promise<void> {
   }
 }
 
+// 【補足】ディスカバリーの所有権を owner に引き継ぐ（死んだ前所有者のレコードを回収する）。
+// 呼び出し元: packages/qwen-live/src/daemon.ts の publishDiscovery()（書き込み失敗時の回収経路）。
+// 処理（ディレクトリロック保持中）:
+// 1. ディレクトリが無ければ commitOwner() だけ呼んで { reclaimed: false }
+// 2. 既存レコードが別の所有者のもので、その pid が生きている（または自分と同じ pid）なら
+//    LiveDiscoveryOwnerActiveError
+// 3. 死んでいれば commitOwner() を呼び、レコードが変わっていないことを再確認してから削除 → { reclaimed: true }
+// 4. レコードが無い/自分のものなら commitOwner() だけ呼んで { reclaimed: false }
+// ロック解放後、回収した場合は既定で猶予時間（1 秒）待つ（waitForHandoffGrace: false で省略可）。
+// options の isProcessAlive / wait はテストで差し替えるための注入点。
+// 操作中のエラーは一旦 operationError に退避し、必ずロックを解放してから投げ直す（try/finally の代替）。
 export async function handoffLiveDiscoveryOwner(
   runtimeBaseDir: string,
   owner: LiveDiscoveryOwner,
@@ -497,6 +587,14 @@ export async function handoffLiveDiscoveryOwner(
   return result!;
 }
 
+// 【補足】ディスカバリーファイルを書き込み、そのパスを返す。手順（ディレクトリロック保持中）:
+// 1. レコードを検証し、live ディレクトリを準備してロックを取る
+// 2. 既存レコードが他者のものなら、pid が生きていれば LiveDiscoveryOwnerActiveError、
+//    死んでいれば LiveDiscoveryStateError（ここでは回収しない。回収は handoffLiveDiscoveryOwner の役目）
+// 3. 一時ファイル（.daemon.<pid>.<uuid>.tmp）を 'wx'（排他的新規作成）・0600 で作って書き込み、fsync
+// 4. rename で daemon.json にアトミックに置き換え（読み手が中途半端な内容を見ることはない）、ディレクトリを fsync
+// 後片付け（ハンドルのクローズ・一時ファイル削除・ロック解放）は成否にかかわらず行い、
+// 公開済みかどうか（published）に応じて投げるエラーの種類を変える。
 export async function writeLiveDiscoveryFile(
   runtimeBaseDir: string,
   record: LiveDiscoveryRecord,
@@ -581,6 +679,9 @@ export async function writeLiveDiscoveryFile(
   return filePath;
 }
 
+// 【補足】owner（pid + nonce）が所有するディスカバリーファイルを削除する。削除したら true、
+// ディレクトリやファイルが無ければ false。他者のレコードなら削除せずに LiveDiscoveryStateError。
+// 呼び出し元: packages/qwen-live/src/daemon.ts の removeDiscovery()（停止時）。
 export async function removeLiveDiscoveryFile(
   runtimeBaseDir: string,
   owner: LiveDiscoveryOwner,

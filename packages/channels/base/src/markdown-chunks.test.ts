@@ -601,6 +601,8 @@ describe.each(['utf16', 'utf8'] as const)('Markdown chunks (%s)', (unit) => {
     }
     expect(split(fixture).join('')).toBe(fixture);
   });
+  // 【補足】文中のバッククォートの連続（```）がチャンク境界付近に来ても、分割の結果それがインラインコードや
+  // コードブロックの開始として解釈されてしまわない（元は単なる文字だった）ことを検証。
   it('does not turn a split literal backtick run into inline code', () => {
     const stem = '[a](https://docs.example.com/';
     const link = stem + 'x'.repeat(3798 - stem.length - 1) + ')';
@@ -621,6 +623,8 @@ describe.each(['utf16', 'utf8'] as const)('Markdown chunks (%s)', (unit) => {
       expect(parts.filter((part) => part.includes('```'))).toHaveLength(1);
     }
   });
+  // 【補足】分割後の続きのチャンクが ``` / ~~~ で始まると、本来は地の文なのにコードフェンスと解釈されて
+  // 後続が見えなくなる。その場合は該当部分を text 言語のコードブロックで包み、文章が表示されることを検証。
   it.each(['```', '~~~'])(
     'keeps prose visible when a continuation begins with %s',
     (marker) => {
@@ -648,6 +652,7 @@ describe.each(['utf16', 'utf8'] as const)('Markdown chunks (%s)', (unit) => {
       }
     },
   );
+  // 【補足】全チャンクに複製する参照定義の分を目標サイズの内側に確保し、各チャンクが目標以下に収まることを検証。
   it('reserves reference definitions within the ordinary prose target', () => {
     const definition = '[ref]: https://docs.example.com/' + 'a'.repeat(70);
     const text = 'Ordinary [ref] sentence. '.repeat(600) + '\n\n' + definition;
@@ -658,6 +663,7 @@ describe.each(['utf16', 'utf8'] as const)('Markdown chunks (%s)', (unit) => {
       parts.flatMap(nodes).filter((node) => node.type === 'linkReference'),
     ).toHaveLength(600);
   });
+  // 【補足】分割位置の近くにあるバックスラッシュエスケープ（\*）や文字参照（&amp;）を途中で切らずに保持することを検証。
   it('preserves escaped punctuation and character references across cuts', () => {
     const text = 'x'.repeat(3799) + '\\* &amp; ' + 'y'.repeat(5000);
     const parts = split(text);
@@ -667,6 +673,10 @@ describe.each(['utf16', 'utf8'] as const)('Markdown chunks (%s)', (unit) => {
   });
 });
 
+// 【補足】性能面の回帰テスト。開始フェンスだけでほぼハード上限に達するコードブロックで、予算超過の分割候補を
+// 早々に諦めず「フェンスを何千回も繰り返した候補」を組み立ててしまうと非常に遅くなる。Buffer.byteLength を
+// スパイして、開始フェンスで始まる候補文字列のサイズ計測回数が 100 回未満に収まることで確認している。
+// finally で mockRestore し、失敗時もスパイが他のテストに残らないようにしている。
 it('abandons an over-budget candidate before constructing thousands of repeated fences', () => {
   const opener = '```' + 'x'.repeat(19985) + '\n';
   const text = opener + 'y'.repeat(30000) + '\n```';
@@ -698,6 +708,8 @@ it('abandons an over-budget candidate before constructing thousands of repeated 
   ).toBe(text);
 });
 
+// 【補足】上限（64 バイト）が小さすぎて注意書き付きのフォールバックブロックすら入らない場合は、黙って壊れた出力を
+// 返すのではなく、'Markdown budget cannot contain a fenced fragment' の例外で失敗することを検証。
 it('reports an impossible literal budget instead of swallowing the final failure', () => {
   expect(() =>
     splitMarkdown(

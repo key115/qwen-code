@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: workspace-skill-management.ts の installWorkspaceSkill を、
+// ZIP ソース（特にファイルとして保存済みの prepared-zip。アップロード経路は
+// routes/skill-archive-install.ts）で呼んだときの安全ポリシーを検証するテスト。
+// - ZIP 内パスの正規化・衝突検出、大文字小文字だけが違うパス（case alias）の扱い
+// - 展開後サイズ 200MiB / エントリ数 4096 / ルート SKILL.md 32MiB の上限（ZIP 爆弾対策）
+// - 中断（AbortSignal）時のストリーム停止とステージング削除、置き換え失敗時のロールバック
+// archiver で実際に ZIP を作り、yauzl（ZIP 読み取りライブラリ）の内部をスパイして検証する。
 import { createWriteStream, promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -20,6 +27,8 @@ import {
   WorkspaceSkillRecoveryError,
 } from './workspace-skill-management.js';
 
+// 【補足】テスト中に作った一時ディレクトリ。afterEach でまとめて削除する。
+// manifest は name: example を持つ最小の SKILL.md（フロントマター付き Markdown）。
 const directories: string[] = [];
 const manifest =
   '---\nname: example\ndescription: Example\n---\nInstructions.\n';
@@ -30,6 +39,9 @@ async function workspace() {
   directories.push(directory);
   return directory;
 }
+// 【補足】指定エントリから ZIP ファイルを作るヘルパー。bytes 指定時はゼロ埋めのデータを
+// ジェネレーター関数（function*）で 64KiB ずつ生成するストリームにし、巨大ファイルでも
+// メモリに全量を載せずに書き込めるようにしている。
 async function archive(
   files: Array<{ name: string; content?: string; bytes?: number }>,
 ) {
@@ -56,6 +68,8 @@ async function archive(
   await written;
   return file;
 }
+// 【補足】prepared-zip（ディスク上の ZIP ファイルパス）をソースとするインストール要求。
+// `as const` はリテラル型（'workspace' など）として推論させ、ユニオン型の判別に合わせるため。
 const request = (file: string) => ({
   name: 'example',
   scope: 'workspace' as const,
@@ -71,6 +85,10 @@ afterEach(async () => {
 });
 
 describe('file-backed Skill ZIP policy', () => {
+  // 【補足】ZIP バイナリ中のディレクトリ名 'fooX/' を 'foo//'（末尾区切りの重複）に書き換え、
+  // base64 の zip ソースと prepared-zip の両方で、正規化されて foo/a.txt と衝突せずに
+  // インストールできることを検証する。置換が 2 回なのはローカルヘッダーと中央ディレクトリ
+  // （central directory）の両方にファイル名が記録されているため。
   it('accepts repeated trailing directory separators in both ZIP sources', async () => {
     const file = await archive([
       { name: 'SKILL.md', content: manifest },
@@ -107,6 +125,9 @@ describe('file-backed Skill ZIP policy', () => {
     }
   });
 
+  // 【補足】再インストール時に新しい内容の公開（.installing- からの rename）が失敗し、
+  // さらに未公開の候補ディレクトリの削除まで失敗しても、旧インストールは復元され、
+  // .backup- ディレクトリが残らないことを検証する（候補の削除失敗は致命的扱いしない）。
   it('restores the old installation even if cleaning an unpublished candidate fails', async () => {
     const root = await workspace();
     const file = await archive([{ name: 'SKILL.md', content: manifest }]);
@@ -134,6 +155,12 @@ describe('file-backed Skill ZIP policy', () => {
     ).toBe(false);
   });
 
+  // 【補足】70MiB の asset.bin を展開中にデータが流れ始めた時点で AbortController で中断し、
+  // 1. インストールが 'stop extraction' で拒否される
+  // 2. 読み取り中のエントリストリームが破棄（destroyed）され close まで済んでいる
+  // 3. ステージング（.installing-）や SKILL.md が残らない
+  // 4. 元の ZIP ファイル自体は削除されない
+  // ことを検証する。yauzl の openReadStream をスパイしてストリームを捕まえている。
   it('stops a live entry stream before cancelled extraction returns and removes staging', async () => {
     const file = await archive([
       { name: 'SKILL.md', content: manifest },
@@ -178,6 +205,8 @@ describe('file-backed Skill ZIP policy', () => {
     expect((await fs.stat(file)).isFile()).toBe(true);
   });
 
+  // 【補足】同じパス（ファイル同士）や、ディレクトリとファイル/その子が衝突する ZIP は
+  // invalid_skill_package で拒否されることを検証する。
   it.each([
     ['asset.bin', 'asset.bin'],
     ['assets/', 'assets'],
@@ -193,6 +222,9 @@ describe('file-backed Skill ZIP policy', () => {
     ).rejects.toMatchObject({ code: 'invalid_skill_package' });
   });
 
+  // 【補足】ファイルシステムが大文字小文字を区別しない（macOS/Windows 既定など）かを
+  // CaseProbe/caseprobe で事前に判定し、区別しない環境では Asset.bin と asset.bin の衝突を
+  // 拒否、区別する環境では両方を別ファイルとして正しく書くことを検証する（上書き事故の防止）。
   it('does not overwrite files through filesystem case aliases', async () => {
     const root = await workspace();
     await fs.writeFile(path.join(root, 'CaseProbe'), 'probe');
@@ -222,6 +254,9 @@ describe('file-backed Skill ZIP policy', () => {
     }
   });
 
+  // 【補足】prepared-zip では旧来の上限（1 ファイル 32MiB / 合計 64MiB）を超える資源も
+  // インストールでき、入れ子の SKILL.md（資源扱い）もサイズ制限されないこと、
+  // 一方で同じ内容を base64 の zip ソースで送ると skill_package_too_large になることを検証する。
   it('installs resources above both legacy limits, including nested resource manifests', async () => {
     const file = await archive([
       { name: 'wrapper/SKILL.md', content: manifest },
@@ -249,6 +284,8 @@ describe('file-backed Skill ZIP policy', () => {
     ).rejects.toMatchObject({ code: 'skill_package_too_large' });
   });
 
+  // 【補足】展開後サイズ上限 200MiB ちょうどは成功、1 バイト超過は 413 で拒否されることを検証する
+  // （境界値テスト）。
   it.each([0, 1])(
     'enforces the actual 200 MiB expanded ceiling at offset %s',
     async (over) => {
@@ -273,6 +310,8 @@ describe('file-backed Skill ZIP policy', () => {
     },
   );
 
+  // 【補足】wrapper/ 配下の SKILL.md（正規化後にルートになる）が 32MiB を超える場合、
+  // テキストとして読み込む（fs.readFile）前にサイズで拒否することを検証する（メモリ消費の防止）。
   it('checks the normalized root manifest size before reading it as text', async () => {
     const file = await archive([
       { name: 'wrapper/SKILL.md', bytes: MAX_SKILL_ARCHIVE_MANIFEST_BYTES + 1 },
@@ -286,6 +325,7 @@ describe('file-backed Skill ZIP policy', () => {
     ).toBe(false);
   });
 
+  // 【補足】ルート SKILL.md がちょうど 32MiB なら受け付けることを検証する（境界値テスト）。
   it('accepts an exactly 32 MiB root manifest', async () => {
     const file = await archive([
       {
@@ -302,6 +342,9 @@ describe('file-backed Skill ZIP policy', () => {
     ).resolves.toMatchObject({ skillName: 'example' });
   });
 
+  // 【補足】エントリ数上限（4096）は、明示的なディレクトリエントリや __MACOSX メタデータも
+  // フィルタ前に数える一方、パスから暗黙に作られる親ディレクトリは数えないことを検証する。
+  // 上限ちょうどは成功し、1 件追加すると skill_too_many_files になる。
   it.each(['directories', 'metadata'])(
     'counts %s before filtering and does not count implicit parents',
     async (kind) => {
@@ -335,6 +378,8 @@ describe('file-backed Skill ZIP policy', () => {
     },
   );
 
+  // 【補足】無視対象の __MACOSX メタデータは展開せず、展開後サイズの予算にも計上しないため、
+  // 上限超えのサイズでもインストールでき、結果に SKILL.md しか残らないことを検証する。
   it('does not inflate ignored metadata or charge it to the expanded budget', async () => {
     const file = await archive([
       { name: 'SKILL.md', content: manifest },
@@ -349,6 +394,10 @@ describe('file-backed Skill ZIP policy', () => {
     ).resolves.toEqual(['SKILL.md']);
   });
 
+  // 【補足】公開（rename）後に世代が閉じて巻き戻しが走り、バックアップの復元にも失敗した場合、
+  // WorkspaceSkillRecoveryError が返り retainedPaths にバックアップが含まれ、onCommitted は
+  // 呼ばれないことを検証する。さらに後続のインストールがそのバックアップを消さないこと
+  // （復旧用データを保護すること）も確認する。
   it('retains a failed rollback backup across a later installation', async () => {
     const root = await workspace();
     const file = await archive([{ name: 'SKILL.md', content: manifest }]);
@@ -392,6 +441,9 @@ describe('file-backed Skill ZIP policy', () => {
     ).resolves.toBe(manifest);
   });
 
+  // 【補足】beforePublish（公開直前のフック。ここまでは rename が起きていない）で中断されても、
+  // 公開を受け付けた後なので処理を完遂し、onCommitted がバックアップ削除より前に
+  // 呼ばれることを検証する（コミット記録 → 後片付けの順序保証）。
   it('finishes publication after admission and records commit before backup cleanup', async () => {
     const root = await workspace();
     const file = await archive([{ name: 'SKILL.md', content: manifest }]);

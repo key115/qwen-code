@@ -1,3 +1,14 @@
+// 【補足】このファイルの役割: ./named-session-manager.ts の NamedSessionManager の単体テスト。
+// NamedSessionManager はチャネルの「マルチセッション」機能で、1 人の所有者（チャネル × チャット × 送信者）ごとに
+// 名前付きのタスク（＝エージェントセッション）を最大 8 個管理し、アクティブなタスクへ通常メッセージを振り向ける。
+// ChannelBase.ts の `/session new|use|close|current|reset` や `/sessions` コマンド、通常メッセージ配送時の resolve() から使われる。
+// 状態は JSON ファイル（named-sessions.json）に永続化され、実際のセッション作成・読み込みは SessionRouter 経由で
+// ChannelAgentBridge（デーモンとの通信）に委譲される。
+// テストでは本物の SessionRouter と、メモリ上で動く偽のブリッジ（createBridge）を組み合わせ、次の点を検証する:
+//   - 既存の単一セッション経路（legacy route）の default タスクとしての取り込みと、無効な経路の破棄
+//   - 所有者ごとの分離、タスク名の大文字小文字無視、上限 8 個、ビジー時の操作制限
+//   - 永続化の失敗時に中途半端な状態を公開しない（作成したセッションを切り離して巻き戻す）こと
+//   - worktree（専用 Git 作業ツリー）タスクのリセットと、デーモンが「置き換え済み（superseded）」と返したときの自己修復（heal）
 import {
   mkdirSync,
   mkdtempSync,
@@ -15,6 +26,12 @@ import { NamedSessionManager } from './named-session-manager.js';
 import { canonicalizeWorkspacePath } from './paths.js';
 import { readDaemonHttpErrorCode, SessionRouter } from './SessionRouter.js';
 
+// 【補足】デーモンとの通信を担う ChannelAgentBridge の偽実装（テストダブル）。
+// - live: 現在読み込まれている（生きている）セッション、known: これまでに作られた全セッションの情報。
+// - newSession: 'session-1', 'session-2', ... と連番の ID を払い出す。worktree 指定時は /worktrees/<ID> を作業ツリーとする。
+// - loadSession: 既知の情報で live に戻す。resetWorktreeSession: 同じ作業ツリーを新しい ID のセッションに引き継ぐ。
+// - discardSession: live から外す。listSessions: live の一覧を返す。
+// 各メソッドは vi.fn で包まれているので、呼び出し回数の検証や mockRejectedValue による失敗注入ができる。
 function createBridge(): ChannelAgentBridge {
   let nextId = 0;
   const live = new Map<
@@ -58,6 +75,8 @@ function createBridge(): ChannelAgentBridge {
       async (sessionId: string, workspaceCwd: string) => {
         // The daemon transfers the checkout: the replacement session owns the
         // SAME worktree path, and the superseded session leaves the live set.
+        // デーモンはチェックアウト（作業ツリー）を移譲する: 置き換え後のセッションが「同じ」worktree のパスを所有し、
+        // 置き換えられた（superseded）セッションは live の集合から外れる。
         const previous = known.get(sessionId);
         const replacementId = `session-${++nextId}`;
         const info = previous?.worktree
@@ -88,7 +107,9 @@ function createBridge(): ChannelAgentBridge {
   };
 }
 
-/** A daemon conflict error by shape (channels/base keeps no SDK dependency). */
+/** A daemon conflict error by shape (channels/base keeps no SDK dependency). （形だけ合わせたデーモンの競合エラー。channels/base は SDK に依存しないため） */
+// 【補足】name: 'DaemonHttpError'・status: 409・body.code を持つ Error を作る。SessionRouter.ts の
+// readDaemonHttpErrorCode() はクラスではなくこの形（ダックタイピング）でエラーコードを読み取る。
 function daemonError(
   code: string,
   extraBody: Record<string, unknown> = {},
@@ -99,6 +120,7 @@ function daemonError(
   return error;
 }
 
+// 【補足】テストで主に使うタスク所有者（グループチャット group-1 のスレッド topic-1 にいる送信者 alice）。
 const alice = {
   senderId: 'alice',
   chatId: 'group-1',
@@ -111,6 +133,8 @@ describe('NamedSessionManager', () => {
   let bridge: ChannelAgentBridge;
   let router: SessionRouter;
 
+  // 【補足】テストごとに一時ディレクトリ・偽ブリッジ・SessionRouter（recoveryMode: 'lazy' ＝起動時に一括復元せず
+  // 必要になった時点で読み込む）を作り直す。
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'qwen-named-sessions-'));
     bridge = createBridge();
@@ -123,6 +147,8 @@ describe('NamedSessionManager', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  // 【補足】標準構成の NamedSessionManager を作るヘルパー。isBusy（セッションが実行中か）は差し替え可能で、
+  // now は固定時刻を返す。同じファイルパスで再度呼べば「再起動後のマネージャー」として使える。
   function manager(isBusy = vi.fn().mockReturnValue(false)) {
     return new NamedSessionManager({
       channelName: 'channel-a',
@@ -139,6 +165,11 @@ describe('NamedSessionManager', () => {
    * "moved" the checkout of `oldSessionId` to session-2 (loading the old id
    * fails with the typed conflict), plus a fresh router and manager on the
    * same registry file so nothing is live yet.
+   *
+   * 日本語
+   * 置き換え済み（superseded）へのリダイレクトを試すテスト用の再起動ハーネス: 新しいブリッジでは、デーモンが
+   * `oldSessionId` のチェックアウトを session-2 に「移した」ことになっている（古い ID の読み込みは型付きの競合エラーで
+   * 失敗する）。加えて、同じレジストリファイルを使う新しいルーターとマネージャーを用意するので、まだ何も live ではない。
    */
   function supersededRestart(filePath: string, oldSessionId: string) {
     const restartedBridge = createBridge();
@@ -186,6 +217,8 @@ describe('NamedSessionManager', () => {
     };
   }
 
+  // 【補足】マルチセッション導入前から存在する通常の経路（legacy route）を、セッションを作り直さずに
+  // 'default' タスクとして取り込むことを検証（機能を有効化しても既存の会話が途切れないように）。
   it('adopts the existing route as default without changing its session', async () => {
     const legacyId = await router.resolve(
       'channel-a',
@@ -208,6 +241,8 @@ describe('NamedSessionManager', () => {
     expect(bridge.loadSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】presentation(sessionId) がセッション ID からタスク名・状態・宛先を逆引きでき（開いた/閉じたタスクの両方）、
+  // 返す宛先はコピーなので呼び出し側が書き換えても内部状態に影響しないこと、再起動後も同じ索引が復元されることを検証。
   it('indexes open and closed tasks and returns copied targets', async () => {
     const named = manager();
     const review = await named.create(alice, 'review');
@@ -236,6 +271,8 @@ describe('NamedSessionManager', () => {
     expect(restarted.presentation(feature.sessionId)?.status).toBe('open');
   });
 
+  // 【補足】resolvePresentation() は、まだ取り込まれていない legacy route のセッション ID なら、その場で default タスクとして
+  // 取り込んで情報を返す（新規作成や再読み込みはしない）ことを検証。
   it('bootstraps presentation only from the exact selected legacy route', async () => {
     const legacyId = await router.resolve(
       'channel-a',
@@ -259,6 +296,8 @@ describe('NamedSessionManager', () => {
     expect(bridge.loadSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】未知の ID、別ワークスペースの経路、既にタスク一覧（catalog）を持つ所有者の余分な経路は、
+  // default タスクとして取り込まない（undefined）ことを検証。誤って他の経路をタスク扱いしないため。
   it('does not bootstrap unknown, stale-workspace, or cataloged-owner routes', async () => {
     const named = manager();
     await expect(named.resolvePresentation('missing')).resolves.toBeUndefined();
@@ -289,6 +328,8 @@ describe('NamedSessionManager', () => {
     await expect(named.list(alice, true)).resolves.toHaveLength(1);
   });
 
+  // 【補足】チャネルのワークスペース外（/other-workspace）を向いた legacy route は破棄（discardSession）して忘れ、
+  // 次の resolve でチャネルのワークスペースに新しいセッションを作ることを検証。
   it('forgets a legacy route outside the channel workspace', async () => {
     const legacyId = await router.createManagedSession(
       {
@@ -318,6 +359,7 @@ describe('NamedSessionManager', () => {
     expect(router.getSessionCwd(freshSessionId!)).toBe('/workspace');
   });
 
+  // 【補足】古い経路の破棄がデーモン側のエラーで失敗しても、処理を止めずに新しいセッションで続行することを検証。
   it('continues after stale-route discard fails', async () => {
     const legacyId = await router.createManagedSession(
       {
@@ -346,6 +388,9 @@ describe('NamedSessionManager', () => {
     expect(router.getSessionCwd(freshSessionId!)).toBe('/workspace');
   });
 
+  // 【補足】送信者 'alice:x' + チャット 'group' と、送信者 'alice' + チャット 'x:group' は、コロン区切りで連結すると
+  // 同じ経路キーになりうる（キーの衝突）。衝突相手の legacy route を自分の default として取り込まず、所有者ごとに
+  // 正しく分離されることを検証。以下 3 つのテストも同じ衝突ケースの扱いを確認している。
   it('does not adopt a legacy route owned by a colliding sender and chat', async () => {
     const first = { senderId: 'alice:x', chatId: 'group' };
     const colliding = { senderId: 'alice', chatId: 'x:group' };
@@ -372,6 +417,8 @@ describe('NamedSessionManager', () => {
     ]);
   });
 
+  // 【補足】衝突した経路が本来の所有者のタスク一覧と矛盾する場合は、衝突側からは忘れて新しい default を作り、
+  // 本来の所有者のタスクには影響しないことを検証。
   it('forgets a colliding route that conflicts with its true owner catalog', async () => {
     const first = { senderId: 'alice:x', chatId: 'group' };
     const colliding = { senderId: 'alice', chatId: 'x:group' };
@@ -391,6 +438,7 @@ describe('NamedSessionManager', () => {
     await expect(named.resolve(first)).resolves.toBe(firstTask.sessionId);
   });
 
+  // 【補足】別ワークスペースの衝突経路も取り込まず、新しい default を作ることを検証。
   it('forgets a colliding route from another workspace', async () => {
     const first = { senderId: 'alice:x', chatId: 'group' };
     const colliding = { senderId: 'alice', chatId: 'x:group' };
@@ -408,6 +456,8 @@ describe('NamedSessionManager', () => {
     ]);
   });
 
+  // 【補足】衝突側の所有者がタスクを作っても、まだ一度も訪れていない（取り込まれていない）本来の所有者の legacy route は
+  // 壊されず、後で本来の所有者が default として使えることを検証。
   it('preserves an unvisited foreign legacy route before a colliding owner creates a task', async () => {
     const first = { senderId: 'alice:x', chatId: 'group' };
     const colliding = { senderId: 'alice', chatId: 'x:group' };
@@ -432,6 +482,8 @@ describe('NamedSessionManager', () => {
     await expect(named.resolve(first)).resolves.toBe(firstSessionId);
   });
 
+  // 【補足】タスク名は大文字小文字を区別せず重複を拒否する（表示は作成時の表記のまま）こと、
+  // 別の送信者（bob）は同じ名前のタスクを独立に持てることを検証。
   it('isolates catalogs by sender and treats names case-insensitively', async () => {
     const named = manager();
     await named.create(alice, 'Review');
@@ -451,6 +503,8 @@ describe('NamedSessionManager', () => {
     ]);
   });
 
+  // 【補足】resumeReserved() は、キューに積まれたターンが予約していたタスク（ここでは feature）のセッションを返すが、
+  // 現在のアクティブタスク（review）やルーターの選択は変えないことを検証。既に live なので再読み込みもしない。
   it('reloads a reserved task without changing the current selection', async () => {
     const named = manager();
     const review = await named.create(alice, 'review');
@@ -474,6 +528,8 @@ describe('NamedSessionManager', () => {
     expect(bridge.loadSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】予約されたタスクが他人のもの、または既に閉じられている場合は、安全側に倒して（fail closed）undefined を返し、
+  // セッションを読み込まないことを検証。
   it('fails closed when a reserved task is foreign or unavailable', async () => {
     const named = manager();
     const review = await named.create(alice, 'review');
@@ -488,6 +544,7 @@ describe('NamedSessionManager', () => {
     expect(bridge.loadSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】所有者あたりオープンなタスクは最大 8 個で、9 個目の作成はエラーになることを検証。
   it('caps each owner at eight open tasks', async () => {
     const named = manager();
     for (let index = 0; index < 8; index++) {
@@ -499,6 +556,8 @@ describe('NamedSessionManager', () => {
     );
   });
 
+  // 【補足】実行中（busy）のタスクがあっても、別タスクへの切り替えや新規作成はできることを検証
+  // （長い処理の最中に別の作業を始められるのがマルチセッションの目的）。
   it('allows creating and switching while named tasks are busy', async () => {
     const busy = vi.fn().mockReturnValue(false);
     const named = manager(busy);
@@ -516,6 +575,8 @@ describe('NamedSessionManager', () => {
     expect(first.sessionId).not.toBe(second.sessionId);
   });
 
+  // 【補足】lookup() は自分のタスクを名前（大文字小文字無視）で探すだけで、読み込みも選択変更もしないこと、
+  // 他人のタスクは見つからないことを検証。
   it('looks up owned tasks without loading or changing selection', async () => {
     const named = manager();
     const review = await named.create(alice, 'Review');
@@ -538,6 +599,7 @@ describe('NamedSessionManager', () => {
     expect(bridge.loadSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】既に live なタスク間を行き来する切り替えでは loadSession を呼ばない（デーモン側のクライアントを差し替えない）ことを検証。
   it('rebinds an already live task without loading and replacing its client', async () => {
     const named = manager();
     await named.create(alice, 'first');
@@ -551,6 +613,8 @@ describe('NamedSessionManager', () => {
     expect(bridge.loadSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】再起動後、休止中（dormant）のタスクへの切り替えで読み込みが失敗した場合、エラーを返して元の選択（first）を
+  // 維持し、代わりに新しいセッションを作ったりしないことを検証（会話履歴を黙って失わないため）。
   it('keeps the prior selection when an exact dormant load fails', async () => {
     const filePath = join(dir, 'named-sessions.json');
     const firstManager = manager();
@@ -601,6 +665,8 @@ describe('NamedSessionManager', () => {
     expect(second.sessionId).not.toBe(first.sessionId);
   });
 
+  // 【補足】未対応のバージョン（2）のレジストリファイルは、空として上書きせず例外で拒否することを検証
+  // （新しい版で書かれた所有情報を古い版が消してしまう事故を防ぐ）。
   it('rejects unsupported registry versions instead of resetting ownership', () => {
     writeFileSync(
       join(dir, 'named-sessions.json'),
@@ -610,6 +676,8 @@ describe('NamedSessionManager', () => {
     expect(() => manager()).toThrow('Invalid named-session registry');
   });
 
+  // 【補足】チャネルのワークスペースが変わった場合、古いレジストリを `.stale-*` に退避して空から始め、
+  // stderr に警告を出すことを検証。別ディレクトリ用のタスクを誤って使い回さないため。
   it('archives the registry after the channel workspace changes', async () => {
     const named = manager();
     await named.create(alice, 'review');
@@ -638,6 +706,9 @@ describe('NamedSessionManager', () => {
     }
   });
 
+  // 【補足】シンボリックリンク経由と実体のパスのように、表記は違うが同じディレクトリを指すワークスペースは
+  // 「変更」とみなさず、タスクも legacy route もそのまま維持する（退避も破棄もしない）ことを検証。
+  // Windows ではシンボリックリンクの代わりにジャンクション（junction）を使う。
   it('preserves tasks and legacy routes across equivalent workspace paths', async () => {
     const realWorkspace = join(dir, 'real-workspace');
     const linkedWorkspace = join(dir, 'linked-workspace');
@@ -687,6 +758,8 @@ describe('NamedSessionManager', () => {
     expect(bridge.discardSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】同じ所有者への作成を Promise.all で同時に 3 つ走らせても、内部で直列化されて全件が順序どおり記録され、
+  // 原子的書き込み用の一時ファイルが残らないことを検証（並行実行時の更新消失（lost update）防止）。
   it('serializes concurrent changes for one owner and leaves no temp files', async () => {
     const named = manager();
 
@@ -704,6 +777,8 @@ describe('NamedSessionManager', () => {
     expect(readdirSync(dir)).toEqual(['named-sessions.json']);
   });
 
+  // 【補足】レジストリの保存に失敗した場合（親パスがファイルで mkdir できない）、作ったばかりのセッションを
+  // 切り離して経路も残さないことを検証（どのタスクにも属さない孤児セッションを作らない）。
   it('detaches a newly created session when ownership persistence fails', async () => {
     const blockingFile = join(dir, 'not-a-directory');
     writeFileSync(blockingFile, 'block');
@@ -720,6 +795,7 @@ describe('NamedSessionManager', () => {
     expect(router.getSession('channel-a', 'alice', 'group-1')).toBeUndefined();
   });
 
+  // 【補足】書き込み失敗時は、メモリ上のレジストリも逆引き索引も更新前の状態のまま（失敗した feature は見えない）であることを検証。
   it('publishes neither registry nor presentation index after a write failure', async () => {
     const registryDir = join(dir, 'registry');
     const named = new NamedSessionManager({
@@ -742,6 +818,8 @@ describe('NamedSessionManager', () => {
     ]);
   });
 
+  // 【補足】作成失敗時のエラーメッセージ（チャットに表示される）に、デーモン内部のセッション ID を含めないことを検証
+  // （内部識別子の漏えい防止）。
   it('does not expose daemon session identifiers in creation errors', async () => {
     vi.mocked(bridge.newSession).mockRejectedValueOnce(
       new Error('session secret-session-id failed'),
@@ -757,6 +835,8 @@ describe('NamedSessionManager', () => {
     expect(error.message).not.toContain('secret-session-id');
   });
 
+  // 【補足】閉じたタスクは通常の一覧に出ず、`all` 指定の一覧にだけ（セッション ID を含まない形で）出ること、
+  // 再度 use すると同じセッション ID を読み込んで再開すること、保存形式がバージョン 1 であることを検証。
   it('closes and reopens the exact session without exposing IDs in views', async () => {
     const named = manager();
     const review = await named.create(alice, 'review');
@@ -785,6 +865,8 @@ describe('NamedSessionManager', () => {
     expect(persisted.version).toBe(1);
   });
 
+  // 【補足】worktree タスクは専用の作業ツリーを作業ディレクトリにし、閉じて再開しても同じセッションで戻ること、
+  // レジストリにワークスペースのルートと各タスクの cwd・isolation が保存されることを検証。
   it('creates, persists, closes, and reopens an exact worktree task', async () => {
     const named = manager();
     const created = await named.create(alice, 'feature', 'worktree');
@@ -825,6 +907,8 @@ describe('NamedSessionManager', () => {
     });
   });
 
+  // 【補足】ルーター側の経路ファイル（routes.json）にも、worktree タスクの復元に必要な情報（cwd・isolation・workspaceCwd）が
+  // 保存されることを検証。
   it('persists the selected worktree task route with restore metadata', async () => {
     const routesPath = join(dir, 'routes.json');
     router = new SessionRouter(bridge, '/workspace', 'user', routesPath, {
@@ -850,6 +934,8 @@ describe('NamedSessionManager', () => {
     });
   });
 
+  // 【補足】worktree タスクのリセット（会話をやり直す）は、デーモンの resetWorktreeSession で同じ作業ツリーを新しいセッション
+  // （session-2）に引き継ぐ形で行い、経路・逆引き索引・レジストリが新しい ID に切り替わり、作成時刻は維持されることを検証。
   it('resets a worktree task onto a fresh session that keeps the worktree', async () => {
     const named = manager();
     const created = await named.create(alice, 'feature', 'worktree');
@@ -878,9 +964,11 @@ describe('NamedSessionManager', () => {
     );
     // The reset is an ownership transfer: no fresh conversation session is
     // created and nothing is discarded.
+    // リセットは所有権の移譲である: 新しい会話セッションを別途作ることはなく、何も破棄しない。
     expect(bridge.newSession).not.toHaveBeenCalled();
     expect(bridge.discardSession).not.toHaveBeenCalled();
     // The replacement keeps the same worktree checkout and takes over routing.
+    // 置き換え後のセッションは同じ worktree のチェックアウトを保ち、ルーティングを引き継ぐ。
     expect(router.getSessionCwd('session-2')).toBe(worktreeCwd);
     expect(router.getSession('channel-a', 'alice', 'group-1')).toBe(
       'session-2',
@@ -894,6 +982,7 @@ describe('NamedSessionManager', () => {
     );
 
     // The registry swap preserves the task's identity and creation timestamp.
+    // レジストリ上の差し替えでは、タスクの同一性と作成時刻が保たれる。
     const persisted = JSON.parse(
       readFileSync(join(dir, 'named-sessions.json'), 'utf8'),
     ) as {
@@ -908,6 +997,7 @@ describe('NamedSessionManager', () => {
     });
   });
 
+  // 【補足】実行中のタスクのリセットは、デーモンを一切呼ぶ前にエラーで拒否し、選択も変えないことを検証。
   it('rejects resetting a busy worktree task before any daemon call', async () => {
     const named = manager(vi.fn().mockReturnValue(true));
     const created = await named.create(alice, 'feature', 'worktree');
@@ -927,6 +1017,8 @@ describe('NamedSessionManager', () => {
     );
   });
 
+  // 【補足】リセットがデーモンに拒否された場合、利用者向けの一般的なメッセージに置き換えつつ、デーモンのエラーコードは
+  // readDaemonHttpErrorCode() で読み取れる形で保持し（呼び出し側が原因別の案内を出せる）、1 回しか試さないことを検証。
   it('attempts a worktree reset once and keeps the daemon cause', async () => {
     const named = manager();
     const created = await named.create(alice, 'feature', 'worktree');
@@ -943,12 +1035,15 @@ describe('NamedSessionManager', () => {
     expect(readDaemonHttpErrorCode(error)).toBe('worktree_reset_invalid_state');
     // The daemon resumes an interrupted transfer itself, so the manager never
     // retries a rejected reset.
+    // 中断された移譲はデーモン自身が再開するので、マネージャーは拒否されたリセットを再試行しない。
     expect(bridge.resetWorktreeSession).toHaveBeenCalledTimes(1);
     await expect(named.current(alice)).resolves.toEqual(
       expect.objectContaining({ sessionId: created.sessionId }),
     );
   });
 
+  // 【補足】セッションが死んだ後の再読み込みがデーモンの型付きエラーで失敗した場合も、エラーコードを保持したまま
+  // 「現在のタスクは変更されていない」旨のメッセージを返し、選択を維持することを検証。
   it('keeps the typed daemon code on a load failure for the channel', async () => {
     const named = manager();
     const created = await named.create(alice, 'feature', 'worktree');
@@ -970,6 +1065,7 @@ describe('NamedSessionManager', () => {
     );
   });
 
+  // 【補足】worktree リセット後にレジストリの保存が失敗した場合、置き換えセッションを切り離し、経路も外すことを検証。
   it('detaches the replacement when the registry commit fails after a worktree reset', async () => {
     const registryDir = join(dir, 'registry');
     const named = new NamedSessionManager({
@@ -989,6 +1085,8 @@ describe('NamedSessionManager', () => {
     // The freshly created replacement is released again; the registry keeps
     // pointing at the superseded id, which the next load heals via the
     // superseded redirect.
+    // 作られたばかりの置き換えセッションは再び解放される。レジストリは置き換えられた（superseded）古い ID を
+    // 指したままだが、次回の読み込みで superseded リダイレクトによって修復される。
     expect(bridge.discardSession).toHaveBeenCalledWith('session-2');
     expect(router.getTarget('session-2')).toBeUndefined();
     expect(router.getTarget(created.sessionId)).toBeUndefined();
@@ -998,6 +1096,8 @@ describe('NamedSessionManager', () => {
     );
   });
 
+  // 【補足】再起動後に古いセッション ID を読み込もうとして、デーモンが worktree_session_superseded（置き換え先 session-2）を
+  // 返した場合、置き換え先へリダイレクトし、選択・逆引き索引・ルーター・レジストリファイルを新しい ID に修復（heal）することを検証。
   it('heals the registry when the daemon reports the task session superseded', async () => {
     const filePath = join(dir, 'named-sessions.json');
     const firstManager = manager();
@@ -1010,6 +1110,7 @@ describe('NamedSessionManager', () => {
     const selected = await restarted.manager.use(alice, 'feature');
 
     // The selection, the registry, and the router all name the replacement.
+    // 選択・レジストリ・ルーターのすべてが置き換え後のセッションを指す。
     expect(selected.sessionId).toBe('session-2');
     await expect(restarted.manager.current(alice)).resolves.toEqual(
       expect.objectContaining({ name: 'feature', sessionId: 'session-2' }),
@@ -1028,6 +1129,8 @@ describe('NamedSessionManager', () => {
     expect(persisted.owners[0]?.tasks[0]?.sessionId).toBe('session-2');
   });
 
+  // 【補足】resolve() の第 2 引数は「セッションを予約し、解放関数を返す」コールバック（実行中扱いにして並行操作を防ぐため）。
+  // superseded リダイレクト時は、古い ID の予約を解放して置き換え先を予約し直すことを、記録した配列で検証。
   it('moves the resolve reservation to the replacement session', async () => {
     const filePath = join(dir, 'named-sessions.json');
     const firstManager = manager();

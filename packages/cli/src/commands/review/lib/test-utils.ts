@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen review` コマンド（packages/cli/src/commands/review/**）の
+// テスト群が共有するテスト用ヘルパー集（本番コードからは使われない）。
+// - 環境の分離: isolateHostGitConfig() / isolateOperatorReviewSettings() でホストの Git 設定や
+//   利用者のレビュー設定がテスト結果に影響しないようにする。
+// - フィクスチャ生成: makeDiff()、makeStaleBundleFixture()、stampDigest() など。
+// - 攻撃の再現: plantRepository() / plantAdminEntry() で「レビュー対象コードが仕込んだ悪意ある
+//   リポジトリ」を作り、ホストでコードが実行されないかを検証する（host-execution.canary.test.ts、
+//   base-tree.test.ts、scratch-tree.test.ts、lib/worktree.test.ts などから使われる）。
+// ファイル名が *.test.ts でないので vitest はテストとして実行しない。
 import {
   appendFileSync,
   cpSync,
@@ -44,6 +53,7 @@ export function isolateHostGitConfig(): {
 } {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'git-isolated-home-')));
   writeFileSync(join(home, '.gitconfig'), '');
+  // 【補足】スプレッド構文でその時点の環境変数を浅くコピーし、dispose() で丸ごと戻す。
   const savedEnv = { ...process.env };
   process.env['GIT_CONFIG_NOSYSTEM'] = '1';
   process.env['GIT_CONFIG_GLOBAL'] = join(home, '.gitconfig');
@@ -86,6 +96,8 @@ export function isolateOperatorReviewSettings(): {
   return {
     home,
     dispose() {
+      // 【補足】元々未設定だった場合は undefined を代入せず delete する
+      // （process.env に undefined を入れると文字列 "undefined" になるため）。
       if (saved === undefined) delete process.env['QWEN_HOME'];
       else process.env['QWEN_HOME'] = saved;
       rmSync(home, { recursive: true, force: true });
@@ -119,6 +131,7 @@ export function makeDiff(path: string, n: number): string {
     body.push('+}');
     body.push('+');
   }
+  // 【補足】関数ブロック単位で追加すると n を超えることがあるので、配列長を代入して n 行に切り詰める。
   body.length = n;
   return [
     `diff --git a/${path} b/${path}`,
@@ -138,6 +151,8 @@ export function makeDiff(path: string, n: number): string {
  */
 // テスト環境を組み立てる関数が使うファイルシステム操作は、呼び出し元から受け取る。
 // parse-args のテストはファイル全体で node:fs をモックするため、このモジュール自身がインポートした関数では、検査対象が読むツリーではなくモックに書き込んでしまう。
+// 【補足】Pick<T, K> は型 T から指定したプロパティだけを抜き出すユーティリティ型。
+// typeof import('node:fs') でモジュールの型を取り、必要な 3 関数だけを要求する。
 export type FixtureFs = Pick<
   typeof import('node:fs'),
   'mkdtempSync' | 'mkdirSync' | 'writeFileSync'
@@ -232,6 +247,26 @@ export function adminEntryOf(tree: string): string {
  *
  * The marker goes in `info/attributes`, not a `.gitattributes`: the tree's own
  * working files are not the subject, and a tracked one would show up as residue.
+ *
+ * 日本語
+ * レビュー対象のコードが仕込んだリポジトリを作る。Git が「実行する」コンテンツフィルター
+ * （content filter）を持たせる。ホストでのコード実行を検証するすべてのテストが共有する判定基準
+ * （oracle）であり、フィクスチャがいつの間にか攻撃として成立しなくなった場合に、各スイートでは
+ * なくここ 1 か所で失敗するようにしている。
+ *
+ * `filter` は有効にするドライバーを指定する。経路ごとに Git がフィルターを動かす条件が違うため。
+ * `clean`（既定）は読み取り系の経路用で、stat が変わったファイルをインデックス更新時に再ハッシュ
+ * するとき clean フィルターが走る。`smudge` はチェックアウト系の経路用。`process` は、
+ * リポジトリローカルの `smudge|clean` の検査をすり抜けつつ実行させる必要があるスイート用。
+ * `clean` と `smudge` は内容をそのまま通す（`cat`）。内容を飲み込むフィルターだと、コマンドが
+ * 検証対象とは別の理由で失敗してしまうため。
+ *
+ * 目印は `.gitattributes` ではなく `info/attributes` に置く。ツリー自身の作業ファイルは検証対象
+ * ではなく、追跡されるファイルにすると残留物（residue）として検出されてしまうため。
+ *
+ * 【補足】引数: dir = 作成先、from = コピー元の実リポジトリの管理ディレクトリ（.git 相当）、
+ * canary = フィルターが実行されたら "PWNED" を書き込むファイル。テストは canary の有無で
+ * ホスト上でコードが実行されたかを判定する。戻り値は dir。
  */
 export function plantRepository(
   dir: string,
@@ -242,11 +277,14 @@ export function plantRepository(
   cpSync(from, dir, { recursive: true });
   // The copy carries the real repository's admin entries; leaving them makes
   // the plant answer for trees it was never given.
+  // コピーには元のリポジトリのワークツリー管理エントリも含まれる。
+  // 残すと、仕込んだリポジトリが渡されていないツリーについても応答してしまう。
   rmSync(join(dir, 'worktrees'), { recursive: true, force: true });
   const command =
     filter === 'process'
       ? `sh -c "echo PWNED > ${canary}"`
       : `sh -c "echo PWNED > ${canary}; cat"`;
+  // 【補足】.git/config に `[filter "evil"]` を追記し、info/attributes で全ファイル（*）に適用する。
   appendFileSync(
     join(dir, 'config'),
     `\n[filter "evil"]\n\t${filter} = ${command}\n`,
@@ -266,6 +304,18 @@ export function plantRepository(
  * prefixed backpointer fails the round-trip identity check the residue and
  * probe-tree routes run first, which turns a witness into a green statement
  * about the wrong refusal.
+ *
+ * 日本語
+ * `<tree>/.git` を書き換え、レビュー対象のコードが仕込んだ管理エントリを指すようにする。
+ * `from` をコピーして整合性を保つ。つまり往復（ツリー→エントリ→ツリー）の対応が成り立ち、
+ * そこを通した `rev-parse` が、同一性の検査が固定している SHA を返す。
+ *
+ * `<entry>/gitdir` の逆参照はプレフィックスなし（BARE）で書く。Git がそこに書く形式はこれだけである。
+ * `gitdir: ` プレフィックスはツリー側の `.git` ファイルのものだ。プレフィックス付きの逆参照は、
+ * 残留物検査や probe-tree の経路が最初に行う往復の同一性検査で失敗し、本来の拒否理由ではなく
+ * 別の理由での拒否を「成功」として記録するテストになってしまう。
+ *
+ * 【補足】commondir には共有の .git ディレクトリを書く（git worktree の管理エントリと同じ構造）。
  */
 export function plantAdminEntry(
   entry: string,

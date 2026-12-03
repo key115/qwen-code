@@ -22,15 +22,32 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+// 【補足】このファイルの役割: tui-capture.ts（`qwen review capture-tui` が使う純粋ヘルパー群）の単体テスト。
+// 検証対象は大きく 4 つ:
+//   1. tmux の kill-server が出す stderr 文言の分類（isNothingToKill / isSocketDirUnusable /
+//      verdictExaminedBase / isSocketDirNeverCreated）。分類を誤ると「生きているサーバーのソケットを消す」
+//      または「誤った孤児 WARNING を出す」ので、文言ごとに期待値を固定している。
+//   2. サーバー名・画面サイズ・tmux バージョン判定（captureServerName / validGeometry / tmuxSupports* など）。
+//   3. tmuxPlan() が組み立てる tmux の argv（-L によるサーバー分離、`--`・`;`・`#` のエスケープ、ホルダースクリプト）。
+//   4. freezePlan() が組み立てる freeze（ANSI → PNG 変換ツール）の argv。
+// 多くのコメントは「この検証が無かったとき、どの変異（mutant）がテストを通過してしまったか」を記録している。
+// 実際の tmux は起動せず、文字列・配列の比較だけで検証する（実 tmux での確認は ../capture-tui.test.ts 側）。
+
 describe('kill-server stderr classification', () => {
   // The two predicates answer DIFFERENT questions, and conflating them
   // unlinks live servers: "nothing to kill" authorizes removing the socket,
   // so it may only contain wordings that establish there is no server.
+  // 2 つの判定関数は「別の問い」に答えており、混同すると生きているサーバーのソケットを unlink してしまう。
+  // 「殺す対象なし（nothing to kill）」はソケット削除を許可するので、サーバーが存在しないと確定できる文言だけを含めてよい。
+  // 【補足】以下は「nothing to kill と判定されるべき文言」の一覧。各文言について、isNothingToKill が true、
+  // isSocketDirUnusable が false になることを 1 文言 1 テストで検証する（for ループで it を動的生成）。
   const nothingToKill = [
     'no server running on /tmp/tmux-501/qwen-review-capture-1-a',
     // All FOUR alternates of the create-directory branch: only two were
     // pinned, so narrowing the regex to those two shipped green while the
     // other wordings printed a false orphan WARNING.
+    // ディレクトリ作成失敗の文言 4 通りすべて。以前は 2 通りしか固定しておらず、正規表現をその 2 通りに狭めても
+    // テストは通ったまま、残りの文言で誤った孤児 WARNING が出ていた。
     "can't create directory /tmp/tmux-501: Permission denied",
     "couldn't create directory /tmp/tmux-501 (Permission denied)",
     'cannot create directory /tmp/tmux-501: Permission denied',
@@ -51,6 +68,12 @@ describe('kill-server stderr classification', () => {
   // folded-in reason. Both wordings: the `error connecting` shape always
   // carries the bare one, and the bare capital-N fixture pins the /i flag
   // independently of that shape (strerror renders it capital N).
+  // ENOENT 系の文言が証明するのは「クライアントが見たときにソケットパスが無かった」ことだけである。
+  // ソケットファイルを削除された「生きている」サーバーもまさにこの文言を返す（tmux で実測）。
+  // そのためこの種類は、isSocketDirUnusable が同じ理由で外されたのと同様に、isNothingToKill から外された。
+  // 両方の文言を固定する: `error connecting` 形式は常に素の文言を含み、素の大文字 N の文言は
+  // その形式とは独立に /i フラグ（大文字小文字無視）を固定する（strerror は先頭を大文字 N で出す）。
+  // 【補足】ここの各文言は「それ単独ではサーバーの死を確定しない」ことを検証する（両判定とも false）。
   const pathAbsent = [
     'error connecting to /tmp/x (No such file or directory)',
     'No such file or directory',
@@ -68,6 +91,11 @@ describe('kill-server stderr classification', () => {
   // and beside the point: a LIVE server behind such a socket then read as
   // reaped, the WARNING was skipped, and the socket was unlinked under
   // both bases, making that server unreachable forever.
+  // クライアント側の拒否: tmux はサーバーを一度も見ていない。この PR の以前の版は「サーバーが一度も作られなかった
+  // ときにも出る」ことを根拠にこれらを isNothingToKill に含めていた。それは事実だが論点がずれている。
+  // そのようなソケットの背後に「生きている」サーバーがあると回収済みと読まれ、WARNING が省かれ、両方のベースで
+  // ソケットが unlink され、そのサーバーには永久に到達できなくなった。
+  // 【補足】ここの各文言は isSocketDirUnusable だけが true になり、ソケット削除を許可しないことを検証する。
   const dirUnusable = [
     'directory /tmp/tmux-501 has unsafe permissions',
     '/tmp/tmux-501 is not a directory',
@@ -79,6 +107,7 @@ describe('kill-server stderr classification', () => {
     });
   }
 
+  // 【補足】未知の失敗文言はどちらの分類にも入らない（安全側として「不明」扱いになる）ことを検証する。
   it('answers neither for an unrecognized failure', () => {
     expect(isNothingToKill('server exited unexpectedly')).toBe(false);
     expect(isSocketDirUnusable('server exited unexpectedly')).toBe(false);
@@ -91,6 +120,13 @@ describe('kill-verdict base attribution', () => {
   // answers about IT (probe-verified on 3.4 with a mid-window-deleted
   // base), and crediting that verdict to the pinned base read a live
   // server as reaped.
+  // 目標状態の文言が死を確定するのは、クライアントが「実際に調べた」ベースについてだけである。tmux は固定した
+  // ベースが使用不能だと /tmp にフォールバックしてそちらについて答える（3.4 で、途中で削除したベースにより検証）。
+  // その判定を固定したベースの手柄にすると、生きているサーバーが回収済みと読まれた。
+  // 【補足】verdictExaminedBase(stderr, base) は「stderr が名指しするパスが base の配下か」を返す。
+  // 以下のテストで、配下なら true、別ベース（フォールバック先）なら false、文字列の前方一致だけの偽一致は false、
+  // 末尾スラッシュの正規化、パスを含まない文言は true（従来どおり）、シンボリックリンクの正規化を検証する。
+  // 【補足】配下のパスを名指しする文言は、そのベースについての判定として認めることを検証する。
   it('credits a wording naming a path under the pinned base', () => {
     expect(
       verdictExaminedBase(
@@ -106,6 +142,7 @@ describe('kill-verdict base attribution', () => {
     ).toBe(true);
   });
 
+  // 【補足】文言のパスがフォールバック先（/tmp）を指し、固定ベースと無関係なら判定を認めないことを検証する。
   it('refuses a wording whose path names the FALLBACK base', () => {
     expect(
       verdictExaminedBase(
@@ -129,11 +166,17 @@ describe('kill-verdict base attribution', () => {
     // Both sides canonicalize through realpathSafe here ('/tmp' exists on
     // every POSIX host; neither sibling path does), so the pair survives
     // macOS's /private shift with the same discrimination.
+    // 上のフィクスチャはどれも互いに無関係なベースの組なので、`startsWith(pinned)` という変異
+    // （本物の `${pinned}/` より 1 文字短い）がテストを通過してしまった。'/tmp/tmux-501' は字句上 '/tmp/t' で
+    // 始まるが、誤って帰属された判定は kill が一度も調べていないディレクトリを指している。
+    // ここでは両側とも realpathSafe で正規化される（'/tmp' はどの POSIX ホストにもあり、兄弟パスはどちらも無い）ので、
+    // macOS の /private へのずれがあっても同じ区別が保たれる。
     expect(
       verdictExaminedBase('no server running on /tmp/tmux-501/srv', '/tmp/t'),
     ).toBe(false);
   });
 
+  // 【補足】ベースの末尾スラッシュ（'/tmp/'）を正規化してから比較することを検証する。
   it('normalizes the base before comparing', () => {
     expect(
       verdictExaminedBase('no server running on /tmp/tmux-501/srv', '/tmp/'),
@@ -146,6 +189,7 @@ describe('kill-verdict base attribution', () => {
     ).toBe(true);
   });
 
+  // 【補足】パスを含まない文言は、帰属を否定する材料が無いので true（従来の意味）を返すことを検証する。
   it('keeps the old meaning for a wording that names no path', () => {
     expect(verdictExaminedBase('No such file or directory', '/tmp')).toBe(true);
   });
@@ -156,6 +200,11 @@ describe('kill-verdict base attribution', () => {
   // Windows does not give by default, so it fails red against healthy code.
   // Its POSIX-literal siblings above stay unguarded because they never touch
   // the filesystem.
+  // win32: realpathSafe は設計上 `posix.*` で解決する（tmux の文言は POSIX パスなので）。そしてこれはこのファイルで
+  // 唯一「実在の」パスを作るフィクスチャである。Windows では `join()` がバックスラッシュを渡し、`symlinkSync` には
+  // Windows が既定で与えない特権が要るため、正常なコードに対しても失敗してしまう。上の POSIX リテラルの兄弟テストは
+  // ファイルシステムに触れないので、ガードしないままにしている。
+  // 【補足】it.skipIf(条件) は条件が真のときそのテストをスキップする vitest の API。
   it.skipIf(process.platform === 'win32')(
     'canonicalizes a symlinked base the way tmux canonicalizes its wordings',
     () => {
@@ -164,6 +213,11 @@ describe('kill-verdict base attribution', () => {
       // names the target while the kill was pinned to the link, and the
       // lexical comparison rejected every one of them — a false orphan
       // WARNING for every server that predeceased its reap.
+      // tmux はシンボリックリンクのソケットベースについて、文言の中でその実パス（realpath）を名指しする（3.4 で確認）。
+      // リンクされた TMUX_TMPDIR の下では、正直な判定はすべてリンク先を名指しする一方で kill はリンク側に固定されており、
+      // 字句的な比較はそのすべてを拒否していた。回収前に既に死んでいたサーバーすべてに対し、誤った孤児 WARNING が出た。
+      // 【補足】一時ディレクトリに real と、それを指す link を作り、link をベースにしても real 配下を名指しする
+      // 文言が認められることを確かめる。finally で必ず後片付けする。
       const root = mkdtempSync(join(tmpdir(), 'tui-cap-verdict-'));
       try {
         const real = join(root, 'real');
@@ -184,6 +238,7 @@ describe('kill-verdict base attribution', () => {
           ),
         ).toBe(true);
         // A wording about an UNRELATED directory stays refused.
+        // 無関係なディレクトリについての文言は引き続き拒否される。
         expect(
           verdictExaminedBase(
             `no server running on ${root}/elsewhere/tmux-501/srv`,
@@ -196,6 +251,8 @@ describe('kill-verdict base attribution', () => {
     },
   );
 
+  // 【補足】isSocketDirNeverCreated がディレクトリ作成失敗の文言 4 通りすべてを認識し、
+  // `no server running` は認識しないことを検証する。
   it('recognizes every create-directory wording', () => {
     for (const line of [
       "couldn't create directory /tmp/tmux-501 (Permission denied)",
@@ -209,6 +266,8 @@ describe('kill-verdict base attribution', () => {
   });
 });
 
+// 【補足】専用 tmux サーバー名が `qwen-review-capture-<pid>-<nonce>` 形式になり、nonce が違えば別名になる
+// （同時に走る複数のレビューで衝突しない）ことを検証する。
 describe('captureServerName', () => {
   it('scopes by pid and nonce so concurrent reviews cannot collide', () => {
     expect(captureServerName(123, 'abcd')).toBe('qwen-review-capture-123-abcd');

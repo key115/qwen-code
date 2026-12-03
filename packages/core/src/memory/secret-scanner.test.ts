@@ -8,7 +8,15 @@ import { describe, expect, it } from 'vitest';
 import { scanForSecrets } from './secret-scanner.js';
 import { expectWithinLatencyBudget } from '../test-utils/latency-budget.js';
 
+// 【補足】このファイルの役割: ./secret-scanner.ts の scanForSecrets()（テキスト中の API キー・トークン・
+// 秘密鍵などを正規表現ルールで検出する関数）の単体テスト。
+// scanForSecrets は ./team-memory-secret-guard.ts から呼ばれ、チームメモリ（リポジトリにコミットされ
+// 共同作業者と共有されるメモリ）へのシークレット書き込みを write_file / edit ツールでブロックするのに使われる。
+// 検証の観点: (1) 各ルールが正しく発火するか、(2) 誤検出しないか、(3) 正規表現の
+// 破滅的バックトラック（ReDoS）が起きないか、(4) 結果にシークレットの値そのものを含めないか。
+
 describe('scanForSecrets', () => {
+  // 【補足】シークレットを含まない普通の文章では空配列（一致なし）になることを確認する。
   it('returns no matches for clean content', () => {
     expect(
       scanForSecrets('Integration tests must hit a real database, not mocks.'),
@@ -17,6 +25,12 @@ describe('scanForSecrets', () => {
 
   // One canonical sample per rule family — guards against a mis-transcribed
   // quantifier silently disabling a rule.
+  //
+  // 日本語
+  // ルール系列ごとに代表的なサンプルを 1 つずつ用意する。量指定子（quantifier）の書き写し
+  // ミスでルールが気付かれないまま無効化されるのを防ぐためのガード。
+  // 【補足】it.each はテーブル駆動テスト（JUnit の @ParameterizedTest に相当）。各行 [ruleId, sample] が
+  // 1 テストになり、'%s' にルール ID が埋め込まれる。`${'a'.repeat(16)}` は桁数を満たすダミー本文の生成。
   it.each([
     ['aws-access-token', 'AKIAIOSFODNN7EXAMPLE'],
     ['alibaba-cloud-access-key', `LTAI${'a'.repeat(16)}`],
@@ -41,12 +55,15 @@ describe('scanForSecrets', () => {
     expect(matches.map((m) => m.ruleId)).toContain(ruleId);
   });
 
+  // 【補足】OpenAI キーの現行形式（プロジェクトキー sk-proj-、サービスアカウントキー sk-svcacct-、
+  // "T3BlbkFJ" マーカーを含む旧形式）をすべて検出できることを確認する。
   it('detects all current OpenAI key formats', () => {
     for (const sample of [
       `sk-proj-${'a'.repeat(48)}`,
       `sk-svcacct-${'a'.repeat(48)}`,
       `sk-${'a'.repeat(20)}T3BlbkFJ${'b'.repeat(20)}`,
       // Legacy T3BlbkFJ keys are base64url, so the body can contain `_`.
+      // （旧形式の T3BlbkFJ キーは base64url なので、本文に `_` が含まれうる。）
       `sk-${'a'.repeat(18)}_x_T3BlbkFJ${'b'.repeat(18)}_y`,
     ]) {
       expect(scanForSecrets(sample).map((m) => m.ruleId)).toContain(
@@ -55,6 +72,7 @@ describe('scanForSecrets', () => {
     }
   });
 
+  // 【補足】シークレットの直後に句読点や括弧が続いても検出できること（境界判定が厳しすぎないこと）を確認する。
   it('detects a secret followed by punctuation delimiters', () => {
     const key = `sk-ant-api03-${'a'.repeat(30)}`;
     for (const delim of ['.', ',', ')', '}']) {
@@ -66,6 +84,8 @@ describe('scanForSecrets', () => {
 
   it('detects an AWS access key whose suffix contains digits 0/1/8/9', () => {
     // Suffix is base62; the retired base32 [A-Z2-7] class missed 0/1/8/9.
+    // （接尾部は base62。廃止した base32 の文字クラス [A-Z2-7] では 0/1/8/9 を取りこぼしていた。）
+    // 【補足】過去の不具合の回帰テスト（regression test）。
     expect(
       scanForSecrets(`AKIA0918ABCDEFGH9012`).map((m) => m.ruleId),
     ).toContain('aws-access-token');
@@ -77,11 +97,14 @@ describe('scanForSecrets', () => {
     ).toContain('huggingface-access-token');
   });
 
+  // 【補足】PEM 形式の秘密鍵ブロック（BEGIN〜END PRIVATE KEY）を検出できることを確認する。
   it('detects a PEM private key block', () => {
     const pem = `-----BEGIN PRIVATE KEY-----\n${'A'.repeat(120)}\n-----END PRIVATE KEY-----`;
     expect(scanForSecrets(pem).map((m) => m.ruleId)).toContain('private-key');
   });
 
+  // 【補足】END を伴わない BEGIN マーカーが大量に並んでも誤検出せず、かつ処理が完了する
+  // （正規表現が暴走しない）ことを確認する。
   it('handles many unmatched private-key markers without a match', () => {
     const payload = Array.from(
       { length: 4000 },
