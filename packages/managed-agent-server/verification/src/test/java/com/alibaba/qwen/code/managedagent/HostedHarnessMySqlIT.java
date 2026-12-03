@@ -66,6 +66,18 @@ import java.util.regex.Pattern;
 import static com.alibaba.qwen.code.managedagent.HostedGateTestSupport.reservePort;
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: パッケージ済みの qwen CLI を Hosted Harness として起動し、
+// Spring 制御プレーン（ManagedAgentServerApplication）と本物の MySQL を組み合わせて動かす統合テスト。
+// Maven の hosted-harness-mysql プロファイルで実行され、-Dmysql.url / -Dqwen.cli.entry などが必要。
+// 構成: [テスト] → HostedHarnessClient（Java SDK）→ [Harness: Node.js] → Spring のセッションストア API → [MySQL]
+//        Harness → 偽 LLM（このクラス内の HttpServer、respondToModel）
+// 4 つのテストで次を確かめる:
+//   1. Java クライアントから Session 作成・ターン送信・再送・キャンセル・再接続をしても、
+//      会話履歴（トランスクリプト）とモデル利用統計が MySQL 上で一貫していること
+//   2. 公開 API のクローズ・削除操作が Harness の Session を正しく終了させること（自動化タスクのキャンセルも含む）
+//   3. 制御プレーンを 2 台起動しても、元の Harness 上で再利用・キャンセルできること
+//   4. 2 台の制御プレーンが、復旧状態（recovery）の判定で一致し、余計な接続を作らないこと
+// 偽 LLM は "MYSQL_CANCEL" を含むリクエストで応答を止め、キャンセルの検証に使う。
 class HostedHarnessMySqlIT {
     private static final String MODEL = "hosted-mysql-fixture";
     private static final String TOKEN = "hosted-mysql-private-token";
@@ -82,6 +94,10 @@ class HostedHarnessMySqlIT {
     // （#13780）。60 秒なら、このクラスのすべてのケースが停止時間を使い切っても hosted-harness-mysql
     // プロファイルの Failsafe フォーク共通上限 900 秒に収まり、他クラスも結果を報告できる。
     private static final int SETTLEMENT_POLL_SECONDS = 60;
+    // 【補足】CountDownLatch は「カウントが 0 になるまで await() で待つ」同期部品（Java 標準）。
+    // cancellationRequested: 偽 LLM が MYSQL_CANCEL のリクエストを受けたら 0 になり、テストに「キャンセル可能」と知らせる。
+    // releaseCancellation: テストが 0 にすると、止めていた偽 LLM の応答スレッドが抜ける。
+    // watchdog: Harness が固まったとき強制終了するためのタイマー。
     private final ObjectMapper json = new ObjectMapper();
     private final List<JsonNode> modelRequests = new CopyOnWriteArrayList<>();
     private final AtomicReference<Throwable> modelFailure = new AtomicReference<>();
@@ -106,6 +122,14 @@ class HostedHarnessMySqlIT {
     private int springPort;
     private int modelPort;
 
+    // 【補足】Java SDK（HostedHarnessClient）で Harness を直接操作するテスト。主な流れ:
+    //   1. MySQL が本物（MariaDB でない）であることを確認し、Harness を無効にした Spring をストア専用で起動
+    //   2. Session を作成 → ジャーナル書き込み主（writer）が ACTIVE・世代 1 になる
+    //   3. MYSQL_FIRST を送信 → 完了。同じ promptId で再送しても、同じ受領情報とイベントが返り LLM は再度呼ばれない（冪等）
+    //   4. Session を閉じて読み込み直す → writer 世代が 2 に上がり、履歴は先頭部分として保持される
+    //   5. MYSQL_CANCEL を送り、LLM 呼び出し中にキャンセル → stopReason=cancelled
+    //   6. 続く 2 ターンの LLM リクエストに、キャンセルしたプロンプトが履歴として再送されていないこと
+    //   7. detach → 再 load で世代 3。モデル利用統計（総数 4・成功 3・キャンセル 1）が変わらないこと
     @Test
     @Timeout(120)
     void javaClientUsesPackagedHarnessAndSpringStoreOnMySql() throws Exception {
@@ -148,12 +172,15 @@ class HostedHarnessMySqlIT {
 
         try (HostedHarnessClient client = HostedHarnessClient.builder()
                 .baseUri(URI.create("http://127.0.0.1:" + harnessPort))
+                // 【補足】heartbeatInterval(Duration.ZERO) でハートビートを無効にし、テスト中の余計な通信を減らす。
                 .bearerToken(TOKEN).capabilityDigest(DIGEST)
                 .connectTimeout(Duration.ofSeconds(3))
                 .requestTimeout(Duration.ofSeconds(10))
                 .heartbeatInterval(Duration.ZERO).build()) {
             ManagedSessionStoreConnection store = ManagedSessionStoreConnection.builder()
                     .baseUri(URI.create("http://127.0.0.1:" + springPort))
+                    // 【補足】Harness が Session の状態（ジャーナル）を書き込む先として Spring のストア API を指定する。
+                    // writerId に Harness の起動 ID を使うことで、どの Harness プロセスが書き込み主かを識別させる。
                     .tenantId(tenant).workspaceId("hosted-mysql-workspace")
                     .writerId(client.capabilities().getBootId()).build();
             HarnessSessionRef session = client.createSession(CreateHarnessSession.builder()
@@ -168,6 +195,7 @@ class HostedHarnessMySqlIT {
             JsonNode initialStatistics = modelStatistics();
             assertThat(initialStatistics.at("/totals/requests/total").asLong()).isEqualTo(1);
 
+            // 【補足】同じ SubmitHarnessTurn（同じ promptId）を再送する。ネットワーク再送を想定した冪等性の確認。
             PromptReceipt replay = client.submitTurn(first);
             assertThat(replay.getPromptId()).isEqualTo(receipt.getPromptId());
             assertThat(replay.getLastEventId()).isEqualTo(receipt.getLastEventId());
@@ -187,6 +215,7 @@ class HostedHarnessMySqlIT {
             assertTranscriptPrefix(events, transcript(client, loaded, receipt.getLastEventId()));
             assertThat(modelStatistics()).isEqualTo(initialStatistics);
 
+            // 【補足】偽 LLM が応答を保留している間に cancelTurn を呼び、実際の LLM 呼び出し中のキャンセルを検証する。
             PromptReceipt cancelled = client.submitTurn(prompt(loaded, "MYSQL_CANCEL"));
             assertThat(cancellationRequested.await(15, TimeUnit.SECONDS))
                     .as("The cancellation must reach the actual model request").isTrue();
@@ -237,6 +266,8 @@ class HostedHarnessMySqlIT {
         }
     }
 
+    // 【補足】Harness がジャーナルにコミットしたモデル利用統計（リクエスト総数・成功・キャンセル数など）を MySQL から読む。
+    // 複数のスナップショットがあり得るので、snapshotRevision が最大（最新）のものを返す。
     private JsonNode modelStatistics() {
         var snapshots = jdbc.query("SELECT DISTINCT u.inline_bytes FROM ma_resource u JOIN ma_resource_ref r"
                         + " ON r.tenant_id = u.tenant_id AND r.session_id = u.session_id AND r.resource_id = u.resource_id"
@@ -256,6 +287,10 @@ class HostedHarnessMySqlIT {
         return snapshots.stream().max(java.util.Comparator.comparingLong(value -> value.path("snapshotRevision").asLong())).orElseThrow();
     }
 
+    // 【補足】公開 API（/v1/agents/sessions）経由のライフサイクル操作を検証する。
+    // Session 作成と 1 ターン完了 → close（Harness が確認した harness_confirmed 段階で完了、writer は SEALED）
+    // → delete（Java 側で永続化された java_durable 段階で完了、以降 404、writer は DELETED）。
+    // 最後に cancelAutomationOccurrence で自動化（スケジュール実行）のキャンセルも確認する。
     @Test
     @Timeout(240)
     void lifecycleOperationsCloseThePackagedHarnessSession() throws Exception {
@@ -307,6 +342,12 @@ class HostedHarnessMySqlIT {
         }
     }
 
+    // 【補足】制御プレーン（Spring）を 2 台起動し、複数ノード構成を模擬する。
+    // original（スキャン間隔 120 秒でほぼ自発的に動かない）と replica（"cold"、100ms で積極的にディスパッチ）。
+    //   1. original で Session を Harness 上に作っておき、replica 経由で最初のターンを送る → replica が接続して処理し、
+    //      writer 世代は 1 のまま（作り直さず再利用）
+    //   2. 別 Session で MYSQL_CANCEL を実行中に、replica から cancelOriginalTurn でキャンセル → turn.cancelled になる
+    // 「どのノードからでも、Harness 上の元の Session を再利用・キャンセルできる」ことの確認。
     @Test
     @Timeout(160)
     void twoControlPlanesReuseAndCancelOnTheOriginalHarness() throws Exception {
@@ -365,6 +406,13 @@ class HostedHarnessMySqlIT {
         }
     }
 
+    // 【補足】2 台の制御プレーンが、Session の復旧状態（GET .../recovery）について同じ答えを返し、
+    // しかも問い合わせだけで replica が Harness に接続（attach）しないことを検証する。
+    //   1. 実際にターンを完了させた後、DB を直接書き換えて「外部ワークスペース上で、終端イベントの射影が済んでおらず、
+    //      Turn が RUNNING のまま復旧ブロック中」という状態を作る
+    //   2. どちらのノードでも reasonCode=recovery_evidence_unavailable / nextTurnAllowed=false になる
+    //   3. Turn を FAILED に更新すると、どちらでも ready / true に変わる
+    //   4. その間、ジャーナルの head（writer の状態・世代）は一切変わらない＝読み取りだけで副作用がない
     @Test
     @Timeout(100)
     void twoControlPlanesAgreeOnRecoveryWithoutAttachingTheColdReplica() throws Exception {
@@ -456,6 +504,9 @@ class HostedHarnessMySqlIT {
         }
     }
 
+    // 【補足】Harness 連携を有効にした制御プレーン（Spring）を起動する。port=0 なら OS が空きポートを選ぶ（replica 用）。
+    // scanDelay はディスパッチャーが未処理のターンを探しに行く間隔で、テストごとに「積極的なノード」と
+    // 「ほぼ動かないノード」を作り分けるのに使う。
     private ServletWebServerApplicationContext startHostedControlPlane(int port, String scanDelay) {
         return (ServletWebServerApplicationContext) new SpringApplicationBuilder(
                 ManagedAgentServerApplication.class).run(
@@ -467,9 +518,12 @@ class HostedHarnessMySqlIT {
                 "--spring.datasource.druid.max-active=3",
                 "--qwen.managed-agent.session-store.enabled=true",
                 "--qwen.managed-agent.session-store.base-url=http://127.0.0.1:" + springPort,
+                // 【補足】ストア API の基準 URL（上）は Harness に伝えられる書き込み先。replica も含め、
+                // 常に 1 台目の Spring（springPort）を指す。
                 "--qwen.managed-agent.session-store.workspace-id=hosted-lifecycle-workspace",
                 "--qwen.managed-agent.harness.enabled=true",
                 "--qwen.managed-agent.harness.base-url=http://127.0.0.1:" + harnessPort,
+                // 【補足】Harness 起動時の QWEN_SERVER_TOKEN / QWEN_HOSTED_HARNESS_CAPABILITY_DIGEST と同じ値を渡す。
                 "--qwen.managed-agent.harness.token=" + TOKEN,
                 "--qwen.managed-agent.harness.capability-digest=" + DIGEST,
                 "--qwen.managed-agent.trusted-actor-header=X-Qwen-Actor-Id",
@@ -477,6 +531,11 @@ class HostedHarnessMySqlIT {
                 "--qwen.managed-agent.dispatch.scan-delay=" + scanDelay);
     }
 
+    // 【補足】自動化（スケジュール）の 1 回分の実行をタスク API からキャンセルできることを検証する。
+    // 1. Session を作り、Harness に直接 define_schedule（年 1 回の cron）と fire_run（手動発火）を送る
+    // 2. 実行が LLM 呼び出し（MYSQL_CANCEL）に到達したら、タスク一覧から automation_run を探して cancel を送る
+    // 3. タスクが cancelled になり、同じ Idempotency-Key の再送は同じ操作 ID を返す
+    // 4. 1 回分のキャンセルでは、スケジュール自体は有効（enabled）・リビジョン 1 のまま残る
     private void cancelAutomationOccurrence() throws Exception {
         String id = api("POST", "/v1/agents/sessions", "automation-session", """
                 {"agent_id":"qwen-code",
@@ -530,6 +589,7 @@ class HostedHarnessMySqlIT {
         awaitOperation(id, closing.path("id").asText());
     }
 
+    // 【補足】非同期の操作（close / delete / cancel など）が completed になるまでポーリングし、最終状態を返す。
     private JsonNode awaitOperation(String session, String operationId)
             throws InterruptedException {
         AtomicReference<JsonNode> operation = new AtomicReference<>();
@@ -551,6 +611,7 @@ class HostedHarnessMySqlIT {
         try {
             HttpRequest.Builder request = HttpRequest.newBuilder(
                     URI.create("http://127.0.0.1:" + port + path))
+                    // 【補足】trusted-actor-header 設定により、下のテナント／アクターのヘッダーが呼び出し元として扱われる。
                     .timeout(Duration.ofSeconds(10))
                     .header("X-Qwen-Tenant-Id", tenant)
                     .header("X-Qwen-Actor-Id", "actor")
@@ -576,6 +637,7 @@ class HostedHarnessMySqlIT {
         }
     }
 
+    // 【補足】ジャーナルの head の状態（ACTIVE / SEALED / DELETED など）を読む。
     private String writerState(String session) {
         return jdbc.queryForObject("SELECT state FROM ma_session_head"
                 + " WHERE tenant_id = ? AND session_id = ?", String.class, tenant, session);
@@ -589,6 +651,9 @@ class HostedHarnessMySqlIT {
         model.start();
     }
 
+    // 【補足】偽 LLM の応答。通常は "MYSQL_REPLY_<リクエスト通番>" をストリーミング（SSE）で返す。
+    // MYSQL_CANCEL を含むリクエストでは、テストに到達を知らせてから応答せずに待ち、
+    // Harness 側のキャンセルで接続が切られる状況を作る（return しても finally で exchange は閉じられる）。
     private void respondToModel(HttpExchange exchange) throws IOException {
         try {
             JsonNode request = json.readTree(exchange.getRequestBody());
@@ -620,11 +685,16 @@ class HostedHarnessMySqlIT {
         }
     }
 
+    // 【補足】パッケージ済み CLI を `serve --profile hosted-harness` で起動する。
+    // --port 0 で空きポートを使わせ、標準出力の "listening on http://127.0.0.1:<port>" を正規表現で拾ってポートを知る。
+    // 環境変数は一度空にし、OS に必要なもの（PATH など）と、偽 LLM・認証トークン・一時ディレクトリだけを渡す。
+    // 出力は別スレッド（outputReader）で読み続け、末尾 16KB だけを保持して失敗時のログに使う。
     private void startHarness(Path cli) throws Exception {
         Path home = Files.createDirectory(temporary.resolve("home"));
         Path config = Files.createDirectory(home.resolve(".qwen"));
         Path workspace = Files.createDirectory(temporary.resolve("workspace"));
         String modelUrl = "http://127.0.0.1:" + modelPort + "/v1";
+        // 【補足】settings.json で OpenAI 互換プロバイダーを選び、接続先を上の偽 LLM（modelUrl）に向ける。
         Files.writeString(config.resolve("settings.json"), json.writeValueAsString(Map.of(
                 "security", Map.of("auth", Map.of("selectedType", "openai")),
                 "model", Map.of("name", MODEL), "telemetry", Map.of("enabled", false),
@@ -684,6 +754,7 @@ class HostedHarnessMySqlIT {
         await(this::harnessReady, 15, "Hosted Harness readiness");
     }
 
+    // 【補足】Harness の /capabilities が 200 を返せば受け付け準備完了とみなす。
     private boolean harnessReady() {
         HttpURLConnection connection = null;
         try {
@@ -702,6 +773,8 @@ class HostedHarnessMySqlIT {
         }
     }
 
+    // 【補足】テキスト 1 個のプロンプトを作る。promptId は毎回ランダム、payloadDigest は内容のハッシュで、
+    // 同じ promptId で内容が違う再送を Harness が検出できるようにする。
     private SubmitHarnessTurn prompt(HarnessSessionRef session, String text) {
         List<Map<String, Object>> content = List.of(Map.of("type", "text", "text", text));
         return SubmitHarnessTurn.builder().session(session).promptId(UUID.randomUUID().toString())
@@ -709,6 +782,9 @@ class HostedHarnessMySqlIT {
                 .addContent(content.getFirst()).build();
     }
 
+    // 【補足】ターンの完了を待ち、2 つの経路で得たイベントが一致することを確認する:
+    // トランスクリプト（保存済み履歴の取得 API）と、イベントストリーム（SSE の購読）。
+    // さらに終端イベントがちょうど 1 つで、全イベントが正しい Session・promptId に属することも確かめる。
     private List<JsonNode> awaitTurn(HostedHarnessClient client, HarnessSessionRef session,
             PromptReceipt receipt) throws Exception {
         await(() -> !client.getStatus(session).hasActivePrompt(), 30, "Hosted turn settlement");
@@ -727,6 +803,7 @@ class HostedHarnessMySqlIT {
         return streamed;
     }
 
+    // 【補足】イベント ID が after より後のトランスクリプトを最大 256 件取得する（続きが無いことも確認）。
     private List<JsonNode> transcript(HostedHarnessClient client, HarnessSessionRef session,
             long after) {
         var page = client.getTranscript(GetHarnessTranscript.builder().session(session)
@@ -735,6 +812,8 @@ class HostedHarnessMySqlIT {
         return page.getEvents().stream().map(value -> (JsonNode) json.valueToTree(value)).toList();
     }
 
+    // 【補足】イベントストリームから count 件を読み、トランスクリプトと比較できる JSON 形に整える。
+    // stream.next() はブロックするため、10 秒の watchdog で Harness ごと強制終了して読み取りを解除する保険をかけている。
     private List<JsonNode> readEvents(HostedHarnessClient client, HarnessSessionRef session,
             long after, String epoch, int count) throws IOException {
         // Stream.close queues on the stream lock and cannot interrupt the client's blocking read.
@@ -761,6 +840,8 @@ class HostedHarnessMySqlIT {
         }
     }
 
+    // 【補足】ターンが正常終了（end_turn）し、本文更新（session_update）が期待テキスト 1 件だけで、
+    // それが終端イベントより前に来ていることを確認する。
     private void assertCompleted(List<JsonNode> events, String text) {
         JsonNode completed = terminal(events);
         assertThat(completed.path("type").asText()).isEqualTo("turn_complete");
@@ -773,6 +854,7 @@ class HostedHarnessMySqlIT {
                 .isLessThan(completed.path("id").asLong());
     }
 
+    // 【補足】index 番目の LLM リクエストの履歴に retained がすべて含まれ、キャンセルしたプロンプトは含まれないことを確認する。
     private void assertHistory(int index, String... retained) {
         String history = modelRequests.get(index).path("messages").toString();
         for (String text : retained) {
@@ -783,6 +865,7 @@ class HostedHarnessMySqlIT {
                 .as("Model request %s must not replay the cancelled prompt", index + 1).isFalse();
     }
 
+    // 【補足】イベント列の中から終端イベント（turn_complete か turn_error）をちょうど 1 つ取り出す。
     private JsonNode terminal(List<JsonNode> events) {
         List<JsonNode> terminals = events.stream().filter(event ->
                 "turn_complete".equals(event.path("type").asText())
@@ -791,6 +874,8 @@ class HostedHarnessMySqlIT {
         return terminals.getFirst();
     }
 
+    // 【補足】再接続後のトランスクリプト after が、以前の before をそのまま先頭に含むこと（履歴が失われていない）を確認する。
+    // 追加分は再接続で生じる managed_journal_event だけで、ID が 1 ずつ連続していることも確かめる。
     private void assertTranscriptPrefix(List<JsonNode> before, List<JsonNode> after) {
         assertThat(after).startsWith(before.toArray(JsonNode[]::new));
         for (int index = before.size(); index < after.size(); index++) {
@@ -802,6 +887,8 @@ class HostedHarnessMySqlIT {
         }
     }
 
+    // 【補足】ジャーナル head の状態と writer 世代を確認する。世代は Harness が Session を読み込み直すたびに増え、
+    // 古い書き込み主が書き込めないようにするための番号（フェンシングトークン）として働く。
     private void assertWriter(String state, long generation) {
         Map<String, Object> head = jdbc.queryForMap("SELECT state, writer_generation"
                 + " FROM ma_session_head WHERE tenant_id = ? AND session_id = ?",
@@ -810,6 +897,7 @@ class HostedHarnessMySqlIT {
         assertThat(((Number) head.get("writer_generation")).longValue()).isEqualTo(generation);
     }
 
+    // 【補足】条件が true になるまで 50ms 間隔で待つ。期限切れなら Harness のログ付きで失敗させる。
     private void await(BooleanSupplier predicate, int seconds, String label) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
         while (System.nanoTime() < deadline) {
@@ -827,11 +915,14 @@ class HostedHarnessMySqlIT {
         }
     }
 
+    // 【補足】Harness とその子孫プロセスを強制終了する（watchdog から呼ばれる）。
     private void killChild() {
         child.descendants().forEach(ProcessHandle::destroyForcibly);
         child.destroyForcibly();
     }
 
+    // 【補足】後片付け。止めていた偽 LLM のスレッドを解放してから、Harness・偽 LLM・Spring を順に停止する。
+    // 最後に使ったポートへ再バインドできることを確認し、ポートが解放されたこと（プロセスが残っていないこと）を確かめる。
     @AfterEach
     void cleanup() throws Exception {
         releaseCancellation.countDown();
@@ -870,6 +961,7 @@ class HostedHarnessMySqlIT {
         }
     }
 
+    // 【補足】必須のシステムプロパティ（mvn -Dname=value で渡す値）を読む。無ければ前提条件エラーにする。
     private static String required(String name) {
         String value = System.getProperty(name);
         if (value == null || value.isBlank()) {

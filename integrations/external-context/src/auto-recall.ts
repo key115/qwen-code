@@ -306,13 +306,20 @@ function providerCredential(config: ProviderConfig): string {
     case 'generic-http-search-v1':
       return config.token;
     // no default
+    // default 節なし（全 type を網羅していることを型チェックで保証する）
   }
 }
 
+// 【補足】型ガード（type guard）。戻り値の `value is Record<...>` により、true を返した分岐では
+// value をオブジェクトとして扱える（Java の instanceof 後のキャストを型システムが自動でやるイメージ）。
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+// 【補足】このモジュールが `node auto-recall.js` として直接実行されたかを判定する
+// （Python の `if __name__ == "__main__"` に相当）。ESM には require.main が無いため、
+// 自身のファイルパス（import.meta.url）と process.argv[1] を realpath で比較している。
+// テストから import された場合は false になり、stdin を読みに行かない。
 async function isDirectEntryPoint(): Promise<boolean> {
   const entryPoint = process.argv[1];
   if (entryPoint === undefined) {

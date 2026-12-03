@@ -21,10 +21,15 @@ import java.util.Map;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 
+// 【補足】このファイルの役割: Harness SDK（com.alibaba.qwen.code.daemon パッケージ）の値・例外を、
+// contracts 側の型（harness.contracts.*）に変換するパッケージ内専用ユーティリティ。
+// 上位層（control-plane）を SDK に直接依存させないための境界（腐敗防止層、anti-corruption layer）。
+// 呼び出し元: 同じパッケージの SdkHarnessBoundary、QwenHostedHarnessConnector、HarnessNegotiation。
 final class HarnessSdkValues {
     private static final ObjectMapper JSON = new ObjectMapper();
     private HarnessSdkValues() { }
 
+    // 【補足】ランタイム復旧状態（どの段階か、どのツール実行が結果不明か、継続・キャンセル可能か）を変換する。
     static HarnessRuntimeRecovery recovery(com.alibaba.qwen.code.daemon.HarnessRuntimeRecovery value) {
         return value == null ? null : new HarnessRuntimeRecovery(value.getPhase(), value.getCheckpointId(),
                 value.getActivationId(), value.getExecutions().stream().map(execution ->
@@ -34,6 +39,14 @@ final class HarnessSdkValues {
                 value.hasUnknownOutcome(), value.isContinuationReady(), value.isCancellationReady());
     }
 
+    // 【補足】例外を再帰的に変換する。手順:
+    //   1. 原因（cause）と抑制例外（suppressed）を先に変換する
+    //   2. 自分自身を mapFailure() で contracts 側の型へ変換する
+    //   3. 自分は変換対象でないが、原因・抑制例外が変わった場合は、同じ種類の例外を作り直して
+    //      新しい原因をつなぐ（CompletionException / ExecutionException はその型を保つ。
+    //      非同期処理のラッパー例外を呼び出し側がそのまま扱えるようにするため）
+    //   4. 作り直した例外には元のスタックトレースと変換済みの抑制例外を引き継ぐ
+    // こうすることで、例外チェーンのどこにも SDK の例外型が残らない。
     static Throwable failure(Throwable error) {
         if (error == null) {
             return null;
@@ -60,6 +73,9 @@ final class HarnessSdkValues {
         return mapped;
     }
 
+    // 【補足】SDK の例外 1 つを対応する contracts 側の例外へ変換する（対応がなければそのまま返す）。
+    // サブクラスを先に判定する必要があるので順番に意味がある（最後の DaemonException が汎用の受け皿）。
+    // `instanceof X value` は Java 16 以降のパターンマッチング。
     private static Throwable mapFailure(Throwable error, Throwable cause) {
         if (error instanceof DaemonHttpException value) {
             return new HarnessHttpFailure(value.getMessage(), cause, value.getStatusCode(), value.getResponseBody(), bodyFields(value));
@@ -97,10 +113,13 @@ final class HarnessSdkValues {
         return error;
     }
 
+    // 【補足】RuntimeException 用の便利メソッド。変換後も RuntimeException であることを前提にキャストする。
     static RuntimeException runtime(RuntimeException error) {
         return (RuntimeException) failure(error);
     }
 
+    // 【補足】HTTP エラー応答のボディが JSON オブジェクトなら、各フィールドを文字列のマップにして返す
+    // （エラーコードなどを上位層で参照できるようにする）。JSON として壊れていれば空マップ。
     private static Map<String, String> bodyFields(DaemonHttpException error) {
         Map<String, String> fields = new LinkedHashMap<>();
         try {

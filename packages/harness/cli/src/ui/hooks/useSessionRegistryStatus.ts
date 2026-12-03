@@ -16,6 +16,11 @@
 // 他のピアはレジストリの status から、このセッションが今仕事を引き受けられるか判断するため、起動時に一度設定するだけでなく、セッションの状態を追跡する必要がある。
 // 詳細は docs/designs/2026-08-10-cross-session-peer-identity.md の §6.3 を参照。
 
+// 【補足】このファイルの役割: 同じマシン上で動く他の Qwen Code セッション（ピア）同士が互いを見つけるための
+// 「セッションレジストリ」（core の messaging/session-registry.ts が管理する共有ディレクトリ内のファイル）に、
+// このセッションが今「busy / waiting / shell / idle」のどれかを書き込み続けるフック。
+// 呼び出し元: ui/AppContainer.tsx の useSessionRegistryStatus(streamingState, shellModeActive)。
+// 他のピアはこの status を見て、このセッションに仕事（メッセージ）を頼めるかを判断する。
 import { useEffect } from 'react';
 import {
   refreshSessionRegistryEntry,
@@ -33,6 +38,10 @@ import { StreamingState } from '../types.js';
 // UI の活動をレジストリが扱う状態名に対応付ける。
 // モデルの活動はシェルモードに優先する。
 // エージェントのターンが進行中のセッションはプロンプトの状態によらずピアから利用できないため、shell は他の処理がなく、ユーザーがシェルプロンプトにいる場合を表す。
+// 【補足】判定順（上ほど優先）:
+// 1. モデルが応答中（Responding）→ 'busy'
+// 2. ツール実行の承認待ち（WaitingForConfirmation）→ 'waiting'
+// 3. それ以外で、シェルモード（! で始まる入力モード）中 → 'shell'、そうでなければ 'idle'
 export function deriveSessionStatus(
   streamingState: StreamingState,
   shellModeActive: boolean,
@@ -61,6 +70,8 @@ export function useSessionRegistryStatus(
 ): void {
   const status = deriveSessionStatus(streamingState, shellModeActive);
 
+  // 【補足】依存配列が [status] なので、status の文字列が変わったときだけ実行される。
+  // refreshSessionRegistryEntry は待たない（fire-and-forget）関数で、まだレジストリに登録していなければ何もしない。
   useEffect(() => {
     refreshSessionRegistryEntry({ status });
   }, [status]);

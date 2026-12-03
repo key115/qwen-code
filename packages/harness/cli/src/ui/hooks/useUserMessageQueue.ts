@@ -15,6 +15,14 @@ import {
   type PastedContent,
 } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: モデルが応答中にユーザーが入力したプロンプトを「待ち行列（キュー）」に溜め、
+// 入力欄の上に「送信待ちのメッセージ」として表示するためのフック。キューの実体は core の
+// services/messageQueueManager.ts にある共通のコマンドキューで、ユーザー入力のほかに
+// タスク完了通知やエージェント宛てのコマンドなども入る。このフックはその中から人間の入力だけを取り出して表示用に変換する。
+// 呼び出し元: ui/AppContainer.tsx の useUserMessageQueue(shouldSkipSlashCommandsForQueuedPrompt)。
+
+// 【補足】キュー内のコマンドが「人間が入力した通常のプロンプト」かを判定する。
+// 条件: プロンプト種別である / 特定のエージェント宛てでない / 内部用のメタ情報でない / 発信元が人間（または不明）。
 const isUserPrompt = (cmd: {
   commandMode: string;
   targetAgentId?: string;
@@ -26,6 +34,12 @@ const isUserPrompt = (cmd: {
   cmd.isMeta !== true &&
   (cmd.origin === undefined || cmd.origin.kind === 'human');
 
+// 【補足】戻り値の型。
+// - messageQueue: 表示用のプロンプト文字列の配列。
+// - addMessage: プロンプトをキューに追加する（貼り付け内容や展開前テキストなどの付加情報も渡せる）。
+// - clearQueue: キューを空にする。
+// - getQueuedMessagesText: キューの内容を空行区切りの 1 つの文字列にまとめて返す（キューからは取り出さない）。
+// - popAllMessages: 人間のプロンプトをすべてキューから取り出し、1 つの文字列にまとめて返す（入力欄へ戻す編集操作などで使う）。
 export interface UseUserMessageQueueReturn {
   messageQueue: string[];
   addMessage: (
@@ -56,6 +70,8 @@ export interface UseUserMessageQueueReturn {
 export function useUserMessageQueue(
   shouldSkipSlashCommands?: (message: string) => boolean,
 ): UseUserMessageQueueReturn {
+  // 【補足】useSyncExternalStore で React 外部のキューを購読する。キューが変わると getCommandQueueSnapshot の
+  // 戻り値（新しい配列）が変わり、このコンポーネントが再描画される。
   const commandQueueSnapshot = useSyncExternalStore(
     subscribeToCommandQueue,
     getCommandQueueSnapshot,
@@ -82,6 +98,9 @@ export function useUserMessageQueue(
     ) => {
       const trimmed = message.trim();
       if (trimmed) {
+        // 【補足】priority: 'next' は、タスク通知などより先に処理される優先度（core の enqueue の既定値でもある）。
+        // 条件付きのスプレッド `...(条件 ? { key: 値 } : {})` で、指定があるオプションだけをプロパティとして追加する。
+        // shouldSkipSlashCommands が true を返すと、先頭の / をスラッシュコマンドとして解釈しないよう印を付ける。
         enqueueCommand({
           prompt: trimmed,
           commandMode: 'prompt',

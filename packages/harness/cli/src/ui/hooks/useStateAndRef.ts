@@ -12,9 +12,16 @@ import React from 'react';
 // times in the same function.
 // 状態、状態の setter、常に最新の状態を指す ref を返すフック。
 // 同じ関数内で setState と更新後の状態の参照を複数回行うために必要。
+// 【補足】このファイルの役割: 上記フックの定義のみ。呼び出し元は ui/hooks/useRuntimeProjection.ts。
+// React の useState は、setState した直後でも同じ関数内では古い値しか読めない（次の描画で反映される）。
+// そこで値を ref にも同時に書き込み、ref.current から即座に最新値を読めるようにしている。
+// 戻り値は [state（描画用の値）, ref（最新値の参照）, setter] の 3 要素タプル。
+// `as const` は配列を「長さと各要素の型が固定された読み取り専用タプル」として型推論させる指定。
 export const useStateAndRef = <
   // Everything but function.
   // 関数以外のすべての値。
+  // 【補足】関数を除外するのは、setter が「関数を渡されたら更新関数として呼ぶ」仕様なので、
+  // 関数そのものを状態として保存できないため。
   T extends object | null | undefined | number | string | boolean,
 >(
   initialValue: T,

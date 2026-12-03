@@ -364,6 +364,10 @@ export function createSettingsSchema({
   REMOVED_PROVIDER_MODEL_FIELDS,
   REMOVED_MODEL_GENERATION_FIELDS,
 }: SettingsSchemaDefaults) {
+  // 【補足】ここから非常に長いオブジェクトリテラルが続く。トップレベルのキーがそのまま settings.json の
+  // トップレベルのキーになる。主なまとまり: general（全般・権限モードなど）、ui（表示）、model / providers
+  // （LLM の選択と接続）、context（QWEN.md などコンテキストファイルの読み込み）、tools / mcp（ツールと
+  // MCP サーバー）、security（安全関連）、hooks（フック）、permissions（作業ディレクトリの権限）。
   return {
     judgment: {
       type: 'object',
@@ -4413,6 +4417,17 @@ export function createSettingsSchemaDefinitions(
   };
 }
 
+// 【補足】スキーマ定義から設定値の型を自動生成する型レベルの関数（Java には無い仕組み）。
+// マップ型（mapped type）`[K in keyof T]` で全キーを走査し、条件型（conditional type）`A extends B ? X : Y`
+// で各設定の型を次の順に決める:
+//   1. properties を持つ（ネストした object）→ 子のスキーマに対して再帰的に InferSettings を適用
+//   2. type が 'enum' で options がある → 選択肢の value のユニオン型
+//   3. default が boolean → boolean、string → string（リテラル型 'default' などを広げる）
+//   4. default が配列 → 要素型の配列（infer U で要素型を取り出す）
+//   5. それ以外 → default の型そのもの（`undefined as X | undefined` で指定した型など）
+// `-readonly` は as const で付いた readonly を外す修飾子、`?` は全キーを省略可能にする修飾子。
+// 例: { ui: { properties: { hideBanner: { type: 'boolean', default: false } } } }
+//     → { ui?: { hideBanner?: boolean } }
 type InferSettings<T extends SettingsSchema> = {
   -readonly [K in keyof T]?: T[K] extends { properties: SettingsSchema }
     ? InferSettings<T[K]['properties']>
@@ -4429,6 +4444,9 @@ type InferSettings<T extends SettingsSchema> = {
             : T[K]['default'];
 };
 
+// 【補足】InferSettings との違いは `-?` だけ。全キーを必須にする。
+// マージ後の設定には必ずスキーマの既定値が入っているという前提を型で表している
+// （ただし既定値が undefined の設定は、値の型自体に undefined を含む）。
 type InferMergedSettings<T extends SettingsSchema> = {
   -readonly [K in keyof T]-?: T[K] extends { properties: SettingsSchema }
     ? InferMergedSettings<T[K]['properties']>
@@ -4445,5 +4463,8 @@ type InferMergedSettings<T extends SettingsSchema> = {
             : T[K]['default'];
 };
 
+// 【補足】Settings は 1 つの設定ファイル（各層）の内容の型（全項目が省略可能）。
+// MergedSettings は全層と既定値をマージした後の型（全項目が存在する）。
+// どちらもアプリ全体（CLI・core）で設定値を型安全に扱うために使われる。
 export type Settings = InferSettings<SettingsSchemaType>;
 export type MergedSettings = InferMergedSettings<SettingsSchemaType>;

@@ -16,6 +16,18 @@ import {
   useRegisterFallbackHandler,
 } from '../contexts/ActionHandlerRegistry.js';
 
+// 【補足】このファイルの役割: 一覧から 1 項目を選ぶ UI（ラジオボタン、メニュー、確認ダイアログの選択肢など）の
+// 「キー操作と選択状態」だけを受け持つヘッドレス（見た目を持たない）フック useSelectionList を定義する。
+// 描画は呼び出し側が担い、このフックは「今どの項目にカーソルがあるか（activeIndex）」の管理と、
+// 確定・ハイライト時のコールバック呼び出しだけを行う。
+// 主な呼び出し元: ui/components/shared/BaseSelectionList.tsx、RadioButtonSelect.tsx、
+// DescriptiveRadioButtonSelect.tsx、ProviderSelectionList.tsx、ui/components/AskUserDialog.tsx など。
+// キー入力は stdin を直接読むのではなく、KeyboardContextRegistry（どのコンテキストが有効か）と
+// ActionHandlerRegistry（'select:next' などの名前付きアクション → ハンドラー）を経由して届く。
+
+// 【補足】一覧の 1 項目。key は項目を一意に識別する文字列、value は確定時に onSelect へ渡す任意の値
+// （ジェネリクス T。Java の List<T> の T と同じ考え方）。
+// disabled の項目はカーソル移動で飛ばされ、hideNumber の項目は番号表示と数字選択の対象外になる。
 export interface SelectionListItem<T> {
   key: string;
   value: T;
@@ -23,12 +35,22 @@ export interface SelectionListItem<T> {
   hideNumber?: boolean;
 }
 
+// 【補足】reducer 内では value（型 T）が不要なので、key/disabled/hideNumber だけに絞った型を使う。
+// こうすると reducer をジェネリクスにせずに済み、項目の等価判定（areBaseItemsEqual）も軽くなる。
 interface BaseSelectionItem {
   key: string;
   disabled?: boolean;
   hideNumber?: boolean;
 }
 
+// 【補足】フックに渡すオプション。主なもの:
+// - items / initialIndex: 一覧と、最初にカーソルを置く位置。
+// - onSelect: Enter や数字入力で確定したときに呼ばれる。onHighlight: カーソルが移動したときに呼ばれる。
+// - onCancel: Esc などのキャンセル操作時に呼ばれる（未指定ならキャンセルキーを他のハンドラーへ素通しする）。
+// - isFocused: false の間はキー操作を受け付けない（同じ画面に複数の一覧があるときの切り替え用）。
+// - showNumbers / enableNumericSelection: 両方 true のときだけ「数字キーで直接選ぶ」機能が有効になる。
+// - wrapAround: true なら末尾の次は先頭に戻る。既定は false（端で止まる）。
+// - focusKey: 外部からカーソル位置を key で指定したいときに使う。
 export interface UseSelectionListOptions<T> {
   /** Match arrow navigation to the rendered layout; existing lists stay vertical. */
   // 矢印キーでの移動方向を表示の向きとそろえる。
@@ -60,6 +82,10 @@ export interface UseSelectionListResult {
   setActiveIndex: (index: number) => void;
 }
 
+// 【補足】reducer が管理する内部状態。
+// pendingHighlight / pendingSelect は「コールバックを呼ぶべき」という予約フラグ。
+// reducer は純粋関数（副作用を持たない関数）でなければならないため、onSelect などを reducer 内で直接呼ばず、
+// フラグを立てておき、後続の useEffect（「状態の変化に伴う副作用を処理する」部分）で呼んでからフラグを下ろす。
 interface SelectionListState {
   activeIndex: number;
   initialIndex: number;
@@ -69,6 +95,9 @@ interface SelectionListState {
   wrapAround: boolean;
 }
 
+// 【補足】reducer が受け付けるアクションの型。TypeScript の「判別可能なユニオン型（discriminated union）」で、
+// type フィールドの値によって payload の形が決まる。Java の sealed interface と各実装クラスを
+// 1 つの型定義にまとめたようなもので、switch (action.type) の各 case 内では payload の型が自動で絞り込まれる。
 type SelectionListAction =
   | {
       type: 'SET_ACTIVE_INDEX';
@@ -97,9 +126,16 @@ type SelectionListAction =
       type: 'CLEAR_PENDING_FLAGS';
     };
 
+// 【補足】数字入力の待ち時間（ミリ秒）。項目が 10 個以上あると「1」を押した時点では
+// 「1 番」なのか「10〜19 番」の入力途中なのか区別できないため、この時間だけ次の数字を待つ。
 const NUMBER_INPUT_TIMEOUT_MS = 1000;
+// 【補足】1 回のキーイベントにまとめて届いた数字列（と末尾の改行）にマッチする正規表現。
+// 端末では素早い入力や貼り付けで「12\r」のように複数文字が 1 イベントにまとまって届くことがあるため、
+// 数字列全体を受け取る。末尾に改行があれば「確定まで含む入力」とみなす（shouldCommit）。
 const COALESCED_NUMERIC_INPUT_RE = /^([0-9]+)(\r\n|\r|\n)?$/;
 
+// 【補足】キーイベントが数字入力なら { 数字列, 改行で確定済みか } を返し、そうでなければ null を返す。
+// Ctrl/Alt/Cmd 付きのキーはショートカットなので数字入力として扱わない。
 function getNumericInput(
   key: Key,
 ): { digits: string; shouldCommit: boolean } | null {
@@ -175,6 +211,10 @@ const findNextValidIndex = (
   return currentIndex;
 };
 
+// 【補足】初期カーソル位置を決める。優先順位は次のとおり。
+// 1. initialKey が指定され、その key の有効な項目があればその位置（項目の並びが変わっても選択を保つため）。
+// 2. initialIndex が範囲外なら 0 に補正する。
+// 3. その位置の項目が disabled なら、下方向（折り返しあり）で最初の有効な項目に移す。
 const computeInitialIndex = (
   initialIndex: number,
   items: BaseSelectionItem[],
@@ -206,6 +246,10 @@ const computeInitialIndex = (
   return targetIndex;
 };
 
+// 【補足】useReducer に渡す reducer。現在の状態とアクションを受け取り、新しい状態を返す。
+// 状態を変えない場合は同じオブジェクト（state）をそのまま返し、React に再描画が不要だと伝える。
+// 変える場合は { ...state, ... }（スプレッド構文でコピーして一部を上書き）で新しいオブジェクトを作る。
+// Java のように既存オブジェクトのフィールドを書き換えると React が変化を検知できないため、必ず新規作成する。
 function selectionListReducer(
   state: SelectionListState,
   action: SelectionListAction,
@@ -261,6 +305,9 @@ function selectionListReducer(
 
     case 'INITIALIZE': {
       const { initialIndex, items, wrapAround } = action.payload;
+      // 【補足】initialIndex が前回と同じなら「項目一覧だけが変わった」ケース（検索で絞り込まれた等）なので、
+      // 現在カーソルがある項目の key を覚えておき、新しい一覧でも同じ項目にカーソルを残す。
+      // initialIndex 自体が変わった場合は呼び出し側の指定を優先し、key による引き継ぎはしない。
       const activeKey =
         initialIndex === state.initialIndex
           ? state.items[state.activeIndex]?.key
@@ -289,6 +336,8 @@ function selectionListReducer(
     }
 
     default: {
+      // 【補足】網羅性チェック（exhaustive check）。全アクションを case で処理していれば、ここでの action の型は
+      // never（どの値も取り得ない型）になる。アクションを追加して case を書き忘れるとコンパイルエラーになる。
       const exhaustiveCheck: never = action;
       runLogger.warn(`Unknown selection list action: ${exhaustiveCheck}`);
       return state;
@@ -296,6 +345,9 @@ function selectionListReducer(
   }
 }
 
+// 【補足】2 つの項目一覧が選択ロジック上同じかを、key と disabled だけで判定する。
+// 呼び出し側は描画ごとに新しい配列を作りがちなので、参照比較（===）だけだと毎回「変わった」と判定され、
+// INITIALIZE が無駄に走ってカーソル位置がリセットされかねない。中身で比べることでそれを防ぐ。
 function areBaseItemsEqual(
   a: BaseSelectionItem[],
   b: BaseSelectionItem[],
@@ -334,7 +386,19 @@ function toBaseItems<T>(
  * - Hard-stop navigation by default (stops at first/last items)
  * - Optional wrap-around navigation (opt-in via wrapAround=true)
  */
-// 主な機能
+// 一覧形式の選択コンポーネント（ラジオボタンやメニューなど）向けに、キーボード操作と選択の処理を提供する
+// ヘッドレスフック（見た目を持たず、状態とロジックだけを提供するフック）。
+//
+// 主な機能:
+// - 矢印キーによるカーソル移動
+// - Enter キーによる確定
+// - 数字キーによる直接選択（showNumbers が true のとき）
+// - 無効（disabled）な項目は移動時に飛ばす
+// - 既定では先頭・末尾で止まる（ハードストップ）
+// - wrapAround=true を指定すると端から反対側へ折り返す
+//
+// 【補足】戻り値は { activeIndex, setActiveIndex }。呼び出し側は activeIndex を見て強調表示する行を決め、
+// 外部から位置を変えたいときに setActiveIndex を呼ぶ。
 export function useSelectionList<T>({
   orientation = 'vertical',
   items,
@@ -361,9 +425,12 @@ export function useSelectionList<T>({
     items: baseItems,
     wrapAround,
   });
+  // 【補足】入力途中の数字列と、その待機タイマー。描画に影響しない値なので useState ではなく useRef に持つ
+  // （useRef の値は変更しても再描画を起こさず、描画をまたいで保持される）。
   const numberInputRef = useRef('');
   const numberInputTimer = useRef<NodeJS.Timeout | null>(null);
 
+  // 【補足】直前の描画時の値を覚えておき、次の描画で「変わったか」を自前で比較するための ref 群。
   const prevBaseItemsRef = useRef(baseItems);
   const prevInitialIndexRef = useRef(initialIndex);
   const prevWrapAroundRef = useRef(wrapAround);
@@ -377,6 +444,8 @@ export function useSelectionList<T>({
       return;
     }
 
+    // 【補足】同じ focusKey を処理済みなら何もしない。これがないと、ユーザーが矢印キーでカーソルを動かした後も
+    // items が変わるたびに focusKey の位置へ引き戻されてしまう。
     if (focusKey === lastProcessedFocusKeyRef.current) return;
 
     const index = items.findIndex(
@@ -444,6 +513,8 @@ export function useSelectionList<T>({
     onSelect,
   ]);
 
+  // 【補足】アンマウント時のクリーンアップ。useEffect が返す関数はアンマウント時に呼ばれる。
+  // 待機中の数字入力タイマーが残っていると、破棄後に dispatch が走ってしまうため解除する。
   useEffect(
     () => () => {
       if (numberInputTimer.current) {
@@ -462,6 +533,8 @@ export function useSelectionList<T>({
   // 数字による直接選択を画面の番号と一致させる。
   const displayNumberToIndex = useRef(new Map<number, number>());
   const numberedItemCount = useRef(0);
+  // 【補足】下の { ... } はただのブロック文で、描画のたびに最新の items から対応表を作り直す。
+  // 例: items が [A, B(hideNumber), C] なら、表示番号 1 → 位置 0、表示番号 2 → 位置 2 となる。
   {
     const map = new Map<number, number>();
     let count = 0;
@@ -481,6 +554,12 @@ export function useSelectionList<T>({
   // that doesn't match any action.
   // 数字を入力してその項目へ直接移動する。
   // 上下移動と Enter による確定は先の Select コンテキストのアクションが処理し、この予備のハンドラーはどのアクションにも一致しない数字を扱う。
+  // 【補足】戻り値 true は「このキーを処理した（他へ渡さない）」、false は「処理していない」を意味する。
+  // 数字入力の流れ（例: 番号付きの項目が 12 個）:
+  // 1. 「1」を押す → 1 番にカーソル移動。ただし 10〜12 番の入力途中かもしれないので 1 秒待つ。
+  // 2. 1 秒以内に「2」を押す → バッファーが「12」になり 12 番へ移動。「120」はあり得ないので即確定。
+  // 3. 何も押さずに 1 秒経過 → タイマーで 1 番を確定（SELECT_CURRENT）。
+  // selectOnNumericInput=false の場合は、カーソル移動だけ行い確定は Enter に任せる。
   const handleNumericKeypress = useCallback(
     (key: Key) => {
       const numericInput =
@@ -531,6 +610,7 @@ export function useSelectionList<T>({
 
           // If the number can't be a prefix for another valid number, select immediately
           // 入力した番号を先頭に持つ別の有効な番号がなければ、その場で選択する。
+          // 【補足】末尾に 0 を足した数（「1」なら 10）が最大番号を超えるなら、これ以上桁が増える余地はない。
           const potentialNextNumber = Number.parseInt(newNumberInput + '0', 10);
           if (
             numericInput.shouldCommit ||
@@ -570,6 +650,8 @@ export function useSelectionList<T>({
 
   // ─── Keyboard Context Registration (Phase 1) ───
   // キーボードコンテキストの登録（第 1 段階）。
+  // 【補足】フォーカスがあり項目が 1 つ以上あるときだけ 'Select' コンテキストを有効にする。
+  // 有効なコンテキストに対してだけ、キー → アクション（'select:next' 等）の解決が行われる。
   useRegisterKeyboardContext('Select', !!(isFocused && itemsLength > 0));
 
   // ─── Select Action Handlers (Phase 2, Step 2.9) ───
@@ -587,6 +669,10 @@ export function useSelectionList<T>({
     numberInputRef.current = '';
   };
 
+  // 【補足】横向き（horizontal）の一覧では上下キーを移動に使わないが、true を返して「処理済み」とし、
+  // 上下キーが他のコンテキストへ漏れないようにしている。横向きの左右移動は下のフォールバックで扱う。
+  // suppressAccept が true のときは false を返し、Enter を兄弟コンポーネント（TextInput など）に渡す。
+  // onCancel が無い場合も false を返し、キャンセルキーを親側のハンドラーに委ねる。
   useRegisterActionHandlers(
     'Select',
     {

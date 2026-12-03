@@ -21,6 +21,12 @@
 // モジュール単位の共通キューと並行制御用の QueryGuard を使う。
 // now、ユーザー入力の next、タスク通知の later の順に優先する。
 // useSyncExternalStore で監視する queryGuard に進行中の問い合わせがなく、キューに項目があれば処理する。
+// 【補足】このファイルの役割: モデル応答中にユーザーが打ち込んだ入力や、バックグラウンドタスクの完了通知などを
+// 「コマンドキュー」に溜めておき、モデルが手すき（Idle）になった時点で順に流し込むフック。
+// - 呼び出し元: packages/harness/cli/src/ui/AppContainer.tsx（isReady には「設定初期化済みかつ MCP 準備完了」等を渡す）。
+// - キュー本体と取り出し処理（processQueueIfReady）はコア側 packages/harness/core/src/services/queueProcessor.ts にあり、
+//   このフックは「いつ処理を起動するか」の判定だけを担う。
+// - QueryGuard は「いまモデルへの問い合わせが進行中か」を管理する排他制御オブジェクト（Java の Lock に近い役割）。
 
 import { useEffect, useSyncExternalStore } from 'react';
 import {
@@ -89,6 +95,9 @@ export function useQueueProcessor({
     getCommandQueueSnapshot,
   );
 
+  // 【補足】処理を起動する条件は 3 つ: (1) 外部の準備が完了（isReady）、(2) 問い合わせが進行中でない、
+  // (3) キューが空でない。待たされている理由はデバッグログに残し、詰まりの調査に使えるようにしている。
+  // キューのスナップショットや QueryGuard の状態が変わるたびにこの effect が再評価される。
   useEffect(() => {
     if (!isReady) {
       if (queueSnapshot.length > 0) {

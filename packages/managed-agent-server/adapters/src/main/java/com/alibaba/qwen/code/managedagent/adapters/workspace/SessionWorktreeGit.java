@@ -25,7 +25,19 @@ import java.util.TreeMap;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
+// 【補足】このファイルの役割: セッション専用の Git worktree（`git worktree add` で作る、同じリポジトリの
+// 別作業ディレクトリ）を、ストレージのルート直下の .qwen-managed-worktrees/ に作成・検証・削除する。
+// 生成元: server/.../config/ManagedAgentConfiguration（ChildWorktreeGit を包んで Bean 化）。
+// 利用元: control-plane/.../workspace/SessionWorktreeService。
+// 安全性のための主な仕組み:
+//   - 所有記録（marker: <worktreeId>.json）に計画（Plan）を保存し、後続の操作で一致を確認する
+//   - 作成完了記録（completion: <worktreeId>.ready）に、worktree・.git ファイル・gitdir の
+//     ファイル識別情報（inode と作成時刻など）を保存し、差し替え（別ディレクトリへのすり替え）を検出する
+//   - シンボリックリンクや実パスと異なるパスは拒否する
+//   - 未コミットの変更や進行中の Git 操作がある worktree は削除しない
+// エラーはすべて 409（ManagedAgentException）で、code で原因を区別する。
 public final class SessionWorktreeGit implements SessionWorktreeOperations {
+    // 【補足】セッション worktree を置くディレクトリ名（ストレージのルート直下）。
     public static final String CONTAINER = ".qwen-managed-worktrees";
     private static final ObjectMapper JSON = new ObjectMapper()
             .enable(DeserializationFeature.USE_LONG_FOR_INTS);
@@ -36,6 +48,14 @@ public final class SessionWorktreeGit implements SessionWorktreeOperations {
         git.requireSupportedVersion();
     }
 
+    // 【補足】worktree の作成元を調べて Source として返す。cwd はルートからの相対パス、
+    // baseRef は分岐元（省略時 HEAD）。次を検証する:
+    //   1. cwd が .qwen-managed-worktrees 内でない（worktree から worktree を作らない）
+    //   2. ref がオプション扱い（"-" 始まり）や範囲指定（".."）・特殊記号を含まない（コマンドインジェクション対策）
+    //   3. ref がコミットに解決でき、SHA-1（40 桁）または SHA-256（64 桁）のハッシュになる
+    //   4. 選んだサブディレクトリ（offset）がそのコミットに存在する
+    //   5. サブモジュール（mode 160000）を含まない（未対応）
+    // ブランチ一覧は最大 200 件まで返す（UI での選択用）。
     public Source source(Path root, String cwd, String baseRef) {
         if (cwd.split("/")[0].equals(CONTAINER)) {
             throw error("worktree_source_private", "Select the original project directory.");
@@ -91,6 +111,13 @@ public final class SessionWorktreeGit implements SessionWorktreeOperations {
         }
     }
 
+    // 【補足】計画（Plan）どおりに worktree を作成する。途中で落ちても再実行できる（冪等な）手順:
+    //   1. ルートと共通 Git ディレクトリの識別情報が計画時と同じか確認
+    //   2. .qwen-managed-worktrees/ を作成し、marker（所有記録）がなければ書く。
+    //      ただし marker がないのに作成先がすでに存在すれば、他人のディレクトリなので触らずにエラー
+    //   3. 作成先がなければ、ブランチが未使用であることを確認して `git worktree add -b <branch>` を実行し、
+    //      completion（識別情報）を書く。completion があるのに作成先がない場合は異常としてエラー
+    //   4. 最後に verify() で識別情報が completion と一致することを確認し、その識別情報を返す
     public String prepare(Plan plan) {
         Path root = Path.of(plan.root());
         requireRoot(plan);
@@ -134,6 +161,15 @@ public final class SessionWorktreeGit implements SessionWorktreeOperations {
         }
     }
 
+    // 【補足】worktree を削除してはいけない理由があればそのコードを返す（なければ null）。
+    // 利用者の作業を失わないため、次のいずれかに当たれば削除しない:
+    //   - Git 操作が進行中（index.lock、マージ・リベース・cherry-pick 中など）→ worktree_git_busy
+    //   - skip-worktree / assume-unchanged フラグ付きファイルがある → worktree_index_flags
+    //     （ls-files -v で 'S' や小文字の状態表示になるもの。変更が status に出ないため）
+    //   - 未コミット・未追跡・無視ファイルを含む変更がある → worktree_dirty
+    //   - サブモジュールや入れ子の .git がある
+    //   - HEAD のコミットがどのブランチ・タグ・リモートからも到達できない → worktree_unretained_commit
+    //     （削除するとそのコミットが失われるため）
     public String cleanupBlocker(Plan plan, String savedIdentity) {
         if (absent(plan)) {
             return null;
@@ -173,6 +209,7 @@ public final class SessionWorktreeGit implements SessionWorktreeOperations {
         return null;
     }
 
+    // 【補足】削除を妨げる理由がなければ `git worktree remove` で worktree を削除する。既にない場合は何もしない。
     public void cleanup(Plan plan, String savedIdentity) {
         String blocker = cleanupBlocker(plan, savedIdentity);
         if (blocker != null) {
@@ -186,6 +223,7 @@ public final class SessionWorktreeGit implements SessionWorktreeOperations {
                 "worktree", "remove", "--", root.resolve(plan.worktreeRoot()).toString());
     }
 
+    // 【補足】現在の worktree の識別情報を取得し、completion（作成完了時の記録）と一致することを確認して返す。
     public static String verify(Plan plan, String savedIdentity) {
         String actual = captureIdentity(plan, savedIdentity);
         try {
@@ -198,6 +236,8 @@ public final class SessionWorktreeGit implements SessionWorktreeOperations {
         }
     }
 
+    // 【補足】ルート・marker を確認した上で Git の識別情報を取得する。savedIdentity（DB に保存済みの値）が
+    // 渡されればそれと一致することも確認する。
     private static String captureIdentity(Plan plan, String savedIdentity) {
         requireRoot(plan);
         requireMarker(plan);
@@ -216,6 +256,12 @@ public final class SessionWorktreeGit implements SessionWorktreeOperations {
         }
     }
 
+    // 【補足】worktree の Git 登録が正しいかを確認し、識別情報を JSON 文字列で返す。
+    // worktree の .git は "gitdir: <パス>" と書かれたファイルで、本体リポジトリの .git/worktrees/<名前> を指す。
+    // 次の 3 方向の参照が整合していることを確認する（どれかが差し替えられていれば不一致になる）:
+    //   1. worktree/.git → gitdir
+    //   2. gitdir/commondir → 共通 Git ディレクトリ（計画時と同じであること）、かつ gitdir がその worktrees/ 直下
+    //   3. gitdir/gitdir → worktree/.git（逆向き参照）
     private static String captureGitIdentity(Plan plan, JsonNode expected) {
         Path root = Path.of(plan.root());
         Path target = root.resolve(plan.worktreeRoot());
@@ -240,6 +286,7 @@ public final class SessionWorktreeGit implements SessionWorktreeOperations {
         }
     }
 
+    // 【補足】ストレージのルートと共通 Git ディレクトリが、計画時と同じ実体（識別情報）であることを要求する。
     public static void requireRoot(Plan plan) {
         if (!identity(Path.of(plan.root()), plan.rootIdentity()).equals(plan.rootIdentity())
                 || !identity(Path.of(plan.commonDirectory()), plan.commonIdentity()).equals(plan.commonIdentity())) {
@@ -247,6 +294,8 @@ public final class SessionWorktreeGit implements SessionWorktreeOperations {
         }
     }
 
+    // 【補足】検証済み識別情報の gitdir にある HEAD ファイルを直接読み、現在のブランチ名を返す
+    // （detached HEAD なら "HEAD"）。git コマンドを起動せずに済ませる。
     public static String currentBranch(String verifiedIdentity) {
         try {
             String head = regularText(Path.of(JSON.readTree(verifiedIdentity).get("gitdir").asText()).resolve("HEAD")).strip();
@@ -264,6 +313,10 @@ public final class SessionWorktreeGit implements SessionWorktreeOperations {
         return identity(path, expected == null ? null : expected.path(field).asText());
     }
 
+    // 【補足】パスのファイル識別情報を作る。シンボリックリンクや、実パス（toRealPath）と異なるパスは拒否する。
+    // macOS ではボリューム UUID を含む形式（MacOsHostIdentity.fileIdentity。"macos-volume/1:" で始まる）、
+    // それ以外では fileKey（Linux なら (dev=..,ino=..)）と作成時刻を連結した形式。
+    // macOS でも、比較対象が旧形式 "(dev=" なら旧形式で作る（アップグレード前の記録と比較するため）。
     private static String identity(Path path, String expected) {
         try {
             BasicFileAttributes stat = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
@@ -278,6 +331,11 @@ public final class SessionWorktreeGit implements SessionWorktreeOperations {
         }
     }
 
+    // 【補足】macOS 専用のオフライン再証明（re-attestation）。旧形式の識別情報（dev,ino 形式。dev 番号は
+    // 再起動等で変わりうる）で記録された worktree を、ボリューム UUID を含む新形式へ移行する。
+    // 保守用コマンド server/.../maintenance/WorkspaceIdentityReattestationMain から使われる。
+    // 手順: marker・ルート・共通ディレクトリ・completion・各アンカーが旧記録と一致することを確認し、
+    // 新形式の識別情報で更新した計画（plan）と識別情報（identity）を返す。
     public static Map<String, String> reattest(Plan plan, String savedIdentity, String volumeUuid) {
         if (!"Mac OS X".equals(System.getProperty("os.name")) || !volumeUuid.matches("[0-9a-f]{32}")) {
             throw error("worktree_identity_conflict", "Offline re-attestation requires a verified macOS volume.");
@@ -332,6 +390,8 @@ public final class SessionWorktreeGit implements SessionWorktreeOperations {
         requireLegacyAnchor(path, saved, volumeUuid);
     }
 
+    // 【補足】旧形式 "(dev=<16進>,ino=<数値>):<作成時刻>" の記録と現在の値を、dev 番号部分を無視して比較し、
+    // さらに現在のパスが指定ボリューム上にあることを確認する。
     private static void requireLegacyAnchor(Path path, String saved, String volumeUuid) {
         String legacy = identity(path, "(dev=");
         if (!saved.matches("\\(dev=[0-9a-f]+,ino=[0-9]+\\):.+")
@@ -348,6 +408,8 @@ public final class SessionWorktreeGit implements SessionWorktreeOperations {
         }
     }
 
+    // 【補足】リポジトリがストレージのルートそのものだと、.qwen-managed-worktrees/ がリポジトリ内に
+    // できてしまうため拒否する（ルートより下のプロジェクトを選ばせる）。
     private static void requireSeparateRepository(Path root, String repositoryRelative) {
         if (root.resolve(repositoryRelative).normalize().equals(root)) {
             throw error("worktree_layout_unsupported", "Select a project below the storage root so Session worktrees stay outside its repository.");
@@ -362,6 +424,7 @@ public final class SessionWorktreeGit implements SessionWorktreeOperations {
         return Path.of(plan.root()).resolve(CONTAINER).resolve(plan.worktreeId() + ".ready");
     }
 
+    // 【補足】新規作成のみ（CREATE_NEW。既存なら失敗）で書き込み、force(true) でディスクに確実に書き出す。
     private static void writeRecord(Path path, byte[] content) throws IOException {
         try (FileChannel channel = FileChannel.open(path, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
             ByteBuffer bytes = ByteBuffer.wrap(content);
@@ -372,6 +435,8 @@ public final class SessionWorktreeGit implements SessionWorktreeOperations {
         }
     }
 
+    // 【補足】worktree が存在しない（削除済み・未作成）なら true。ディレクトリはないのに Git の
+    // worktree 登録だけが残っている中途半端な状態はエラーにする。
     private boolean absent(Plan plan) {
         requireRoot(plan);
         Path target = Path.of(plan.root()).resolve(plan.worktreeRoot());
@@ -399,6 +464,7 @@ public final class SessionWorktreeGit implements SessionWorktreeOperations {
         }
     }
 
+    // 【補足】64KiB 以下の通常ファイル（リンクはたどらない）だけを文字列として読む。
     private static String regularText(Path path) throws IOException {
         if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) || Files.size(path) > 64 * 1024) {
             throw new IOException("Not a small regular file");
@@ -418,5 +484,6 @@ public final class SessionWorktreeGit implements SessionWorktreeOperations {
     public void close() {
         git.close();
     }
+    // 【補足】live が true の間だけ work を実行させる（ChildWorktreeGit に委譲）。
     public <T> T runWhileLive(BooleanSupplier live, Supplier<T> work) { return git.runWhileLive(live, work); }
 }

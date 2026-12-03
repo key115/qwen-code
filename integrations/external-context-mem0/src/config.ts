@@ -23,9 +23,24 @@ import type {
   ScopeLocation,
 } from './types.js';
 
+// 【補足】このファイルの役割: 検索用（v2 オンデマンド / v3 自動検索）設定の読み込みと、
+// 書き込み・削除用の設定読み込み（write-config.ts / delete-config.ts）でも共有する検証ヘルパー群。
+// 主な呼び出し元:
+//   - main.ts → loadRuntimeConfiguration()（v2）
+//   - auto-recall.ts → loadAutoRecallRuntimeConfiguration()（v3）
+//   - request-engine.ts → buildSearchUrl()
+// 設定の読み込み手順（loadConfiguration）:
+//   1. 環境変数 QWEN_EXTERNAL_CONTEXT_MEM0_CONFIG からインスタンスファイルの絶対パスを得る
+//   2. インスタンスファイルを読み、JSON Schema（ajv）で形を検証
+//   3. dialectPath のダイアレクトファイルを読み、同様に検証
+//   4. URL・パス・GET/POST の整合性・scope の有無を意味的に検証
+//   5. 最後に資格情報を環境変数から読む（設定がすべて正しいと分かってから秘密情報に触れる）
+
+// 【補足】設定ファイルのパスを渡す環境変数名と、設定ファイルの最大サイズ（64 KiB）。
 const CONFIG_ENV = 'QWEN_EXTERNAL_CONTEXT_MEM0_CONFIG';
 const MAX_CONFIG_BYTES = 64 * 1024;
 
+// 【補足】オンデマンド検索（v2）用の実行時設定を読み込む。options.env はテスト用の差し替え口。
 export async function loadRuntimeConfiguration(
   options: { env?: NodeJS.ProcessEnv } = {},
 ): Promise<RuntimeConfiguration> {
@@ -33,6 +48,9 @@ export async function loadRuntimeConfiguration(
   return loadConfiguration(env, parseInstanceConfig);
 }
 
+// 【補足】自動検索（v3）用の実行時設定を読み込む。通常の読み込みに加えて、repositoryRoot を
+// realpath で正規化した値に差し替える（シンボリックリンク経由でも正しく配下判定できるように）。
+// スプレッド構文 `{ ...runtime, instance: {...} }` で、元のオブジェクトを変更せずに一部だけ置き換えたコピーを作る。
 export async function loadAutoRecallRuntimeConfiguration(
   options: { env?: NodeJS.ProcessEnv } = {},
 ): Promise<AutoRecallRuntimeConfiguration> {
@@ -50,6 +68,8 @@ export async function loadAutoRecallRuntimeConfiguration(
   };
 }
 
+// 【補足】v2 / v3 共通の読み込み処理。ジェネリクス `<T extends ...>` で、渡したパーサー（parseInstance）に応じて
+// 戻り値の instance の型が InstanceConfigV2 か InstanceConfigV3 に決まる（Java の境界付き型パラメータと同じ考え方）。
 async function loadConfiguration<T extends InstanceConfigV2 | InstanceConfigV3>(
   env: NodeJS.ProcessEnv,
   parseInstance: (value: unknown) => T,
@@ -79,6 +99,13 @@ async function loadConfiguration<T extends InstanceConfigV2 | InstanceConfigV3>(
   };
 }
 
+// 【補足】設定ファイルを安全に読んで JSON として返す。手順:
+//   1. O_NONBLOCK 付きで open（FIFO などの特殊ファイルで open がブロックし続けるのを防ぐ）
+//   2. 開いたファイルが通常ファイルか確認（stat ではなく開いたハンドルで確認するので、確認と読み込みの間に
+//      ファイルを差し替えられる TOCTOU 問題を避けられる）
+//   3. 上限 + 1 バイトのバッファに読み込む。上限を超えて読めたら「大きすぎる」と判定できる
+//   4. JSON.parse
+// エラーメッセージにはパスを含めず、kind（instance / dialect）だけを含める。
 export async function readConfigFile(
   path: string,
   kind: 'instance' | 'dialect',
@@ -87,6 +114,8 @@ export async function readConfigFile(
   let file: FileHandle | undefined;
   try {
     // A blocked FIFO open can outlive even the Hook's explicit process exit.
+    // ブロックした FIFO の open は、フックが明示的に process.exit() した後でさえ生き残ることがある。
+    // 【補足】`constants.O_NONBLOCK ?? 0` は、O_NONBLOCK が定義されていない OS（Windows）では 0 を使う指定。
     file = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
     if (!(await file.stat()).isFile()) throw new Error('Not a regular file.');
     source = Buffer.allocUnsafe(MAX_CONFIG_BYTES + 1);
@@ -123,6 +152,7 @@ export async function readConfigFile(
   }
 }
 
+// 【補足】JSON Schema だけでは表せない、インスタンスとダイアレクトの組み合わせの検証。
 function validateInstance(
   instance: InstanceConfigV2 | InstanceConfigV3,
   dialect: DialectV1,
@@ -134,6 +164,9 @@ function validateInstance(
   validateScope(instance, dialect);
 }
 
+// 【補足】endpoint.origin を検証する。ユーザー名/パスワード・クエリ・フラグメント・パス付きは拒否。
+// HTTPS は常に許可、HTTP は allowInsecureHttp が true のときだけ許可（本体 external-context と違い、
+// ループバックでも明示的な許可が必要）。write-config.ts / delete-config.ts からも使われる。
 export function validateEndpoint(instance: InstanceConfigBase): void {
   let origin: URL;
   try {
@@ -160,6 +193,9 @@ export function validateEndpoint(instance: InstanceConfigBase): void {
   throw new ConfigurationError('Mem0 extension endpoint is invalid.');
 }
 
+// 【補足】静的な URL パス（basePath やダイアレクトの API パス）を検証する。
+// "/" 始まりで、"//"・?・#・バックスラッシュ・%・制御文字・"." / ".." セグメントを含まないこと。
+// URL の正規化やエンコードで意図しないパスにアクセスするのを防ぐ。allowEmpty は空文字を許すか（basePath 用）。
 export function validateStaticPath(path: string, allowEmpty: boolean): void {
   if (path === '' && allowEmpty) return;
   if (
@@ -185,6 +221,7 @@ function hasControlCharacter(value: string): boolean {
   });
 }
 
+// 【補足】GET の検索では本文を送らないため、query や scope の置き場所に json / json.filters を使えない。
 function validateDialectSemantics(dialect: DialectV1): void {
   if (dialect.search.method !== 'GET') return;
   const locations = [
@@ -207,6 +244,8 @@ function validateScope(
   requireScopeValue(instance.scope.appId, dialect.search.appIdLocation);
 }
 
+// 【補足】repositoryRoot を検証・正規化する。絶対パスで、realpath 後に存在するディレクトリであり、
+// ファイルシステムのルート（/ など）ではないこと。ルートを許すと「どこでも対象」になってしまうため拒否する。
 export async function resolveRepositoryRoot(value: string): Promise<string> {
   if (!isAbsolute(value)) {
     throw new ConfigurationError('Mem0 extension repository root is invalid.');
@@ -228,6 +267,9 @@ export async function resolveRepositoryRoot(value: string): Promise<string> {
   }
 }
 
+// 【補足】candidate（cwd など）が repositoryRoot と同じかその配下かを判定する。
+// realpath でシンボリックリンクを解決してから path.relative で比較するので、リンク経由でリポジトリ外へ
+// 抜ける（symlink escape）ケースも配下外と判定される。エラー時は false（安全側）。
 export async function isWithinRepository(
   repositoryRoot: string,
   candidate: string,
@@ -248,6 +290,9 @@ export async function isWithinRepository(
   }
 }
 
+// 【補足】scope の値と置き場所の整合性を確認する。
+// 「location が omit」と「値が無い」が一致していれば OK（omit なら値は不要、omit 以外なら値が必須）。
+// 例: userIdLocation が 'json.filters' なのに scope.userId が無い → エラー。
 export function requireScopeValue(
   value: string | undefined,
   location: ScopeLocation,
@@ -256,6 +301,8 @@ export function requireScopeValue(
   throw new ConfigurationError('Mem0 extension scope is invalid.');
 }
 
+// 【補足】必須の環境変数を読む。未設定・空白のみ・`${NAME}` のまま（展開されていないプレースホルダー）を拒否。
+// 値自体は trim せずにそのまま返す。エラーメッセージは変数名を含まない固定文言。
 export function readRequiredEnvironment(
   env: NodeJS.ProcessEnv,
   name: string,
@@ -270,6 +317,8 @@ export function readRequiredEnvironment(
   return value;
 }
 
+// 【補足】検索 API の URL を組み立てる: origin + basePath（末尾 / を除去）+ ダイアレクトの search.path。
+// 例: "https://memory.example.com" + "/api" + "/memories/search" → https://memory.example.com/api/memories/search
 export function buildSearchUrl(
   instance: InstanceConfigV2 | InstanceConfigV3,
   dialect: DialectV1,

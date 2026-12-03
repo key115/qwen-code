@@ -17,6 +17,10 @@ import { useState, useCallback, useRef, useEffect } from 'react';
 // 指定時間後に自動で null に戻る状態を管理するフック。
 // 一時的な UI メッセージ、ヒント、警告などに使う。
 // showMessage の第 2 引数に persist を渡すと、自動消去のタイマーを開始せず、明示的に置き換えるまで表示を保つ。
+// 【補足】このファイルの役割: 上記フックの定義のみ。呼び出し元は ui/AppContainer.tsx
+// （キュー操作のエラーメッセージ、展開ヒントの一時表示など）。
+// 戻り値は [現在のメッセージ, 表示関数] のタプル。表示関数に null を渡すと即座に消える。
+// 新しいメッセージを出すたびに前のタイマーを解除するので、連続で呼んでも最後のメッセージから数えて消える。
 export function useTimedMessage<T>(durationMs: number) {
   const [message, setMessage] = useState<T | null>(null);
   const timeoutRef = useRef<NodeJS.Timeout | null>(null);
@@ -37,6 +41,7 @@ export function useTimedMessage<T>(durationMs: number) {
     [durationMs],
   );
 
+  // 【補足】アンマウント時に未実行のタイマーを解除する（破棄後に setMessage が呼ばれるのを防ぐ）。
   useEffect(
     () => () => {
       if (timeoutRef.current) {

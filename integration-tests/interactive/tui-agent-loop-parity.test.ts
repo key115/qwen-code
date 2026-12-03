@@ -14,7 +14,30 @@
  * nightly legs export them and InteractiveSession forwards them into the
  * isolated child env. Scenarios with an expected screen message check for it
  * in each run. Full screens repaint on timers and are not compared.
+ *
+ * 日本語
+ * `QWEN_E2E_RENDERER` で選ばれた TUI（Ink または OpenTUI）で、台本どおりの各シナリオを
+ * `QWEN_CODE_ENABLE_UNIFIED_AGENT_LOOP` を `0` と `1` に固定した 2 回ずつ実行し、
+ * 両者がモデルへ同じリクエストを送り、同じセッション記録を残すことを確認する。
+ * さらに `QWEN_CODE_ENABLE_EVENT_BUS_AGENT_LOOP` も有効にした 3 回目を実行し、
+ * 共有ループ（shared loop）の実行結果と一致しなければならない。
+ * nightly のジョブはこれらのスイッチを環境変数として export しており、InteractiveSession が
+ * 隔離された子プロセスの env にも転送するため、各実行（arm）でスイッチを明示的に固定している。
+ * 画面に出るべきメッセージがあるシナリオは各実行でそれを確認する。
+ * 画面全体はタイマーで再描画されるため比較しない。
  */
+
+// 【補足】このファイルの役割: 「エージェントループ（モデル呼び出し → ツール実行 → 結果を返して再呼び出し、
+// の繰り返し）」の新旧実装が、TUI から見て完全に同じ振る舞いをすることを E2E で保証するパリティ
+// （parity = 同等性）テスト。
+// - current: 従来のループ（UNIFIED=0）
+// - shared : 共有エージェントループ（UNIFIED=1）。packages/cli/src/ui/hooks/shared-loop-round.ts 等が使われる
+// - kernel : 共有ループ + イベントバス・カーネル（EVENT_BUS=1）
+// 偽の OpenAI 互換サーバー（../fake-openai-server.ts）がモデルの応答を台本どおり返し、受け取った
+// リクエストを記録する。3 回の実行で「送ったリクエスト」「チャット記録（.jsonl）」を正規化（normalize）して
+// 比較し、差があれば新実装のリグレッションとみなす。
+// また CLI のデバッグログに出る "model round on the shared agent loop" などの行を数え、
+// 本当に新しいループ経路を通ったか（設定が効いていたか）も確認する。
 
 import {
   existsSync,
@@ -39,85 +62,128 @@ import { pickE2eRenderer } from '../renderer-matrix.js';
 import { IS_CONTAINER_SANDBOX, readDebugLogs } from '../test-helper.js';
 import { InteractiveSession } from './interactive-session.js';
 
+// 【補足】JSON をパースした任意のオブジェクト。Java でいう Map<String, Object> に相当する。
 type JsonObject = Record<string, unknown>;
 
+// 【補足】1 つのテストシナリオの台本。「何を入力し、モデル（偽サーバー）がどう答え、
+// 結果として何回リクエストが飛ぶべきか」をまとめて宣言する。`?` 付きのプロパティは省略可能
+// （Java の Optional に近いが、未指定時は undefined になる）。
 interface Scenario {
   name: string;
+  // 【補足】TUI に順番に入力するプロンプト。
   prompts: string[];
-  /** Files to create in the workspace, by relative path. */
+  /** Files to create in the workspace, by relative path. （ワークスペースに作成するファイル。キーは相対パス） */
   files?: Record<string, string>;
+  // 【補足】ホームの settings.json にマージする追加設定（フック設定など）。
   settings?: JsonObject;
-  /** The approval mode; YOLO by default. */
+  /** The approval mode; YOLO by default. （承認モード。省略時は YOLO＝ツールを確認なしで実行） */
   approvalMode?: 'default';
-  /** Answers each tool approval the prompt asks for, in order. */
+  /** Answers each tool approval the prompt asks for, in order. （プロンプトが求めるツール承認ダイアログに、順番どおりに答える） */
   approvals?: Array<{
     answer: 'allow' | 'deny';
     /**
      * Evidence the answer took effect, in place of watching the dialog
      * close: a renderer that paints the close and the next approval's
      * entrance in one frame never shows the gap between them.
+     *
+     * 日本語
+     * 回答が反映されたことを示す証拠。ダイアログが閉じるのを画面で待つ代わりに使う。
+     * レンダラーによっては「閉じる」描画と「次の承認ダイアログの表示」を 1 フレームで描くため、
+     * その間の「何も出ていない瞬間」を画面から観測できないことがある。
+     * 【補足】例えば「ファイルが実際に書き込まれたか」をワークスペースで確認する関数を渡す。
      */
     settled?: (workspace: string) => boolean;
   }>;
-  /** Presses Esc once this text is on screen. */
+  /** Presses Esc once this text is on screen. （このテキストが画面に出たら Esc を押す＝実行中ツールのキャンセル） */
   cancelOn?: string;
-  /** Disconnects the first response once this text is visible. */
+  /** Disconnects the first response once this text is visible. （このテキストが見えたら最初の応答の接続を切断する） */
   disconnectOn?: string;
-  /** Submits `input` once `on` is on screen, while the turn runs. */
+  /** Submits `input` once `on` is on screen, while the turn runs. （ターン実行中、`on` が画面に出たら `input` を送信する＝入力のキューイング） */
   queue?: { on: string; input: string };
-  /** Presses Ctrl+Y this many times after the prompt, each after a turn. */
+  /** Presses Ctrl+Y this many times after the prompt, each after a turn. （プロンプト後、ターンが終わるたびに Ctrl+Y（再試行）をこの回数押す） */
   retries?: number;
   /**
    * Wait for turns started by the session after the prompts, such as Goal
    * continuations, background notifications, cron fires and teammate reports.
    * These scenarios run only on Ink and wait until all `requests` are sent.
+   *
+   * 日本語
+   * プロンプトの後にセッション自身が始めるターン（Goal の継続、バックグラウンド処理の通知、
+   * cron の発火、チームメイトからの報告など）を待つ。
+   * このシナリオは Ink でのみ実行し、`requests` 件すべてが送られるまで待つ。
    */
   laterTurns?: boolean;
-  /** Environment for the TUI, over the suite's. */
+  /** Environment for the TUI, over the suite's. （TUI に渡す環境変数。スイート共通の値を上書きする） */
   env?: Record<string, string>;
   /**
    * The reply to a request that does not stream, such as a Goal check;
    * `undefined` leaves it to the suite's.
+   *
+   * 日本語
+   * ストリーミングしないリクエスト（Goal の達成判定など）への応答。
+   * `undefined` を返すとスイート既定の応答（メモリ選択の空 JSON）に任せる。
    */
   sideReply?: (body: JsonObject) => FakeOpenAIResponse | undefined;
-  /** The requests that do not stream each run must send, when checked. */
+  /** The requests that do not stream each run must send, when checked. （各実行が送るべき非ストリーミングリクエスト数。指定時のみ検査） */
   sideRequests?: number;
-  /** What else differs per run in this scenario. */
+  /** What else differs per run in this scenario. （このシナリオで実行ごとに変わる値＝比較から除外するもの） */
   volatile?: Volatile;
   /**
    * For requests from more than one agent, whose order across agents varies
    * from run to run: which agent sent a request. Each agent's requests are
    * compared in the order it sent them.
+   *
+   * 日本語
+   * 複数エージェント（リーダーとサブエージェントなど）がリクエストを送る場合、エージェント間の
+   * 順序は実行ごとに入れ替わり得る。そこで各リクエストの送り主を判定する関数を渡し、
+   * エージェントごとに送信順で比較する。
    */
   agent?: (messages: JsonObject[]) => string;
-  /** The model requests each run must send, retries included. */
+  /** The model requests each run must send, retries included. （各実行が送るべきモデルリクエスト数。再試行分も含む） */
   requests: number;
   /**
    * The model rounds the TUI sends; a retry or a Stop-hook continuation runs
    * inside its round.
+   *
+   * 日本語
+   * TUI が送るモデルラウンド（round）数。再試行や Stop フックによる継続は同じラウンド内で行われるので、
+   * requests より少なくなることがある。
    */
   rounds: number;
-  /** The tool batches the TUI runs, one per round that calls tools. */
+  /** The tool batches the TUI runs, one per round that calls tools. （TUI が実行するツールバッチ数。ツールを呼ぶラウンドごとに 1 つ） */
   batches: number;
-  /** The tool batches its subagents run. */
+  /** The tool batches its subagents run. （サブエージェントが実行するツールバッチ数） */
   subagentBatches?: number;
   /**
    * Text both runs must show at the end, for a scenario that sends and
    * records nothing.
+   *
+   * 日本語
+   * 何も送らず何も記録しないシナリオ用に、両方の実行が最後に画面へ表示すべきテキスト。
    */
   shows?: string;
-  /** Text both runs' session records must contain. */
+  /** Text both runs' session records must contain. （両方の実行のセッション記録に含まれるべきテキスト） */
   recorded?: string;
-  /** Text both runs' model requests must contain. */
+  /** Text both runs' model requests must contain. （両方の実行のモデルリクエストに含まれるべきテキスト） */
   sent?: string;
   /**
    * An intended difference on OpenTUI, listed in the design doc: text only
    * the run with the setting on sends, in place of comparing the runs.
+   *
+   * 日本語
+   * OpenTUI での意図的な差分（設計ドキュメントに記載）。設定を有効にした実行だけが送るテキストで、
+   * これを指定したシナリオは OpenTUI では実行同士の比較の代わりにこの有無を確認する。
    */
   openTuiSends?: string;
   /**
    * The model's reply to a streaming request, from its message history;
    * `index` counts this run's streaming requests, retries included.
+   *
+   * 日本語
+   * ストリーミングリクエストに対するモデルの応答を、メッセージ履歴から決める関数。
+   * `index` はこの実行で何番目のストリーミングリクエストか（再試行も含めて数える）。
+   * 【補足】戻り値は Promise でもよい。チームメイトのシナリオでは、リーダー側の記録を待ってから
+   * 応答することで、実行ごとに応答順がぶれないようにしている。
    */
   reply: (
     messages: JsonObject[],
@@ -126,27 +192,31 @@ interface Scenario {
   ) => FakeOpenAIResponse | Promise<FakeOpenAIResponse>;
 }
 
+// 【補足】実行ごとに値が変わる（比較すると必ず差が出てしまう）部分の指定。normalize() で使う。
 interface Volatile {
-  /** Fields to leave out. */
+  /** Fields to leave out. （比較から取り除くフィールド名） */
   keys?: string[];
-  /** Text to replace, applied to the JSON text. */
+  /** Text to replace, applied to the JSON text. （置換するテキスト。JSON 文字列に対して [正規表現, 置換後] を適用する） */
   text?: Array<[RegExp, string]>;
 }
 
+// 【補足】1 回の実行（arm）で集めた結果。run() が返し、テスト本体で 3 回分を比較する。
 interface Run {
+  // 【補足】正規化済みのストリーミングリクエスト（モデルラウンド）の本文。
   requests: unknown[];
-  /** The requests that do not stream, such as a Goal check. */
+  /** The requests that do not stream, such as a Goal check. （ストリーミングしないリクエスト。Goal の判定など） */
   sideRequests: unknown[];
+  // 【補足】正規化済みのセッション記録（chats/*.jsonl の各行）。
   records: unknown[];
-  /** The screen after the last prompt. */
+  /** The screen after the last prompt. （最後のプロンプト後の画面） */
   screen: string;
-  /** How many model rounds the debug log says ran on the shared loop. */
+  /** How many model rounds the debug log says ran on the shared loop. （デバッグログ上、共有ループで実行されたモデルラウンド数） */
   sharedRounds: number;
-  /** How many tool batches the debug log says ran on the shared loop. */
+  /** How many tool batches the debug log says ran on the shared loop. （デバッグログ上、共有ループで実行されたツールバッチ数） */
   sharedBatches: number;
-  /** How many subagent tool batches the debug log says ran on it. */
+  /** How many subagent tool batches the debug log says ran on it. （同じく共有ループ上のサブエージェントのツールバッチ数） */
   sharedSubagentBatches: number;
-  /** How many model rounds the debug log says ran on the event-bus kernel. */
+  /** How many model rounds the debug log says ran on the event-bus kernel. （デバッグログ上、イベントバス・カーネルで実行されたモデルラウンド数） */
   kernelRounds: number;
 }
 
@@ -156,6 +226,14 @@ interface Run {
  * every mocked turn several-fold — the teammate case measured ~395s under
  * contention (#18119) — so the ceiling leaves room for three arms of the
  * later-turns chain below.
+ *
+ * 日本語
+ * ルートの設定にある `retry: 2` のままだと、停滞（stall）したときに TUI セッション 2 つ分を丸ごと
+ * やり直すことになり、必須ゲート（CI の required チェック）でのコストが 3 倍になる。
+ * 負荷の高い共有ホストではモックしたターンも数倍遅くなる（チームメイトのケースは競合下で
+ * 約 395 秒かかった実測がある、#18119）ので、タイムアウト上限は後述の「後続ターン」の連鎖を
+ * 3 つの実行（arm）分こなせる余裕を持たせている。
+ * 【補足】vitest の it() に渡すオプション。retry=0 で自動再実行を禁止し、1 ケース 10 分まで許す。
  */
 const PARITY_CASE_OPTIONS = { retry: 0, timeout: 600_000 };
 
@@ -168,10 +246,21 @@ const PARITY_CASE_OPTIONS = { retry: 0, timeout: 600_000 };
  * stay strictly above this ceiling so a leader slow to record its waiting
  * answer reaches the gate, not the harness, first; a leader stalled before
  * that answer is sent never enters the gate.
+ *
+ * 日本語
+ * ヘルパー用ゲート（後述のチームメイトシナリオで、ヘルパーの応答をリーダーの記録が出るまで止める仕組み）
+ * の上限時間。これは「遅いが生きている」リーダーへの耐性強化であり、#18027 の根本修正ではない。
+ * 上限を超えると偽サーバーは 500 を返し、CLI の再試行でリクエストが 1 件増えるため、
+ * 厳密なリクエスト数の比較で失敗する。ただし再送（resend）は期限なしでその件数を増やしてしまう。
+ * サーバーはハンドラーを await してヘッダーを書く前にリクエストを数えるからである。
+ * 外側の待機（TURN_BUDGET）はこの上限より厳密に長くしておく必要がある。そうすれば、
+ * 待機中の返答を記録するのが遅いリーダーは、テストハーネスより先にゲートの上限に達する。
+ * なお、その返答を送る前に止まったリーダーはそもそもゲートに入らない。
  */
 const HELPER_GATE_BUDGET = 90_000;
 
-/** Above the gate, under the SDK's 120 s request timeout (DEFAULT_TIMEOUT). */
+/** Above the gate, under the SDK's 120 s request timeout (DEFAULT_TIMEOUT). （ゲートより長く、SDK のリクエストタイムアウト 120 秒（DEFAULT_TIMEOUT）より短い） */
+// 【補足】1 ターン分のリクエスト完了を待つ上限（後述の turnEnds() で使う）。
 const TURN_BUDGET = HELPER_GATE_BUDGET + 15_000;
 
 /**
@@ -179,14 +268,29 @@ const TURN_BUDGET = HELPER_GATE_BUDGET + 15_000;
  * notification, a cron fire — start after the prompt's turn settled, so this
  * wait carries their whole chain on a starved host (#18119). It runs once per
  * arm; the case ceiling above covers three of them.
+ *
+ * 日本語
+ * セッション自身が始める後続ターン（リーダーへのチームメイト報告、通知、cron の発火など）は
+ * プロンプトのターンが落ち着いた後に始まるので、この待機は負荷の高いホスト上でもその連鎖全体を
+ * カバーする（#18119）。実行（arm）ごとに 1 回走り、上のケース上限は 3 回分をカバーしている。
  */
 const LATER_TURN_BUDGET = 150_000;
 
-/** What the TUI logs for each model round it sends on the shared loop. */
+/** What the TUI logs for each model round it sends on the shared loop. （共有ループでモデルラウンドを送るたびに TUI がデバッグログへ出す文字列） */
+// 【補足】この文字列の出現回数を数えて Run.sharedRounds とする。CLI 側の出力元は
+// packages/cli/src/ui/hooks/shared-loop-round.ts など。文言を変えるとこのテストが壊れる。
 const SHARED_ROUND_LOG = 'model round on the shared agent loop';
 /**
  * Match the adapter's execution marker against the prompt IDs of the TUI's
  * own rounds; a subagent logs its rounds without "model round".
+ *
+ * 日本語
+ * アダプターの実行マーカー（`[EVENT_BUS] ... runAgentLoopOnBus started`）を、TUI 自身のラウンドの
+ * プロンプト ID と突き合わせる。サブエージェントは "model round" を付けずにラウンドをログするので、
+ * こうすることで TUI 本体のラウンドだけを数えられる。
+ * 【補足】手順:
+ *   1. "model round on the shared agent loop (prompt <ID>)" から TUI 本体のプロンプト ID を集める。
+ *   2. "runAgentLoopOnBus started ... (prompt <ID>)" のうち、ID が 1. に含まれるものだけを数える。
  */
 function countKernelRounds(debugLog: string): number {
   const promptIds = new Set(
@@ -203,17 +307,20 @@ function countKernelRounds(debugLog: string): number {
     ),
   ).filter(([, promptId]) => promptIds.has(promptId)).length;
 }
-/** The first option of a tool approval. */
+/** The first option of a tool approval. （ツール承認ダイアログの最初の選択肢。ダイアログ表示の判定に使う） */
 const APPROVAL_PROMPT = 'Yes, allow once';
 
-/** What the TUI logs for each tool batch it runs on the shared loop. */
+/** What the TUI logs for each tool batch it runs on the shared loop. （共有ループでツールバッチを実行するたびに TUI が出すログ文字列） */
 const SHARED_BATCH_LOG = 'tool batch on the shared agent loop';
-/** What a subagent logs for each tool batch it runs on the shared loop. */
+/** What a subagent logs for each tool batch it runs on the shared loop. （サブエージェントが共有ループでツールバッチを実行するたびに出すログ） */
 const SHARED_SUBAGENT_BATCH_LOG =
   /subagent \S+ round \d+ tool batch on the shared loop/g;
 
 const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
 
+// 【補足】check() が true を返すまで 100ms 間隔でポーリングする汎用の待機関数。
+// timeout を過ぎたら reason（と context() があれば現在の画面など）を含むエラーを投げる。
+// 画面描画やファイル書き込みは非同期に起きるため、固定 sleep ではなくこの「条件待ち」を使う。
 async function until(
   check: () => boolean | Promise<boolean>,
   reason: string,
@@ -228,6 +335,7 @@ async function until(
   }
 }
 
+// 【補足】ディレクトリ配下の全ファイルのパスを再帰的に列挙する（セッション記録 .jsonl を探すのに使う）。
 function files(directory: string): string[] {
   return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
     const file = join(directory, entry.name);
@@ -235,15 +343,20 @@ function files(directory: string): string[] {
   });
 }
 
+// 【補足】UUID 形式のランダム ID。実行ごとに変わるので normalize() で <ID> に置き換える。
 const RANDOM_ID =
   /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
 
 // The startup context's date, in `formatDateForContext`'s format. Runs that
 // straddle midnight render it a day apart.
+// 起動時コンテキストに含まれる日付（`formatDateForContext` の書式）。
+// 日付をまたいで実行されると 2 つの実行で 1 日ずれるため、<DATE> に置き換えて比較する。
 const CONTEXT_DATE =
   /\b(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (?:January|February|March|April|May|June|July|August|September|October|November|December) \d{1,2}, \d{4}\b/g;
 
 // Fields that differ between two runs of the same scenario.
+// 同じシナリオでも 2 回の実行で必ず値が変わるフィールド（ID、時刻、所要時間、作業ディレクトリなど）。
+// 【補足】normalize() はこれらのキーを JSON から取り除いてから比較する。
 const VOLATILE_KEYS = new Set([
   'uuid',
   'parentUuid',
@@ -259,18 +372,26 @@ const VOLATILE_KEYS = new Set([
   'endedAt',
   'event.timestamp',
   // When a write backed up the file it replaced.
+  // 書き込み時に、置き換えた元ファイルをバックアップした時刻。
   'backupTime',
   // A shell command's process.
+  // シェルコマンドのプロセス ID。
   'pid',
 ]);
 
 // Timings, such as the telemetry recorded with each response.
+// 各応答と一緒に記録されるテレメトリなどの所要時間。末尾が `_ms` / `Ms` のキーはすべて除外する。
 const TIMING_KEY = /(_ms|Ms)$/;
 
 // The sizes of a shell result's text. normalize() cannot recover them from
 // the normalized text: the kernel picks the process id's width, which sets
 // them, and the token estimates are ceilings of the same lengths, so they
 // step with it too.
+// シェル結果テキストのサイズ類。normalize() でテキストを正規化しても、これらの値は元に戻せない。
+// OS カーネルが決めるプロセス ID の桁数でテキスト長が決まり、トークン推定値も同じ長さの切り上げ
+// （ceil）なので、桁数に連動して変わってしまう。
+// 【補足】例: pid が 99 と 100 では 1 文字違うので content_length も 1 違う。
+// この配列はシェルを使うシナリオだけが Volatile.keys に指定する（全シナリオで消すと検出力が落ちるため）。
 const SHELL_SIZE_VOLATILE_KEYS = [
   'content_length',
   'raw_content_length',
@@ -280,6 +401,8 @@ const SHELL_SIZE_VOLATILE_KEYS = [
 
 // The background shell scenario's launch text also names its task id, its
 // process and the project's runtime directory.
+// バックグラウンドシェルのシナリオでは、起動メッセージにタスク ID・プロセス ID・
+// プロジェクトのランタイムディレクトリ（/tmp/<ハッシュ>/）も含まれるため、それらも置換する。
 const BACKGROUND_SHELL_VOLATILE: Volatile = {
   keys: SHELL_SIZE_VOLATILE_KEYS,
   text: [
@@ -291,16 +414,23 @@ const BACKGROUND_SHELL_VOLATILE: Volatile = {
 
 // The queued-input scenario runs a foreground shell, whose result names its
 // process group and so carries the same size fields.
+// 入力キューイングのシナリオはフォアグラウンドのシェルを実行し、その結果にはプロセスグループ ID が
+// 含まれるので、同じサイズ系フィールドを除外する。
 const FOREGROUND_SHELL_VOLATILE: Volatile = {
   keys: SHELL_SIZE_VOLATILE_KEYS,
 };
 
+// 【補足】日付のリマインダー（system-reminder）。日付をまたぐと内容や有無が変わり得るので、
+// modelRequests() でリクエスト本文から取り除いてから比較する。
 const DATE_REMINDER =
   /^<system-reminder>\n(?:Today's date is |The date has changed since earlier in this conversation\. )/;
 
+// 【補足】履歴中のツール結果（role: 'tool'）の件数。偽モデルの reply() は
+// 「何回ツールを返したか」でラウンドの進み具合を判断し、次に返す内容を決める。
 const toolResults = (messages: JsonObject[]) =>
   messages.filter((message) => message['role'] === 'tool').length;
 
+// 【補足】ユーザー発話の件数（system-reminder だけのメッセージは除く）。何番目の質問かの判定に使う。
 const userTurns = (messages: JsonObject[]) =>
   messages.filter(
     (message) =>
@@ -315,6 +445,15 @@ const isDateReminder = (part: unknown) =>
 /**
  * `dir` is the workspace; `scratch`, which holds it, is the run's home;
  * `volatile`, what else differs per run in the scenario.
+ *
+ * 日本語
+ * `dir` はワークスペース、`scratch` はそれを含む実行ごとのホーム、`volatile` はこのシナリオで
+ * 実行ごとに変わるその他の値。
+ * 【補足】2 回の実行結果を `toEqual` で比較できるよう、実行ごとに変わる部分を消す関数。手順:
+ *   1. 値を JSON 文字列にし、ワークスペース/スクラッチのパスを <DIR>/<SCRATCH> に、UUID を <ID> に、
+ *      日付を <DATE> に、PGID を <PGID> に置換する。
+ *   2. シナリオ固有の置換（volatile.text）を順に適用してから JSON.parse で戻す。
+ *   3. オブジェクトを再帰的にたどり、VOLATILE_KEYS・volatile.keys・時間系キー（TIMING_KEY）を取り除く。
  */
 function normalize(
   value: unknown,
@@ -333,6 +472,7 @@ function normalize(
         .replace(RANDOM_ID, '<ID>')
         .replace(CONTEXT_DATE, '<DATE>')
         // A shell command's result names its process group.
+        // シェルコマンドの結果にはプロセスグループ ID が含まれる。
         .replace(/Process Group PGID: \d+/g, 'Process Group PGID: <PGID>'),
     ),
   );
@@ -356,7 +496,11 @@ function normalize(
   return strip(replaced);
 }
 
+// 【補足】normalize() 自体の単体テスト。パリティ比較は normalize() に依存するので、
+// 「消しすぎて本物の差分を見逃す」「消し足りず偶然の差で失敗する」の両方が起きないことを確認する。
+// TUI を起動しないので、コンテナサンドボックスでも実行される。
 describe('normalize', () => {
+  // 【補足】起動時コンテキスト（日付入りの system-reminder）を含むリクエストを模したデータ。
   const startupContext = (today: string) => ({
     messages: [
       {
@@ -370,6 +514,7 @@ describe('normalize', () => {
     ],
   });
 
+  // 【補足】日付だけが違う 2 つのリクエストが同一とみなされること（日付をまたぐ実行への対策）を確認する。
   it('normalizes the date the startup context renders', () => {
     expect(
       normalize(
@@ -391,6 +536,15 @@ describe('normalize', () => {
   // differ between the two parity runs even after the pid text is normalized.
   // The recorded failure sat where both ceilings coincide; a pid one digit
   // wider diverges only when the shorter text's length is a multiple of four.
+  //
+  // 日本語
+  // バックグラウンドシェルの起動メッセージにはプロセス ID が含まれ、その桁数は OS カーネルが決める。
+  // そのため pid の文字列を正規化しても、テレメトリ記録に入るそのテキストのバイト数・トークン数は
+  // 2 回のパリティ実行で異なってしまう。実際に記録された失敗は 2 つの切り上げ値が一致する位置で起きた。
+  // pid が 1 桁長いとき差が出るのは、短い方のテキスト長が 4 の倍数のときだけである。
+  // 【補足】トークン推定は ceil(長さ / 4) なので、長さが 4 の倍数 → +1 で初めて値が変わる。
+  // つまり普段はたまたま一致して見逃され、まれに失敗する「フレーキー」の原因になっていた。
+  // このテストは長さが 4 の倍数になる pid=99 と 100 を使い、その境界を確実に再現する。
   it('normalizes a byte count derived from a process id', () => {
     const launchText = (pid: number) =>
       'Background shell started.\n' +
@@ -450,9 +604,11 @@ describe('normalize', () => {
       );
 
     // Both ceilings step only when the shorter text is a multiple of four.
+    // 2 つの切り上げ値がずれるのは、短い方のテキスト長が 4 の倍数のときだけ（前提条件の確認）。
     expect(launchText(99).length % 4).toBe(0);
     expect(normalized(99)).toEqual(normalized(100));
     // The notification and the answer the scenario asserts still compare.
+    // シナリオが検査する通知とその内容は、正規化後も比較できる形で残っている。
     const [message] = normalized(99) as Array<{
       message: { content: Array<{ text: string }> };
     }>;
@@ -460,13 +616,17 @@ describe('normalize', () => {
       'Background shell bg_<ID> (pid <PID>) completed.\nThe job is done.',
     );
     // The runtime directory stays a directory in the launch text's paths.
+    // 起動メッセージ中のパスで、ランタイムディレクトリは置換後もディレクトリの形を保つ。
     expect(JSON.stringify(normalized(99))).toContain(
       '/tmp/<HASH>/bg_<ID>.output',
     );
     // A real content difference still compares unequal.
+    // 本物の内容の違い（ジョブ結果が違う）は、正規化しても不一致として検出される。
     expect(normalized(99)).not.toEqual(normalized(100, 'The job failed.'));
     // The counts stay comparable outside this scenario, where no launch text
     // derives them from a pid.
+    // 起動メッセージから pid 由来の長さが生じないこのシナリオ以外では、件数フィールドは
+    // 消されずに比較対象として残る（volatile を指定しなければ値はそのまま）。
     const plain = normalize(record(99), '/workspace', '/scratch') as {
       systemPayload: { uiEvent: JsonObject };
     };
@@ -486,6 +646,9 @@ describe('normalize', () => {
     // A foreground shell's result ends with its process group too, so the
     // queued-input scenario's sizes move with the pid's width in the same
     // way. These texts cross a multiple of four, which steps both ceilings.
+    // フォアグラウンドシェルの結果も末尾にプロセスグループ ID を含むので、入力キューイングの
+    // シナリオのサイズ値も同様に pid の桁数で動く。以下のテキストは 4 の倍数をまたぐので、
+    // 2 つの切り上げ値が両方とも変わる（pid=999 と 1000 を使う）。
     const shellText = (pid: number, output = 'queue-now') =>
       `Command: echo ${output} && node -e "setTimeout(() => {}, 5000)"\n` +
       'Directory: (root)\n' +
@@ -537,6 +700,8 @@ describe('normalize', () => {
     expect(shellText(999).length % 4).toBe(0);
     // Without the scenario's keys the counts follow the pid's width; with
     // them the records compare, while the PGID text is scrubbed either way.
+    // シナリオ用のキー指定がなければサイズ値は pid の桁数に従って変わり（不一致）、指定すれば一致する。
+    // PGID の文字列自体はどちらの場合も置換される。
     expect(normalizedShell(999)).not.toEqual(normalizedShell(1000));
     expect(JSON.stringify(normalizedShell(999))).toContain(
       'Process Group PGID: <PGID>',
@@ -547,6 +712,9 @@ describe('normalize', () => {
     // A real output difference still compares unequal, so widening the keys
     // to 'output' cannot quietly retire what the scenario detects. The
     // replacement keeps the length, leaving the text as the only difference.
+    // 本物の出力の違いは引き続き不一致になる。これにより、除外キーを 'output' まで広げて
+    // シナリオが検出すべき差を黙って消してしまう変更を防ぐ。置換後の文字列は同じ長さなので、
+    // 差はテキストだけになる。
     expect(normalizedShell(999, FOREGROUND_SHELL_VOLATILE)).not.toEqual(
       normalizedShell(999, FOREGROUND_SHELL_VOLATILE, 'queue-noX'),
     );
@@ -558,6 +726,14 @@ describe('normalize', () => {
  * message field, `reasoning_content` included, the tools offered and the
  * sampling options. `stream` picks the model's rounds or the side requests,
  * such as a Goal check.
+ *
+ * 日本語
+ * クライアントが送ったそのままの各リクエスト本文から、日付リマインダーだけを除いたもの。
+ * `reasoning_content` を含むすべてのメッセージフィールド、提示したツール一覧、サンプリング設定も含む。
+ * `stream` が true ならモデルラウンド、false なら Goal 判定などのサイドリクエストを選ぶ。
+ * 【補足】scenario.agent があれば送り主（leader / helper）ごとにグループ化して名前順に並べる。
+ * エージェント間の送信順は実行ごとにぶれるが、各エージェント内の順序は保たれるので比較が安定する。
+ * 日付リマインダーを除いた結果、空になったメッセージは丸ごと取り除く。
  */
 function modelRequests(
   server: FakeOpenAIServer,
@@ -597,7 +773,9 @@ function modelRequests(
     );
 }
 
-/** The session's chat records: what was said, run and reported, in order. */
+/** The session's chat records: what was said, run and reported, in order. （セッションのチャット記録。発言・実行・報告された内容を順番どおりに返す） */
+// 【補足】ランタイムディレクトリ配下の chats/*.jsonl（CLI の chatRecording 設定で書かれる会話ログ）を読み、
+// 比較に意味のあるフィールドだけを取り出して正規化する。新旧ループで「記録の中身」も同じであることを確かめるため。
 function sessionRecords(
   runtimeDir: string,
   dir: string,
@@ -631,6 +809,8 @@ function sessionRecords(
     );
 }
 
+// 【補足】settings.json の hooks 設定を作るヘルパー。指定イベント（UserPromptSubmit、Stop など）で
+// ワークスペース内の node スクリプトを実行させる。
 const hooks = (event: string, script: string) => ({
   [event]: [
     {
@@ -640,11 +820,15 @@ const hooks = (event: string, script: string) => ({
   ],
 });
 
+// 【補足】QWEN_E2E_RENDERER 環境変数で選ばれたレンダラー（'ink' | 'opentui'）。../renderer-matrix.ts 参照。
 const renderer = pickE2eRenderer();
+// 【補足】Docker/Podman サンドボックスでは PTY 経由の TUI 操作ができないため、TUI スイートごとスキップする。
 const describeTui = IS_CONTAINER_SANDBOX ? describe.skip : describe;
 const SUITE = `${renderer === 'ink' ? 'Ink' : 'OpenTUI'} TUI agent loop parity (experimental.unifiedAgentLoop)`;
 
 describeTui(SUITE, () => {
+  // 【補足】各テストで使う偽サーバー・TUI セッション・一時ディレクトリ。run() のたびに作り直し、
+  // afterEach で必ず後片付けする（テストが途中で失敗しても子プロセスや一時ファイルを残さないため）。
   let server: FakeOpenAIServer | undefined;
   let session: InteractiveSession | undefined;
   let scratch: string | undefined;
@@ -658,6 +842,15 @@ describeTui(SUITE, () => {
     scratch = undefined;
   });
 
+  // 【補足】シナリオを 1 回（1 arm）実行して結果を集める中核関数。
+  // shared=true で共有ループ、kernel=true でさらにイベントバス・カーネルを有効にする。手順:
+  //   1. 前回のセッション/サーバー/一時ディレクトリを片付け、新しい workspace/home/runtime を作る。
+  //   2. 隔離した settings.json（認証は openai、フォルダ信頼オフ、会話記録オン等）を書く。
+  //   3. 偽 OpenAI サーバーを起動し、scenario.reply / sideReply で応答させる。
+  //   4. 親の環境変数を引き継がない（inheritEnv: false）TUI を PTY で起動する。
+  //   5. 初期化とスラッシュコマンドの読み込み完了を待ってから、プロンプトを順に送り、
+  //      承認・Esc・キュー入力・Ctrl+Y 再試行などの操作を台本どおり行う。
+  //   6. /quit で終了させ、リクエスト・記録・デバッグログの集計を Run として返す。
   async function run(
     scenario: Scenario,
     shared: boolean,
@@ -692,12 +885,17 @@ describeTui(SUITE, () => {
       memory: E2E_MEMORY_SETTINGS_DEFAULTS,
       experimental: { mods: false },
     });
+    // 【補足】システム設定・システム既定値も空のファイルに差し替え、開発者のマシンの設定が混ざらないようにする。
     for (const file of ['system.json', 'defaults.json'])
       json(join(scratch, file), { $version: 4 });
 
     const { disconnectOn } = scenario;
+    // 【補足】切断シナリオ用。最初の応答チャンクが画面に見えるまで、サーバーの送信を止めておく合図。
     const firstChunkRead = deferred();
     let streamingIndex = 0;
+    // 【補足】偽サーバーのハンドラー。stream=false（メモリ選択や Goal 判定などの補助リクエスト）には
+    // sideReply か既定の空メモリ JSON を返し、stream=true（モデルラウンド）には scenario.reply を返す。
+    // 切断シナリオでは最初の応答に「1 チャンク送ったら holdUntil まで待ち、2 チャンク目で切断」を付ける。
     server = await startFakeOpenAIServer(async ({ body }) => {
       if (body['stream'] !== true) {
         return (
@@ -748,6 +946,9 @@ describeTui(SUITE, () => {
         // Force every arm explicitly: the nightly legs export these switches
         // and InteractiveSession forwards them into the isolated env, so the
         // control arm must pin them off rather than rely on an empty env.
+        // すべての実行でスイッチを明示的に固定する。nightly のジョブはこれらを export しており、
+        // InteractiveSession が隔離 env にも転送するので、比較対象（control）の実行は
+        // 「env が空だからオフ」に頼らず、明示的に '0' を指定しなければならない。
         QWEN_CODE_ENABLE_UNIFIED_AGENT_LOOP: shared ? '1' : '0',
         QWEN_CODE_ENABLE_EVENT_BUS_AGENT_LOOP: kernel ? '1' : '0',
       },
@@ -777,6 +978,16 @@ describeTui(SUITE, () => {
     // that list holds more than MAX_SUGGESTIONS_TO_SHOW entries. Suggestion
     // labels carry no leading `/` (they read `status (about)`), so a command
     // name cannot be awaited as a literal.
+    //
+    // 日本語
+    // どちらのレンダラーも、プロンプト描画後にスラッシュコマンドとスキルを非同期に読み込む。
+    // `/` を打って確かめることで、CommandService と入力フォーカスの両方が準備できてから
+    // 最初のプロンプトを入力できる（#16787, #17131）。合図は補完リストの `(<n>/<total>)` カウンター。
+    // コマンド一覧は空で始まり CommandService.create が解決して初めて埋まり、カウンターは一覧が
+    // MAX_SUGGESTIONS_TO_SHOW 件を超えるときだけ表示されるので、早すぎるタイミングでは出ない。
+    // 候補ラベルには先頭の `/` が付かない（`status (about)` のように表示される）ため、
+    // コマンド名を文字列として待つことはできない。
+    // 【補足】確認後は Backspace（'\x7f'）で `/` を消し、入力欄が空に戻ったことを確かめる。
     session.pressKey('/');
     await until(
       async () =>
@@ -805,6 +1016,13 @@ describeTui(SUITE, () => {
 
     // A turn is over once its expected requests have completed and the
     // spinner stops (#16787, #16947, #17131).
+    // ターンの終了とは、期待するリクエストがすべて完了し、スピナーが止まったこと（#16787, #16947, #17131）。
+    // 【補足】判定手順:
+    //   1. shows 指定があれば、その文言が画面に出るまで待つ。
+    //   2. ストリーミングリクエストが最低件数に達し、全リクエストの接続が閉じる（closedAt が入る）まで待つ。
+    //   3. 画面出力が 2 秒間止まるまで待つ（スピナー停止の代わり）。
+    //   4. その間に新しいリクエストが始まっていないか、もう一度すべて閉じたことを確認し、最後に 1 秒の静止を待つ。
+    // 画面だけで判断すると、描画が止まった直後に次のリクエストが始まるケースを取りこぼすため二重に確認している。
     const turnEnds = async (minStreamingRequests: number) => {
       await sleep(500);
       if (scenario.shows) {
@@ -838,8 +1056,11 @@ describeTui(SUITE, () => {
       await session!.idle(1_000, 30_000);
     };
 
+    // 【補足】プロンプトを 1 つずつ送り、シナリオが指定する操作（切断・承認・Esc・キュー入力・再試行）を行う。
     for (const [index, prompt] of scenario.prompts.entries()) {
       await session.send(prompt);
+      // 【補足】切断シナリオ: 最初のチャンクが画面に出たのを確認してからサーバーを再開させ、切断させる。
+      // finally で必ず resolve するので、待機が失敗してもサーバー側が永遠に止まったままにはならない。
       if (index === 0 && disconnectOn) {
         try {
           await until(
@@ -853,6 +1074,8 @@ describeTui(SUITE, () => {
       for (const { answer, settled } of scenario.approvals ?? []) {
         // The viewport, not the whole output, which still holds the
         // previous approval.
+        // 出力全体ではなく現在の表示範囲（viewport）を見る。出力全体には前回の承認ダイアログが残っているため。
+        // 【補足】Enter（'\r'）で許可、Esc（'\x1b'）で拒否する。
         await until(
           async () => (await session!.viewport()).includes(APPROVAL_PROMPT),
           'the approval opens',
@@ -877,6 +1100,7 @@ describeTui(SUITE, () => {
           'the tool starts',
         );
         // Let the tool start before Esc reaches it.
+        // Esc が届く前にツールが実行を開始できるよう少し待つ。
         await sleep(1_500);
         session.pressKey('\x1b');
       }
@@ -888,6 +1112,11 @@ describeTui(SUITE, () => {
         await sleep(1_000);
         await session.send(scenario.queue.input);
       }
+      // 【補足】このプロンプトの後に完了しているべきストリーミングリクエスト数:
+      //   - requests=0（フックでブロックされる等）→ 0
+      //   - 後続ターンや再試行があるシナリオ → まずはプロンプト数ぶん（index + 1）だけ待ち、残りは後で待つ
+      //   - 最後のプロンプト → シナリオの総数 requests
+      //   - それ以外 → index + 1
       const expectedAfterPrompt =
         scenario.requests === 0
           ? 0
@@ -897,6 +1126,8 @@ describeTui(SUITE, () => {
               ? scenario.requests
               : index + 1;
       await turnEnds(expectedAfterPrompt);
+      // 【補足】再試行シナリオ: 「Press Ctrl+Y to retry」が出たら Ctrl+Y（'\x19'）を押し、
+      // リクエストが 1 件増える（最後の再試行ならシナリオ総数に達する）までターン終了を待つ。
       for (let retry = 0; retry < (scenario.retries ?? 0); retry++) {
         await until(
           async () =>
@@ -914,6 +1145,7 @@ describeTui(SUITE, () => {
         await turnEnds(expectedAfterRetry);
       }
     }
+    // 【補足】後続ターンのあるシナリオ: セッションが自発的に始めるターンのリクエストが揃うまで待つ。
     if (scenario.laterTurns) {
       await until(
         () =>
@@ -927,6 +1159,8 @@ describeTui(SUITE, () => {
       await turnEnds(scenario.requests);
     }
 
+    // 【補足】画面を保存してから /quit で終了させる。終了後にデバッグログ（runtime/debug/）を読み、
+    // 共有ループ・カーネルで何ラウンド/何バッチ実行されたかを数える。
     const screen = await session.screen();
     await session.send('/quit');
     await until(
@@ -952,6 +1186,7 @@ describeTui(SUITE, () => {
     };
   }
 
+  // 【補足】偽モデルが返すツール呼び出し（tool call）を作る短縮ヘルパー。id は provider 側の呼び出し ID。
   const read = (file: string, id: string) =>
     fakeToolCall('read_file', { file_path: file }, id);
   const write = (file: string, content: string, id: string) =>
@@ -959,6 +1194,8 @@ describeTui(SUITE, () => {
 
   // The teammate scenario's helper, told apart by its task, which only the
   // helper's user messages carry; the leader's carry it inside its tool call.
+  // チームメイト系シナリオのヘルパー（サブエージェント）を識別する目印。この文字列を
+  // user メッセージに持つのはヘルパーだけで、リーダーはツール呼び出しの引数の中に持つだけである。
   const HELPER_TASK = 'HELPER TASK:';
   const isHelper = (messages: JsonObject[]) =>
     messages.some(
@@ -967,18 +1204,27 @@ describeTui(SUITE, () => {
         JSON.stringify(message['content']).includes(HELPER_TASK),
     );
   // The Goal scenario's check, told apart by its system prompt.
+  // Goal シナリオの達成判定リクエスト。システムプロンプト（'Goal Verifier' を含む）で見分ける。
   const isGoalCheck = (body: JsonObject) =>
     JSON.stringify(
       ((body['messages'] ?? []) as JsonObject[])[0]?.['content'],
     ).includes('Goal Verifier');
+  // 【補足】外から resolve() できる Promise を作る（Java の CompletableFuture に近い）。
+  // `let resolve!:` の `!` は「代入は後で必ず行われる」と TypeScript に伝える明確代入アサーション。
+  // const で定義しているが、上の run() が実際に呼ばれるのはテスト実行時（この行の評価後）なので参照できる。
   const deferred = () => {
     let resolve!: () => void;
     const promise = new Promise<void>((done) => (resolve = done));
     return { promise, resolve };
   };
+  // 【補足】チームメイトシナリオで「リーダーが待機の返答を返した」ことを知らせる合図。シナリオ内で作り直す。
   let leaderWaiting = deferred();
+  // 【補足】切断シナリオで、切断前と再試行後の両方の応答の先頭に出す文言。画面でこれを待って切断する。
   const retryPrefix = 'A clockwork fox ';
 
+  // 【補足】全シナリオの一覧。単純な応答から、ツール・承認・キャンセル・切断・再試行・フック・
+  // Goal・バックグラウンドシェル・cron・チームメイトまで、エージェントループの主要な経路を網羅する。
+  // reply() は「履歴中のツール結果の数」や「何番目のリクエストか」で次の応答を決める決定的な台本。
   const allScenarios: Scenario[] = [
     {
       name: 'plain text',
@@ -1004,6 +1250,8 @@ describeTui(SUITE, () => {
     {
       // The second request replays the assistant turn that carried the
       // reasoning, so its `reasoning_content` is compared.
+      // 2 回目のリクエストは思考（reasoning）を含んだアシスタントのターンを履歴として送り直すので、
+      // その `reasoning_content` も比較対象になる。
       name: 'a thought before a tool',
       requests: 2,
       rounds: 2,

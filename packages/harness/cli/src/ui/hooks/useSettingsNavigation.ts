@@ -8,6 +8,11 @@
 import { useMemo, useReducer, useCallback } from 'react';
 import { calculateCenteredWindow } from '../utils/calculateCenteredWindow.js';
 
+// 【補足】このファイルの役割: 設定画面などの「縦に長い一覧」で、上下キーによるカーソル移動と
+// 表示範囲（スクロール位置）を管理するフック。呼び出し元: ui/components/shared/SettingsListPanel.tsx。
+// カーソル位置を配列の位置（index）ではなく項目の key で覚えるのが特徴で、
+// 検索で一覧が絞り込まれても同じ項目にカーソルを残せる。
+// maxItemsToShow は一度に画面に表示する行数で、windowStart は表示範囲の先頭位置。
 export interface UseSettingsNavigationProps {
   items: Array<{ key: string }>;
   maxItemsToShow: number;
@@ -17,6 +22,7 @@ export interface UseSettingsNavigationProps {
   initialActiveKey?: string;
 }
 
+// 【補足】activeItemKey: カーソルがある項目の key（一覧が空なら null）。windowStart: 表示範囲の先頭位置。
 type NavState = {
   activeItemKey: string | null;
   windowStart: number;
@@ -27,6 +33,10 @@ type NavAction =
   | { type: 'MOVE_DOWN' }
   | { type: 'RESET_TO_KEY'; key: string | null };
 
+// 【補足】items と maxItemsToShow を閉じ込めた（クロージャーで保持した）reducer を作るファクトリー関数。
+// reducer は state と action しか受け取れないため、現在の一覧を参照できるようにこの形にしている。
+// 下の useMemo で items が変わるたびに作り直され、React は useReducer に最後に渡された reducer を使う。
+// calculateCenteredWindow は、カーソル行ができるだけ表示範囲の中央に来るような先頭位置を計算する。
 function createNavReducer(
   items: Array<{ key: string }>,
   maxItemsToShow: number,
@@ -72,6 +82,8 @@ function createNavReducer(
           ),
         };
       }
+      // 【補足】外部から指定した key にカーソルを移す（例: 検索欄の内容が変わったとき）。
+      // key が null、または一覧に存在しなければ何もしない。
       case 'RESET_TO_KEY': {
         const targetKey = action.key;
         if (!targetKey) return state;
@@ -93,6 +105,8 @@ function createNavReducer(
   };
 }
 
+// 【補足】戻り値: activeItemKey（カーソル項目の key）、activeIndex（現在の一覧での位置）、windowStart（表示範囲の先頭）、
+// moveUp / moveDown / resetToKey（カーソル操作関数）。キー入力の受け付け自体は呼び出し側が行い、これらの関数を呼ぶ。
 export function useSettingsNavigation({
   items,
   maxItemsToShow,
@@ -126,6 +140,8 @@ export function useSettingsNavigation({
     return idx !== -1 ? idx : 0;
   }, [items, state.activeItemKey]);
 
+  // 【補足】state.windowStart は使わず、毎回 activeIndex から計算し直している。
+  // 絞り込みで一覧が変わった直後でも、表示範囲が現在の一覧に対して正しくなるようにするため。
   const windowStart = useMemo(
     () => calculateCenteredWindow(activeIndex, items.length, maxItemsToShow),
     [activeIndex, items.length, maxItemsToShow],

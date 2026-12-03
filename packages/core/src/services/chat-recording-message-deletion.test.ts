@@ -32,11 +32,31 @@ import { parseMessageGroupTranscript } from '../utils/message-group-deletion.js'
 import { prepareTranscriptRecords } from '../utils/transcript-records.js';
 import { computeInitialTurnFromHistory } from './session-turn-state.js';
 
+// 【補足】このファイルの役割: ChatRecordingService の「記録済みメッセージの削除」機能の結合テスト。
+// セッション記録（トランスクリプト、chats/<id>.jsonl）は ChatRecord を 1 行 1 JSON で追記していくファイルで、
+// ユーザーの 1 入力とその応答・ツール呼び出し等をまとめた単位を「メッセージグループ」と呼ぶ。
+// getMessageGroups() でグループ一覧と snapshot（ファイル内容の版を表す値）を取得し、
+// deleteMessageGroups({ snapshot, groupIds }) で指定グループを物理的に削除してファイルを丸ごと置き換える。
+// 呼び出し元: ACP の Session（packages/cli/src/acp-integration/session/Session.ts）や
+// serve のセッション API（packages/cli/src/serve/routes/session.ts）。
+// 検証している主な性質:
+//   - 楽観的排他: 取得後に記録が増えて snapshot が古くなったら 'conflict' で拒否し、何も消さない
+//   - 原子性: ファイル置き換え（rename）が失敗しても元ファイルは無傷で、その後も記録を続けられる
+//   - 書き込みリース（SessionWriterLease、1 セッション 1 書き込みプロセスを保証する仕組み）との整合
+//   - 削除後も parentUuid の連鎖に欠け（gap）が無く、削除したプロンプトに属する遅延テレメトリも残らない
+// 実ファイルシステム（OS の一時ディレクトリ）を使う。
+
+// 【補足】node:fs/promises の rename だけを「本物を呼ぶスパイ」（vi.fn(actual.rename)）に包む。
+// ESM のモジュール名前空間は直接書き換えられないため、vi.spyOn(fs, 'rename') を可能にするにはここで差し替えておく必要がある。
+// 後のテストで rename を 1 回だけ失敗させ、原子的置き換えの失敗時の挙動を検証するのに使う。
+// vi.mock はファイル先頭に巻き上げ（hoist）られ、import より先に適用される。
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return { ...actual, rename: vi.fn(actual.rename) };
 });
 
+// 【補足】テスト中に作った一時ディレクトリ・リース・レコーダーの後片付け処理を積んでおき、
+// afterEach で逆順（作成と逆の順序）に実行する。vi.restoreAllMocks() でスパイも毎回元に戻す。
 const cleanups: Array<() => Promise<void>> = [];
 
 afterEach(async () => {
@@ -44,6 +64,11 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
+// 【補足】共通の前準備:
+//   1. 一時ディレクトリにトランスクリプトのパスを用意し、書き込みリースを取得する
+//   2. 最小限の偽 Config で ChatRecordingService を作り（第 3 引数 true = リース必須）、そのリースを activate で結び付ける
+//   3. 'delete-me' というユーザーメッセージを 1 件記録して flush（非同期の書き込みキューを待つ）
+// recordUserMessage の第 4・5 引数は API 側のプロンプト ID と daemon 側のプロンプト ID。
 async function fixture() {
   const root = await fs.mkdtemp(
     path.join(os.tmpdir(), 'qwen-delete-messages-'),
@@ -80,7 +105,12 @@ async function fixture() {
   return { root, transcriptPath, options, lease, recorder, config };
 }
 
+// 【補足】削除処理の基本動作と、失敗・競合時に記録が壊れないことの検証。
 describe('recorded message deletion', () => {
+  // 【補足】リース無し（isSessionWriterLeaseEnabled: false）の従来型レコーダーでも削除できること。
+  // 削除時に初めてリースを取得して書き込み権を得る（hasWriteOwnership が false → true）。
+  // 削除後も追記でき、close() でリースを正しく手放すので、後継のプロセスがリースを取得し
+  // 「ファイルが自分の知る内容から変わっていない」検証（assertOwnedAndUnchanged）にも通る。
   it('upgrades a default legacy recorder to a writer lease, deletes, appends and releases ownership', async () => {
     const root = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-delete-default-'),
@@ -138,6 +168,9 @@ describe('recorded message deletion', () => {
     await expect(successor.assertOwnedAndUnchanged()).resolves.toBeUndefined();
   });
 
+  // 【補足】唯一のターンを削除すると、ファイルから本文が物理的に消え、削除したプロンプト ID が返る。
+  // その後の追記レコードは親子関係（parentUuid）が正しくつながり、gaps（連鎖の欠け）が無いこと、
+  // close 後に別のリースが引き継いで追記できることも確認する。
   it('physically removes the only turn and permits appends and a successor writer', async () => {
     const { transcriptPath, options, lease, recorder } = await fixture();
     const before = await recorder.getMessageGroups();
@@ -176,6 +209,9 @@ describe('recorded message deletion', () => {
     });
   });
 
+  // 【補足】一覧取得後に新しいメッセージが記録されると snapshot が古くなる。古い snapshot での削除は
+  // code: 'conflict' で拒否され、ファイルは一切変わらず、レコーダーも使える状態のまま（2 グループ残る）。
+  // ユーザーが見ていた一覧と実際の内容がずれたまま削除してしまう事故を防ぐ楽観的排他制御。
   it('rejects a stale snapshot without poisoning the writer or deleting messages', async () => {
     const { transcriptPath, recorder } = await fixture();
     const before = await recorder.getMessageGroups();
@@ -198,6 +234,9 @@ describe('recorded message deletion', () => {
     expect((await recorder.getMessageGroups()).groups).toHaveLength(2);
   });
 
+  // 【補足】テレメトリ（UI 用の計測イベント）や自動生成タイトルの追記は snapshot を変えない
+  // （メッセージ構成に影響しないため）。そのため、それらが後から届いても削除は受け付けられる。
+  // 削除後も、選ばなかったグループ・テレメトリ・タイトルは残り、さらに追記しても連鎖に欠けが無い。
   it('accepts a selection after late telemetry and automatic title updates and retains the latest unselected history', async () => {
     const { transcriptPath, recorder } = await fixture();
     recorder.recordUserMessage(
@@ -262,6 +301,8 @@ describe('recorded message deletion', () => {
     ).toEqual([]);
   });
 
+  // 【補足】置き換えは「一時ファイルに書いて rename」で行う。rename を 1 回だけ失敗させても、
+  // 元ファイルは変わらず、削除機能も書き込み権も保たれ、続けて記録できることを確認する。
   it('does not alter the original file when atomic replacement fails', async () => {
     const { transcriptPath, recorder } = await fixture();
     const before = await recorder.getMessageGroups();
@@ -290,6 +331,9 @@ describe('recorded message deletion', () => {
   });
 
   it.skipIf(process.platform === 'win32')(
+    // 【補足】ファイルを置き換えても元のパーミッション（ここでは 0o640）が維持されること。
+    // 置き換え用の新ファイルは既定の権限で作られるため、明示的に引き継がないと権限が変わってしまう。
+    // replaceTranscript の第 2 引数は「置き換え前の内容の SHA-256」で、内容が想定どおりのときだけ置き換える。
     'preserves transcript permissions during replacement',
     async () => {
       const { transcriptPath, lease, options } = await fixture();
@@ -306,6 +350,9 @@ describe('recorded message deletion', () => {
     },
   );
 
+  // 【補足】(1) 同時に発行した置き換えと追記が直列化され、置き換え後に追記が載ること（['replacement', 'appended']）。
+  // (2) リース外の書き込み（外部プロセスによる追記）を検出すると SessionTranscriptChangedError で置き換えを拒否し、
+  // 外部の内容を上書きしないこと（フェンシング: 権限の無い書き手を締め出す仕組み）。
   it('fences an outside writer and serializes replacement with appends', async () => {
     const { transcriptPath, lease } = await fixture();
     const original = await lease.readTranscript();
@@ -340,6 +387,11 @@ describe('recorded message deletion', () => {
   });
 });
 
+// 【補足】削除したプロンプトに属するテレメトリ（hook の実行記録や API 応答本文）が、削除処理の
+// 前・読み込み中・置き換え中・後のどのタイミングで遅れて届いても、ファイルに残らないこと。
+// 削除したはずの内容（'private deleted response'）が後から復活するとプライバシー上の問題になるため。
+// read / replace のタイミングは、リースのメソッドを 1 回だけ差し替えて途中で late() を呼ぶことで再現する。
+// 残すべきプロンプトのテレメトリ（'retained response'）は残り、連鎖に欠けが無いことも確認する。
 it.each(['before', 'read', 'replace', 'after'] as const)(
   'removes late telemetry owned by the deleted prompt arriving %s deletion',
   async (phase) => {
@@ -430,6 +482,10 @@ it.each(['before', 'read', 'replace', 'after'] as const)(
   },
 );
 
+// 【補足】会話圧縮（chat_compression）のチェックポイントを含む記録で削除しても、
+// 圧縮チェックポイントの要約部分（summaryPrefixLength=2 と先頭 2 件の要約）が保たれること。
+// 本物の LlmChat.compressFast()（思考パートなどを落とす高速圧縮）を実行して実際の記録を作っている。
+// markApiHistoryPrompt は API 履歴のエントリにプロンプト ID を紐付け、削除対象の判定に使われる。
 it('keeps the existing summary boundary through actual fast compression', async () => {
   const { recorder, config, transcriptPath } = await fixture();
   Object.assign(config, {
@@ -494,6 +550,11 @@ it('keeps the existing summary boundary through actual fast compression', async 
   }
 });
 
+// 【補足】リース無しの従来型レコーダーで:
+//   1. 一覧取得（読み込み）が失敗しても、リースは取得されず、書き込み権も持たず、記録は続けられる
+//   2. 削除時のリース取得が SessionWriterUnavailableError（他プロセスが書き込み中など）で失敗しても、
+//      記録は壊れず続けられ、書き込み失敗リスナー（failure）も呼ばれない
+// 「読むだけ」「失敗した変更」が記録機能を巻き添えにしないことの確認。
 it('does not acquire a lease or poison legacy recording on a failed listing', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-delete-read-'));
   cleanups.push(() => fs.rm(root, { recursive: true, force: true }));
@@ -539,6 +600,9 @@ it('does not acquire a lease or poison legacy recording on a failed listing', as
   expect(failure).not.toHaveBeenCalled();
 });
 
+// 【補足】全ユーザーメッセージを削除しても、「最後に使ったターン番号」（ここでは 42）を記録から復元できること。
+// プロンプト ID は '<sessionId>########<ターン番号>' 形式で、再開時に次の番号を採番する。
+// 番号の目印（watermark）まで消えると、再開後に番号が 1 から振り直され、ID が重複してしまう。
 it('retains a turn watermark after all originals are physically removed', async () => {
   const { recorder, transcriptPath } = await fixture();
   recorder.recordUserMessage(

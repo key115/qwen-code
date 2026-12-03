@@ -7,6 +7,12 @@
 
 import { useState, useEffect, useRef } from 'react';
 
+// 【補足】このファイルの役割: フッター等の「情報行」に複数の情報グループを順番に表示するための、
+// インデックス巡回フック 2 種を提供する。
+//   - useRotatingGroups: 一定間隔でインデックスを 0→1→…→0 と即時に切り替える。
+//   - useCrossfadeRotation: フェードアウト→切り替え→フェードインの演出付きで切り替える（intensity で濃さを返す）。
+// 【補足】現時点ではリポジトリ内の本番コードからの呼び出しは見当たらず、テスト（useRotatingGroups.test.tsx）のみが使っている。
+
 /** Default interval between rotations of the info line, in milliseconds. */
 // 情報行を次の表示に切り替える間隔の既定値。
 // 単位はミリ秒。
@@ -52,6 +58,8 @@ export function useRotatingGroups(
   } =
     options ?? {};
   const [index, setIndex] = useState(0);
+  // 【補足】`ReturnType<typeof setInterval>` は「setInterval の戻り値の型」を取り出す書き方。
+  // Node.js（Timeout オブジェクト）とブラウザ（number）で型が違うため、環境に依存しない書き方にしている。
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // Keep the index in range when the group count shrinks, avoiding a transient
@@ -61,6 +69,7 @@ export function useRotatingGroups(
     setIndex((prev) => (groupCount === 0 ? 0 : prev % groupCount));
   }, [groupCount]);
 
+  // 【補足】タイマーの張り直し。依存値（件数・間隔・有効/一時停止）が変わるたびに古いタイマーを止めて作り直す。
   useEffect(() => {
     const clear = () => {
       if (intervalRef.current) {
@@ -84,6 +93,7 @@ export function useRotatingGroups(
     return clear;
   }, [groupCount, intervalMs, enabled, paused]);
 
+  // 【補足】state の更新（上の範囲補正 effect）は次の描画まで反映されないため、戻り値でも剰余を取って常に範囲内にする。
   return groupCount === 0 ? 0 : index % groupCount;
 }
 
@@ -243,6 +253,8 @@ export function useCrossfadeRotation(
       }
       return intervalMs;
     };
+    // 【補足】アニメーションありの場合、1 グループの表示時間 = 静止表示（hold）+ フェードアウト + フェードイン。
+    // 例: 表示時間 4000ms・fadeMs 200ms なら hold は 3600ms になり、全体の周期は表示時間どおりに保たれる。
     const holdFor = (i: number): number =>
       Math.max(0, durationFor(i) - (willAnimate ? 2 * fadeMs : 0));
     const advance = () =>
@@ -255,6 +267,12 @@ export function useCrossfadeRotation(
     // `runCycle` and the fade `tick`s only ever re-enter via `later`, whose
     // single cancelled-guard covers them — no per-callback guard needed.
     // runCycle と各フェードの tick は常に later 経由で再び呼ばれ、そこで一度中止の有無を確認するので、個々のコールバックに同じ確認は要らない。
+    // 【補足】1 周期の流れ（アニメーションあり）:
+    //   1. runCycle: 現在のグループを holdFor() ミリ秒そのまま表示し、fadeOut を予約する。
+    //   2. fadeOut: stepMs ごとに intensity を 1 → 0 へ FADE_STEPS 段階で下げ、0 になったら advance() で次のグループへ。
+    //   3. fadeIn: 同様に intensity を 0 → 1 へ上げ、1 になったら runCycle に戻る。
+    // アニメーションなしの場合は、表示時間待って advance() → runCycle を繰り返すだけ。
+    // すべて setTimeout の連鎖（setInterval ではない）なので、グループごとに異なる待ち時間を扱える。
     const runCycle = () => {
       if (!willAnimate) {
         later(() => {

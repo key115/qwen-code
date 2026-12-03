@@ -10,6 +10,12 @@ import { act } from 'react';
 import { renderHook } from '../../test-utils/render.js';
 import { usePasteExpansion } from './usePasteExpansion.js';
 
+// 【補足】このファイルの役割: usePasteExpansion.ts の単体テスト。
+// このフックは InputPrompt.tsx（入力欄）で使われ、貼り付け直後 40 ミリ秒間（UNSAFE_PASTE_WINDOW_MS）に
+// 押された Enter を「送信」ではなく「貼り付けられた改行」として扱うための判定を提供する。
+// これがないと、改行を含むテキストを貼り付けた瞬間に意図せずプロンプトが送信されてしまう。
+// フェイクタイマー（vi.useFakeTimers）で時間をミリ秒単位で進め、保護時間の境界を検証している。
+
 describe('usePasteExpansion', () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -33,6 +39,7 @@ describe('usePasteExpansion', () => {
     expect(result.current.isRecentPaste()).toBe(true);
   });
 
+  // 【補足】マークから 40 ミリ秒経過すると自動で解除され、通常の Enter（送信）に戻ること。
   it('auto-clears after the guard window', async () => {
     const { result } = await renderHook(() => usePasteExpansion());
 
@@ -47,6 +54,8 @@ describe('usePasteExpansion', () => {
     expect(result.current.isRecentPaste()).toBe(false);
   });
 
+  // 【補足】保護時間中に再度貼り付けがあった場合、タイマーが延長（リセット）されること。
+  // 大きな貼り付けは複数チャンクに分かれて届くため、最後のチャンクから 40 ミリ秒を数える必要がある。
   it('resets the auto-clear timer on a second mark', async () => {
     const { result } = await renderHook(() => usePasteExpansion());
 

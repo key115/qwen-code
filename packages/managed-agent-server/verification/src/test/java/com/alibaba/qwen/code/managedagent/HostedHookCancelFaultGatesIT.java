@@ -60,11 +60,25 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 // Runtime ワーカーに委譲された cgroup ユニットで子孫プロセスを伴って動く。キャンセル・タイムアウトは
 // ユニット全体に通知し、子孫が SIGTERM を無視すれば cgroup.kill に移り、ユニットが空になって初めて
 // 終端結果を報告する必要がある。
+//
+// 【補足】このファイルの役割: 管理対象のコマンド Hook（フック）を「キャンセル・タイムアウト・削除」したときに、
+// フックのプロセスとその子孫が確実に止まり、DB 上の実行レコードが正しい順序で終端状態になるかを検証する障害注入テスト。
+// 【補足】用語:
+//   - Hook: ツール実行前（PreToolUse）などに外部コマンドを走らせ、許可／拒否を判定させる仕組み
+//   - cgroup v2 のユニット: Linux のプロセスグループ。フックごとに 1 ユニットを作り、子孫を含めてまとめて止められる
+//   - ドレイン（drain）: ユニット内のプロセスがすべて終了し、空（populated 0）になること
+//   - cgroup.kill: ユニット内の全プロセスに SIGKILL を送る cgroup のファイル。SIGTERM を無視する子孫も止められる
+// 【補足】構成: Spring（制御プレーン + Runtime Broker）、Harness（Node.js）、偽 LLM、
+// Harness と Broker の間に挟む HostedSessionRelayForwardingProxy（特定の応答を落として通信障害を再現する）、
+// フィクスチャー src/test/resources/hosted-hook-fault-process.mjs（フック本体。子プロセスを作り、証拠を processes.jsonl に書く）。
+// 偽 LLM はプロンプト "FG13_..." を見て read_file ツールを呼ぶので、その前に PreToolUse フックが走る。
 @EnabledOnOs(OS.LINUX)
 class HostedHookCancelFaultGatesIT {
     private static final String PROFILE = "hosted-workspace-files/1";
     private static final String TOKEN = "hook-fault-fixture-token";
     private static final String CAPABILITY = "sha256:" + "a".repeat(64);
+    // 【補足】ワークスペースの proof.txt の中身。フックが許可しない限り read_file は実行されないので、
+    // LLM へのリクエストにこの文字列が現れない＝ツールがブロックされた証拠になる。
     private static final String PROOF = "FG13_HOOK_TOOL_PROOF";
     private final ObjectMapper json = new ObjectMapper();
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
@@ -90,6 +104,9 @@ class HostedHookCancelFaultGatesIT {
     private Process harness;
     private HostedSessionRelayForwardingProxy proxy;
 
+    // 【補足】フック実行中にキャンセル API を呼ぶケース。フックは 60 秒保留し、子孫は SIGTERM を無視する。
+    // 期待: SIGTERM で子孫が残る → cgroup.kill で全滅 → ユニットが空になってからレコードが cancelled になる。
+    // フックは許可を返していない（hook.allow なし）ので read_file は実行されず、LLM には "Hook evaluation failed." が伝わる。
     @Test
     @Timeout(300)
     void fg13dHeldCancelEscalatesToCgroupKillAndSettlesCancelledOnMySql() throws Exception {
@@ -124,6 +141,8 @@ class HostedHookCancelFaultGatesIT {
         assertThat(modelFailure.get()).isNull();
     }
 
+    // 【補足】フックのタイムアウトを 2 秒にして、保留（60 秒）より先にタイムアウトさせるケース。
+    // 期待: ユニット全体が止められてからレコードが settled・結果 timeout になり、failClosed=true なのでツールはブロックされる。
     @Test
     @Timeout(300)
     void fg13dTimeoutKillsTheUnitAndBlocksTheToolOnMySql() throws Exception {
@@ -153,6 +172,9 @@ class HostedHookCancelFaultGatesIT {
         assertThat(modelFailure.get()).isNull();
     }
 
+    // 【補足】Runtime ワーカーを SIGSTOP で一時停止させた状態でキャンセルするケース。
+    // ワーカーが応答できないので本当の結果は分からない。そのときレコードは recovery_blocked / outcome_unknown を返し、
+    // フックと子孫は動き続ける（勝手に終了扱いにしない）ことを確認する。finally で SIGCONT を送りワーカーを再開させる。
     @Test
     @Timeout(300)
     void fg13dCancelWithStoppedWorkerStaysUnknownAndKeepsTheHoldOnMySql() throws Exception {
@@ -203,6 +225,9 @@ class HostedHookCancelFaultGatesIT {
         assertThat(modelFailure.get()).isNull();
     }
 
+    // 【補足】キャンセル要求は Broker に届くが、その応答だけをプロキシで捨てる（通信障害の再現）ケース。
+    // proxy.arm(Rule.drop(...)) は「/control への hook-cancel 要求の応答」を落とす設定。
+    // 期待: 応答が無くても、状態のポーリングで同じキャンセル結果にたどり着き、ドレインは 1 回だけ行われる。
     @Test
     @Timeout(300)
     void fg13dCancelWithDroppedReplySettlesThroughStatusOnMySql() throws Exception {
@@ -242,6 +267,10 @@ class HostedHookCancelFaultGatesIT {
         assertThat(modelFailure.get()).isNull();
     }
 
+    // 【補足】非同期（async）フックが動いたまま Session を削除するケース。lifecycle=true で
+    // SessionEnd / SessionDelete のライフサイクル Hook も登録する。
+    // 期待される順序: 1) 非同期フックのユニットをドレイン → 2) SessionEnd を 1 回 → 3) SessionDelete を 1 回。
+    // ドレインが先に済んでいることを、SessionEnd 開始時点の観測で確かめる点が重要。
     @Test
     @Timeout(600)
     void fg13dDeleteDrainsHeldAsyncHookThenRunsSessionEndAndSessionDeleteOnceOnMySql() throws Exception {
@@ -323,6 +352,9 @@ class HostedHookCancelFaultGatesIT {
         awaitTerminalDrained(session, state, child, Duration.ofSeconds(60));
     }
 
+    // 【補足】100ms ごとにレコードを読み、run.state が期待値になった「最初の瞬間」に、
+    // execution=settled・子孫が停止済み・全ユニットが空、の 3 点がすでに成り立っていることを確認する。
+    // waitFor（成り立つまで待つ）を使わないのは、「終端報告がドレインより先に出る」不具合を見逃さないため。
     private void awaitTerminalDrained(String session, String state, JsonNode child,
             Duration timeout) throws Exception {
         long deadline = System.nanoTime() + timeout.toNanos();
@@ -344,6 +376,13 @@ class HostedHookCancelFaultGatesIT {
         boot(timeoutMs, holdMs, signalMode, false);
     }
 
+    // 【補足】テスト環境を起動する。引数の意味:
+    //   timeoutMs: フックのタイムアウト（ミリ秒）
+    //   holdMs: フィクスチャーが判定を返すまで待つ時間。"-1" は無期限に保留
+    //   signalMode: フィクスチャーの動作モード。"hook-ignore-term" は子孫が SIGTERM を無視する
+    //   lifecycle: true なら PreToolUse を非同期にし、SessionEnd / SessionDelete のフックも登録する
+    // 手順は HostedExtensionsIT.boot() とほぼ同じ（cgroup の準備 → hooks.json → worker.mjs → 偽 LLM → Spring → DB 登録）。
+    // 違いは、Harness と Broker の間に HostedSessionRelayForwardingProxy を挟み、Harness にはプロキシの URL を渡すこと。
     private void boot(String timeoutMs, String holdMs, String signalMode, boolean lifecycle) throws Exception {
         assertThat(System.getProperty("mysql.url")).as("Hook fault gates require disposable MySQL 8.4")
                 .startsWith("jdbc:mysql:");
@@ -410,6 +449,7 @@ class HostedHookCancelFaultGatesIT {
                         "--qwen.managed-agent.harness.enabled=true",
                         "--qwen.managed-agent.harness.workspace-files-enabled=true",
                         "--qwen.managed-agent.harness.base-url=http://127.0.0.1:" + harnessPort,
+                        // 【補足】Harness への接続先（上）と、Harness 側の起動設定と一致させるトークン・ダイジェスト（下）。
                         "--qwen.managed-agent.harness.token=" + TOKEN,
                         "--qwen.managed-agent.harness.capability-digest=" + CAPABILITY,
                         "--qwen.managed-agent.runtime-broker.enabled=true",
@@ -435,9 +475,13 @@ class HostedHookCancelFaultGatesIT {
                 + " VALUES (?, 'workspace', ?, 'OPERATOR')", tenant, "actor".getBytes(StandardCharsets.UTF_8));
         proxy = HostedSessionRelayForwardingProxy.start("hook-broker", temporary.resolve("proxy.log"));
         proxy.forwardTo(URI.create("http://127.0.0.1:" + brokerPort));
+        // 【補足】プロキシの転送先は Spring 内蔵の Runtime Broker。Harness は startHarness でプロキシの URL を受け取る。
         startHarness();
     }
 
+    // 【補足】フックカタログの 1 エントリを作る。コマンドは「node フィクスチャー hook 証拠ファイル 保留時間 モード」。
+    // failClosed=true は「フックが失敗・タイムアウトしたらツール実行を拒否する」（安全側に倒す）設定。
+    // onceKey は Map.of が null を受け付けないため、後から put で null を入れている。
     private Map<String, Object> hook(String id, String event, boolean async, Path program,
             String timeoutMs, String holdMs, String signalMode) {
         Map<String, Object> hook = new java.util.LinkedHashMap<>(Map.of("hookId", id, "eventName", event,
@@ -471,6 +515,8 @@ class HostedHookCancelFaultGatesIT {
                 "input", List.of(Map.of("type", "input_text", "text", prompt))), prompt, 202).path("turn_id").asText();
     }
 
+    // 【補足】DB の拡張レコード（domain=hook_execution）から PreToolUse フックの実行レコードを 1 件取得する。
+    // "__plan__" はフック実行計画の管理用レコードなので除外する。
     private JsonNode hookExecution(String session) {
         List<JsonNode> records = HostedGateTestSupport.extensionRecords(jdbc, tenant, session, "hook_execution").stream()
                 .filter(record -> !"__plan__".equals(record.path("hookId").asText()))
@@ -480,6 +526,7 @@ class HostedHookCancelFaultGatesIT {
         return records.getFirst();
     }
 
+    // 【補足】実行レコードの resultRef が指すリソース（ma_resource）から、フック結果（outcome など）の JSON を読む。
     private JsonNode hookResult(String session) throws Exception {
         JsonNode ref = hookExecution(session).path("resultRef");
         assertThat(ref.isNull()).as("hook result ref").isFalse();
@@ -490,11 +537,15 @@ class HostedHookCancelFaultGatesIT {
         return json.readTree(body);
     }
 
+    // 【補足】Harness の内部ルート /session/<id>/hooks/operations/<実行ID>/cancel を直接呼んでフックをキャンセルする。
+    // 内部ルートは「どのクライアントの、どの Harness 起動世代か」で呼び出し元を識別するため、
+    // Spring のコネクターが保持している接続情報（attachment）からクライアント ID と起動 ID を借りてヘッダーに付ける。
     private JsonNode cancelHook(String session, String executionId) throws Exception {
         HarnessSessionRef attach = attachment(spring.getBean(HarnessConnector.class), session);
         assertThat(attach).as("Session attachment before cancel").isNotNull();
         var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + harnessPort
                         + "/session/" + session + "/hooks/operations/" + executionId + "/cancel"))
+                // 【補足】応答を落とすケースでは Broker のタイムアウトまで待つので、タイムアウトを 90 秒と長めにしている。
                 .timeout(Duration.ofSeconds(90)).header("Authorization", "Bearer " + TOKEN)
                 .header("X-Qwen-Client-Id", attach.getHarnessClientId())
                 .header("X-Qwen-Harness-Protocol-Version", "1")
@@ -505,6 +556,7 @@ class HostedHookCancelFaultGatesIT {
         return json.readTree(response.body());
     }
 
+    // 【補足】Session のワーカープロセスの PID・起動時刻・OS 起動 ID を、DB と Broker の登録ファイルから組み立てる。
     private JsonNode worker(String session) throws Exception {
         String binding = jdbc.queryForObject("SELECT binding_id FROM ma_runtime_binding WHERE tenant_id = ? AND isolation_key = ?",
                 String.class, tenant, session);
@@ -516,15 +568,18 @@ class HostedHookCancelFaultGatesIT {
                 .put("bootId", handle.path("bootId").asText());
     }
 
+    // 【補足】kill コマンドでシグナルを送る（"STOP" で一時停止、"CONT" で再開）。
     private void signal(JsonNode process, String name) throws Exception {
         Process kill = new ProcessBuilder("kill", "-" + name, Long.toString(process.path("pid").asLong())).start();
         assertThat(kill.waitFor()).as("kill -%s %s", name, process.path("pid").asLong()).isZero();
     }
 
+    // 【補足】Harness（qwen CLI の serve）を起動する。--managed-runtime-broker-url にプロキシの URL を渡すのが要点。
     private void startHarness() throws Exception {
         Path home = Files.createDirectory(temporary.resolve("home-" + ++boots));
         Path config = Files.createDirectory(home.resolve(".qwen"));
         String modelUrl = "http://127.0.0.1:" + model.getAddress().getPort() + "/v1";
+        // 【補足】settings.json で OpenAI 互換プロバイダーを選び、接続先を偽 LLM（modelUrl）に向ける。
         json.writeValue(config.resolve("settings.json").toFile(), Map.of("security", Map.of("auth", Map.of("selectedType", "openai")),
                 "telemetry", Map.of("enabled", false), "model", Map.of("name", "hook-fault-fixture"),
                 "modelProviders", Map.of("openai", List.of(Map.of("id", "hook-fault-fixture", "envKey", "OPENAI_API_KEY", "baseUrl", modelUrl)))));
@@ -548,11 +603,15 @@ class HostedHookCancelFaultGatesIT {
         waitFor(() -> {
             assertThat(harness.isAlive()).as("Harness log: %s", temporary.resolve("harness-" + boots + ".log")).isTrue();
             assertThat(http.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + harnessPort + "/capabilities"))
+                    // 【補足】/capabilities が 200 を返せば Harness の起動完了とみなす。
                     .timeout(Duration.ofSeconds(2)).header("Authorization", "Bearer " + TOKEN).build(),
                     HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(200);
         });
     }
 
+    // 【補足】偽 LLM。最後の "FG13_..." プロンプトを取り出し、まだツール結果が無ければ read_file(proof.txt) を呼ぶ。
+    // ツール結果（ブロックされた旨を含む）が返ってきたら "FG13_DONE_<プロンプト>" で終える。
+    // 失敗は modelFailure に保存し、waitFor の failFast でテストへ伝える。
     private void modelReply(HttpExchange exchange) throws IOException {
         try {
             JsonNode request = json.readTree(exchange.getRequestBody());
@@ -606,6 +665,7 @@ class HostedHookCancelFaultGatesIT {
         }
     }
 
+    // 【補足】/proc/<pid>/stat を読み、同じプロセス（OS 起動 ID と起動時刻が一致）がゾンビでなく生きているかを判定する。
     private boolean running(JsonNode process) throws Exception {
         if (!Files.readString(Path.of("/proc/sys/kernel/random/boot_id")).strip().equals(process.path("bootId").asText())) {
             return false;
@@ -621,6 +681,7 @@ class HostedHookCancelFaultGatesIT {
         return !"Z".equals(fields[0]) && fields[19].equals(process.path("startTicks").asText());
     }
 
+    // 【補足】プロセスが記録した /proc/self/cgroup の値（"0::/..."）から cgroup のディレクトリパスを作る。
     private Path unitPath(JsonNode process) {
         return Path.of("/sys/fs/cgroup" + process.path("cgroup").asText().substring(3));
     }
@@ -631,6 +692,7 @@ class HostedHookCancelFaultGatesIT {
         return path;
     }
 
+    // 【補足】フック用の全ユニットが空（populated 0）であることを確認する。
     private void assertHookUnitsEmpty() throws Exception {
         try (var units = Files.list(hookRoot)) {
             for (Path unit : units.filter(Files::isDirectory).toList()) {
@@ -639,6 +701,8 @@ class HostedHookCancelFaultGatesIT {
         }
     }
 
+    // 【補足】フィクスチャーの証拠ファイル（JSON Lines）から指定種別の行を取り出す。
+    // 種別: hook.call / hook.child / hook.hold / hook.allow / hook.deny / hook.done など。
     private List<JsonNode> events(String kind) throws Exception {
         if (!Files.exists(evidence)) {
             return List.of();
@@ -655,6 +719,7 @@ class HostedHookCancelFaultGatesIT {
 
     private JsonNode api(String method, String path, Object body, String key, int... expected) throws Exception {
         var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
+                // 【補足】trusted-actor-header 設定により、下のテナント／アクターのヘッダーが呼び出し元として扱われる。
                 .timeout(Duration.ofSeconds(60)).header("X-Qwen-Tenant-Id", tenant).header("X-Qwen-Actor-Id", "actor")
                 .header("Content-Type", "application/json").method(method, body == null ? HttpRequest.BodyPublishers.noBody()
                         : HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body)));
@@ -666,6 +731,7 @@ class HostedHookCancelFaultGatesIT {
         return json.readTree(response.body());
     }
 
+    // 【補足】Awaitility で最大 60 秒、アサーションが通るまで繰り返す。偽 LLM の失敗があれば即打ち切る。
     private void waitFor(org.junit.jupiter.api.function.Executable assertion) {
         await().atMost(Duration.ofSeconds(60)).ignoreException(java.net.ConnectException.class).failFast(() -> {
             if (modelFailure.get() != null) {
@@ -674,6 +740,8 @@ class HostedHookCancelFaultGatesIT {
         }).untilAsserted(assertion::execute);
     }
 
+    // 【補足】後片付け。assertAll で全手順を必ず実行する。残ったフックの cgroup には cgroup.kill を書いて
+    // 全プロセスを止めてから、ディレクトリを深い順に削除する（空でない cgroup ディレクトリは削除できないため）。
     @AfterEach
     void stop() {
         assertAll(this::saveEvidence,
@@ -724,6 +792,7 @@ class HostedHookCancelFaultGatesIT {
                 }, http::close);
     }
 
+    // 【補足】失敗調査用に、証拠・ログ・プロキシのログ・DB の状態を target/failsafe-reports 配下へ保存する。
     private void saveEvidence() throws Exception {
         if (temporary == null) {
             return;

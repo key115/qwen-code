@@ -760,6 +760,9 @@ for (const kind of ['global', 'npx'] as const) {
               descriptors: descriptors(row),
             }));
             facts.afterAboutProcesses = ready;
+            // 【補足】native: 同梱 Bun のプロセスが同梱の libopentui を実際にロードしていることを確認し、
+            // 1 回メッセージを送って偽サーバーの応答（コードブロック）が描画され、構文ハイライトの色が付くことまで確認する。
+            // fallback: どのプロセスも Bun や libopentui をロードしておらず、Node + Ink で動いていることを確認する。
             if (mode === 'native') {
               assert.ok(
                 ready.some(
@@ -830,6 +833,9 @@ for (const kind of ['global', 'npx'] as const) {
         } catch (error) {
           failure = error;
         } finally {
+          // 【補足】後始末の各段階を cleanup() で包み、1 つが失敗しても残りを必ず実行してエラーを集約する。
+          // 'observer' 段階では、後始末前の時点で生存プロセスが 0 であること（= 自然終了した）を確認し、
+          // その後 observer.cleanup() で万一残ったプロセスを強制終了する。
           const errors: string[] = [];
           const cleanup = async (
             name: string,

@@ -17,6 +17,16 @@
 // このセッションを受信確認の画面として登録するのは TUI だけ。
 // 画面のない実行や ACP セッションには入力を求める場所がないため、テキストの通知と /peers を使う。
 // 受信側がリスナーを任意とするのはこのため。
+// 【補足】このファイルの役割: 別の Qwen Code セッション（ピア / peer）から届いたメッセージのうち、
+// 受信側ゲート（inbound gate）で「承認待ち」として保留されたものについて、TUI に承認ダイアログを出すフック。
+// - 呼び出し元: packages/harness/cli/src/ui/AppContainer.tsx（canPrompt には「他のダイアログが出ていないこと」を渡す）。
+//   ダイアログ本体は packages/harness/cli/src/ui/components/PeerInboundApprovalDialog.tsx。
+// - 流れ:
+//   1. コア側が保留メッセージを検出すると、setHeldMessageListener() で登録したリスナー onHeld を同期的に呼ぶ。
+//   2. onHeld が true を返せば「この TUI が確認を引き受けた」、false なら引き受けない（テキスト通知と /peers で後から確認）。
+//   3. ユーザーの選択に応じて resolveHeldMessage(id, 'approve' | 'deny') を呼ぶ。時間切れなら 'expire'。
+//   4. 他のダイアログが手前に出たら withdrawHeldMessageClaim() で担当を返す。
+// - セキュリティ上の意図: 他セッションからの指示をモデルが無条件に受け入れないよう、人間の確認を挟む仕組み【推測】。
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
@@ -70,12 +80,15 @@ export function usePeerInboundApproval({
   // 受信側はソケットのコールバックからリスナーを呼び、同じ処理周期内で質問を引き受けたか読み取る。
   // React の状態更新では遅いため、応答待ちの ID は参照に保持する。
   const outstandingIdRef = useRef<string | null>(null);
+  // 【補足】timerRef: 承認待ちの時間切れタイマー。settingsRef / canPromptRef: リスナー（一度だけ登録）から
+  // 常に最新の設定・表示可否を読むための ref。描画のたびに最新値で上書きしている。
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
   const canPromptRef = useRef(canPrompt);
   canPromptRef.current = canPrompt;
 
+  // 【補足】確認状態を片付ける共通処理（タイマー停止・担当 ID のクリア・ダイアログを閉じる）。
   const clear = useCallback(() => {
     if (timerRef.current !== null) {
       clearTimeout(timerRef.current);
@@ -86,6 +99,7 @@ export function usePeerInboundApproval({
   }, []);
 
   useEffect(() => {
+    // 【補足】セッション間メッセージ機能が無効ならリスナー自体を登録しない。
     if (!isCrossSessionMessagingEnabled()) return undefined;
 
     const onHeld = (held: HeldApprovalRequest): boolean => {
@@ -132,6 +146,7 @@ export function usePeerInboundApproval({
         { once: true },
       );
 
+      // 【補足】設定から承認待ちの制限時間を求め、0 より大きければ時間切れタイマーを張る（0 以下なら無期限）。
       const timeoutMs = resolvePeerApprovalTimeoutMs(settingsRef.current);
       if (timeoutMs > 0) {
         timerRef.current = setTimeout(() => {
@@ -148,6 +163,7 @@ export function usePeerInboundApproval({
       return true;
     };
 
+    // 【補足】リスナーはグローバルに 1 つだけ登録できる仕組みで、アンマウント時に undefined で登録解除する。
     setHeldMessageListener(onHeld);
     return () => {
       setHeldMessageListener(undefined);

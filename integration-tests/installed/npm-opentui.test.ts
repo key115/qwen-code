@@ -34,6 +34,22 @@ import {
   type Entry,
 } from './npm-distribution-fixture.js';
 
+// 【補足】このファイルの役割: npm パッケージを「自前でビルド → pack → インストール」し、そのインストール物で
+// OpenTUI レンダラーと Bun への引き渡し（handoff）が正しく動くかを確かめる受け入れテスト。
+// CI（.github/workflows/tui-parity.yml の installed-npm ジョブ）で integration-tests/vitest.installed.config.ts により実行される。
+// ここで作った AUDITED-ARTIFACT.json と tarball は後続ジョブに渡され、bind-distribution-artifact.ts を経て
+// npm-distribution.test.ts の入力になる。
+// テスト構成:
+// 1. beforeAll: `npm run prepare:package` → `npm pack` → 中身の検証 → `npm install --ignore-scripts --prefix` で
+//    隔離インストールし、同梱 Bun（@oven/bun-*）と libopentui の場所を確定する
+// 2. strict-smoke: Node 26 で起動した CLI が同梱 Bun に処理を引き渡し、Bun が libopentui を読み込み、応答を描画して自然終了する
+// 3. 引き渡し不可の 3 条件（no-relaunch / missing-bun / ffi-flag）× strict/fallback の 6 テスト:
+//    strict なら理由付きで起動失敗、fallback なら Node + Ink で動作することを確認
+// 4. npm-node-identity: Bun 上で動く CLI が更新確認のために起動する `npm view` 子プロセスが、Bun ではなく元の Node で動くこと
+// 5. legacy-secret: Node 版が暗号化保存した拡張機能の秘密情報を、Bun 版が USER 環境変数の値によらず読めること
+// 主な関連実装: packages/cli/src/utils/npm-runtime.ts（selectNpmBunHandoff()）。
+
+// 【補足】リポジトリのルート。import.meta.url は ESM での自ファイルの URL（CommonJS の __dirname の代わり）。
 const root = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   '../..',
@@ -42,12 +58,14 @@ const base =
   process.env['QWEN_INSTALLED_OUT'] ??
   fs.mkdtempSync(path.join(os.tmpdir(), 'qwen-installed-'));
 fs.mkdirSync(base, { recursive: true });
+// 【補足】Node 26 とその付属 npm を環境変数で明示させる。未指定時は存在しないパスになり、realpathSync が即座に失敗する。
 const node = fs.realpathSync(
   process.env['QWEN_INSTALLED_NODE'] ?? 'NODE26_TOOLCHAIN_REQUIRED',
 );
 const npm = fs.realpathSync(
   process.env['QWEN_INSTALLED_NPM'] ?? 'NODE26_NPM_REQUIRED',
 );
+// 【補足】ソースの同一性（HEAD のコミット ID + 未コミット差分の SHA-256）。npm-distribution-fixture.ts の checkout() と同じ考え方。
 const checkout = () => ({
   head: execFileSync('git', ['rev-parse', 'HEAD'], {
     cwd: root,
@@ -64,6 +82,8 @@ const checkout = () => ({
     .digest('hex'),
 });
 const initialCheckout = checkout();
+// 【補足】テストの入力として固定しておくものの控え（Node/npm のハッシュ、空の npmrc、インストール受領書の出力先）。
+// 空の npmrc を自前で用意し、開発者や CI ランナーの npm 設定が混入しないようにする。
 const inputs = {
   actualNode26: {
     sha256: sha(node),
@@ -76,6 +96,9 @@ const inputs = {
 };
 fs.writeFileSync(inputs.ownedEmptyNpmrc, '');
 fs.writeFileSync(inputs.ownedEmptyGlobalNpmrc, '');
+// 【補足】以下は beforeAll で値が入り、各テストが参照する共有状態。
+// bun: インストールされた同梱 Bun の実行ファイル、dylib: libopentui の実体パス、
+// hostPackage: このプラットフォーム用の Bun パッケージ名、receipt: インストール結果の受領書。
 let bun: string;
 let dylib: string;
 let hostPackage: string;
@@ -89,6 +112,14 @@ let pack: { tarball: { path: string; sha256: string; bytes: number } };
 let installedMap: Record<string, Entry>;
 let preparedMap: Record<string, Entry>;
 let setupEnv: NodeJS.ProcessEnv;
+// 【補足】外部コマンドを「所有」して実行し、成功時は出力ログ（stdout+stderr）の内容を返すヘルパー
+// （npm-distribution-fixture.ts の ownedCommand() とほぼ同じ役割の、このファイル専用版）。
+// 手順:
+// 1. `<base>/<id>.log` を排他作成（'wx'）して出力先にし、observe() で子孫プロセスの追跡を始める
+// 2. detached: true で新しいプロセスグループとして spawn する（後で負の pid 指定でグループごと kill できる）
+// 3. seconds 秒で SIGTERM、さらに 5 秒後に SIGKILL するタイマーを仕掛け、終了コード 0・シグナルなしを確認
+// 4. finally: 観測結果を集約し、残っているプロセスを後始末し、`<base>/<id>.json` に証跡を保存
+//    「後始末前に生存していた子孫がいた」こと自体も失敗として扱う（コマンドが子を取り残さない保証）
 async function command(
   id: string,
   bin: string,
@@ -130,9 +161,12 @@ async function command(
         resolve();
       });
     });
+    // 【補足】completion を後で await するまでの間に reject されても「未処理の Promise 拒否」にならないよう、
+    // 空の catch を付けておく（void は戻り値を意図的に捨てる印）。
     void completion.catch(() => {});
     assert.ok(child.pid);
     // Capture before the pid-file write, whose failure must still clean this child.
+    // pid ファイルを書く前に記録しておく。書き込みが失敗した場合でも、この子プロセスを後始末できるようにするため。
     captured = descendants(child.pid);
     rootProcess = captured.find((row) => row.pid === child!.pid);
     timeout = setTimeout(() => {
@@ -140,7 +174,7 @@ async function command(
       try {
         process.kill(-child!.pid!, 'SIGTERM');
       } catch {
-        /* exited */
+        /* exited（既に終了している） */
       }
     }, seconds * 1000);
     kill = setTimeout(
@@ -148,7 +182,7 @@ async function command(
         try {
           process.kill(-child!.pid!, 'SIGKILL');
         } catch {
-          /* exited */
+          /* exited（既に終了している） */
         }
       },
       seconds * 1000 + 5000,
@@ -164,6 +198,7 @@ async function command(
   } finally {
     if (timeout) clearTimeout(timeout);
     if (kill) clearTimeout(kill);
+    // 【補足】起動直後に記録した行と observer の記録を pid をキーにした Map でマージし、重複を除く。
     try {
       observerError = observer?.stop();
       captured = [
@@ -183,13 +218,15 @@ async function command(
     } catch (error) {
       cleanupErrors.push(`observer cleanup: ${String(error)}`);
     }
+    // 【補足】ルートの子プロセスがまだ終了していなければ、グループに SIGTERM → 5 秒待って SIGKILL。
+    // その後、記録した子孫にも SIGTERM を送り、5 秒以内に全員消えることを確認する。
     try {
       if (child?.pid && child.exitCode === null && child.signalCode === null) {
         const owned = child;
         try {
           process.kill(-owned.pid!, 'SIGTERM');
         } catch {
-          /* exit event may still be queued */
+          /* exit event may still be queued（exit イベントがまだキューに残っている可能性がある） */
         }
         if (
           !(await until(
@@ -200,7 +237,7 @@ async function command(
           try {
             process.kill(-owned.pid!, 'SIGKILL');
           } catch {
-            /* exited */
+            /* exited（既に終了している） */
           }
           assert.ok(
             await until(
@@ -254,6 +291,17 @@ async function command(
   if (failure) throw failure;
   return fs.readFileSync(path.join(base, id + '.log'), 'utf8');
 }
+// 【補足】全テストの前に 1 回だけ、パッケージの作成からインストールまでを行う（タイムアウト 1_560_000ms = 26 分）。
+// 手順:
+// 1. 対象ホスト（macOS arm64 / glibc Linux x64）・Node v26.4.0・その Node 付属の npm であることを確認
+// 2. `npm run prepare:package` で dist/ に配布用パッケージを用意し、その目録（preparedMap）を記録
+// 3. dist/ で `npm pack --json` を実行して tarball を作り、メンバーのパス安全性・リンク不在・
+//    展開後の中身と npm の報告（サイズ・モード）・dist/ の内容との一致を確認
+//    （dist/ にあって tarball に無いのは review-sources.sha256 だけであるべき）
+// 4. 受領書（AUDITED-ARTIFACT.json, published-files.json）を書き出す（後続ジョブの npm-distribution.test.ts 用）
+// 5. `npm install --ignore-scripts --prefix <base>/install <tarball>` で隔離インストールし、
+//    同梱 Bun 1.4.4 と libopentui が存在すること、.bin/qwen が cli-entry.js を指すことを確認
+// 6. インストール結果の目録と受領書を保存し、guard() で入力が変わっていないことを確認
 beforeAll(async () => {
   let failure: unknown;
   try {
@@ -483,6 +531,9 @@ beforeAll(async () => {
     });
   }
 }, 1_560_000);
+// 【補足】入力の不変性チェック。ソース・Node/npm・dist/・インストール先・同梱 Bun が beforeAll 時点から
+// 変わっていないことを確認する。各テストの開始時と後始末時、afterAll で呼ばれ、
+// CLI 実行が自己更新などでインストール物を書き換えていないことを保証する。
 function guard() {
   assert.deepEqual(checkout(), initialCheckout);
   assert.equal(sha(node), inputs.actualNode26.sha256);
@@ -494,6 +545,14 @@ function guard() {
 afterAll(() => {
   if (receipt) guard();
 });
+// 【補足】基本の成功ケース（strict-smoke）。検証内容:
+// 1. record-pid.sh（自分の pid を書いてから exec で本体に置き換わるラッパー）経由で、Node 26 で cli-entry.js を PTY 上に起動
+// 2. ルートプロセスの実行ファイルが指定の Node 26 であること
+// 3. 子孫のどれかが同梱 Bun を実行しており、その Bun が libopentui を読み込んでいること（= handoff 成功）
+// 4. /about の描画はローカル処理でモデルへの HTTP が 0 件であること
+// 5. メッセージ送信で偽サーバーの応答が表示され、コードブロックに構文ハイライトの色が付き、HTTP 応答が正常に閉じられること
+// 6. /quit で終了コード 0・シグナルなしで自然終了し、記録した全プロセスが消えること
+// finally では端末出力・画面・プロセス証跡・HTTP リクエストを保存し、各リソースを後始末する。
 it('actual installed Node26 hands strict OpenTUI to private Bun144 and exits naturally', async () => {
   process.env['QWEN_E2E_RENDERER'] = 'opentui';
   guard();
@@ -723,6 +782,12 @@ it('actual installed Node26 hands strict OpenTUI to private Bun144 and exits nat
   if (failure) throw failure;
 }, 120_000);
 
+// 【補足】Bun への引き渡しができない 3 つの条件と、そのとき CLI が stderr に出すべき理由文。
+// - no-relaunch: 環境変数 QWEN_CODE_NO_RELAUNCH で再起動（引き渡し）を禁止
+// - missing-bun: 同梱 Bun の実行ファイルを一時的にリネームして「無い」状態を作る
+//   （理由文はテスト内で hostPackage を含む文に差し替えられる）
+// - ffi-flag: Node に --experimental-ffi を付けて起動し、実行時フラグを引き継げない状態を作る
+// 各条件 × strict/fallback で 6 個のテストを生成する（npm-runtime.ts の selectNpmBunHandoff() の分岐に対応）。
 const conditions = [
   {
     id: 'no-relaunch',
@@ -772,6 +837,9 @@ for (const condition of conditions)
         const launcher = path.join(out, 'launch.sh');
         const stderrFile = path.join(out, 'product-stderr.log');
         // Override only the test helper's renderer overlay. Node retains real argv and TTY.
+        // 上書きするのはテストヘルパーが重ねるレンダラー指定だけである。Node は本物の argv と TTY をそのまま保持する。
+        // 【補足】launch.sh は QWEN_TUI_RENDERER=opentui と STRICT を設定して本体を実行し、終了コードを exitFile に残す。
+        // strict のときだけ stderr をファイルへ転送し、理由文を後で検証できるようにする。
         fs.writeFileSync(
           launcher,
           '#!/bin/sh\nprintf "%s\\n" "$$" > "$R3_PTY_PID_FILE"\nexport QWEN_TUI_RENDERER=opentui\nexport QWEN_TUI_RENDERER_STRICT="$R3_CASE_STRICT"\nif [ "$R3_CASE_STRICT" = 1 ]; then\n  "$@" 2> "$R3_STDERR_FILE"\nelse\n  "$@"\nfi\ncode=$?\nprintf "%s\\n" "$code" > "$R3_EXIT_FILE"\nexit "$code"\n',
@@ -796,6 +864,8 @@ for (const condition of conditions)
           processEvidenceScope:
             'captured PID/start identities only; absence of a captured child is not proof no spawn occurred',
         };
+        // 【補足】missing-bun では同梱 Bun を parked（別名）へ退避する。finally の 'restore owned Bun' で必ず元に戻し、
+        // guard() のハッシュ検証が後続テストで通るようにする。
         try {
           if (condition.id === 'missing-bun') {
             assert.equal(fs.existsSync(parked), false);
@@ -860,6 +930,10 @@ for (const condition of conditions)
           }
           facts.startupError = startupError ? String(startupError) : undefined;
           observer.poll();
+          // 【補足】strict: 起動は失敗すべきで、stderr に「OpenTUI npm Bun handoff unavailable: <理由>」が出て、
+          // 終了コードが 0 以外であること。
+          // fallback: 起動に成功し、元の Node のまま動いて同梱 Bun も libopentui も読み込まれていない（Ink にフォールバックした）こと。
+          // どちらの場合もモデルへの HTTP リクエストは 0 件であるべき。
           if (strict) {
             assert.equal(session, undefined, 'strict must refuse startup');
             assert.ok(startupError, 'strict must throw');
@@ -995,6 +1069,16 @@ for (const condition of conditions)
     );
   }
 
+// 【補足】npm-node-identity テスト。目的: CLI が Bun 上で動いていても、更新確認などで起動する npm 子プロセスは
+// Bun ではなく「元の Node」で実行されることを確認する（Bun で npm を動かすと互換性問題が起きうるため【推測】）。
+// 仕組み:
+// 1. 本物の Node 26 をバイト単位でコピーした observedNode と、起動・終了を JSONL に記録してから本物の npm を
+//    require する npm-cli.js（ログ取り用ラッパー）を用意する
+// 2. ローカルに偽の npm レジストリ（@qwen-code/qwen-code のメタデータだけを返す HTTP サーバー）を立てる
+// 3. enableAutoUpdate: true で CLI を起動すると、CLI が `npm view` を実行して最新版を問い合わせる
+// 4. 記録された各 npm 起動が observedNode で実行され、process.versions.bun が無く、
+//    QWEN_CODE_NPM_RUNTIME_CONTEXT の node が observedNode を指し、全員が終了コード 0 で終わったことを確認する
+// 5. その後も前面のプロセスは同梱 Bun + libopentui のままで、通常の応答描画と自然終了ができることを確認する
 it('actual installed npm registry subprocess retains original Node26 identity', async () => {
   process.env['QWEN_E2E_RENDERER'] = 'opentui';
   guard();
@@ -1058,6 +1142,8 @@ it('actual installed npm registry subprocess retains original Node26 identity', 
   };
   try {
     // Exact core11 identity branch: real Node bytes and logging delegation to unchanged real npm.
+    // core11 の同一性検証の分岐そのもの。本物の Node と同じバイト列を使い、記録だけ行って処理は変更していない本物の npm に委譲する。
+    // 【補足】COPYFILE_FICLONE は、対応するファイルシステムでは copy-on-write のクローンでコピーする指定（非対応なら通常コピー）。
     fs.mkdirSync(path.dirname(observedNode), { recursive: true });
     fs.mkdirSync(path.dirname(npmEntry), { recursive: true });
     fs.copyFileSync(node, observedNode, fs.constants.COPYFILE_FICLONE);
@@ -1187,6 +1273,9 @@ it('actual installed npm registry subprocess retains original Node26 identity', 
       'private Bun must load installed OpenTUI native dylib',
     );
     observer.poll();
+    // 【補足】nightly 版では packages/cli/src/ui/utils/updateCheck.ts が latest と nightly の 2 つの dist-tag を `npm view` で
+    // 問い合わせるため、期待する問い合わせ回数は 2 回（安定版なら 1 回）になる。
+    // 起動記録と終了記録を pid で突き合わせ、すべての npm 子プロセスが完了してから前面の検証に進む。
     const expectedChecks = installedVersion.includes('nightly') ? 2 : 1;
     assert.ok(
       await until(
@@ -1427,6 +1516,16 @@ it('actual installed npm registry subprocess retains original Node26 identity', 
   if (failure) throw failure;
 }, 120_000);
 
+// 【補足】legacy-secret テスト。目的: Node 版の CLI が暗号化ファイルに保存した拡張機能の秘密情報（sensitive な設定）を、
+// 同梱 Bun で直接起動した CLI が初回（cold）でも読めることを、USER 環境変数が正しい/無い/誤っている 3 通りで確認する。
+// 手順:
+// 1. node-legacy-writer.mjs を Node 26 で実行し、旧形式の暗号化ファイル extension-secrets-v1.json と拡張機能の設定を作る。
+//    暗号鍵は scrypt('qwen-code-oauth', '<hostname>-<OS ユーザー名>-qwen-code') で、AES-256-GCM で暗号化する
+//    （packages/core/src/mcp/token-storage/file-token-storage.ts の deriveEncryptionKey() と同じ方式）
+// 2. Bun で `cli-entry.js extensions settings list <name>` を実行し、値が「keychain に保存済み」と表示され、
+//    [not set] にならず、平文の秘密情報が出力に漏れないことを確認する
+// 3. 実装は鍵に USER 環境変数ではなく os.userInfo() のユーザー名を使うため、USER が無い・誤っていても復号できるはず
+// 4. 秘密情報ファイル群が一切書き換えられていない（パーミッション 0o600 も維持）ことを確認する
 it('actual installed private Bun cold-reads Node legacy secrets with correct, absent and wrong USER', async () => {
   guard();
   const out = path.join(base, 'legacy-secret');

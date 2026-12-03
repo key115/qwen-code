@@ -24,12 +24,46 @@ import type {
   UiPatch,
 } from './runtime-contract.js';
 
+// 【補足】このファイルの役割: モデルが生成した JavaScript を QuickJS（C 製 JS エンジンを WASM 化したもの）の中で
+// 安全に実行するランタイム UiRuntime と、その中に注入する `ui` API（BRIDGE）を定義する。
+// 使われる場所は 2 つ:
+//   - ブラウザ: worker.ts（Web Worker 内）が UiRuntime を作り、初期化とイベント処理を行う
+//   - サーバー: ../check.ts の checkDocument() が表示前の試し実行に使う
+// 安全のための主な仕掛け:
+//   1. メモリ 32 MiB・スタック 256 KiB・1 ラウンド 250 ms の実行時間制限（割り込みハンドラーで強制停止）
+//   2. 生成コードには `ui` オブジェクトだけを渡し、ホスト側の関数や可変状態は見せない（BRIDGE のクロージャー内に隠す）
+//   3. 出力（パッチ・状態・エフェクト）は BRIDGE 内で JSON 文字列として組み立て、件数・サイズ上限を厳密に確認する
+//   4. 生成コードが JSON.parse や Object.prototype などの組み込みを書き換えても影響しないよう、
+//      生成コードの実行前に必要な組み込み関数を BRIDGE / DESCRIBE 内のローカル定数に退避しておく
+// 「ラウンド（round）」= 初期化 1 回、またはイベント 1 件の処理。1 ラウンドの結果がまとめて画面に適用される。
+
+// 【補足】MAX_BATCH_SIZE は 1 ラウンドのパッチ JSON・入力スナップショット JSON の文字数/バイト数上限、
+// MAX_INPUT_VALUE は入力値 1 つの最大文字数、VALID_ID は要素 ID の規則（surface.ts / check.ts と同じ）。
 const MAX_BATCH_SIZE = 16_000;
 const MAX_INPUT_VALUE = 2048;
 const VALID_ID = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
 
 // This closure never exports its dispatcher or mutable state to generated code.
 // Serialize primitive strings directly: guest toJSON hooks must not reach host data.
+//
+// 日本語
+// このクロージャー（即時実行関数）は、ディスパッチャー関数や可変状態を生成コードに一切公開しない。
+// プリミティブな文字列は直接シリアライズする。ゲスト（生成コード）の toJSON フックがホスト側データに触れてはならないため。
+// 【補足】BRIDGE は QuickJS 内で評価される JavaScript ソース「文字列」（テンプレートリテラル）。
+// ${...} の部分には、このモジュールの読み込み時に TypeScript 側の定数が埋め込まれる（上限値を両側で一致させるため）。
+// 評価結果は function(command, payload) で、UiRuntime.call() から次のコマンドで呼ばれる:
+//   - 'inputs': 現在の入力スナップショット（JSON）を受け取り、ui.input() が返す値を差し替える
+//   - 'state' : 保存状態（JSON）を復元する（初期化時のみ）
+//   - 'event' : ui.on で登録されたハンドラーを呼ぶ。ハンドラーがあれば true、無ければ false を返す
+//               click のときだけ clicking = true になり、ui.copy / ui.download が許可される
+//   - それ以外（'flush'）: このラウンドで溜まったパッチ・状態・エフェクトを JSON 文字列にまとめて返し、バッファをリセットする
+// 生成コードから見えるのは globalThis.ui（freeze 済み・再定義不可）だけ。
+// 文字列内の英語コメント（"True only while a click handler..." = クリックハンドラーとそのマイクロタスクの実行中だけ true、
+// "Read only data properties..." = データプロパティだけを読み、コピーには toJSON フックを継承させない）は
+// QuickJS に渡るソースの一部なので、ここで訳を示す。
+// ui.state.set の stateCopy() は、プレーンなオブジェクト/配列/有限数/文字列/真偽値/null だけを再帰コピーし、
+// getter・シンボルキー・独自プロトタイプ（クラスのインスタンス等）を拒否する。循環参照は WeakMap で同じコピーを再利用する。
+// patch() の 1 ラウンド上限は 64 件、合計 16,000 文字/バイト。違反すると failed = true になり、以後の ui 操作もすべて失敗する。
 const BRIDGE = `(() => {
   'use strict';
   const parse = JSON.parse;
@@ -249,6 +283,13 @@ const BRIDGE = `(() => {
 // Reads a native error's own data properties without invoking guest getters or
 // toString hooks; anything else describes as ''. Evaluated before generated
 // code runs, so later changes to globals cannot reach these references.
+//
+// 日本語
+// ネイティブエラー（Error や TypeError など）の自身のデータプロパティを、ゲストの getter や toString フックを
+// 起動せずに読み取る。それ以外の値は '' として扱う。生成コードの実行前に評価するので、
+// 後からグローバルが書き換えられてもここで保持した参照には影響しない。
+// 【補足】返す文字列は "name\nmessage\nstack\nlineNumber" の 4 行形式で、下の formatScriptError() が解釈する。
+// 生成コードが投げた例外をモデル向けの分かりやすいエラー文（行番号付き）にするために使う。
 const DESCRIBE = `(() => {
   'use strict';
   const getPrototypeOf = Object.getPrototypeOf;
@@ -304,6 +345,14 @@ const SCRIPT_ERRORS = new Set([
  * Formats an error description from DESCRIBE. Only ordinary script errors are
  * named; QuickJS InternalError (stack or memory exhaustion) and thrown
  * non-errors keep the generic runtime-limit message.
+ *
+ * 日本語
+ * DESCRIBE が返したエラー記述を整形する。通常のスクリプトエラーだけを名前付きで表示し、
+ * QuickJS の InternalError（スタックやメモリの枯渇）や、Error 以外の値が throw された場合は
+ * 汎用の「実行時制限」メッセージのまま（undefined を返す）にする。
+ * 【補足】例: "TypeError\nx is not a function\n    at <anonymous> (generated-ui.js:12:5)\n" →
+ *   "Script error: TypeError: x is not a function (line 12, column 5)."
+ * メッセージ中の制御文字・連続空白は 1 つの空白にまとめ、160 文字で切り詰め、末尾の句点は落とす。
  */
 export function formatScriptError(description: string): string | undefined {
   const [name = '', message = '', stack = '', line = ''] =
@@ -321,6 +370,8 @@ export function formatScriptError(description: string): string | undefined {
   return `Script error: ${label.replace(/: $/, '')}${where}.`;
 }
 
+// 【補足】QuickJS に渡す前に入力スナップショットを検証して JSON にする（最大 64 個・ID 規則・値の長さ・型・合計サイズ）。
+// 不正なら例外となり、そのラウンドは失敗（ランタイムは破棄）する。
 function serializeInputs(inputs: InputValues): string {
   if (
     !inputs ||
@@ -350,6 +401,7 @@ function serializeInputs(inputs: InputValues): string {
   return json;
 }
 
+// 【補足】保存状態の JSON 文字列を検証する（16 KiB 以内で、JSON として解釈できること）。
 function serializeState(state: string): string {
   if (
     typeof state !== 'string' ||
@@ -362,11 +414,16 @@ function serializeState(state: string): string {
 
 export interface RoundResult {
   patches: UiPatch[];
-  /** JSON text of the state the round set, when it called ui.state.set. */
+  /** JSON text of the state the round set, when it called ui.state.set. （このラウンドで ui.state.set が呼ばれた場合、その状態の JSON 文字列） */
   state?: string;
   effect?: UiEffect;
 }
 
+// 【補足】QuickJS の実行環境 1 つ分をラップするクラス。1 枚のカード（1 アクティベーション）につき 1 インスタンス。
+// - initialize(): 生成 JS を 1 回だけ評価する（ハンドラー登録と初期描画）
+// - dispatch(): ユーザー操作 1 件を、登録済みハンドラーに渡す
+// - dispose(): WASM 側のメモリを解放する（QuickJS のハンドルは GC されないので明示的な dispose が必須）
+// どのラウンドでも例外が出たら round() がランタイムを破棄するので、失敗後の再利用はできない。
 export class UiRuntime {
   private readonly runtime: QuickJSRuntime;
   private readonly vm: QuickJSContext;
@@ -377,6 +434,11 @@ export class UiRuntime {
   private initialized = false;
   private disposed = false;
 
+  // 【補足】ランタイムを作り、メモリ/スタック上限と割り込みハンドラーを設定する。
+  // 割り込みハンドラーは QuickJS が実行中に定期的に呼ぶコールバックで、true を返すと実行を中断する。
+  // ここでは deadline（round() が設定する締め切り時刻）を過ぎたら中断し、無限ループでも 250 ms で止まるようにする。
+  // ||= は「左辺が falsy のときだけ右辺を代入」。一度 true になったら同じラウンド中は true のまま。
+  // 生成コードより先に DESCRIBE と BRIDGE を評価しておくのがポイント（組み込みの書き換えの影響を受けないため）。
   constructor(module: QuickJSWASMModule) {
     this.runtime = module.newRuntime();
     this.runtime.setMemoryLimit(32 * 1024 * 1024);
@@ -390,6 +452,9 @@ export class UiRuntime {
     this.bridge = this.take(this.vm.evalCode(BRIDGE, 'ui-bridge.js'));
   }
 
+  // 【補足】初期化ラウンド。入力スナップショットと（あれば）保存状態を BRIDGE に渡してから、生成 JS を
+  // グローバルスコープのスクリプトとして評価する（SOURCE_NAME はエラー位置の表示に使うファイル名）。
+  // ソースは 24,000 文字/バイトまで（ツール結果全体の上限と同じ）。2 回目の呼び出しはエラー。
   initialize(
     javascript: string,
     inputs: InputValues,
@@ -414,6 +479,8 @@ export class UiRuntime {
     });
   }
 
+  // 【補足】イベントラウンド。イベント内容を検証し、最新の入力スナップショットを渡してから BRIDGE の 'event' を呼ぶ。
+  // 戻り値の handled は、該当する (id, type) のハンドラーが登録されていたか（vm.eq で QuickJS の true と比較）。
   dispatch(
     event: UiEvent,
     inputs: InputValues,
@@ -451,6 +518,8 @@ export class UiRuntime {
     this.runtime.dispose();
   }
 
+  // 【補足】QuickJS の評価結果（成功なら value、失敗なら error を持つ）から値を取り出す。
+  // 失敗時はエラーを describe() で読める文に変換し、ホスト側（TypeScript）の Error として投げ直す。
   private take(result: ReturnType<QuickJSContext['evalCode']>): QuickJSHandle {
     if (result.error) {
       const message = this.describe(result.error) ?? RUNTIME_LIMIT;
@@ -460,9 +529,11 @@ export class UiRuntime {
     return result.value;
   }
 
+  // 【補足】ゲストのエラー値を DESCRIBE 関数で文字列化する。時間切れで中断済みなら説明は試みない（undefined）。
   private describe(error: QuickJSHandle): string | undefined {
     if (!this.describer || this.interrupted) return undefined;
     // Describing must not extend a round past its time budget.
+    // （エラーの説明処理でラウンドの持ち時間を延長してはならない。残り時間か 50 ms の短いほうを締め切りにする）
     const deadline = this.deadline;
     this.deadline = Math.min(deadline, performance.now() + 50);
     try {
@@ -488,6 +559,8 @@ export class UiRuntime {
     }
   }
 
+  // 【補足】BRIDGE が返したディスパッチャー関数を (command, payload) で呼ぶ。QuickJS 内の文字列は
+  // ハンドルとして作られるので、使用後は finally で必ず dispose する。
   private call(command: string, payload = ''): QuickJSHandle {
     const commandHandle = this.vm.newString(command);
     const payloadHandle = this.vm.newString(payload);
@@ -506,6 +579,12 @@ export class UiRuntime {
     }
   }
 
+  // 【補足】1 ラウンドの共通処理。手順:
+  //   1. 締め切りを「今 + 250 ms」に設定
+  //   2. execute()（初期化またはイベント処理）を実行
+  //   3. 溜まったマイクロタスク（Promise の then 等）を最大 256 件まで実行。まだ残っていれば上限超過としてエラー
+  //   4. BRIDGE の 'flush' で結果 JSON を受け取り、締め切りを過ぎていないか最終確認してから RoundResult として返す
+  // どこかで失敗したら、ランタイムを破棄したうえで例外を投げ直す（時間切れなら時間超過のメッセージに統一）。
   private round(execute: () => void): RoundResult {
     if (this.disposed) throw new Error('UI runtime is stopped.');
     this.deadline = performance.now() + 250;
@@ -514,6 +593,8 @@ export class UiRuntime {
       execute();
       const jobs = this.runtime.executePendingJobs(256);
       // QuickJS job execution errors are distinct from guest promise rejections.
+      // （ここで扱うのは QuickJS のジョブ実行そのものの失敗で、生成コードの Promise の reject とは別物。
+      //   ハンドラーが返した Promise の reject は BRIDGE 内で fail() に繋がれている）
       if (jobs.error) {
         jobs.error.dispose();
         throw new Error('Generated JavaScript microtask failed.');
@@ -538,6 +619,8 @@ export class UiRuntime {
         this.dispose();
       } catch {
         // A WASM trap can also break GC; the failed worker is discarded in full.
+        // （WASM のトラップ（異常停止）で GC まで壊れていることがあり dispose も失敗しうるが、
+        //   失敗した Worker は丸ごと破棄されるので、ここでは無視してよい）
       }
       if (timedOut) {
         throw new Error('Generated JavaScript execution time limit exceeded.');

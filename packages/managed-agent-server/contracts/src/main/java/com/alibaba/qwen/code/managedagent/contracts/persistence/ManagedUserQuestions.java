@@ -15,20 +15,39 @@ import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 
+// 【補足】このファイルの役割: エージェントが利用者に選択式の質問をする機能（AskUserQuestion 系ツール）の、
+// 質問と回答の JSON を検証・正規化（canonicalize）する static ユーティリティ。
+// 「承認待ちアクション（managed action）」の一種として保存され、次から使われる:
+//   - persistence/.../ManagedActionJournalValidation（ツール入力からの質問生成、回答の正規化）
+//   - persistence/.../JdbcManagedActionStore、control-plane/.../session/ManagedActionService（質問かどうかの判定）
+//   - repository/ManagedActionStore（回答のダイジェスト計算）
+// すべてのオブジェクトは「許可されたキー以外を持たない（closed）」ことを要求し、件数・文字数・バイト数の
+// 上限を厳密に検査する。不正なら一律に IllegalArgumentException（詳細は返さない）。
+// 制約: 質問は 1〜4 問、各質問の選択肢は 2〜4 個。質問 ID は "q1"〜、選択肢 ID は "q1o1"〜 の連番。
 public final class ManagedUserQuestions {
+    // 【補足】この質問形式のポリシー識別子（版）と、入力・回答の JSON サイズ上限（16KiB / 32KiB）。
     public static final String POLICY = "hosted-user-question/1";
     public static final int MAX_INPUT_BYTES = 16 * 1024;
     public static final int MAX_ANSWERS_BYTES = 32 * 1024;
     private static final JsonNodeFactory JSON = JsonNodeFactory.instance;
+    // 【補足】空白とみなす文字（通常の空白に加え、ノーブレークスペースや全角スペース U+3000、BOM など）。
+    // 必須テキストがこれだけで構成されていたら「空」と判定する。
     private static final Pattern BLANK = Pattern.compile(
             "[\\s\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]*");
 
     private ManagedUserQuestions() { }
 
+    // 【補足】アクションの options の版番号 v が 4 なら「質問」型のアクションとみなす。
     public static boolean isQuestion(JsonNode options) {
         return options.path("v").isIntegralNumber() && options.path("v").asLong() == 4;
     }
 
+    // 【補足】モデルが出したツール入力（questions[].question / header / options[].label / description /
+    // multiSelect）を検証し、内部形式（id / prompt / required / multiple / allowText / options[].id ...）に変換する。
+    // 例: 入力 {"questions":[{"question":"どちらにしますか?","header":"方式","options":[{"label":"A",..},{"label":"B",..}]}]}
+    //   → [{"id":"q1","prompt":"どちらにしますか?","required":true,"multiple":false,"allowText":true,
+    //       "options":[{"id":"q1o1","label":"A",..},{"id":"q1o2","label":"B",..}]}]
+    // required と allowText は常に true（必ず回答させ、選択肢以外の自由記述も許す）。
     public static ArrayNode questionsFromInput(JsonNode input) {
         closed(input, Set.of("questions"), Set.of("metadata"));
         if (input.has("metadata")) {
@@ -65,6 +84,7 @@ public final class ManagedUserQuestions {
         return result;
     }
 
+    // 【補足】保存済みの内部形式の質問が正しい形か検証する（ID の連番、required/allowText が true など）。
     public static void validateQuestions(JsonNode questions) {
         require(questions != null && questions.isArray() && questions.size() >= 1 && questions.size() <= 4);
         for (int index = 0; index < questions.size(); index++) {
@@ -88,6 +108,12 @@ public final class ManagedUserQuestions {
         }
     }
 
+    // 【補足】利用者の回答を検証し、正規形に変換する。publicNames=true なら公開 API のスネークケース
+    // （question_id / option_ids）、false なら内部のキャメルケース（questionId / optionIds）で受け付ける。
+    // 検証内容: 全質問にちょうど 1 回ずつ回答している / 選択肢 ID が重複せず質問の選択肢に含まれる /
+    // 選択肢か自由記述の少なくとも一方がある / 単一選択の質問では合計 1 つだけ。
+    // 出力は質問の順序・選択肢の定義順に並べ直すので、同じ回答なら常に同じ JSON になる
+    // （後の decisionDigest() でハッシュを安定させるため）。
     public static ArrayNode canonicalAnswers(JsonNode questions, JsonNode answers, boolean publicNames) {
         validateQuestions(questions);
         require(answers != null && answers.isArray() && answers.size() == questions.size());
@@ -134,10 +160,13 @@ public final class ManagedUserQuestions {
         return result;
     }
 
+    // 【補足】回答（決定）の SHA-256 ダイジェスト。同じ回答の再送か、異なる回答による競合かを判定するのに使う【推測】。
     public static String decisionDigest(JsonNode response) {
         return DigestUtils.sha256Hex(decisionJson(response).getBytes(StandardCharsets.UTF_8));
     }
 
+    // 【補足】ダイジェスト計算用に、キー順を固定した正規 JSON 文字列を手組みで作る
+    // （ObjectMapper の出力はキー順や数値表現が実装依存になりうるため）。
     public static String decisionJson(JsonNode response) {
         return "{\"v\":2,\"answers\":" + answersJson(response.path("answers"))
                 + ",\"inputRevision\":" + response.path("inputRevision").longValue()
@@ -162,6 +191,8 @@ public final class ManagedUserQuestions {
         return result.append(']').toString();
     }
 
+    // 【補足】文字列ノードを検証して取り出す: 文字列型であること、不正なサロゲート等を含まないこと
+    // （BrokerValues.requireWellFormed）、maximum 文字以内、required なら空白だけでないこと。
     private static String text(JsonNode value, int maximum, boolean required) {
         require(value != null && value.isTextual());
         String result = BrokerValues.requireWellFormed(value.textValue(), "Question text");
@@ -169,6 +200,7 @@ public final class ManagedUserQuestions {
         return result;
     }
 
+    // 【補足】value がオブジェクトで、required のキーをすべて持ち、required と optional 以外のキーを持たないこと。
     private static void closed(JsonNode value, Set<String> required, Set<String> optional) {
         require(value != null && value.isObject() && value.size() >= required.size()
                 && value.size() <= required.size() + optional.size());

@@ -133,7 +133,7 @@ function fitsBudget(items: readonly ExternalContextItem[]): boolean {
   );
 }
 
-// 【補足】エンベロープを JSON 文字列にし、`<` と `>` を < / > にエスケープする。
+// 【補足】エンベロープを JSON 文字列にし、`<` と `>` を \u003c / \u003e にエスケープする。
 // JSON としての意味は変わらないが、結果に `</tool_result>` のようなタグ風文字列が含まれていても
 // プロンプト上のタグ構造を壊したり偽装したりできなくなる（インジェクション対策）。
 function serializeEnvelope(items: readonly ExternalContextItem[]): string {

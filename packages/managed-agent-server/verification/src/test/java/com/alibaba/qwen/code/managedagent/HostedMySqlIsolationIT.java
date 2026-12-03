@@ -19,10 +19,21 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: 実 MySQL に対して HostedMySqlIsolationExtension の効果を確かめる結合テスト。
+// 「前のテストクラスが残した復旧対象（配信待ちオペレーション、ディスパッチ待ちターン）が次のクラスでは
+// 消えている一方、Flyway のスキーマ履歴や ma_ 以外のテーブルは残る」ことを検証する。
 class HostedMySqlIsolationIT {
     @Test
     @Timeout(120)
     void clearsRecoveryTargetsAndRetainsSchemaHistoryBetweenClasses() throws Exception {
+        // 【補足】検証の流れ:
+        // 1. Spring Boot アプリ（ManagedAgentServerApplication）を起動し、CLOSE オペレーション 1 件と
+        //    入力付きターン 1 件を作る。どちらもサーバー再起動時に復旧処理が拾う「復旧対象」になる。
+        // 2. 入れ子（@Nested 相当）のコンテキストで beforeAll() を呼んでも何も消えないことを確認する。
+        // 3. トップレベルのコンテキストで呼ぶと ma_* が全部空になり、
+        //    ma_ 以外の番兵テーブル（sentinel）と flyway_schema_history は変わらないことを確認する。
+        // 4. スキーマ検証が通り、再起動したアプリが復旧対象を何も見つけず、新規作成も普通にできることを確認する。
+        // ExtensionContext は Mockito のモックで、設定パラメーターと親子関係だけを偽装している。
         var source = new DriverManagerDataSource(System.getProperty("mysql.url"),
                 System.getProperty("mysql.user"), System.getProperty("mysql.password", ""));
         var jdbc = new JdbcTemplate(source);
@@ -83,6 +94,8 @@ class HostedMySqlIsolationIT {
         }
     }
 
+    // 【補足】テスト用 MySQL を向いたサーバーをランダムポートで起動する。harness と runtime-broker を無効にし、
+    // 起動直後にバックグラウンド処理が行を消費・変更しないようにしている（行数の検証を安定させるため）。
     private ConfigurableApplicationContext start() {
         return new SpringApplicationBuilder(ManagedAgentServerApplication.class)
                 .run("--server.address=127.0.0.1", "--server.port=0",

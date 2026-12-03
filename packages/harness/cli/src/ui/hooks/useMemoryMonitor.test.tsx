@@ -15,6 +15,12 @@ import {
 import process from 'node:process';
 import { MessageType } from '../types.js';
 
+// 【補足】このファイルの役割: useMemoryMonitor.ts（AppContainer.tsx から呼ばれる）の単体テスト。
+// useMemoryMonitor は一定間隔（MEMORY_CHECK_INTERVAL = 1 分）で process.memoryUsage().rss を確認し、
+// しきい値（MEMORY_WARNING_THRESHOLD = 7 GB）を超えたら履歴に警告メッセージを 1 回だけ追加する。
+// フェイクタイマー（vi.useFakeTimers）で時間を早送りし、実際に 1 分待たずに検証している。
+// process.memoryUsage は vi.spyOn で差し替え、任意のメモリ使用量を返させる。
+
 describe('useMemoryMonitor', () => {
   const memoryUsageSpy = vi.spyOn(process, 'memoryUsage');
   const addItem = vi.fn();
@@ -33,6 +39,7 @@ describe('useMemoryMonitor', () => {
     return null;
   }
 
+  // 【補足】しきい値未満なら時間を進めても警告しない。
   it('should not warn when memory usage is below threshold', async () => {
     memoryUsageSpy.mockReturnValue({
       rss: MEMORY_WARNING_THRESHOLD / 2,
@@ -42,6 +49,8 @@ describe('useMemoryMonitor', () => {
     expect(addItem).not.toHaveBeenCalled();
   });
 
+  // 【補足】しきい値の 1.5 倍（10.5 GB）を返させ、1 周期後に WARNING が 1 回追加されることを確認する。
+  // expect.any(Number) は addItem の第 2 引数（タイムスタンプ）を「何かの数値」として許容するマッチャー。
   it('should warn when memory usage is above threshold', async () => {
     memoryUsageSpy.mockReturnValue({
       rss: MEMORY_WARNING_THRESHOLD * 1.5,
@@ -58,6 +67,7 @@ describe('useMemoryMonitor', () => {
     );
   });
 
+  // 【補足】警告が出続けると履歴が埋まるため、高メモリ状態が続いても警告は 1 回だけであることを確認する。
   it('should only warn once', async () => {
     memoryUsageSpy.mockReturnValue({
       rss: MEMORY_WARNING_THRESHOLD * 1.5,

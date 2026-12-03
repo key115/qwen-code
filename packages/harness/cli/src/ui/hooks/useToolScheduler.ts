@@ -17,10 +17,22 @@ import {
 } from '@qwen-code/core';
 import { useCallback, useMemo, useState, useEffect, useRef } from 'react';
 
+// 【補足】このファイルの役割: LLM が要求したツール呼び出し（ファイル読み取り、シェル実行など）の状態を、
+// TUI（端末 UI）に表示できる形で保持するフック。名前は useToolScheduler だが、現在は自分でツールを
+// スケジュール・実行するわけではなく、core 側の各エージェントの実行器（tool-executor/state-manager.ts の
+// ToolCallStateManager）が発行する「ツール呼び出しのスナップショット」を購読して UI 用の状態に変換するだけ。
+// 呼び出し元: ui/hooks/useRuntimeProjection.ts（ここで得た toolCalls からストリーミング状態の計算や履歴への反映を行う）。
+// 戻り値は 6 要素のタプル: [ツール一覧, 送信済みマーク関数, 一覧の更新関数, 全キャンセル関数, 最後の出力時刻, 退役関数]。
+
+// 【補足】戻り値として返す関数の型。
+// - MarkToolsAsSubmittedFn: ツールの結果を LLM に送信済みとして印を付ける。
+// - CancelAllFn: 現在のツールをすべてキャンセル扱いにする。
+// - RetireToolCallsFn: 履歴に確定済みのツールを、この一時表示用の状態から外す（退役させる）。
 export type MarkToolsAsSubmittedFn = (callIds: string[]) => void;
 export type CancelAllFn = (signal: AbortSignal) => void;
 export type RetireToolCallsFn = (callIds: readonly string[]) => void;
 
+// 【補足】退役済み callId を覚えておく上限。無制限に溜めるとメモリを消費し続けるため、古いものから捨てる（LRU 方式）。
 const MAX_RETIRED_TOOL_CALL_IDS = 512;
 
 /**
@@ -29,6 +41,9 @@ const MAX_RETIRED_TOOL_CALL_IDS = 512;
  */
 // TUI の表示変換層が受け取る形。
 // コアの ToolCall に UI のメタデータのフラグを加えた構造に対応する。
+// 【補足】`A & B` は交差型（intersection type）で、A と B の両方のプロパティを持つ型。
+// Java でいえばクラスを継承してフィールドを足すのに近い。responseSubmittedToAssistant は
+// 「このツールの結果を LLM へ送信済みか」、subagentHistory はサブエージェントの活動記録。
 export type TrackedToolCall = ToolCall & {
   responseSubmittedToAssistant?: boolean;
   subagentHistory?: SubagentActivityItem[];
@@ -36,6 +51,8 @@ export type TrackedToolCall = ToolCall & {
 
 // Narrowed types for specific statuses
 // 各状態に絞り込んだ型。
+// 【補足】Extract<T, U> は、ユニオン型 T のうち U に代入できるものだけを取り出す組み込みの型。
+// ToolCall は status ごとに形が異なるユニオン型なので、例えば status が 'awaiting_approval' のものだけの型を作れる。
 export type TrackedWaitingToolCall = Extract<
   TrackedToolCall,
   { status: 'awaiting_approval' }
@@ -53,6 +70,8 @@ export type TrackedCancelledToolCall = Extract<
  * Projects tool-call snapshots published by the per-agent executors.
  */
 // エージェント別の実行器が発行するツール呼び出しのスナップショットを UI 用に変換する。
+// 【補足】_onComplete と _getPreferredEditor は先頭に _ が付いており、現在は使われていない引数
+// （以前の実装との呼び出し互換のために残っている）。
 export function useToolScheduler(
   _onComplete: (tools: CompletedToolCall[]) => Promise<void>,
   config: Config,
@@ -70,8 +89,15 @@ export function useToolScheduler(
   const [toolCallsMap, setToolCallsMap] = useState<
     Record<string, TrackedToolCall[]>
   >({});
+  // 【補足】toolCallsMap の例: { root: [ツールA, ツールB], 'subagent-123': [ツールC] }。
+  // ルート（メインのエージェント）とサブエージェントごとにツール呼び出しを分けて持つ。
+  // lastToolOutputTime はツールが実行中の更新を最後に受け取った時刻で、スピナー表示などに使われる。
   const [lastToolOutputTime, setLastToolOutputTime] = useState<number>(0);
 
+  // 【補足】描画に直接使わない記録は ref で保持する。
+  // - cancelledCallIdsRef: cancelAll() でキャンセル扱いにした callId（遅れて届く更新を無視するため）。
+  // - retiredCallIdsRef: 履歴へ確定させて表示から外した callId（再び表示されないようにするため）。
+  // - latestToolCallsRef: 最新のツール一覧（cancelAll から参照する）。
   const cancelledCallIdsRef = useRef<Set<string>>(new Set());
   const retiredCallIdsRef = useRef<Set<string>>(new Set());
   const latestToolCallsRef = useRef<TrackedToolCall[]>([]);
@@ -84,6 +110,9 @@ export function useToolScheduler(
     [],
   );
 
+  // 【補足】スナップショットの購読。core の実行器がツールの状態を変えるたびに handler が呼ばれ、
+  // event.toolCalls（そのスコープの全ツール呼び出しの現状）と event.toolCallScopeId（どのエージェントか）が届く。
+  // subscribeToolCallSnapshots は購読解除関数を返すので、それを useEffect のクリーンアップとしてそのまま返している。
   useEffect(() => {
     const handler = (event: ToolCallSnapshot) => {
       const isRoot = event.toolCallScopeId === ROOT_TOOL_CALL_SCOPE_ID;
@@ -91,6 +120,8 @@ export function useToolScheduler(
         (call) => !retiredCallIdsRef.current.has(call.request.callId),
       );
 
+      // 【補足】退役済みを除いた結果が空なら何もしない。下の英語コメントが説明している「clearBatch() による空更新の読み飛ばし」は、
+      // 実際にはこの return が担っている。
       if (visibleToolCalls.length === 0) {
         return;
       }
@@ -114,6 +145,8 @@ export function useToolScheduler(
       // 今後は明示的な問い合わせライフサイクルのイベントから状態を組み立て、空更新でも表示を失わないようにする。
       // cancelAll() 後はキャンセル済みバッチの遅れて届く更新も破棄する。
       // cancelTurn() がすでにキャンセルを表す履歴を記録しており、後から進行や成功を受け取ると実行中や完了として再表示されるため。
+      // 【注意: 実装との差異】コメント中の schedule() や _startBatch() は、このフックにも core の tool-executor にも
+      // 現在は存在しない（以前の実装の名残）。core 側では ToolCallStateManager.clearBatch() が空のスナップショットを発行し得る。
       if (cancelledCallIdsRef.current.size > 0) {
         const eventCallIds = visibleToolCalls.map((tc) => tc.request.callId);
         const isCancelledBatchUpdate =
@@ -136,6 +169,8 @@ export function useToolScheduler(
         setLastToolOutputTime(Date.now());
       }
 
+      // 【補足】setState に関数を渡す形（updater 関数）。prev には直前の最新状態が入るので、
+      // 連続した更新が重なっても取りこぼさない。
       setToolCallsMap((prev) => {
         const prevCalls = prev[event.toolCallScopeId] ?? [];
         const prevCallIds = new Set(prevCalls.map((tc) => tc.request.callId));
@@ -178,6 +213,10 @@ export function useToolScheduler(
     return toolCallSnapshots.subscribeToolCallSnapshots(handler);
   }, [toolCallSnapshots, internalAdaptToolCalls]);
 
+  // 【補足】現在表示中のツールの callId をすべて「キャンセル済み」として記録する。
+  // setToolCallsMap((previous) => previous) は状態を変えないので、実質的に再描画も起こさない。
+  // 表示上のキャンセル処理は呼び出し側（useRuntimeProjection.ts の cancelTurn など）が行い、
+  // ここでは「以後届くキャンセル済みバッチの更新を無視する」ための記録だけを行う。
   const cancelAll: CancelAllFn = useCallback(
     (_signal) => {
       const activeCallIds = latestToolCallsRef.current.map(
@@ -189,11 +228,16 @@ export function useToolScheduler(
     [],
   );
 
+  // 【補足】履歴に確定させたツール呼び出しを、この一時的な表示状態から取り除く。
+  // 呼び出し元: useRuntimeProjection.ts（ツールの結果を履歴項目として書き込んだ後）。
+  // JavaScript の Set は挿入順を保持するため、「一度消して入れ直す」と末尾（最新）に移動する。
+  // 上限を超えたら values().next().value（先頭＝最も古いもの）を削除する。
   const retireToolCalls: RetireToolCallsFn = useCallback((callIds) => {
     if (callIds.length === 0) return;
 
     for (const callId of callIds) {
       // 删除后重新插入，把 callId 移到 Set 末尾作为最近使用项。
+      // 一度削除してから入れ直し、callId を Set の末尾（最近使った項目）へ移す。
       retiredCallIdsRef.current.delete(callId);
       retiredCallIdsRef.current.add(callId);
       if (retiredCallIdsRef.current.size > MAX_RETIRED_TOOL_CALL_IDS) {
@@ -217,6 +261,9 @@ export function useToolScheduler(
     });
   }, []);
 
+  // 【補足】指定した callId のツールに「結果を LLM へ送信済み」の印を付ける。
+  // 呼び出し元: useRuntimeProjection.ts（ツール結果を次のリクエストとしてモデルへ送った後）。
+  // これにより同じツール結果を二重に送信しないようにする。
   const markToolsAsSubmitted: MarkToolsAsSubmittedFn = useCallback(
     (callIdsToMark: string[]) => {
       setToolCallsMap((prevMap) => {
@@ -240,6 +287,7 @@ export function useToolScheduler(
     () => Object.values(toolCallsMap).flat(),
     [toolCallsMap],
   );
+  // 【補足】描画のたびに最新の一覧を ref に記録し、cancelAll などのコールバックから参照できるようにする。
   latestToolCallsRef.current = toolCalls;
 
   // Provide a setter that maintains compatibility with legacy [].
@@ -288,6 +336,8 @@ export function useToolScheduler(
  * ADAPTER: Merges UI metadata (submitted flag).
  */
 // UI のメタデータ（送信済みフラグ）を結合するアダプター。
+// 【補足】core から届いたツール呼び出しに、前回の状態から responseSubmittedToAssistant（送信済みフラグ）を引き継ぐ。
+// core のスナップショットには UI 独自のフラグが含まれないため、callId をキーに前回の値を探して付け直す。
 function adaptToolCalls(
   coreCalls: ToolCall[],
   prevTracked: TrackedToolCall[],

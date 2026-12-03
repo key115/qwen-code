@@ -17,6 +17,19 @@ import {
   useNextActionSuggestions,
 } from './useNextActionSuggestions.js';
 
+// 【補足】このファイルの役割: useNextActionSuggestions.ts の単体テスト。
+// 「次のアクション候補」とは、AI の応答後にモデルが提案する「次にやるとよいこと」の文言で、
+// InputPrompt.tsx（入力欄コンポーネント）が空の入力欄に薄く表示し、ユーザーが採用（accept）すると
+// その文言が入力欄（TextBuffer）に挿入される。Esc で採用を取り消す（revertAccept）こともできる。
+//
+// 採用状態は以下の状態機械（state machine）で管理されており、テストの多くはこの遷移の検証である:
+//   1. idle       … 採用記録なし
+//   2. armed      … 採用直後。入力欄に採用テキストがそのまま入っており、Esc 1 回で取り消せる
+//   3. submitting … 採用テキストを送信中。送信前にプログラムが入力欄を空にしても「ユーザー編集」とみなさない
+//   4. pending    … ユーザーが編集した等で、もう取り消し不可になった状態
+// 送信成功で idle、送信失敗で（armed から始まり同じテキストが復元された場合のみ）armed に戻る。
+// テスト中の中国語文字列は、モデルが中国語で候補を返すケースを想定したテストデータ（例: 「整理改动说明」=変更説明の整理）。
+
 // Minimal live-text stub: the hook only reads buffer.text and calls
 // setText; tests mutate .text directly to simulate user edits.
 // テキストを扱う簡単なスタブです。
@@ -32,11 +45,15 @@ function createBufferStub(): TextBuffer {
   return buffer as unknown as TextBuffer;
 }
 
+// 【補足】describe 名は getModelNextActionSuggestions だが、後半では useNextActionSuggestions フックの
+// accept/revert の状態遷移もまとめて検証している。
 describe('getModelNextActionSuggestions', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
+  // 【補足】モデル提案（id/promptId/items）が、表示用の候補セットに変換されること。
+  // signature 'model:7' は候補セットの同一性を判定するキー（同じ提案を二重表示しないため）。
   it('uses model suggestions as next-action items', () => {
     const suggestionSet = getModelNextActionSuggestions({
       id: 7,
@@ -56,6 +73,8 @@ describe('getModelNextActionSuggestions', () => {
     });
   });
 
+  // 【補足】空文字・空白だけの候補は飛ばし、先頭の番号付け（"1. "）や前後の空白を取り除いて
+  // 最初の有効な 1 件だけを採用すること。
   it('skips empty suggestions and normalizes the first non-empty model suggestion', () => {
     const suggestionSet = getModelNextActionSuggestions({
       id: 8,
@@ -66,6 +85,7 @@ describe('getModelNextActionSuggestions', () => {
     expect(suggestionSet?.items.map((item) => item.text)).toEqual(['整理说明']);
   });
 
+  // 【補足】候補が複数あっても表示は 1 件に絞ること（UI を煩雑にしないため）。
   it('limits model suggestions to one item', () => {
     const suggestionSet = getModelNextActionSuggestions({
       id: 9,
@@ -76,6 +96,10 @@ describe('getModelNextActionSuggestions', () => {
     expect(suggestionSet?.items.map((item) => item.text)).toEqual(['建议一']);
   });
 
+  // 【補足】it.each はパラメータ化テスト（JUnit の @ParameterizedTest 相当）。
+  // 候補テキストがセキュリティスキャン系かを分類し、さらにスキャン範囲（securityMode）を判定する:
+  // L2/L3 はレビュー深度、「リポジトリ全体」や L4 は project_file（プロジェクト全体）、判別不能は unknown。
+  // `as const` で配列を読み取り専用のリテラル型にし、text/mode の型を厳密にしている。
   it.each([
     ['执行 L2 轻量审查', 'L2'],
     ['Run an L3 deep review before handoff', 'L3'],
@@ -91,6 +115,8 @@ describe('getModelNextActionSuggestions', () => {
     });
   });
 
+  // 【補足】誤分類の防止: 「L2 キャッシュ」や「ログをスキャン」のように、キーワードを含んでも
+  // セキュリティ審査ではない文は other に分類されること。
   it('keeps unrelated suggestions outside the security category', () => {
     expect(classifyNextActionSuggestion('整理改动说明')).toEqual({
       category: 'other',
@@ -103,6 +129,7 @@ describe('getModelNextActionSuggestions', () => {
     });
   });
 
+  // 【補足】clear() は候補を非表示にするだけで、入力欄にテキストを挿入（setText）しないこと。
   it('clear() hides the sole model suggestion without accepting it', async () => {
     const buffer = createBufferStub();
     const { result, rerender, unmount } = await renderHook(() =>
@@ -127,6 +154,7 @@ describe('getModelNextActionSuggestions', () => {
     unmount();
   });
 
+  // 【補足】表示されていない 2 件目・3 件目（内部で捨てた候補）のインデックスで accept しても失敗すること。
   it('does not accept discarded second or third model suggestions', async () => {
     const buffer = createBufferStub();
     const { result, unmount } = await renderHook(() =>
@@ -150,6 +178,7 @@ describe('getModelNextActionSuggestions', () => {
     unmount();
   });
 
+  // 【補足】採用後に送信（recordSubmission）したら採用記録は消費され、Esc で取り消せないこと。
   it('consumes the accept record on submission', async () => {
     const buffer = createBufferStub();
     const { result, unmount } = await renderHook(() =>
@@ -175,6 +204,7 @@ describe('getModelNextActionSuggestions', () => {
     unmount();
   });
 
+  // 【補足】採用→取り消し→再採用の一連の流れで、各段階の入力欄の中身と候補の表示状態を確認する。
   it('re-enables accept after a revert', async () => {
     const buffer = createBufferStub();
     const { result, rerender, unmount } = await renderHook(() =>
@@ -223,6 +253,7 @@ describe('getModelNextActionSuggestions', () => {
     unmount();
   });
 
+  // 【補足】取り消し後に再採用して送信しても、入力欄のテキストが正しく残ること。
   it('accepts and submits the sole suggestion again after a revert', async () => {
     const buffer = createBufferStub();
     const { result, rerender, unmount } = await renderHook(() =>
@@ -256,6 +287,8 @@ describe('getModelNextActionSuggestions', () => {
     unmount();
   });
 
+  // 【補足】ユーザーが手動で削除→同じ文を手入力した場合、それはユーザー自身の入力なので
+  // Esc で消してはいけない（armed→pending へ遷移済み）ことを確認する。
   it('does not treat retyped text as revertable after manual deletion', async () => {
     const buffer = createBufferStub();
     const { result, rerender, unmount } = await renderHook(() =>
@@ -289,6 +322,8 @@ describe('getModelNextActionSuggestions', () => {
     unmount();
   });
 
+  // 【補足】beginSubmission を呼ばずにバッファーが空になった場合（=送信中扱いでない消去）は、
+  // その後の Esc で採用を取り消さないこと。
   it('does not revert after the buffer is cleared before recording', async () => {
     const buffer = createBufferStub();
     const { result, rerender, unmount } = await renderHook(() =>
@@ -326,6 +361,7 @@ describe('getModelNextActionSuggestions', () => {
     unmount();
   });
 
+  // 【補足】armed → submitting → 送信失敗で同じテキスト復元 → armed に戻り、Esc 1 回で取り消せること。
   it('re-arms single-ESC revert only for a failed submit that began from armed', async () => {
     const buffer = createBufferStub();
     const { result, rerender, unmount } = await renderHook(() =>
@@ -370,6 +406,7 @@ describe('getModelNextActionSuggestions', () => {
     unmount();
   });
 
+  // 【補足】pending（手入力し直した）状態から送信して失敗しても armed には戻らないこと。
   it('does not re-arm a failed submit of manually retyped text', async () => {
     const buffer = createBufferStub();
     const { result, rerender, unmount } = await renderHook(() =>
@@ -413,6 +450,7 @@ describe('getModelNextActionSuggestions', () => {
     unmount();
   });
 
+  // 【補足】Esc 以外の方法で入力欄が空になったら候補が再表示され、同じ候補をもう一度採用できること。
   it('re-accepts the same item after the buffer is emptied without a revert', async () => {
     const buffer = createBufferStub();
     const { result, rerender, unmount } = await renderHook(() =>
@@ -449,6 +487,7 @@ describe('getModelNextActionSuggestions', () => {
     unmount();
   });
 
+  // 【補足】送信成功後（idle に戻った後）も同じ候補を再採用できること。
   it('re-accepts the same item after a successful submit', async () => {
     const buffer = createBufferStub();
     const { result, rerender, unmount } = await renderHook(() =>
@@ -486,6 +525,8 @@ describe('getModelNextActionSuggestions', () => {
     unmount();
   });
 
+  // 【補足】resolveFailedSubmission(null) は「入力欄を復元しなかった（ユーザーの下書きを残した）」の意味。
+  // その場合はテキストが一致していても armed に戻さないこと。
   it('does not re-arm a kept draft that matches the accepted text', async () => {
     const buffer = createBufferStub();
     const { result, rerender, unmount } = await renderHook(() =>
@@ -528,6 +569,7 @@ describe('getModelNextActionSuggestions', () => {
     unmount();
   });
 
+  // 【補足】採用テキストに追記編集した後は、Esc で編集内容ごと消してしまわないこと。
   it('does not revert when the buffer no longer matches the accepted text', async () => {
     const buffer = createBufferStub();
     const { result, rerender, unmount } = await renderHook(() =>

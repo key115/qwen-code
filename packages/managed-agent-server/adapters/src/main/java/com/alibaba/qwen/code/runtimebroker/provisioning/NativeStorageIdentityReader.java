@@ -23,10 +23,19 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+// 【補足】このファイルの役割: ワークスペースのルートディレクトリが「登録時と同じ実体か」を判定するための
+// 識別情報（Identity: パス・ホスト ID・デバイス・inode・作成時刻）を、OS のファイル属性から読み取る。
+// 同じパスでも、ディレクトリを削除して作り直したり別ディスクをマウントしたりすると inode や作成時刻が
+// 変わるので、これを比較することで「別物へのすり替え」を検出できる。
+// 対応 OS は Linux と macOS のみ。生成元: server/.../config/ManagedAgentConfiguration と
+// maintenance/ 配下の各保守コマンド（WorkspaceRecoveryMain など）。
 public final class NativeStorageIdentityReader implements StorageIdentityReader {
+    // 【補足】GNU stat の %w（作成時刻）出力形式。STRICT で曖昧な日付を受け付けない。
     private static final DateTimeFormatter LINUX_BIRTH_TIME_FORMAT = DateTimeFormatter
             .ofPattern("uuuu-MM-dd HH:mm:ss.SSSSSSSSS xx", Locale.ROOT)
             .withResolverStyle(ResolverStyle.STRICT);
+    // 【補足】read() は現行の安定形式（macOS ではデバイス番号の代わりにボリューム UUID を使う）。
+    // readLegacy() は旧形式（デバイス番号をそのまま使う。macOS では再起動等で変わりうる）。
     public Identity read(Path root) throws IOException {
         return read(root, true);
     }
@@ -36,6 +45,12 @@ public final class NativeStorageIdentityReader implements StorageIdentityReader 
         return read(root, false);
     }
 
+    // 【補足】識別情報を読む手順:
+    //   1. ルートが絶対パスかつ正規化済みの実ディレクトリであること（シンボリックリンク経由でない）
+    //   2. dev / inode を符号なし整数の文字列にし、作成時刻（birth time）を OS ごとの方法で確認
+    //   3. ホスト ID = HMAC-SHA256(キー=machine-id, 固定文字列)。machine-id そのものを保存・送信しないよう
+    //      ハッシュ化する（同じマシンかどうかの比較だけできればよい）
+    //   4. 読み取りの途中で属性が変わっていないか、もう一度読み直して比較（mtime は除外）
     private Identity read(Path root, boolean stable) throws IOException {
         String os = System.getProperty("os.name");
         if (!List.of("Linux", "Mac OS X").contains(os)) {
@@ -86,6 +101,11 @@ public final class NativeStorageIdentityReader implements StorageIdentityReader 
         return new Identity(root.toString(), host, persistentDevice, inode, birthTime);
     }
 
+    // 【補足】Linux で作成時刻を確定する。JDK の creationTime は、OS が作成時刻を返さないとき mtime
+    // などで代用されるため、そのまま信用できない。creationTime と mtime が異なり正の値なら JDK の値を
+    // 使い（verifiedBirthTime）、一致してしまう場合だけ /usr/bin/stat で OS から直接作成時刻を読み、
+    // デバイス・inode も一致することを確認する（verifiedNativeBirthTime）。
+    // stat は LC_ALL=C・TZ=UTC で出力形式を固定し、5 秒で打ち切り、出力は 256 バイトまでに制限する。
     private static String linuxBirthTime(Path root, String device, String inode,
             FileTime creation, FileTime modified) throws IOException {
         if (!creation.equals(modified) || creation.compareTo(FileTime.fromMillis(0)) <= 0) {
@@ -123,6 +143,8 @@ public final class NativeStorageIdentityReader implements StorageIdentityReader 
         }
     }
 
+    // 【補足】stat の出力 "<dev>|<inode>|<作成時刻>" を検証し、作成時刻を ISO-8601 文字列で返す。
+    // dev・inode が JDK で読んだ値と一致し、作成時刻がエポックより後で JDK の値とも一致することを要求する。
     public static String verifiedNativeBirthTime(String output, String device, String inode,
             FileTime creation) throws IOException {
         String[] fields = output.split("\\|", -1);

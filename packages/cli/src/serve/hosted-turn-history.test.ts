@@ -17,6 +17,23 @@ import { buildSessionHistoryFromConversation } from '@qwen-code/qwen-code-core/s
 import { getApiHistoryPromptId } from '@qwen-code/qwen-code-core/utils/api-history-metadata.js';
 import { CompressionStatus } from '@qwen-code/qwen-code-core/core/turn.js';
 
+// 【補足】このファイルの役割: hosted-turn-history.ts のユニットテスト。
+// Hosted セッションでは、取り消し・失敗した Turn（1 回のユーザー指示とその応答のまとまり）の
+// 入力をモデルへ再送すると同じ操作を繰り返させてしまうため、履歴から除外する必要がある。
+// ここでは次の 2 点を検証する:
+//   1. excludedHostedPrompts: ジャーナルの turn.settled イベントとチャット記録から
+//      「除外すべき Turn ID」を正しく選ぶか。
+//   2. normalizeHostedTurnRecords / filterHostedTurnHistory / isExcludedHostedRecord:
+//      履歴圧縮（chat_compression）スナップショットがあっても、除外 Turn だけを取り除き、
+//      後続の起床（wake）Turn の応答は残すか。また入力配列を破壊的に変更しないか。
+// モックは使わず、ChatRecord / ManagedSessionEvent の最小限のオブジェクトを直接組み立てている。
+
+// 【補足】除外判定のルール表をパラメータ化テスト（it.each、JUnit の @ParameterizedTest 相当）で検証する。
+// 各行は [outcome, stopReason, その Turn にある唯一の記録の type, 除外されるべきか]。
+//   - ハーネス中断（harness_interruption）でも assistant / tool_result（コミット済みの作業）があれば残す。
+//   - ユーザー入力しかない中断 Turn、ユーザー取り消し、エラーは除外する。
+//   - 正常完了（completed）は除外しない。
+// `as const` は配列をリテラル型のタプルとして固定し、各引数の型を正確に推論させるため。
 describe('Hosted committed-work exclusions', () => {
   it.each([
     ['cancelled', 'harness_interruption', 'assistant', false],
@@ -28,6 +45,8 @@ describe('Hosted committed-work exclusions', () => {
   ] as const)(
     'exclusion for %s/%s with only %s work is %s',
     (outcome, stopReason, type, excluded) => {
+      // 【補足】テストに必要なフィールドだけを持つイベントを作り、`as unknown as` で型を強制している
+      // （TypeScript で無関係な型へキャストするときの定石。Java の生キャストより明示的）。
       const event = {
         kind: 'turn.settled',
         payload: { turnId: 'turn-a', outcome, stopReason },
@@ -46,12 +65,17 @@ describe('Hosted committed-work exclusions', () => {
           parts: [{ text: 'committed content' }],
         },
       } satisfies ChatRecord;
+      // 【補足】`satisfies ChatRecord` は「型としては ChatRecord を満たすか検査するが、変数の型は
+      // リテラルのまま保つ」構文。キャストと違い、必須フィールドが欠ければコンパイルエラーになる。
       expect(excludedHostedPrompts([event], [record]).has('turn-a')).toBe(
         excluded,
       );
     },
   );
 
+  // 【補足】「コミット済みの作業があるか」は Turn ごとに判定されることを検証する。
+  // turn-a（中断・ユーザー入力のみ）と turn-b（完了・assistant 応答あり）が同じセッションにあるとき、
+  // セッション全体で判定するバグがあると turn-b の応答のせいで turn-a が残ってしまう。
   it('scopes committed work to the interrupted turn, not the whole session', () => {
     const envelope = {
       parentUuid: null,
@@ -96,12 +120,19 @@ describe('Hosted committed-work exclusions', () => {
     ] satisfies ChatRecord[];
     const excluded = excludedHostedPrompts(events, records);
     // turn-b's committed work must not exempt turn-a's bare interrupted input.
+    // turn-b のコミット済み作業によって、turn-a の中断された入力だけの Turn が除外対象から外れてはならない。
     expect(excluded.has('turn-a')).toBe(true);
     expect(excluded.has('turn-b')).toBe(false);
   });
 });
 
+// 【補足】履歴圧縮スナップショットを含む／含まない場合に、記録の Turn ID（daemonPromptId）が
+// API 履歴へ正しく引き継がれ、除外 Turn だけが落ちることを検証するグループ。
 describe('Hosted snapshot turn identities', () => {
+  // 【補足】圧縮スナップショットが無い単純なケース。記録側でフィルタしなくても、
+  // normalizeHostedTurnRecords が各メッセージに付けた Turn ID の印を filterHostedTurnHistory が
+  // 読み取り、cancelled グループを API 履歴から取り除けることを確認する。
+  // structuredClone で取った元データと比較し、入力配列が破壊的に変更されていないことも確認している。
   it('excludes a cancelled group from raw history without record filtering', () => {
     const raw: ChatRecord[] = (
       [
@@ -140,6 +171,20 @@ describe('Hosted snapshot turn identities', () => {
     expect(raw).toEqual(original);
   });
 
+  // 【補足】圧縮スナップショットがあるケースを 2×2 の組み合わせで検証する。
+  //   - canonical: スナップショット作成時に記録が正規化済み（Turn ID の印付き）だったか。
+  //     false は印の無い旧形式スナップショットを再現している。
+  //   - wake: 除外される cancelled グループがユーザー入力でなく turn_attempt（起床専用の試行記録）
+  //     だけで始まるか。
+  // 手順:
+  //   1. cancelled Turn と、その後の wake Turn（起床による継続 Turn）の生記録を作る。
+  //   2. その記録から作った API 履歴を圧縮スナップショット（要約 2 件 + 履歴）に詰める。
+  //   3. normalize → 除外記録の除去 → 履歴構築 → filterHostedTurnHistory の順に通す。
+  // 期待値:
+  //   - canonical=true: スナップショットを信頼でき、要約と wake の応答が残る。
+  //   - canonical=false: 境界が判別できないためスナップショットを捨て、生記録から再構成する
+  //     （restoreRaw）。その結果、要約は消え wake の応答だけが残る。
+  // どちらでも最後のエントリの Turn ID が 'wake' であり、入力が変更されていないことを確認する。
   it.each(
     [false, true].flatMap((canonical) =>
       [false, true].map((wake) => ({ canonical, wake })),
@@ -202,6 +247,9 @@ describe('Hosted snapshot turn identities', () => {
         { role: 'user', parts: [{ text: 'compressed summary' }] },
         { role: 'model', parts: [{ text: 'Understood.' }] },
       ];
+      // 【補足】JSON.stringify → parse で往復させ、ディスクに保存されたスナップショットを読み戻した
+      // 状態（Content に付いた非列挙のメタデータ等が落ちた状態）を再現している。【推測】
+      // promptIds の先頭 2 件の null は、要約プレフィックス（summaryPrefixLength: 2）に Turn ID が無いことを表す。
       const snapshot: ChatRecord = JSON.parse(
         JSON.stringify({
           ...envelope,

@@ -90,6 +90,23 @@ import static org.awaitility.Awaitility.await;
 // によってクローズがバインディングを廃止することを確認する。保留のケースでは MCP の保留を有効にした
 // アイドル Session を一時停止する。再開は元の接続を使い、アイドル回収は後継のために閉じ、
 // 強制終了したワーカーは復旧が必要な状態に残る。
+//
+// 【補足】このファイルの役割: Hosted MCP の「プロセス再起動・強制終了」障害ゲート（FG12c / FG12d /
+// MCP 接続の保留＝parking）をまとめた統合テスト（IT）。構成は HostedMcpReplyLossIT と同様で、
+//   テスト → Harness（dist/cli.js を hosted-harness で起動した Node プロセス）
+//          → Broker プロキシ（relay()。記録・保留・拒否を注入）→ Spring（制御プレーン＋組み込み Runtime Broker）
+//          → 永続ワーカー（worker.mjs）→ stdio MCP サーバー（hosted-mcp-fault-process.mjs）
+// を同一マシンで起動する。各 @Test の前に @BeforeEach boot() が環境を一から立ち上げる。
+// 主な用語:
+//   - 世代（generation）/ Runtime identity: MCP 接続を所有する Runtime 側の実体。再起動後も「同じ世代」を
+//     引き継ぐべきで、新しい所有者を勝手に作る（mint）と、二重接続・副作用の二重実行につながる
+//   - run.execution: 操作の永続状態。intent（意図を記録）→ dispatch_started（送信開始）→
+//     settled / outcome_unknown（結果確定 / 結果不明）と進む
+//   - releaseState: MCP 設定の解放状態。active → releasing → released
+//   - 書き込みリース（writer lease）: セッション履歴に書けるのは 1 つの Harness だけにするための期限付きロック
+// 障害の注入方法は 3 種類: (1) プロセスの強制終了（kill / killHarness）、(2) Broker プロキシでの要求・応答の
+// 保留（holdNextControl / holdSettledReply / holdAcquireAtIntent）、(3) 要求の拒否（refuseNext*）。
+// 保留を使うことで「レコードが dispatch_started の瞬間に殺す」といった状態を競合なしに再現できる。
 class HostedMcpRestartFaultGatesIT {
     private static final String PROFILE = "hosted-workspace-mcp/1";
     // Per-case evidence letter: FG12c keeps its directory, FG12d's release
@@ -98,6 +115,8 @@ class HostedMcpRestartFaultGatesIT {
     // ディレクトリを使うので、双方の成果物が混ざらない。
     private String caseLetter;
     private String parkingIdle;
+    // 【補足】テストメソッド名 → 証跡ディレクトリ名（target/fg12-cases/<letter>/）の対応表。
+    // boot() で TestInfo からメソッド名を引いて caseLetter に入れ、saveEvidence() が使う。
     private static final Map<String, String> CASE_LETTERS = Map.ofEntries(
             Map.entry("harnessKillDuringConfigureResolvesThroughStatusOnMySql",
                     "fg12c"),
@@ -140,6 +159,9 @@ class HostedMcpRestartFaultGatesIT {
     private final HttpClient http = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(3)).build();
     private final String tenant = UUID.randomUUID().toString();
+    // 【補足】Broker プロキシの記録。proxyCalls は要約、wire は本文と応答まで含む生ログ。
+    // proxySequence / wireSequence は各記録に振る通し番号（seq）で、「ある時点以降の通信」だけを数えるのに使う。
+    // controlBaseline / wireBaseline は baseline() 完了時点の番号で、それ以前（準備段階）の通信を検証から除外する。
     private final List<ProxyCall> proxyCalls = new CopyOnWriteArrayList<>();
     private final java.util.concurrent.atomic.AtomicInteger proxySequence =
             new java.util.concurrent.atomic.AtomicInteger();
@@ -149,8 +171,16 @@ class HostedMcpRestartFaultGatesIT {
     private int wireBaseline;
     private final List<Map<String, Object>> wire = new CopyOnWriteArrayList<>();
     private final AtomicReference<Throwable> modelFailure = new AtomicReference<>();
+    // 【補足】完了を待たずに投げておく Harness 呼び出し（保留中の操作など）を実行するスレッドプール。
+    // 仮想スレッド（Java 21 の軽量スレッド）を 1 タスク 1 本で使う。
     private final ExecutorService caseExecutor =
             Executors.newVirtualThreadPerTaskExecutor();
+    // 【補足】Broker プロキシでの障害注入の状態。テストスレッドが設定し、プロキシのスレッドが読むので volatile。
+    //   controlHold / controlHoldKind : 指定 kind の次の制御要求を、上流へ転送する前にラッチで止める
+    //   replyHold / replyHoldKind / replyHoldTarget / replyParked : 上流が settled を返した応答を、
+    //       Harness へ返す前に止める（replyParked は「止まった」ことをテストへ知らせるラッチ）
+    //   refuseNextKind / refuseArmed : 指定 kind の次の制御要求を転送せずに拒否する（1 回だけ）
+    //   ownerReleaseRefuseArmed : 次の所有者解放（:release）を拒否する（1 回だけ）
     private volatile CountDownLatch controlHold;
     private volatile String controlHoldKind;
     private volatile CountDownLatch replyHold;
@@ -174,6 +204,8 @@ class HostedMcpRestartFaultGatesIT {
     // し得るため、すべてのケースで長いリースを使う。killHarness() が停止した書き込み側のリースを
     // 期限切れにし、後継が自然失効を待たずに済むようにする。
     private static final long WRITER_LEASE_MS = 30_000;
+    // 【補足】所有者取得（acquire）を intent 状態で止めるための状態（holdAcquireAtIntent() 参照）。
+    // acquireParkedSeq は止めた要求の wire 上の通し番号、acquireProbeFailure は DB 読み取り失敗の記録。
     private volatile String acquireHoldSession;
     private volatile String acquireHoldOperation;
     private volatile CountDownLatch acquireHold;
@@ -204,6 +236,12 @@ class HostedMcpRestartFaultGatesIT {
     private ManagedAgentStore store;
     private Process harness;
 
+    // 【補足】各テストの前に環境一式を起動する。手順:
+    //   1. メソッド名から証跡ディレクトリ名と parking 用アイドル時間を決める（2 サーバーのケースは追加設定あり）
+    //   2. 前提（MySQL・node・ビルド済み cli.js）を確認し、一時ディレクトリにワークスペース等を作る
+    //   3. MCP フィクスチャーをコピーし、fixture（revision 1/2）と、必要なら fixture2（revision 3）を mcp.json に書く
+    //   4. worker.mjs（環境変数で mcp.json を指定してから cli.js を import する起動スクリプト）を書く
+    //   5. モデルスタブ → Spring（空きポートが取れるまで再試行）→ Broker プロキシ → Harness の順に起動する
     @BeforeEach
     void boot(TestInfo info) throws Exception {
         String methodName = info.getTestMethod()
@@ -270,6 +308,8 @@ class HostedMcpRestartFaultGatesIT {
         model.setExecutor(modelExecutor);
         model.createContext("/v1/chat/completions", this::modelReply);
         model.start();
+        // 【補足】選んだポートが起動までの間に他に取られることがあるため、
+        // probePorts() でポートを選び直しながら Spring の起動を再試行する。
         spring = (ServletWebServerApplicationContext) HostedGateTestSupport
                 .bootWithFreshPorts(this::probePorts, () -> {
                     startSpring();
@@ -279,6 +319,13 @@ class HostedMcpRestartFaultGatesIT {
         startHarness();
     }
 
+    // 【補足】FG12c: 設定（mcp-configure）の送信中に Harness を強制終了するケース。手順:
+    //   1. configure を Broker プロキシで止め、レコードが dispatch_started になるまで待つ
+    //   2. Harness を殺してから止めていた configure を流す（Broker は処理するが、受け取る Harness はいない）
+    //   3. 後継の Harness でセッションを読み込み直し（reload）、ターンを起こして状態照会（mcp-status）を促す
+    //   4. 照会結果が settled / outcome_unknown のどちらでも、DB レコードがそれと矛盾しないこと、
+    //      Runtime identity（世代）が変わらないこと、configure が 1 回だけ、MCP サーバー起動が 2 つだけ
+    //      （baseline の rev1 と今回の rev2）であることを確認する
     @Test
     @Timeout(600)
     void harnessKillDuringConfigureResolvesThroughStatusOnMySql()
@@ -312,6 +359,7 @@ class HostedMcpRestartFaultGatesIT {
                 .until(() -> control("mcp-configure").status() != 0);
         SessionRef reloaded = reload(session);
         pending.cancel(true);
+        // 【補足】照会はターンの宣言処理の中で行われるので、ターンを起こしては最大 5 秒待つ、を最大 10 回繰り返す。
         Map<String, Object> statusEntry = null;
         for (int attempt = 0; attempt < 10 && statusEntry == null; attempt++) {
             triggerTurn(reloaded);
@@ -352,6 +400,10 @@ class HostedMcpRestartFaultGatesIT {
                 .hasSize(2);
     }
 
+    // 【補足】FG12c: 操作（resource_read の ext://hold）の実行中に Harness を強制終了するケース。
+    // MCP サーバー側で処理が止まっている（mcp.hold）間に Harness を殺し、後継で読み込み直す。
+    // 後継は invoke を再送せず元の ID を状態照会し、保留中は決して settled に見せない。
+    // .release ファイルで保留を解くと、元の 1 回の副作用から結果（EXT_HELD）が確定・公開されることを確認する。
     @Test
     @Timeout(600)
     void harnessKillDuringOperationLooksUpTheOriginalInvokeOnMySql()
@@ -423,6 +475,14 @@ class HostedMcpRestartFaultGatesIT {
     @Timeout(600)
     void harnessKillDuringReleaseResumesTheOriginalReleaseOnMySql()
             throws Exception {
+        // 【補足】手順の概要:
+        //   1. Harness の通常のクローズを使わず、テストがライフサイクル（v2）の close 操作を直接受け付けさせ、
+        //      effects → (DRAINING へ手動で進める) → prepare_resources → settle_resources の順に駆動する
+        //   2. settle_resources が送る mcp-release をプロキシで止め、releasing がコミットされたことを確認して Harness を殺す
+        //   3. 止めていた release を流し、後継の Harness で同じ close 操作・同じ取得世代（claimGeneration）で読み込み直す
+        //   4. 後継の settle_resources が行う mcp-status 照会の settled 応答をプロキシで止め、
+        //      Harness が受け取るまで released がコミットされないこと（順序の証明）を確認する
+        //   5. release は 1 回だけ、configure / invoke なし、MCP サーバーは 1 回起動・1 回終了で、プロセスも消えていること
         SessionRef session = createSession();
         baseline(session);
         JsonNode configuration = configuration(session.id());
@@ -496,6 +556,10 @@ class HostedMcpRestartFaultGatesIT {
         // この最終応答をプロキシ内で保留し、Harness が受け取るまでレコードを releasing のまま、
         // クローズルートを未応答のままにする。
         holdSettledReply("mcp-status", releaseId);
+        // 【補足】settle_resources を再試行するループ（最大 60 回）。各回で次のどれかになる:
+        //   - 照会応答がプロキシで止まった（replyParked=0）→ その間 settle が未完了・releasing のままを確認し、
+        //     応答を流して完了を待つ（本命の経路）
+        //   - 200 → 完了。409 hosted_turn_active（ターン実行中）や 503 → 1 秒待って再試行
         HttpResponse<String> settled = null;
         for (int attempt = 0; attempt < 60 && settled == null; attempt++) {
             Future<HttpResponse<String>> pending = caseExecutor.submit(
@@ -558,6 +622,8 @@ class HostedMcpRestartFaultGatesIT {
                 .hasSize(1);
         assertThat(controls("mcp-configure")).isEmpty();
         assertThat(controls("mcp-invoke")).isEmpty();
+        // 【補足】baseline 以降の wire から「元の release ID を、元の Runtime Session 宛てに照会し、
+        // 200 で settled が返った mcp-status」が 1 件以上あることを確認する。
         assertThat(wire.stream()
                 .filter(entry -> ((Number) entry.get("seq")).intValue()
                         > wireBaseline)
@@ -608,6 +674,10 @@ class HostedMcpRestartFaultGatesIT {
                 .isPositive();
     }
 
+    // 【補足】FG12c: アイドル中に永続ワーカーを強制終了するケース。ワーカーが死ぬと stdin が閉じて
+    // stdio MCP サーバーも終了する。その後のプロンプトで MCP の再取得（recovery acquire）が走るが、
+    // 死んだ世代として拒否されるべきで、新しい世代（2 つ目の MCP サーバー）を作ってはいけない。
+    // プロンプトは 202（受理後に内部で拒否）か 409/503（復旧が必要という明示的な拒否）のどちらでもよい。
     @Test
     @Timeout(600)
     void workerKillWhileIdleNeverMintsAFreshOwnerOnMySql() throws Exception {
@@ -679,6 +749,9 @@ class HostedMcpRestartFaultGatesIT {
                 .hasSize(1);
     }
 
+    // 【補足】parking: アイドル時間 10 分で MCP 接続の保留を有効にしたケース。セッションが一時停止
+    // （ma_session_head.state=SEALED）しても stdio サーバーは動き続け、ストレージの保持（storageHolders=1）も残る。
+    // 再オープンしてプロンプトを送ると、mcp-discover はするが configure はせず、元の接続をそのまま再利用する。
     @Test
     @Timeout(600)
     void parkedSessionReopensOnItsOriginalConnectionOnMySql() throws Exception {
@@ -703,6 +776,10 @@ class HostedMcpRestartFaultGatesIT {
                         .isEqualTo("active"));
     }
 
+    // 【補足】parking: アイドル時間 1 秒のケース。保留中の接続は Broker のアイドル回収で閉じられ
+    // （stdio サーバー終了、ストレージ保持の返却）、Harness からの mcp-release は送られない。
+    // DB の設定行は active のまま残り、再オープン時に新しい接続（2 つ目の mcp.start）で置き換えられ、
+    // 古い行は released、新しい行 1 つだけが active になる。
     @Test
     @Timeout(600)
     void idleReclamationClosesAParkedConnectionForAReplacementOnMySql()
@@ -737,6 +814,8 @@ class HostedMcpRestartFaultGatesIT {
         });
     }
 
+    // 【補足】parking: 保留中にワーカーを強制終了するケース。再オープン後のプロンプトでの再取得は
+    // 死んだ世代として拒否され、設定行は元の世代のまま、MCP サーバーも新しく起動しない（復旧が必要な状態に留まる）。
     @Test
     @Timeout(600)
     void workerKillWhileParkedNeverMintsAFreshOwnerOnMySql() throws Exception {
@@ -765,12 +844,16 @@ class HostedMcpRestartFaultGatesIT {
                 .as("no fresh Runtime generation starts a second server").hasSize(1);
     }
 
+    // 【補足】セッションがアイドルで一時停止（ma_session_head.state = SEALED）されるまで待つ。
     private void awaitSealed(SessionRef session) {
         waitFor(() -> assertThat(jdbc.queryForObject("SELECT state FROM ma_session_head"
                 + " WHERE tenant_id = ? AND session_id = ?", String.class, tenant,
                 session.id())).isEqualTo("SEALED"));
     }
 
+    // 【補足】FG12c: 操作の実行中（ext://hold で停止中）にワーカーを強制終了するケース。
+    // 結果は誰にも分からないので、操作は outcome_unknown / recovery_blocked で記録され、
+    // 副作用（mcp.effect）は記録されず、invoke の再送も新しい MCP サーバー起動もないことを確認する。
     @Test
     @Timeout(600)
     void workerKillDuringOperationSettlesOutcomeUnknownOnMySql()
@@ -798,6 +881,8 @@ class HostedMcpRestartFaultGatesIT {
         pending.cancel(true);
     }
 
+    // 【補足】FG12c: 操作の実行中に stdio MCP サーバー自体を強制終了するケース。検証の観点は
+    // ワーカー強制終了のケースと同じ（勝手に settled にしない・再送しない・再起動しない）。
     @Test
     @Timeout(600)
     void stdioKillDuringRequestSettlesOutcomeUnknownOnMySql() throws Exception {
@@ -865,10 +950,12 @@ class HostedMcpRestartFaultGatesIT {
         pending.cancel(true);
     }
 
+    // 【補足】最初に起動した stdio MCP サーバーの PID（フィクスチャーが mcp.start に記録したもの）。
     private long fixturePid() {
         return fixtureEvents("mcp.start").getFirst().path("pid").asLong();
     }
 
+    // 【補足】Broker の状態ディレクトリにある *.json（ワーカーの登録情報）から、生きているワーカーの PID を探す。
     private long workerPid() throws IOException {
         try (var files = Files.list(temporary.resolve("broker"))) {
             for (Path file : files.filter(path -> path.getFileName()
@@ -899,6 +986,8 @@ class HostedMcpRestartFaultGatesIT {
         handle.onExit().get(10, TimeUnit.SECONDS);
     }
 
+    // 【補足】Harness プロセスを強制終了し、その Harness（writer_id = 旧 bootId）が持っていた書き込みリースを
+    // DB 上で失効させる。後継の Harness がリースの自然失効（WRITER_LEASE_MS）を待たずに引き継げるようにするため。
     private void killHarness() throws Exception {
         Process dead = harness;
         String deadWriter = bootId;
@@ -927,11 +1016,14 @@ class HostedMcpRestartFaultGatesIT {
                 .isZero();
     }
 
+    // 【補足】以下は Broker プロキシへの障害注入を設定・解除する補助メソッド群（実際の判定は relay() 内）。
+    // refuseNextControl: 指定 kind の次の制御要求を 1 回だけ拒否する。
     private void refuseNextControl(String kind) {
         refuseNextKind = kind;
         refuseArmed.set(true);
     }
 
+    // 【補足】指定 kind の次の制御要求を、上流へ転送する前に止める。releaseControl() で流す。
     private void holdNextControl(String kind) {
         controlHoldKind = kind;
         controlHold = new CountDownLatch(1);
@@ -976,6 +1068,7 @@ class HostedMcpRestartFaultGatesIT {
         acquireArmed.set(true);
     }
 
+    // 【補足】止めていた所有者取得を流し、以降の取得は止めない。
     private void releaseAcquire() {
         acquireArmed.set(false);
         CountDownLatch latch = acquireHold;
@@ -984,6 +1077,7 @@ class HostedMcpRestartFaultGatesIT {
         }
     }
 
+    // 【補足】DB 上の操作レコードが intent 状態か（＝取得を止めるべき瞬間か）を判定する。relay() から呼ばれる。
     private boolean operationAtIntent(String session, String operationId) {
         try {
             return operations(session).stream().anyMatch(record ->
@@ -1010,6 +1104,7 @@ class HostedMcpRestartFaultGatesIT {
         }
     }
 
+    // 【補足】<evidence>.release ファイルを作り、ext://hold で止まっている MCP 処理を再開させる。
     private String writeRelease() throws IOException {
         Path release = Path.of(evidence + ".release");
         Files.createFile(release);
@@ -1025,12 +1120,21 @@ class HostedMcpRestartFaultGatesIT {
                 "definitionDigest", serverDigest(serverId, revision));
     }
 
+    // 【補足】MCP サーバー定義のダイジェスト。fixture は revision だけ、それ以外（fixture2）は serverId も混ぜる。
+    // boot() で mcp.json に書く値と mcpPin() で Harness に渡す値を一致させるための共通関数。
     private String serverDigest(String serverId, int revision) {
         return "fixture".equals(serverId)
                 ? DigestUtils.sha256Hex(mcpDigest + revision)
                 : DigestUtils.sha256Hex(mcpDigest + serverId + revision);
     }
 
+    // 【補足】FG12d: クローズ時の最初の mcp-release を、Broker へ転送する前にプロキシで拒否（503）するケース。
+    // 手順は harnessKillDuringReleaseResumesTheOriginalReleaseOnMySql と同じくライフサイクルを直接駆動し、
+    // settle_resources を 503 / 409（hosted_turn_active）の間は再試行する。合格条件:
+    //   - mcp-release はちょうど 2 回（503 → 200）で、どちらも同じ ID（<configurationId>:release）
+    //   - 拒否された 1 回目の応答には result が無い（＝上流に届いていない）
+    //   - 最終的に released になり、configure / invoke は一切送られない
+    // ＝転送されなかった要求も「新しい ID で作り直さず、同じ ID で再試行する」ことの確認。
     @Test
     @Timeout(600)
     void firstReleaseRefusedBeforeForwardingResumesUnderTheSameId()
@@ -1121,6 +1225,7 @@ class HostedMcpRestartFaultGatesIT {
     @Timeout(600)
     void firstReleaseRefusedWithTwoServersReleasesBothOnMySql()
             throws Exception {
+        // 【補足】fixture（rev 1）と fixture2（rev 3）の 2 サーバーでセッションを作り、設定レコードが 2 件できるまで待つ。
         SessionRef session = createSession(List.of(mcpPin(1),
                 mcpPin("fixture2", 3)));
         baseline(session, 2);
@@ -1172,6 +1277,8 @@ class HostedMcpRestartFaultGatesIT {
         }
         assertThat(settled).as("settle must complete").isNotNull();
         List<ProxyCall> releases = controls("mcp-release");
+        // 【補足】release は計 3 回: 1 回目（拒否 503）と 2 回目（同じ ID の再試行 200）が同じサーバー、
+        // 3 回目（200）がもう一方のサーバー。どちらのサーバーが先かは決めず、順序の関係だけを検証する。
         assertThat(releases).hasSize(3);
         assertThat(releases).allMatch(call ->
                 releaseByServer.containsValue(call.operationId()));
@@ -1219,6 +1326,7 @@ class HostedMcpRestartFaultGatesIT {
                 .containsExactlyInAnyOrder(1, 3);
     }
 
+    // 【補足】wire の 1 件（mcp-release 要求）から、対象 MCP サーバーの serverId を取り出す。
     private static String releaseServer(Map<String, Object> entry) {
         return ((JsonNode) entry.get("request")).at("/operation/serverId")
                 .asText();
@@ -1243,6 +1351,10 @@ class HostedMcpRestartFaultGatesIT {
         String invoke = json.writeValueAsString(Map.of("operationId",
                 operation, "serverId", "fixture", "request", Map.of("kind",
                         "resource_read", "uri", "ext://proof")));
+        // 【補足】流れ: (1) 所有者取得を intent 状態で止める → (2) invoke を別スレッドで投げ、止まったことを確認
+        // → (3) キャンセルを送ると、Broker に問い合わせずに not_started_proven（未開始が証明済み）で確定する
+        // → (4) 取得を流すと、再開した invoke は証明を読んで managed_mcp_cancelled を返す
+        // → (5) 同じ ID の再送や状態照会も同じ結果。止めた取得より後に MCP 制御要求は 1 件も Broker に届かない。
         holdAcquireAtIntent(session, operation);
         Future<HttpResponse<String>> pending = caseExecutor.submit(
                 () -> rawRequest("POST", "/session/" + session.id()
@@ -1349,6 +1461,8 @@ class HostedMcpRestartFaultGatesIT {
         driveLifecycle(session, closeId, claimGeneration,
                 "prepare_resources");
 
+        // 【補足】所有者解放（POST ...:release）を 1 回だけ拒否する。MCP 設定のドレインは済んで drained になるが、
+        // 所有者が解放されないので、ストレージの保持（storageHolders=1）とランタイムセッション（READY）は残る。
         refuseNextOwnerRelease();
         HttpResponse<String> refused = rawLifecycle(session, closeId,
                 claimGeneration, "settle_resources");
@@ -1368,6 +1482,7 @@ class HostedMcpRestartFaultGatesIT {
         assertThat(runtimeBefore).extracting(row -> row.get("session_state"))
                 .containsExactly("READY");
 
+        // 【補足】Spring（＝組み込み Broker）を再起動する。restartSeq 以降の通信だけを後で検査する。
         restartSpring();
         int restartSeq = proxySequence.get();
         assertThat(runtimeState(session))
@@ -1472,6 +1587,7 @@ class HostedMcpRestartFaultGatesIT {
         assertThat(runtimeState(session)).extracting(
                 row -> row.get("session_state")).containsExactly("READY");
 
+        // 【補足】ドレイン完了後・所有者解放前にワーカーを強制終了する。
         long worker = awaitWorkerPid();
         kill(worker);
         assertThat(ProcessHandle.of(worker)
@@ -1503,6 +1619,8 @@ class HostedMcpRestartFaultGatesIT {
                         new RuntimeLifecycleAuthority(closeId,
                                 claimGeneration))
                 .toCompletableFuture().get(60, TimeUnit.SECONDS);
+        // 【補足】復旧後のバインディング行を確認する: RELEASED になり、drain_receipt_json（停止の受領記録）に
+        // 同じ bindingId・世代番号・停止時刻（stoppedAt）が残っていること。
         Map<String, Object> binding = jdbc.queryForMap("SELECT"
                 + " CAST(b.binding_id AS CHAR) AS binding_id,"
                 + " b.binding_state, b.runtime_generation,"
@@ -1570,6 +1688,7 @@ class HostedMcpRestartFaultGatesIT {
                 .hasSize(1);
     }
 
+    // 【補足】次の所有者解放（パス末尾 :release の POST）を 1 回だけ拒否する（判定は relay() 内）。
     private void refuseNextOwnerRelease() {
         ownerReleaseRefuseArmed.set(true);
     }
@@ -1586,11 +1705,15 @@ class HostedMcpRestartFaultGatesIT {
         startSpring();
     }
 
+    // 【補足】所有者解放の要求（POST ...:release）だけを抽出する。MCP 制御の mcp-release とは別物
+    // （そちらは本文の operation.kind で判定し、controls("mcp-release") で数える）。
     private List<ProxyCall> ownerReleaseCalls() {
         return proxyCalls.stream().filter(call -> "POST".equals(call.method())
                 && call.path().endsWith(":release")).toList();
     }
 
+    // 【補足】現在の世代のランタイムバインディングに紐づき、実行ストレージをまだ保持しているランタイムセッションの数。
+    // 0 なら Broker 側で所有者が解放済み。
     private int storageHolders(SessionRef session) {
         return jdbc.queryForObject("SELECT COUNT(*) FROM ma_runtime_session s"
                 + " JOIN ma_runtime_binding b ON s.binding_id = b.binding_id"
@@ -1601,6 +1724,8 @@ class HostedMcpRestartFaultGatesIT {
                 tenant, tenant, session.id());
     }
 
+    // 【補足】セッションに紐づくランタイムセッション行とバインディング行（状態・世代番号）を一覧で返す。
+    // READY / RELEASED などの session_state の推移を確認するのに使う。
     private List<Map<String, Object>> runtimeState(SessionRef session) {
         return jdbc.queryForList("SELECT b.binding_id, b.binding_state,"
                 + " b.runtime_generation AS binding_generation,"
@@ -1615,6 +1740,9 @@ class HostedMcpRestartFaultGatesIT {
         baseline(session, 1);
     }
 
+    // 【補足】セッションに通常のプロンプトを 1 回流して MCP 設定を作り、期待件数の設定レコードがすべて
+    // settled になるまで待つ。最後に現在の通し番号を controlBaseline / wireBaseline に記録し、
+    // 以降の controls() や wire の検査からこの準備段階の通信を除外する。
     private void baseline(SessionRef session, int expectedConfigurations)
             throws Exception {
         List<Map<String, Object>> prompt = List.of(
@@ -1687,6 +1815,7 @@ class HostedMcpRestartFaultGatesIT {
         }
     }
 
+    // 【補足】MCP サーバーが実際に行った副作用（mcp.effect）のうち指定種別の値。二重実行なら同じ値が 2 回現れる。
     private List<String> effects(String kind) {
         return fixtureEvents("mcp.effect").stream()
                 .filter(event -> kind.equals(event.path("kind").asText()))
@@ -1708,6 +1837,7 @@ class HostedMcpRestartFaultGatesIT {
         }
     }
 
+    // 【補足】baseline 以降に Broker プロキシを通った、指定 kind（mcp-configure 等）の MCP 制御要求。
     private List<ProxyCall> controls(String kind) {
         return proxyCalls.stream().filter(call -> kind.equals(call.kind()))
                 .filter(call -> call.seq() > controlBaseline).toList();
@@ -1719,6 +1849,8 @@ class HostedMcpRestartFaultGatesIT {
         return found.getLast();
     }
 
+    // 【補足】プロンプトを送ってターンを起こす。ターンの宣言処理で MCP の状態照会・再取得が走るので、
+    // 再起動後の復旧処理を促すために使う。202 / 409 / 503 のどれでも可（復旧不可なら拒否されるため）。
     private void triggerTurn(SessionRef session) {
         try {
             assertThat(promptRaw(session, "FG12C_RECOVER").statusCode())
@@ -1745,6 +1877,8 @@ class HostedMcpRestartFaultGatesIT {
                 + "/mcp/operations/" + operationId, null, session.clientId());
     }
 
+    // 【補足】wire の 1 件が「死んだ世代への所有者取得（POST ...:acquire）が拒否された応答」かを判定する。
+    // 409（世代が無効 / ランタイムセッション未準備）または 503（ワーカープロセスが死んでいる）を拒否とみなす。
     private boolean deadAcquireRefused(Map<String, Object> entry) {
         if (!"POST".equals(entry.get("method"))
                 || !String.valueOf(entry.get("path")).endsWith(":acquire")) {
@@ -1764,6 +1898,8 @@ class HostedMcpRestartFaultGatesIT {
                                 .equals(error));
     }
 
+    // 【補足】baseline 以降の wire から、指定設定 ID を対象にした mcp-status 照会のうち、
+    // 200 で settled / outcome_unknown（終端状態）が返った最初の 1 件を探す。無ければ null。
     private Map<String, Object> terminalStatus(String configuration) {
         return wire.stream()
                 .filter(entry -> ((Number) entry.get("seq")).intValue()
@@ -1788,6 +1924,9 @@ class HostedMcpRestartFaultGatesIT {
                 .findFirst().orElse(null);
     }
 
+    // 【補足】制御プレーン側（Java）でライフサイクル v2 の close 操作を受け付け、取得権（claim）を得る。
+    // 本来は SessionLifecycleCoordinator が行う処理をテストが直接実行し、Harness の /lifecycle ルートを
+    // 1 フェーズずつ駆動できるようにする。turn_active / journal_unverified の間は 0.5 秒ごとに最大 60 回再試行。
     private OperationRecord admitClose(SessionRef session) {
         var transactions = new org.springframework.transaction.support.TransactionTemplate(
                 spring.getBean(org.springframework.transaction.PlatformTransactionManager.class));
@@ -1815,6 +1954,8 @@ class HostedMcpRestartFaultGatesIT {
         throw new AssertionError("close admission never became idle", last);
     }
 
+    // 【補足】Harness の POST /session/<id>/lifecycle に送る本文。phase は effects / prepare_resources /
+    // settle_resources など。authority（操作 ID と取得世代）が一致しないと Harness は要求を拒否する。
     private Map<String, Object> lifecycleBody(SessionRef session,
             String operationId, long claimGeneration, String phase) {
         return Map.of(
@@ -1829,6 +1970,7 @@ class HostedMcpRestartFaultGatesIT {
                         "claimGeneration", claimGeneration));
     }
 
+    // 【補足】ライフサイクルの 1 フェーズを実行し、200 を必須とする版。rawLifecycle は応答をそのまま返す版。
     private JsonNode driveLifecycle(SessionRef session, String operationId,
             long claimGeneration, String phase) throws Exception {
         return privateRequest("POST", "/session/" + session.id()
@@ -1844,6 +1986,7 @@ class HostedMcpRestartFaultGatesIT {
                         claimGeneration, phase)), session.clientId());
     }
 
+    // 【補足】baseline 以降の wire から、指定 kind の MCP 制御要求の本文だけを取り出す。
     private List<JsonNode> controlRequests(String kind) {
         return wire.stream()
                 .filter(entry -> ((Number) entry.get("seq")).intValue()
@@ -1854,6 +1997,7 @@ class HostedMcpRestartFaultGatesIT {
                 .toList();
     }
 
+    // 【補足】アサーション失敗時のメッセージ用。非同期要求がもう完了していれば、そのステータスと本文を文字列にする。
     private String earlyBody(Future<HttpResponse<String>> future) {
         if (!future.isDone()) {
             return "";
@@ -1866,6 +2010,8 @@ class HostedMcpRestartFaultGatesIT {
         }
     }
 
+    // 【補足】指定 kind・operationId の制御要求が 200 で返り、（state 指定時は）結果状態が一致する wire 記録が
+    // 現れるまで最大 60 秒待って返す。止めていた要求が実際に Broker で処理されたことの確認に使う。
     private Map<String, Object> awaitWireControl(String kind,
             String operationId, String state) {
         AtomicReference<Map<String, Object>> found = new AtomicReference<>();
@@ -1909,9 +2055,11 @@ class HostedMcpRestartFaultGatesIT {
     private record SessionRef(String id, String clientId) {
     }
 
+    // 【補足】Harness に渡す管理型セッションストアの接続情報。writerId に現在の Harness の bootId を使うので、
+    // Harness を再起動すると別の書き込み主体として扱われる（killHarness() で旧リースを失効させる理由）。
     private Map<String, Object> storeDescriptor() {
         Map<String, Object> store = new LinkedHashMap<>();
-        store.put("baseUrl", "http://127.0.0.1:" + port);
+        store.put("baseUrl", "http://127.0.0.1:" + port); // 【補足】Spring（セッションストア API）の URL
         store.put("tenantId", tenant);
         store.put("workspaceId", "workspace");
         store.put("writerId", bootId);
@@ -1923,6 +2071,8 @@ class HostedMcpRestartFaultGatesIT {
         return createSession(List.of(mcpPin(1)));
     }
 
+    // 【補足】セッション作成: 制御プレーンの DB に作成コマンドを登録して ID を得てから、その ID で Harness に
+    // POST /session し、指定の MCP サーバー（pins）とセッションストア情報を渡して開く。
     private SessionRef createSession(List<Map<String, Object>> pins)
             throws Exception {
         String key = uuid();
@@ -1952,12 +2102,16 @@ class HostedMcpRestartFaultGatesIT {
         return reload(session, null, 0);
     }
 
+    // 【補足】新しい Harness プロセスを起動（後継）し、既存セッションを読み込ませる。
     private SessionRef reload(SessionRef session, String lifecycleOperation,
             long claimGeneration) throws Exception {
         startHarness();
         return load(session, lifecycleOperation, claimGeneration);
     }
 
+    // 【補足】POST /session/<id>/load で既存セッションを Harness に読み込ませる。lifecycleOperation を渡すと
+    // ライフサイクル v2 の取得権付きで読み込み、進行中の close 操作を引き継がせる。
+    // 応答に新しい clientId があればそれを、無ければ元の clientId を使う。
     private SessionRef load(SessionRef session, String lifecycleOperation,
             long claimGeneration) throws Exception {
         Map<String, Object> body = new LinkedHashMap<>();
@@ -2007,10 +2161,12 @@ class HostedMcpRestartFaultGatesIT {
         return rawRequest(method, path, payload, null);
     }
 
+    // 【補足】Harness の HTTP API を呼び、ステータスを検証せずに応答を返す（拒否されるケースの検査用）。
+    // privateRequest / harnessRequest はこの上に期待ステータスの検証を足したもの。
     private HttpResponse<String> rawRequest(String method, String path,
             String payload, String clientId) throws Exception {
         HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(
-                "http://127.0.0.1:" + harnessPort + path))
+                "http://127.0.0.1:" + harnessPort + path)) // 【補足】Harness の URL
                 .timeout(Duration.ofSeconds(30))
                 .header("Authorization", "Bearer " + TOKEN)
                 .header("X-Qwen-Harness-Protocol-Version", "1")
@@ -2031,10 +2187,12 @@ class HostedMcpRestartFaultGatesIT {
         return harnessRequest(method, path, body, session.clientId(), expected);
     }
 
+    // 【補足】Harness の HTTP API を同期で呼び、期待ステータスを検証して JSON を返す。
+    // 認証トークン・プロトコル版・boot ID（Harness プロセスの起動ごとに変わる ID）を付ける。
     private JsonNode harnessRequest(String method, String path, Object body,
             String clientId, int expected) throws Exception {
         HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(
-                "http://127.0.0.1:" + harnessPort + path))
+                "http://127.0.0.1:" + harnessPort + path)) // 【補足】Harness の URL
                 .timeout(Duration.ofSeconds(30))
                 .header("Authorization", "Bearer " + TOKEN)
                 .header("X-Qwen-Harness-Protocol-Version", "1")
@@ -2055,6 +2213,10 @@ class HostedMcpRestartFaultGatesIT {
                 : json.readTree(response.body());
     }
 
+    // 【補足】ManagedAgentServer（Spring Boot アプリ）を同一 JVM 内で起動する。使い捨て MySQL に接続し、
+    // セッションストアを有効化、Harness の自動起動は無効（テストが別プロセスで起動する）、Runtime Broker は
+    // worker.mjs を永続ローカルプロセスとして起動する設定にする。parking ケースでは withParking() で設定を足す。
+    // restartSpring() からも呼ばれるため、DB への初期データ投入は初回（springSeeded=false）だけ行う。
     private void startSpring() {
         spring = (ServletWebServerApplicationContext) new SpringApplicationBuilder(
                 ManagedAgentServerApplication.class)
@@ -2070,7 +2232,7 @@ class HostedMcpRestartFaultGatesIT {
                         "--qwen.managed-agent.definition-tool-profiles="
                                 + PROFILE,
                         "--qwen.managed-agent.session-store.enabled=true",
-                        "--qwen.managed-agent.session-store.base-url=http://127.0.0.1:"
+                        "--qwen.managed-agent.session-store.base-url=http://127.0.0.1:" // 【補足】自分自身の URL
                                 + port,
                         "--qwen.managed-agent.session-store.workspace-id=unused-global-workspace",
                         "--qwen.managed-agent.session-store.writer-lease-duration=3s",
@@ -2123,6 +2285,8 @@ class HostedMcpRestartFaultGatesIT {
                 "actor".getBytes(StandardCharsets.UTF_8));
     }
 
+    // 【補足】parking ケース（parkingIdle が設定されている）だけ、MCP 接続保留の設定
+    // （有効化・アイドル時間・回収スキャン間隔 200ms）を起動引数に追加する。String... は Java の可変長引数。
     private String[] withParking(String... arguments) {
         if (parkingIdle == null) {
             return arguments;
@@ -2134,6 +2298,8 @@ class HostedMcpRestartFaultGatesIT {
         return all.toArray(String[]::new);
     }
 
+    // 【補足】OpenAI 互換 /v1/chat/completions のスタブ。このファイルではツール呼び出しは不要なので、
+    // 常に本文 "FG12C_DONE" で終わる SSE（2 チャンク＋[DONE]）を返す。
     private void modelReply(HttpExchange exchange) throws IOException {
         try {
             json.readTree(exchange.getRequestBody());
@@ -2163,6 +2329,8 @@ class HostedMcpRestartFaultGatesIT {
         }
     }
 
+    // 【補足】Harness と Runtime Broker の間に挟む記録・障害注入用プロキシを起動する。要求をラッチで長時間
+    // 止めるため、1 要求 1 仮想スレッドの Executor を使い、止めている間も他の要求を並行処理できるようにする。
     private void startBrokerProxy() throws IOException {
         brokerProxy = HttpServer.create(new InetSocketAddress("127.0.0.1", 0),
                 0);
@@ -2172,6 +2340,15 @@ class HostedMcpRestartFaultGatesIT {
         brokerProxy.start();
     }
 
+    // 【補足】Broker プロキシの 1 リクエスト分の処理。手順:
+    //   1. 本文から operation.kind / operationId を取り出し、通し番号付きで proxyCalls と wire に記録する
+    //   2. 所有者解放の拒否が仕掛けられていれば、転送せずに 503 injected_refusal を返す
+    //   3. 指定 kind の制御要求の拒否が仕掛けられていれば、同じく転送せずに 503 を返す
+    //   4. 所有者取得（tool-sessions:acquire）で、対象操作が intent 状態なら、テストが流すまで止める
+    //   5. 指定 kind の制御要求の保留（controlHold）があれば、流されるまで転送前に止める
+    //   6. Broker へ転送し、応答を記録する
+    //   7. 指定 kind・対象 ID への応答が settled なら、Harness へ返す前に止める（replyHold）
+    //   8. 応答をそのまま Harness へ返す
     private void relay(HttpExchange exchange) throws IOException {
         byte[] body = exchange.getRequestBody().readAllBytes();
         String path = exchange.getRequestURI().getPath();
@@ -2267,10 +2444,12 @@ class HostedMcpRestartFaultGatesIT {
                 Thread.currentThread().interrupt();
             }
         }
-        URI upstream = URI.create("http://127.0.0.1:" + brokerPort + path
+        URI upstream = URI.create("http://127.0.0.1:" + brokerPort + path // 【補足】転送先は Broker（Spring）
                 + (query == null ? "" : "?" + query));
         HttpRequest.Builder builder = HttpRequest.newBuilder(upstream)
                 .timeout(Duration.ofSeconds(120));
+        // 【補足】hop-by-hop ヘッダーや HttpClient が自前で付けるヘッダー（host, content-length 等）は転送しない
+        // （HttpClient が制限ヘッダーとして例外を投げるため）。認証などそれ以外はそのまま渡す。
         for (var header : exchange.getRequestHeaders().entrySet()) {
             String name = header.getKey();
             if (List.of("host", "connection", "content-length",
@@ -2336,11 +2515,18 @@ class HostedMcpRestartFaultGatesIT {
         }
     }
 
+    // 【補足】Harness（Node 製 qwen CLI）を `serve --profile hosted-harness --http-bridge` で別プロセス起動する。
+    // reload() から後継 Harness を起動するときにも呼ばれるため、HOME と settings.json は初回だけ作り、
+    // 同じポート・同じ設定で起動し直す（新しい bootId になる）。
+    //   - 環境変数をいったん全消去してから必要なものだけ渡す（開発者の設定や API キーの混入を防ぐ）
+    //   - --managed-runtime-broker-url に Broker プロキシを指定し、Broker 通信を必ずプロキシ経由にする
+    //   - parking ケースでは QWEN_E2E_IDLE_SUSPEND_MS=3000 でアイドル一時停止を 3 秒に短縮する
+    //   - 起動完了は GET /capabilities が bootId を返すまでポーリングして判定する
     private void startHarness() throws Exception {
         if (home == null) {
             home = Files.createDirectory(temporary.resolve("home"));
             configHome = Files.createDirectory(home.resolve(".qwen"));
-            String modelUrl = "http://127.0.0.1:" + model.getAddress().getPort()
+            String modelUrl = "http://127.0.0.1:" + model.getAddress().getPort() // 【補足】モデルスタブの URL
                     + "/v1";
             json.writeValue(configHome.resolve("settings.json").toFile(), Map.of(
                     "security", Map.of("auth", Map.of("selectedType", "openai")),
@@ -2350,14 +2536,14 @@ class HostedMcpRestartFaultGatesIT {
                             List.of(Map.of("id", "restart-fixture", "envKey",
                                     "OPENAI_API_KEY", "baseUrl", modelUrl)))));
         }
-        String modelUrl = "http://127.0.0.1:" + model.getAddress().getPort()
+        String modelUrl = "http://127.0.0.1:" + model.getAddress().getPort() // 【補足】モデルスタブの URL
                 + "/v1";
         ProcessBuilder builder = new ProcessBuilder(node, cli.toString(),
                 "serve", "--profile", "hosted-harness", "--http-bridge",
                 "--hostname", "127.0.0.1", "--port",
                 Integer.toString(harnessPort), "--require-auth", "--no-web",
                 "--workspace", temporary.resolve("decoy").toString(),
-                "--managed-runtime-broker-url", "http://127.0.0.1:"
+                "--managed-runtime-broker-url", "http://127.0.0.1:" // 【補足】Broker プロキシの URL
                         + brokerProxy.getAddress().getPort(),
                 "--managed-runtime-broker-token", TOKEN)
                 .directory(temporary.resolve("decoy").toFile())
@@ -2388,7 +2574,7 @@ class HostedMcpRestartFaultGatesIT {
                     .as("Harness log: %s", temporary.resolve("harness.log"))
                     .isTrue();
             JsonNode capabilities = json.readTree(http.send(
-                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:"
+                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:" // 【補足】Harness の能力情報 API
                             + harnessPort + "/capabilities"))
                             .timeout(Duration.ofSeconds(2))
                             .header("Authorization", "Bearer " + TOKEN)
@@ -2399,6 +2585,8 @@ class HostedMcpRestartFaultGatesIT {
         });
     }
 
+    // 【補足】Awaitility で最大 120 秒、アサーションが通るまで繰り返す。起動途中の ConnectException は無視し、
+    // モデルスタブで例外が起きていたら待たずに即失敗させる（failFast）。
     private void waitFor(org.junit.jupiter.api.function.Executable assertion) {
         await().atMost(Duration.ofSeconds(120)).ignoreException(
                 java.net.ConnectException.class).failFast(() -> {
@@ -2409,6 +2597,9 @@ class HostedMcpRestartFaultGatesIT {
                 }).untilAsserted(assertion::execute);
     }
 
+    // 【補足】後片付け。保留中の取得を解放 → 投げっぱなしの非同期呼び出しを終了 → Spring → プロキシ → モデル
+    // → Harness（強制終了）→ 永続ワーカー → MCP プロセスの順に止め、最後に証跡を保存する。
+    // 各段階は失敗しても後続を止めないよう try で囲む。
     @AfterEach
     void stop() {
         // A case that fails while the owner acquire is parked would otherwise
@@ -2479,6 +2670,8 @@ class HostedMcpRestartFaultGatesIT {
         }
     }
 
+    // 【補足】調査用の証跡（proxy.json, wire.json, harness.log, processes.jsonl）を
+    // target/fg12-cases/<caseLetter>/<tenant>/ にコピーし、パスを標準出力に出す。CI 失敗時の解析に使う。
     private void saveEvidence() {
         assertThat(caseLetter).as("caseLetter must be set by each test").isNotNull();
         try {
@@ -2501,6 +2694,9 @@ class HostedMcpRestartFaultGatesIT {
         }
     }
 
+    // 【補足】プロキシが中継した 1 リクエストの記録。kind / operationId は MCP 制御要求のときだけ入り、
+    // seq は通し番号（baseline や再起動の前後で通信を区切るのに使う）。status=0 は「まだ応答が無い」
+    // （＝保留中）を意味し、テストは status == 0 で「止まっている」ことを判定する。
     private record ProxyCall(String method, String path, String kind,
             int status, String operationId, int seq) {
         ProxyCall complete(int value) {

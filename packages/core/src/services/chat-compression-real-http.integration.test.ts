@@ -26,17 +26,34 @@ import {
   MIN_COMPACTION_OUTPUT_TOKENS,
 } from './chatCompressionService.js';
 
+// 【補足】このファイルの役割: ChatCompressionService（会話履歴の圧縮＝要約）の「実 HTTP/SSE 結合テスト」。
+// 圧縮とは、履歴がコンテキストウィンドウに近づいたとき、LLM に過去の会話を <state_snapshot> 形式で要約させ、
+// 履歴をその要約に置き換えてトークン数を減らす処理（/compress コマンドや自動圧縮から呼ばれる）。
+// 通常の単体テストはコンテンツ生成器をモックするが、ここではモックを使わず:
+//   1. node:http でローカルに OpenAI 互換の偽ゲートウェイ（Chat Completions API）を立てる
+//   2. 本物の OpenAIContentGenerator + DefaultOpenAICompatibleProvider + BaseLlmClient を組み立て、そこへ実際に HTTP 送信させる
+//   3. ゲートウェイは受け取ったリクエスト本文（JSON）を記録し、SSE（Server-Sent Events）形式のストリーミング応答を返す
+// こうすることで、「実際にネットワークへ出ていく JSON（wire format）」の中身（max_tokens、enable_thinking、
+// messages）と、SSE の解析〜圧縮結果までを端から端まで検証できる。
+// 主な検証観点: 思考（thought）パートの除去、出力トークン予算の頭打ち（clamp）と 1 回だけのリトライ、
+// 出力切り詰め時の失敗判定、thinking 必須モデルへの 400 エラーからの学習とリトライ。
+
+// 【補足】偽ゲートウェイが受け取った 1 リクエスト分の記録（パスと、JSON として解析した本文）。
 interface CapturedRequest {
   url: string;
   body: Record<string, unknown>;
 }
 
+// 【補足】各テストが用意する応答ロジック。attemptIndex は何回目のリクエストか（0 始まり）で、
+// 「1 回目は失敗させ、2 回目は成功させる」といったリトライのシナリオ作りに使う。
 type ServerHandler = (
   req: CapturedRequest,
   res: http.ServerResponse,
   attemptIndex: number,
 ) => void;
 
+// 【補足】SSE 形式でストリーミング応答を書き出す。OpenAI 互換 API のストリーミングは
+// `data: <JSON>\n\n` を 1 イベントとして繰り返し、最後に `data: [DONE]` で終わる。それを再現している。
 function writeSse(
   res: http.ServerResponse,
   chunks: Array<Record<string, unknown>>,
@@ -53,6 +70,9 @@ function writeSse(
   res.end();
 }
 
+// 【補足】ストリーミングの 1 チャンク（chat.completion.chunk）を作る。delta に本文差分（content）や
+// 推論テキスト（reasoning_content）を入れ、finish_reason で終了理由を示す。
+// 'stop' は正常終了、'length' は max_tokens（出力上限）に達して途中で打ち切られたことを意味する。
 function sseDeltaChunk(
   model: string,
   delta: Record<string, unknown>,
@@ -67,6 +87,9 @@ function sseDeltaChunk(
   };
 }
 
+// 【補足】最後に送るトークン使用量（usage）だけのチャンク。choices は空。
+// 圧縮サービスは completion_tokens（または reasoning_tokens）が出力予算に達したかで「途中切れ」を判定するため、
+// 各テストはここの値で状況を作り分ける。
 function sseUsageChunk(
   model: string,
   usage: Record<string, unknown>,
@@ -81,6 +104,8 @@ function sseUsageChunk(
   };
 }
 
+// 【補足】圧縮対象の会話（LlmChat）は軽量な偽物で十分なので、履歴を返すだけのスタブを作る。
+// `as unknown as LlmChat` は、必要なメソッドだけを持つオブジェクトを型チェックをすり抜けて LlmChat として扱うための二段キャスト。
 function createFakeChat(history: Content[]): LlmChat {
   return {
     getHistory: vi.fn((_curated?: boolean) => history),
@@ -93,6 +118,9 @@ function createFakeChat(history: Content[]): LlmChat {
   } as unknown as LlmChat;
 }
 
+// 【補足】テストごとに立てた HTTP サーバーを servers に記録し、afterEach ですべて close する（ポートの解放とリーク防止）。
+// beforeAll の preloadRuntimeFetchModule() は、HTTP 通信に使う undici モジュールを事前に非同期で読み込む処理。
+// 生成器の構築は同期的に undici を使うため、先に読み込んでおかないと例外になる。
 describe('ChatCompressionService real local HTTP/SSE integration', () => {
   const servers: http.Server[] = [];
 
@@ -107,6 +135,9 @@ describe('ChatCompressionService real local HTTP/SSE integration', () => {
     }
   });
 
+  // 【補足】偽ゲートウェイを起動し、ベース URL と受信リクエストの記録配列を返す。
+  // 手順: (1) リクエスト本文を data イベントで集め、end で連結して JSON 解析 (2) 記録に追加
+  // (3) テストの handler に応答を任せる。listen(0) で OS に空きポートを選ばせ、127.0.0.1 のみで待ち受ける。
   async function startMockGateway(handler: ServerHandler): Promise<{
     baseUrl: string;
     requests: CapturedRequest[];
@@ -134,6 +165,11 @@ describe('ChatCompressionService real local HTTP/SSE integration', () => {
     return { baseUrl: `http://127.0.0.1:${port}/v1`, requests };
   }
 
+  // 【補足】本物の生成器スタックを組み立てる。Config は圧縮処理と生成器が参照するゲッターだけを持つ偽物で、
+  // それ以外（OpenAIContentGenerator、DefaultOpenAICompatibleProvider、BaseLlmClient）は本番と同じクラスを使う。
+  // runtime オブジェクト経由で後から生成器を差し込むのは、Config と生成器が互いを参照し合う（循環依存）ため。
+  // getMaxRetries: 0 にしてネットワーク層の自動リトライを止め、リクエスト回数の検証を圧縮サービス自身のリトライだけに限定する。
+  // extraBody はユーザー設定の extra_body（プロバイダー固有の追加パラメーター、例: enable_thinking）を模す。
   function createRealRuntime(params: {
     baseUrl: string;
     model: string;
@@ -199,6 +235,13 @@ describe('ChatCompressionService real local HTTP/SSE integration', () => {
     return { config, service: new ChatCompressionService() };
   }
 
+  // 【補足】圧縮リクエストの送信内容を検証する:
+  //   - 履歴中の思考（thought: true）パート（16,000 文字×12 個）と、署名が空の思考は送信しない
+  //     （要約には不要で、トークンを大量に消費するため）
+  //   - 設定で enable_thinking: true でも、圧縮用のリクエストでは false に切り替える（要約に思考は不要）
+  //   - max_tokens は COMPACT_MAX_OUTPUT_TOKENS（圧縮用の出力上限）
+  //   - 可視テキスト（'visible reply 0'）は残す
+  // 結果として圧縮は成功し、新しい履歴のトークン数は大きく減る。
   it('strips unsigned thoughts and flips extra_body.enable_thinking over real HTTP/SSE', async () => {
     const model = 'custom-reasoning-gateway-model';
     const { baseUrl, requests } = await startMockGateway((_req, res) => {
@@ -271,6 +314,14 @@ describe('ChatCompressionService real local HTTP/SSE integration', () => {
     expect(result.info.newTokenCount).toBeLessThan(10_000);
   });
 
+  // 【補足】出力予算の頭打ち（clamp）とリトライの検証。入力が大きい（約 54,000 トークン）と、
+  // ウィンドウ（65,536）の残りに収めるため max_tokens が COMPACT_MAX_OUTPUT_TOKENS より小さく削られる。
+  // シナリオ:
+  //   1. 1 回目: <analysis>（要約前の思考メモ）の途中で予算を使い切り 'length' で終わる → 要約として使えない
+  //   2. 圧縮サービスは入力（ツール結果など）を縮めて、より大きな出力予算で 1 回だけ再送する
+  //   3. 2 回目: 完全な <state_snapshot> を返し、成功
+  // 2 回目は max_tokens が増え、messages が小さくなっていることを確認する。
+  // これが無いと、毎回同じ頭打ちの予算で失敗し続け、/compress が永久に成功しない。
   it('retries once with reduced input over real HTTP/SSE when a clamped budget exhausts inside <analysis>', async () => {
     const model = 'custom-clamped-gateway-model';
     const { baseUrl, requests } = await startMockGateway((req, res, idx) => {
@@ -365,6 +416,8 @@ describe('ChatCompressionService real local HTTP/SSE integration', () => {
     );
   });
 
+  // 【補足】上と同じリトライが、<state_snapshot> を書き始めた途中で切れた場合にも働くことを確認する。
+  // 途中までの要約は不完全なので採用せず、入力を縮めて再送する。
   it('retries once over real HTTP/SSE when the clamped budget is cut inside a started <state_snapshot>', async () => {
     const model = 'custom-partial-snapshot-model';
     const { baseUrl, requests } = await startMockGateway((req, res, idx) => {
@@ -455,6 +508,8 @@ describe('ChatCompressionService real local HTTP/SSE integration', () => {
     );
   });
 
+  // 【補足】タグを使わない普通の文章の途中で切れた場合も同様にリトライする。
+  // 判定は応答の「形」（タグの有無）ではなく、報告された出力トークン消費量が予算に達したかどうかで行うため。
   it('retries once over real HTTP/SSE when the clamped budget cuts plain prose (no shape predicate)', async () => {
     const model = 'custom-prose-cut-model';
     const { baseUrl, requests } = await startMockGateway((req, res, idx) => {
@@ -544,6 +599,9 @@ describe('ChatCompressionService real local HTTP/SSE integration', () => {
     );
   });
 
+  // 【補足】推論（reasoning_content）だけで予算を使い切り、本文が 1 文字も無いケース。
+  // 入力が小さく縮小リトライも行われず（リクエストは 1 回だけ）、
+  // COMPRESSION_FAILED_OUTPUT_TRUNCATED（出力切り詰めによる失敗）を返し、履歴は置き換えない（newHistory は null）。
   it('reports OUTPUT_TRUNCATED over real HTTP/SSE when budget is exhausted in reasoning_content alone', async () => {
     const model = 'custom-reasoning-exhaust-model';
     const { baseUrl, requests } = await startMockGateway((req, res) => {
@@ -594,6 +652,9 @@ describe('ChatCompressionService real local HTTP/SSE integration', () => {
     );
   });
 
+  // 【補足】thinking を無効化できないモデル（enable_thinking: false を送ると 400 エラーを返す）への対応。
+  // 1 回目は圧縮用に enable_thinking: false を送り 400 で拒否される → そのモデルは thinking 必須だと学習し、
+  // 2 回目は enable_thinking: true で再送して成功する。ゲートウェイは enable_thinking の値だけで応答を切り替えている。
   it('learns required thinking on HTTP 400 and retries streaming compression to success over real HTTP/SSE', async () => {
     const model = 'custom-mandatory-thinking-model';
     const { baseUrl, requests } = await startMockGateway((req, res) => {
@@ -658,6 +719,9 @@ describe('ChatCompressionService real local HTTP/SSE integration', () => {
     );
   });
 
+  // 【補足】usage に completion_tokens が無く、reasoning_tokens だけが予算と同じ値で報告されるゲートウェイのケース。
+  // 本文は空でないが finish_reason='length' で途中切れなので、要約として採用せず OUTPUT_TRUNCATED で失敗させる。
+  // completion_tokens の欠落を「消費 0」と誤読して、途中で切れた要約を採用してしまうのを防ぐ確認。
   it('drops non-empty prose cut at budget over real HTTP/SSE when usage omits completion_tokens and reports reasoning_tokens', async () => {
     const model = 'custom-reasoning-only-usage-model';
     const { baseUrl, requests } = await startMockGateway((req, res) => {

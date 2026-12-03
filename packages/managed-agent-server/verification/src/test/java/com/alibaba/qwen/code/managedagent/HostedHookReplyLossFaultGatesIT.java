@@ -78,6 +78,20 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 // も一度だけにする。カタログの応答は登録のコミット前に失われるため、再試行は固定済みカタログを一度
 // だけ登録し、二つ目のレコードを追記しない。HTTP エンドポイントがリクエストを消費して応答を失う場合
 // は、受領記録は結果不明のままとし、エンドポイントを再度呼び出さない。
+//
+// 【補足】このファイルの役割: フック実行に関わる通信や DB コミットの「応答だけが失われる」「コミットが拒否される」
+// 障害を注入し、フックが二重実行されず、結果を推測で確定せず、後から正しく回復できるかを検証する統合テスト。
+// 【補足】障害の注入方法は 2 種類:
+//   A. HostedSessionRelayForwardingProxy（Harness と Runtime Broker の間のプロキシ）で特定の応答を捨てる
+//      - Rule.drop(条件, 名前): 条件に合う要求の応答を捨てる（要求自体は Broker に届き、処理される）
+//      - Rule.dropResponse(要求条件, 応答条件, 名前): 応答の中身も条件にして捨てる
+//      要求の "kind" で対象を選ぶ: hook-execute（実行依頼）/ hook-status（状態照会）/ hook-catalog（カタログ登録）
+//   B. StoreFaultGate（persistence パッケージのテスト用部品）で DB への拡張レコードのコミットに失敗を起こす
+//      - arm(段階): その段階のコミットをトランザクションごと拒否（ロールバック）する
+//      - armAck(段階): コミットは成功させ、呼び出し元への成功応答（ack）だけを失わせる
+//      下の StoreFaultConfiguration が本物のレコードストア Bean を FaultingExtensionRecordStore に差し替える。
+// 【補足】テスト名の FG13a = 応答消失、FG13b = ストアの拒否、FG13f = 拒否／失敗判定の応答消失。
+// いずれも「実際のフック呼び出し回数（events("hook.call")）が 1 回のまま」であることが共通の確認点。
 @EnabledOnOs(OS.LINUX)
 class HostedHookReplyLossFaultGatesIT {
     private static final String PROFILE = "hosted-workspace-files/1";
@@ -91,6 +105,8 @@ class HostedHookReplyLossFaultGatesIT {
     private final AtomicReference<Throwable> modelFailure = new AtomicReference<>();
     private final AtomicInteger hookRequests = new AtomicInteger();
     private final List<String> hookRequestLog = new CopyOnWriteArrayList<>();
+    // 【補足】上の 2 つは HTTP フック用の偽エンドポイント（startHookEndpoint）が受けた要求の回数と記録。
+    // 「応答が失われても HTTP フックが再送されない」ことを数で確認するのに使う。
     @TempDir(cleanup = CleanupMode.ON_SUCCESS)
     private Path temporary;
     private Path cli;
@@ -111,6 +127,9 @@ class HostedHookReplyLossFaultGatesIT {
     private Process harness;
     private HostedSessionRelayForwardingProxy proxy;
 
+    // 【補足】実行依頼（hook-execute）の応答を捨てるケース。ワーカーは依頼を受け付けて実際にフックを動かしているが、
+    // Harness には応答が届かない。Harness が再試行しても、ワーカーの状態から同じ操作を見つけるので
+    // フックは 1 回しか動かず、許可も 1 回、ツール結果も LLM に 1 件だけ届くことを確認する。
     @Test
     @Timeout(300)
     void fg13aExecuteReplyLossKeepsOnePhysicalCallOnMySql() throws Exception {
@@ -151,6 +170,10 @@ class HostedHookReplyLossFaultGatesIT {
         assertThat(modelFailure.get()).isNull();
     }
 
+    // 【補足】HTTP フック用の偽エンドポイントを起動する。要求を受けたら最後まで読み、応答を返さずに接続を閉じる
+    // （＝「要求は処理されたかもしれないが応答が失われた」状況）。受けた回数を hookRequests で数える。
+    // 素の ServerSocket を使うのは、HTTP サーバーライブラリだと必ず何らかの応答を返してしまうため。
+    // Thread.ofVirtual() は Java 21 の仮想スレッド（軽量スレッド）。
     private String startHookEndpoint() throws IOException {
         hookEndpoint = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"));
         Thread.ofVirtual().name("hook-endpoint").start(() -> {
@@ -177,12 +200,19 @@ class HostedHookReplyLossFaultGatesIT {
             }
         });
         return "http://127.0.0.1:" + hookEndpoint.getLocalPort() + "/hook";
+        // 【補足】戻り値の URL は boot() の httpUrl 引数に渡され、フックの種別が command ではなく http になる。
     }
 
     private void boot(String timeoutMs, String holdMs, String signalMode) throws Exception {
         boot(timeoutMs, holdMs, signalMode, null);
     }
 
+    // 【補足】テスト環境を起動する。引数:
+    //   timeoutMs: フックのタイムアウト、holdMs: フィクスチャーが判定を返すまでの待ち時間
+    //   signalMode: フィクスチャーの動作（hook-solo=子プロセスなしで許可、hook-deny=拒否、hook-fail=判定なしで異常終了）
+    //   httpUrl: null 以外なら、コマンドフックの代わりにその URL を呼ぶ HTTP フックを登録する
+    // Spring は .sources(StoreFaultConfiguration.class) を追加して起動し、レコードストアを障害注入可能なものに差し替える。
+    // Harness と Broker の間には HostedSessionRelayForwardingProxy を挟む。
     private void boot(String timeoutMs, String holdMs, String signalMode, String httpUrl) throws Exception {
         assertThat(System.getProperty("mysql.url")).as("Hook fault gates require disposable MySQL 8.4")
                 .startsWith("jdbc:mysql:");
@@ -248,6 +278,7 @@ class HostedHookReplyLossFaultGatesIT {
                         "--qwen.managed-agent.harness.enabled=true",
                         "--qwen.managed-agent.harness.workspace-files-enabled=true",
                         "--qwen.managed-agent.harness.base-url=http://127.0.0.1:" + harnessPort,
+                        // 【補足】Harness への接続先（上）と、Harness 側の起動設定と一致させるトークン・ダイジェスト（下）。
                         "--qwen.managed-agent.harness.token=" + TOKEN,
                         "--qwen.managed-agent.harness.capability-digest=" + CAPABILITY,
                         "--qwen.managed-agent.runtime-broker.enabled=true",
@@ -273,6 +304,7 @@ class HostedHookReplyLossFaultGatesIT {
                 + " VALUES (?, 'workspace', ?, 'OPERATOR')", tenant, "actor".getBytes(StandardCharsets.UTF_8));
         proxy = HostedSessionRelayForwardingProxy.start("hook-broker", temporary.resolve("proxy.log"));
         proxy.forwardTo(URI.create("http://127.0.0.1:" + brokerPort));
+        // 【補足】プロキシの転送先は Spring 内蔵の Runtime Broker。Harness は startHarness でプロキシの URL を受け取る。
         startHarness();
     }
 
@@ -299,9 +331,12 @@ class HostedHookReplyLossFaultGatesIT {
                 "input", List.of(Map.of("type", "input_text", "text", prompt))), prompt, 202).path("turn_id").asText();
     }
 
+    // 【補足】Harness の内部ルート GET /session/<id>/status で Session の状態（実行中のプロンプトの有無、
+    // 復旧ブロック中か）を照会する。内部ルートなので、Spring の接続情報（attach）のクライアント ID と起動 ID を付ける。
     private HttpResponse<String> harnessStatus(String session, HarnessSessionRef attach) throws Exception {
         var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + harnessPort
                         + "/session/" + session + "/status"))
+                // 【補足】ステータスコードの判定は呼び出し元が行うので、ここでは応答をそのまま返す。
                 .timeout(Duration.ofSeconds(10)).header("Authorization", "Bearer " + TOKEN)
                 .header("X-Qwen-Client-Id", attach.getHarnessClientId())
                 .header("X-Qwen-Harness-Protocol-Version", "1")
@@ -309,6 +344,7 @@ class HostedHookReplyLossFaultGatesIT {
         return http.send(request, HttpResponse.BodyHandlers.ofString());
     }
 
+    // 【補足】PreToolUse フックの実行レコードがちょうど 1 件であることを確認して返す。
     private JsonNode hookExecution(String session) {
         List<JsonNode> records = hookExecutions(session);
         assertThat(records).as("hook execution records").hasSize(1);
@@ -316,12 +352,14 @@ class HostedHookReplyLossFaultGatesIT {
         return records.getFirst();
     }
 
+    // 【補足】DB の拡張レコード（domain=hook_execution）から、管理用の "__plan__" マーカーを除いた実行レコードを返す。
     private List<JsonNode> hookExecutions(String session) {
         return HostedGateTestSupport.extensionRecords(jdbc, tenant, session, "hook_execution").stream()
                 .filter(record -> !"__plan__".equals(record.path("hookId").asText()))
                 .toList();
     }
 
+    // 【補足】実行レコードの resultRef が指すリソースから、フック結果（outcome、output など）の JSON を読む。
     private JsonNode hookResult(String session) throws Exception {
         JsonNode ref = hookExecution(session).path("resultRef");
         assertThat(ref.isNull()).as("hook result ref").isFalse();
@@ -332,6 +370,10 @@ class HostedHookReplyLossFaultGatesIT {
         return json.readTree(body);
     }
 
+    // 【補足】状態照会（hook-status）の応答を 1 回捨てるケース。
+    // 期待: 1) まず recovery_blocked / outcome_unknown（結果不明）になる
+    //       2) 後でもう一度状態ルートを照会すると、ワーカーの受領記録から settled・success に確定する
+    //       3) その間フックの実呼び出しは 1 回だけ
     @Test
     @Timeout(300)
     void fg13aStatusReplyLossStaysUnknownUntilTheNextPollOnMySql() throws Exception {
@@ -376,6 +418,9 @@ class HostedHookReplyLossFaultGatesIT {
         assertThat(modelFailure.get()).isNull();
     }
 
+    // 【補足】フックカタログ登録（hook-catalog）の応答を捨てるケース。
+    // 期待: 最初の受け入れは失敗して Turn が再試行される（retry_count >= 1）が、登録 ID は決定的に決まるので
+    // hook_registration レコードは 1 件だけ（二重登録しない）で、フックもツール結果も 1 回だけ。
     @Test
     @Timeout(300)
     void fg13aCatalogReplyLossRegistersThePinnedCatalogOnceOnMySql()
@@ -438,6 +483,9 @@ class HostedHookReplyLossFaultGatesIT {
         assertThat(modelFailure.get()).isNull();
     }
 
+    // 【補足】HTTP フックの応答が失われるケース（偽エンドポイントが応答せず切断）。
+    // HTTP の要求は外部で副作用を起こした可能性があるため、再送してはいけない。
+    // 期待: 結果不明のまま止まり、エンドポイントへの要求は 1 回だけ、ツール（read_file）も実行されない。
     @Test
     @Timeout(300)
     void fg13aHttpReplyLossStaysUnknownAndIsNeverResentOnMySql() throws Exception {
@@ -466,6 +514,9 @@ class HostedHookReplyLossFaultGatesIT {
         assertThat(modelFailure.get()).isNull();
     }
 
+    // 【補足】フックが「拒否（deny）」を確定した後、その確定応答だけを捨てるケース。
+    // 期待: 一時的に結果不明になるが、再照会で同じ拒否判定（FG13_DENIED）が得られ、ツールは実行されない。
+    // 応答消失を理由に「許可」へ化けないことが重要。
     @Test
     @Timeout(300)
     void fg13fDenyReplyLossReplaysTheBlockedDecisionOnMySql() throws Exception {
@@ -517,6 +568,9 @@ class HostedHookReplyLossFaultGatesIT {
         assertThat(modelFailure.get()).isNull();
     }
 
+    // 【補足】フックのコマンドが判定を返さずに異常終了（hook-fail）し、その確定応答を捨てるケース。
+    // failClosed=true なので、再照会後の結果は success=false・decision=block・"Hook evaluation failed." になり、
+    // ツールは実行されない。
     @Test
     @Timeout(300)
     void fg13fFailClosedReplyLossReplaysTheBlockedFailureOnMySql() throws Exception {
@@ -568,6 +622,10 @@ class HostedHookReplyLossFaultGatesIT {
         assertThat(modelFailure.get()).isNull();
     }
 
+    // 【補足】ここから StoreFaultGate による DB 障害のケース。
+    // HOOK_INTENT（フック実行の「意図」を記録する最初のコミット）を拒否する。
+    // 期待: ワーカーには何も依頼されず（hook.call なし）、実行レコードも残らない。
+    // 「記録してから実行する」順序が守られていることの確認。
     @Test
     @Timeout(300)
     void fg13bHookIntentStoreRejectionDispatchesNothingOnMySql() throws Exception {
@@ -589,6 +647,8 @@ class HostedHookReplyLossFaultGatesIT {
         StoreFaultGate.INSTANCE.clear();
     }
 
+    // 【補足】HOOK_DISPATCH_STARTED（「ワーカーへ依頼を出した」と記録するコミット）を拒否する。
+    // 期待: ワーカーには依頼されず、レコードは intent 段階のまま残る（後で再試行できる）。
     @Test
     @Timeout(300)
     void fg13bHookDispatchStoreRejectionDispatchesNothingOnMySql() throws Exception {
@@ -612,6 +672,9 @@ class HostedHookReplyLossFaultGatesIT {
         StoreFaultGate.INSTANCE.clear();
     }
 
+    // 【補足】HOOK_SETTLED（フック結果を記録するコミット）を拒否する。フックはすでに 1 回実行済み。
+    // 期待: Turn は復旧ブロック状態になり、障害を解除してから状態ルートを照会すると、
+    // ワーカーが持つ受領記録から結果がコミットされる（フックを再実行しない）。
     @Test
     @Timeout(300)
     void fg13bHookResultStoreRejectionSettlesFromTheReceiptOnMySql() throws Exception {
@@ -661,6 +724,8 @@ class HostedHookReplyLossFaultGatesIT {
         StoreFaultGate.INSTANCE.clear();
     }
 
+    // 【補足】HOOK_SETTLED のコミットは成功させ、成功応答（ack）だけを失わせる。
+    // 期待: レコードはすでに settled で、再照会しても確定済みのレコードが返り、フックは 1 回だけ。
     @Test
     @Timeout(300)
     void fg13aHookResultStoreAckLossSettlesWithoutASecondCallOnMySql()
@@ -702,6 +767,9 @@ class HostedHookReplyLossFaultGatesIT {
         StoreFaultGate.INSTANCE.clear();
     }
 
+    // 【補足】HOOK_DISPATCH_STARTED のコミットは成功させ、ack だけを失わせる。
+    // 期待: ストアクライアントの再試行はコミット済みの結果を再生（replay）するだけなので障害は 1 回しか発火せず
+    // （attempts == 1）、フックはそのまま進んで settled・success になる。
     @Test
     @Timeout(300)
     void fg13aHookDispatchStoreAckLossLeavesTheDurableDispatchOnMySql()
@@ -743,6 +811,8 @@ class HostedHookReplyLossFaultGatesIT {
         StoreFaultGate.INSTANCE.clear();
     }
 
+    // 【補足】HOOK_REGISTRATION_SETTLED（カタログ登録の確定コミット）の ack だけを失わせる。
+    // 期待: 再試行は再生で済み（attempts == 1）、登録レコードは 1 件、フック・ツール結果も 1 回だけ。
     @Test
     @Timeout(300)
     void fg13aRegistrationStoreAckLossReusesThePinnedRegistrationOnMySql()
@@ -808,6 +878,9 @@ class HostedHookReplyLossFaultGatesIT {
         StoreFaultGate.INSTANCE.clear();
     }
 
+    // 【補足】HOOK_PLAN_SETTLED（PreToolUse イベント全体の「__plan__ マーカー」の確定コミット）を拒否する。
+    // 個々のフック（子）の結果は確定済みで、マーカーだけが未確定になる。
+    // 期待: 障害解除後にマーカーの ID で状態ルートを照会すると、保存済みの受領記録からマーカーが再構成されて settled になる。
     @Test
     @Timeout(300)
     void fg13bHookPlanResultStoreRejectionRebuildsTheMarkerOnMySql() throws Exception {
@@ -864,9 +937,12 @@ class HostedHookReplyLossFaultGatesIT {
         StoreFaultGate.INSTANCE.clear();
     }
 
+    // 【補足】Harness の内部ルート GET /session/<id>/hooks/operations/<実行ID> でフック実行の状態を照会する。
+    // この照会が「元の所有者（ワーカー）に問い合わせて結果を確定させる」きっかけにもなる。
     private HttpResponse<String> hookStatus(String session, String executionId, HarnessSessionRef attach) throws Exception {
         var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + harnessPort
                         + "/session/" + session + "/hooks/operations/" + executionId))
+                // 【補足】内部ルートは接続時のクライアント ID と Harness の起動 ID で呼び出し元を識別する。
                 .timeout(Duration.ofSeconds(10)).header("Authorization", "Bearer " + TOKEN)
                 .header("X-Qwen-Client-Id", attach.getHarnessClientId())
                 .header("X-Qwen-Harness-Protocol-Version", "1")
@@ -874,10 +950,12 @@ class HostedHookReplyLossFaultGatesIT {
         return http.send(request, HttpResponse.BodyHandlers.ofString());
     }
 
+    // 【補足】Harness（qwen CLI の serve）を起動する。--managed-runtime-broker-url にプロキシの URL を渡すのが要点。
     private void startHarness() throws Exception {
         Path home = Files.createDirectory(temporary.resolve("home-" + ++boots));
         Path config = Files.createDirectory(home.resolve(".qwen"));
         String modelUrl = "http://127.0.0.1:" + model.getAddress().getPort() + "/v1";
+        // 【補足】settings.json で OpenAI 互換プロバイダーを選び、接続先を偽 LLM（modelUrl）に向ける。
         json.writeValue(config.resolve("settings.json").toFile(), Map.of("security", Map.of("auth", Map.of("selectedType", "openai")),
                 "telemetry", Map.of("enabled", false), "model", Map.of("name", "hook-fault-fixture"),
                 "modelProviders", Map.of("openai", List.of(Map.of("id", "hook-fault-fixture", "envKey", "OPENAI_API_KEY", "baseUrl", modelUrl)))));
@@ -901,11 +979,14 @@ class HostedHookReplyLossFaultGatesIT {
         waitFor(() -> {
             assertThat(harness.isAlive()).as("Harness log: %s", temporary.resolve("harness-" + boots + ".log")).isTrue();
             assertThat(http.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + harnessPort + "/capabilities"))
+                    // 【補足】/capabilities が 200 を返せば Harness の起動完了とみなす。
                     .timeout(Duration.ofSeconds(2)).header("Authorization", "Bearer " + TOKEN).build(),
                     HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(200);
         });
     }
 
+    // 【補足】偽 LLM。最後の "FG13_..." プロンプトを取り出し、一覧にあるプロンプトでまだツール結果が無ければ
+    // read_file(proof.txt) を呼ぶ（tool_call の ID は "call_<プロンプト>"）。それ以外は "FG13_DONE_<プロンプト>" で終える。
     private void modelReply(HttpExchange exchange) throws IOException {
         try {
             JsonNode request = json.readTree(exchange.getRequestBody());
@@ -964,6 +1045,7 @@ class HostedHookReplyLossFaultGatesIT {
         }
     }
 
+    // 【補足】/proc/<pid>/stat を読み、同じプロセス（OS 起動 ID と起動時刻が一致）がゾンビでなく生きているかを判定する。
     private boolean running(JsonNode process) throws Exception {
         if (!Files.readString(Path.of("/proc/sys/kernel/random/boot_id")).strip().equals(process.path("bootId").asText())) {
             return false;
@@ -979,12 +1061,14 @@ class HostedHookReplyLossFaultGatesIT {
         return !"Z".equals(fields[0]) && fields[19].equals(process.path("startTicks").asText());
     }
 
+    // 【補足】プロセスの cgroup ディレクトリを求め、フック用サブツリーの配下であることを確認する。
     private Path cgroup(JsonNode process) {
         Path path = Path.of("/sys/fs/cgroup" + process.path("cgroup").asText().substring(3));
         assertThat(path).startsWith(hookRoot);
         return path;
     }
 
+    // 【補足】フィクスチャーの証拠ファイル（JSON Lines）から指定種別（hook.call / hook.allow / hook.deny / hook.fail など）の行を取り出す。
     private List<JsonNode> events(String kind) throws Exception {
         if (!Files.exists(evidence)) {
             return List.of();
@@ -1001,6 +1085,7 @@ class HostedHookReplyLossFaultGatesIT {
 
     private JsonNode api(String method, String path, Object body, String key, int... expected) throws Exception {
         var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
+                // 【補足】trusted-actor-header 設定により、下のテナント／アクターのヘッダーが呼び出し元として扱われる。
                 .timeout(Duration.ofSeconds(60)).header("X-Qwen-Tenant-Id", tenant).header("X-Qwen-Actor-Id", "actor")
                 .header("Content-Type", "application/json").method(method, body == null ? HttpRequest.BodyPublishers.noBody()
                         : HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body)));
@@ -1012,6 +1097,7 @@ class HostedHookReplyLossFaultGatesIT {
         return json.readTree(response.body());
     }
 
+    // 【補足】Awaitility で最大 60 秒、アサーションが通るまで繰り返す。偽 LLM の失敗があれば即打ち切る。
     private void waitFor(org.junit.jupiter.api.function.Executable assertion) {
         await().atMost(Duration.ofSeconds(60)).ignoreException(java.net.ConnectException.class).failFast(() -> {
             if (modelFailure.get() != null) {
@@ -1020,6 +1106,8 @@ class HostedHookReplyLossFaultGatesIT {
         }).untilAsserted(assertion::execute);
     }
 
+    // 【補足】後片付け。StoreFaultGate はシングルトン（INSTANCE）で次のテストに持ち越されるため、最初に解除する。
+    // その後 assertAll で、証拠の保存・各プロセスの停止・cgroup の削除・プロキシと偽エンドポイントの停止をすべて実行する。
     @AfterEach
     void stop() {
         StoreFaultGate.INSTANCE.clear();
@@ -1073,6 +1161,7 @@ class HostedHookReplyLossFaultGatesIT {
                 } }, http::close);
     }
 
+    // 【補足】失敗調査用に、証拠・ログ・プロキシのログ・HTTP フックの受信記録・DB の状態を保存する。
     private void saveEvidence() throws Exception {
         if (temporary == null) {
             return;
@@ -1103,6 +1192,8 @@ class HostedHookReplyLossFaultGatesIT {
     // runs in the real transaction.
     // テスト専用に、レコードストアの Bean を障害を起こすラッパーで置き換える。ストアのコンストラクター
     // への依存注入は従来どおりなので、すべてのコミットは実際のトランザクション内で実行される。
+    // 【補足】@Primary を付けた Bean は、同じ型の Bean が複数あるときに優先して注入される（Spring の仕組み）。
+    // これにより本番のレコードストアの代わりに FaultingExtensionRecordStore が使われる。
     @Configuration(proxyBeanMethods = false)
     static class StoreFaultConfiguration {
         @Bean

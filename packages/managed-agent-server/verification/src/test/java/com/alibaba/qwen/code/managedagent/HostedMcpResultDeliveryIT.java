@@ -60,6 +60,16 @@ import static org.awaitility.Awaitility.await;
 // 呼び出し中のカタログ変更通知でその呼び出しを再送しない。結果不明の後に決定的な応答が遅れて届い
 // たら、再呼び出しをせずに受領記録から確定する。実際の副作用数はフィクスチャー、制御要求数は Broker
 // プロキシで数える。MySQL に対し同梱 Harness、永続ワーカー、実際の stdio MCP サーバーを使う。
+//
+// 【補足】このファイルの役割: Hosted MCP の「結果・カタログ配送」障害ゲート FG12f の統合テスト（IT）。
+// 構成は HostedMcpReplyLossIT（FG12a）と同じで、テスト → Harness（dist/cli.js を hosted-harness で起動）→
+// Broker プロキシ（relay()。通信を記録するだけで、こちらは応答を破棄しない）→ Spring（制御プレーン＋
+// Runtime Broker）→ 永続ワーカー → stdio MCP サーバー（hosted-mcp-fault-process.mjs）と繋ぐ。
+// MCP フィクスチャーは特別な URI ごとに異常系を演じる:
+//   ext://big    … 61KB の巨大な結果（出力上限超過）
+//   ext://notify … 読み取り中に notifications/tools/list_changed（カタログ変更通知）を送る
+//   ext://late   … 1 回目は不正な形式の結果、1.5 秒後に同じ要求 ID で正しい結果を送り直す
+// 4 つの @Test はそれぞれ独立して環境を起動する（boot()）。実行には使い捨て MySQL とビルド済み CLI が必要。
 class HostedMcpResultDeliveryIT {
     private static final String PROFILE = "hosted-workspace-mcp/1";
     private static final String TOKEN = "extension-process-fixture-token";
@@ -70,8 +80,12 @@ class HostedMcpResultDeliveryIT {
     private final String tenant = UUID.randomUUID().toString();
     private final List<ProxyCall> proxyCalls =
             java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+    // 【補足】proxyCalls は Broker プロキシが中継した要求の要約、wire は本文まで含む生ログ。
+    // 「Broker への通信が増えていない」ことの検証と、失敗時の証跡保存に使う。
     private final List<Map<String, Object>> wire = new CopyOnWriteArrayList<>();
+    // 【補足】モデルスタブのスレッド内で起きた例外。waitFor() の failFast で即座にテスト失敗にする。
     private final AtomicReference<Throwable> modelFailure = new AtomicReference<>();
+    // 【補足】JUnit が用意する一時ディレクトリ。成功時のみ削除し、失敗時は調査用に残す。
     @TempDir(cleanup = CleanupMode.ON_SUCCESS)
     private Path temporary;
     private Path cli;
@@ -91,6 +105,9 @@ class HostedMcpResultDeliveryIT {
     private ManagedAgentStore store;
     private Process harness;
 
+    // 【補足】確定済み結果の再生（replay）。同じ operationId で同じ操作を 2 回送ると、2 回目は
+    // DB にコミット済みの結果をそのまま返し、Runtime（Broker）には一切問い合わせない
+    // （invoke 回数も wire の件数も増えない）。クライアントの再送で MCP の処理が二重実行されないことの保証。
     @Test
     @Timeout(300)
     void committedResultReplaysWithoutTouchingTheRuntimeOnMySql()
@@ -103,7 +120,7 @@ class HostedMcpResultDeliveryIT {
         String operation = uuid();
         Map<String, Object> request = Map.of("operationId", operation,
                 "serverId", "fixture", "request", Map.of("kind",
-                        "resource_read", "uri", "ext://proof"));
+                        "resource_read", "uri", "ext://proof")); // 【補足】通常の読み取り
         JsonNode first = privateRequest("POST", "/session/" + session.id()
                 + "/mcp/operations", request, session, 202);
         assertThat(first.path("state").asText()).isEqualTo("settled");
@@ -129,6 +146,10 @@ class HostedMcpResultDeliveryIT {
                 .toString()).isEqualTo(committed.path("resultRef").toString());
     }
 
+    // 【補足】過大な結果。ext://big の 61KB の結果は出力上限を超えるので、操作は
+    // error.code=managed_mcp_output_limit で「失敗（failed）」として確定する。ただし実行自体は
+    // settled（決着済み）で、再開待ちの呼び出し（hold）を残さないため、セッション削除時の解放でも
+    // invoke が再送されないことを確認する。
     @Test
     @Timeout(300)
     void oversizedResultSettlesAtTheOutputLimitWithoutAHoldOnMySql()
@@ -141,7 +162,7 @@ class HostedMcpResultDeliveryIT {
         JsonNode answer = privateRequest("POST", "/session/" + session.id()
                 + "/mcp/operations", Map.of("operationId", uuid(),
                         "serverId", "fixture", "request", Map.of("kind",
-                                "resource_read", "uri", "ext://big")),
+                                "resource_read", "uri", "ext://big")), // 【補足】巨大な結果を返す URI
                 session, 202);
         assertThat(answer.at("/error/code").asText())
                 .isEqualTo("managed_mcp_output_limit");
@@ -162,6 +183,12 @@ class HostedMcpResultDeliveryIT {
                 .hasSize(invokes);
     }
 
+    // 【補足】呼び出し中のカタログ変更通知。ext://notify の読み取り中に MCP サーバーが
+    // tools/list_changed を送っても、
+    //   (a) 進行中の呼び出しは再送されない（invoke 1 回、副作用 1 回）
+    //   (b) その呼び出しは開始時のカタログ revision のまま記録される
+    //   (c) 通知は無視されず、次の操作の前に tools/list の再取得（re-discovery）が起きる
+    // の 3 点を確認する。
     @Test
     @Timeout(300)
     void listChangeDuringTheCallDoesNotResendItOnMySql() throws Exception {
@@ -179,7 +206,7 @@ class HostedMcpResultDeliveryIT {
         JsonNode answer = privateRequest("POST", "/session/" + session.id()
                 + "/mcp/operations", Map.of("operationId", uuid(),
                         "serverId", "fixture", "request", Map.of("kind",
-                                "resource_read", "uri", "ext://notify")),
+                                "resource_read", "uri", "ext://notify")), // 【補足】読み取り中に変更通知を送る URI
                 session, 202);
         assertThat(answer.path("state").asText()).isEqualTo("settled");
         assertThat(answer.at("/response/contents/0/text").asText())
@@ -187,7 +214,7 @@ class HostedMcpResultDeliveryIT {
         assertThat(controls("mcp-invoke"))
                 .as("the in-flight call is never resent")
                 .hasSize(1);
-        assertThat(effects("resource_read")).containsExactly("ext://notify");
+        assertThat(effects("resource_read")).containsExactly("ext://notify"); // 【補足】副作用は 1 回だけ
         assertThat(operations(session.id()).getLast().path("catalogRevision")
                 .asInt()).as("the call keeps the catalog it started on")
                 .isEqualTo(catalog);
@@ -199,7 +226,7 @@ class HostedMcpResultDeliveryIT {
         JsonNode follower = privateRequest("POST", "/session/" + session.id()
                 + "/mcp/operations", Map.of("operationId", uuid(),
                         "serverId", "fixture", "request", Map.of("kind",
-                                "resource_read", "uri", "ext://proof")),
+                                "resource_read", "uri", "ext://proof")), // 【補足】後続の通常読み取り
                 session, 202);
         assertThat(follower.path("state").asText()).isEqualTo("settled");
         long discoversAfter = fixtureEvents("mcp.request").stream()
@@ -210,6 +237,10 @@ class HostedMcpResultDeliveryIT {
                 .isGreaterThan(discoversBefore);
     }
 
+    // 【補足】遅れて届く決定的な応答。ext://late の 1 回目の応答は不正形式なので、操作はいったん
+    // outcome_unknown（結果不明）で返る。その後、MCP サーバーが同じ JSON-RPC 要求 ID で正しい結果を送ると、
+    // Runtime が保留中の要求表（pending map）から元の操作に結び付けて確定（settled）させる。
+    // テストは GET で最大 40 回（約 4 秒）ポーリングし、再呼び出しなしに 1 回だけ確定したことを確認する。
     @Test
     @Timeout(300)
     void lateConclusiveReplySettlesTheUnknownOperationOnceOnMySql()
@@ -223,7 +254,7 @@ class HostedMcpResultDeliveryIT {
         JsonNode answer = privateRequest("POST", "/session/" + session.id()
                 + "/mcp/operations", Map.of("operationId", operation,
                         "serverId", "fixture", "request", Map.of("kind",
-                                "resource_read", "uri", "ext://late")),
+                                "resource_read", "uri", "ext://late")), // 【補足】応答が遅れて正しくなる URI
                 session, 202);
         assertThat(answer.path("state").asText())
                 .as("the unparseable answer leaves the operation unknown")
@@ -252,11 +283,15 @@ class HostedMcpResultDeliveryIT {
                 .isEqualTo("settled");
     }
 
+    // 【補足】MCP サーバー定義の「ピン」（serverId・revision・定義ダイジェスト）。boot() で書いた mcp.json の
+    // 各 revision のダイジェストと一致させることで、Harness が要求したサーバー定義をワーカー側で特定できる。
     private Map<String, Object> mcpPin(int revision) {
         return Map.of("serverId", "fixture", "serverRevision", revision,
                 "definitionDigest", DigestUtils.sha256Hex(mcpDigest + revision));
     }
 
+    // 【補足】セッションに通常のプロンプトを 1 回流し、MCP 設定レコード（mcp_configuration）が DB に作られ、
+    // プロンプトが終わる（hasActivePrompt=false）まで待つ。各テストの前提となる初期状態を作る。
     private void baseline(SessionRef session) throws Exception {
         List<Map<String, Object>> prompt = List.of(
                 Map.of("type", "text", "text", "FG12_BASE"));
@@ -272,6 +307,7 @@ class HostedMcpResultDeliveryIT {
                         .path("hasActivePrompt").asBoolean()).isFalse());
     }
 
+    // 【補足】DB の拡張レコードから、セッションの最新の MCP 設定（catalogRevision・releaseState など）を読む。
     private JsonNode configuration(String session) {
         List<JsonNode> records = HostedGateTestSupport.extensionRecords(jdbc,
                 tenant, session, "mcp_configuration");
@@ -284,6 +320,8 @@ class HostedMcpResultDeliveryIT {
                 "mcp_operation");
     }
 
+    // 【補足】MCP フィクスチャーが processes.jsonl に追記したイベント（mcp.start / mcp.request 等）のうち、
+    // 指定種別のものを返す。1 行 1 JSON（JSON Lines）形式。
     private List<JsonNode> fixtureEvents(String kind) {
         if (evidence == null || !Files.exists(evidence)) {
             return List.of();
@@ -302,6 +340,8 @@ class HostedMcpResultDeliveryIT {
         }
     }
 
+    // 【補足】操作結果の参照（resultRef.resourceId）から、ma_resource テーブルに公開された結果本文を読む。
+    // 【補足】先頭で計算している scope は以降のクエリでは使われていない（tenant/session で直接絞り込む）。
     private JsonNode published(String session, JsonNode ref) {
         String scope = ManagedSessionStore.sessionScopeKey(tenant, session);
         String body = jdbc.queryForObject(
@@ -318,6 +358,8 @@ class HostedMcpResultDeliveryIT {
         }
     }
 
+    // 【補足】MCP サーバーが実際に行った副作用（mcp.effect）のうち、指定種別の値を順に返す。
+    // 二重実行があれば同じ値が 2 回現れる。
     private List<String> effects(String kind) {
         if (!Files.exists(evidence)) {
             return List.of();
@@ -341,6 +383,7 @@ class HostedMcpResultDeliveryIT {
         }
     }
 
+    // 【補足】Broker プロキシが中継した要求のうち、本文の operation.kind が指定値（mcp-invoke 等）のもの。
     private List<ProxyCall> controls(String kind) {
         return proxyCalls.stream().filter(call -> kind.equals(call.kind()))
                 .toList();
@@ -350,9 +393,15 @@ class HostedMcpResultDeliveryIT {
         return UUID.randomUUID().toString();
     }
 
+    // 【補足】作成したセッションの ID と、Harness が払い出したクライアント ID の組。
     private record SessionRef(String id, String clientId) {
     }
 
+    // 【補足】セッション作成の 2 段階:
+    //   1. 制御プレーンの DB（ManagedAgentStore）にワークスペースセッション作成コマンドを直接登録して ID を得る
+    //   2. その ID で Harness に POST /session し、管理型セッションストア（Spring 側）の接続情報・
+    //      ツールプロファイル・MCP サーバー（revision 1）を渡してセッションを開く
+    // approvalMode=yolo はツール実行の承認を自動で通す設定（テストで人の承認を待たないため）。
     private SessionRef createSession() throws Exception {
         String key = uuid();
         String session = store.insertWorkspaceSessionCommand(SessionCreationCommand.builder()
@@ -364,7 +413,7 @@ class HostedMcpResultDeliveryIT {
                 .selection(new WorkspaceSelection("workspace", "child"))
                 .build()).sessionId();
         Map<String, Object> store = new LinkedHashMap<>();
-        store.put("baseUrl", "http://127.0.0.1:" + port);
+        store.put("baseUrl", "http://127.0.0.1:" + port); // 【補足】Spring（セッションストア API）の URL
         store.put("tenantId", tenant);
         store.put("workspaceId", "workspace");
         store.put("writerId", bootId);
@@ -388,10 +437,12 @@ class HostedMcpResultDeliveryIT {
         return harnessRequest(method, path, body, session.clientId(), expected);
     }
 
+    // 【補足】Harness の HTTP API を同期で呼び、期待ステータスを検証して JSON を返す。
+    // 認証トークン・プロトコル版・boot ID（Harness プロセスの起動ごとに変わる ID）を付ける。
     private JsonNode harnessRequest(String method, String path, Object body,
             String clientId, int expected) throws Exception {
         HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(
-                "http://127.0.0.1:" + harnessPort + path))
+                "http://127.0.0.1:" + harnessPort + path)) // 【補足】Harness の URL
                 .timeout(Duration.ofSeconds(30))
                 .header("Authorization", "Bearer " + TOKEN)
                 .header("X-Qwen-Harness-Protocol-Version", "1")
@@ -412,6 +463,12 @@ class HostedMcpResultDeliveryIT {
                 : json.readTree(response.body());
     }
 
+    // 【補足】テスト環境一式の起動（HostedMcpReplyLossIT.boot() と同じ手順）:
+    //   1. 前提（MySQL URL・node 実行ファイル・ビルド済み cli.js）を確認する
+    //   2. 一時ディレクトリにワークスペース、decoy（Harness の作業ディレクトリ用ダミー）、broker 状態ディレクトリを作る
+    //   3. MCP フィクスチャーをコピーし、revision 1/2 の 2 定義を mcp.json に書く
+    //   4. worker.mjs（環境変数で mcp.json を指定してから cli.js を import する起動スクリプト）を書く
+    //   5. モデルスタブ → Spring → Broker プロキシ → Harness の順に起動する
     private void boot() throws Exception {
         assertThat(System.getProperty("mysql.url"))
                 .as("FG12 requires a disposable MySQL")
@@ -460,7 +517,7 @@ class HostedMcpResultDeliveryIT {
                 + json.writeValueAsString(cli.toUri().toString()) + ");\n");
         port = reservePort();
         harnessPort = reservePort();
-        brokerPort = port;
+        brokerPort = port; // 【補足】Runtime Broker は Spring に組み込みなので同じポート
         model = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         modelExecutor = Executors.newVirtualThreadPerTaskExecutor();
         model.setExecutor(modelExecutor);
@@ -471,6 +528,10 @@ class HostedMcpResultDeliveryIT {
         startHarness();
     }
 
+    // 【補足】ManagedAgentServer（Spring Boot アプリ）を同一 JVM 内で起動する。使い捨て MySQL に接続し、
+    // セッションストアを有効化、Harness の自動起動は無効（テストが別プロセスで起動する）、
+    // Runtime Broker は worker.mjs を永続ローカルプロセスとして起動する設定にする。
+    // 起動後、ストレージ登録と ma_workspace / ma_workspace_access への行挿入でワークスペースを用意する。
     private void startSpring() {
         spring = (ServletWebServerApplicationContext) new SpringApplicationBuilder(
                 ManagedAgentServerApplication.class)
@@ -486,7 +547,7 @@ class HostedMcpResultDeliveryIT {
                         "--qwen.managed-agent.definition-tool-profiles="
                                 + PROFILE,
                         "--qwen.managed-agent.session-store.enabled=true",
-                        "--qwen.managed-agent.session-store.base-url=http://127.0.0.1:"
+                        "--qwen.managed-agent.session-store.base-url=http://127.0.0.1:" // 【補足】自分自身の URL
                                 + port,
                         "--qwen.managed-agent.session-store.workspace-id=unused-global-workspace",
                         "--qwen.managed-agent.session-store.writer-lease-duration=3s",
@@ -530,6 +591,9 @@ class HostedMcpResultDeliveryIT {
                 "actor".getBytes(StandardCharsets.UTF_8));
     }
 
+    // 【補足】OpenAI 互換 /v1/chat/completions のスタブ（SSE で 2 チャンク＋[DONE]）。
+    // user メッセージに "FG12_TOOL..." があり MCP ツール（mcp_ で始まる名前）が提示されていればツール呼び出しを、
+    // それ以外は本文 "FG12_DONE" を返す。このファイルのテストは baseline の通常プロンプトでのみ使う。
     private void modelReply(HttpExchange exchange) throws IOException {
         try {
             JsonNode request = json.readTree(exchange.getRequestBody());
@@ -597,6 +661,7 @@ class HostedMcpResultDeliveryIT {
         }
     }
 
+    // 【補足】Harness と Runtime Broker の間に挟む記録用プロキシを起動する（空きポート）。
     private void startBrokerProxy() throws IOException {
         brokerProxy = HttpServer.create(new InetSocketAddress("127.0.0.1", 0),
                 0);
@@ -604,6 +669,8 @@ class HostedMcpResultDeliveryIT {
         brokerProxy.start();
     }
 
+    // 【補足】Broker プロキシの 1 リクエスト分の処理。本文から operation.kind / operationId を取り出して
+    // ProxyCall と wire に記録し、要求を Broker にそのまま転送して応答をそのまま返す（FG12a と違い破棄はしない）。
     private void relay(HttpExchange exchange) throws IOException {
         byte[] body = exchange.getRequestBody().readAllBytes();
         String path = exchange.getRequestURI().getPath();
@@ -637,10 +704,12 @@ class HostedMcpResultDeliveryIT {
         if (parsed != null) {
             entry.put("request", parsed);
         }
-        URI upstream = URI.create("http://127.0.0.1:" + brokerPort + path
+        URI upstream = URI.create("http://127.0.0.1:" + brokerPort + path // 【補足】転送先は Broker（Spring）
                 + (query == null ? "" : "?" + query));
         HttpRequest.Builder builder = HttpRequest.newBuilder(upstream)
                 .timeout(Duration.ofSeconds(120));
+        // 【補足】hop-by-hop ヘッダーや HttpClient が自前で付けるヘッダー（host, content-length 等）は転送しない
+        // （HttpClient が制限ヘッダーとして例外を投げるため）。認証などそれ以外はそのまま渡す。
         for (var header : exchange.getRequestHeaders().entrySet()) {
             String name = header.getKey();
             if (List.of("host", "connection", "content-length",
@@ -685,10 +754,15 @@ class HostedMcpResultDeliveryIT {
         }
     }
 
+    // 【補足】Harness（Node 製 qwen CLI）を `serve --profile hosted-harness --http-bridge` で別プロセス起動する。
+    //   - HOME / QWEN_HOME を一時ディレクトリにし、settings.json でモデル接続先をスタブにする
+    //   - 環境変数をいったん全消去してから必要なものだけ渡す（開発者の設定や API キーの混入を防ぐ）
+    //   - --managed-runtime-broker-url に Broker プロキシを指定し、Broker 通信を必ずプロキシ経由にする
+    //   - 起動完了は GET /capabilities が bootId を返すまでポーリングして判定する
     private void startHarness() throws Exception {
         Path home = Files.createDirectory(temporary.resolve("home"));
         Path config = Files.createDirectory(home.resolve(".qwen"));
-        String modelUrl = "http://127.0.0.1:" + model.getAddress().getPort()
+        String modelUrl = "http://127.0.0.1:" + model.getAddress().getPort() // 【補足】モデルスタブの URL
                 + "/v1";
         json.writeValue(config.resolve("settings.json").toFile(), Map.of(
                 "security", Map.of("auth", Map.of("selectedType", "openai")),
@@ -702,7 +776,7 @@ class HostedMcpResultDeliveryIT {
                 "--hostname", "127.0.0.1", "--port",
                 Integer.toString(harnessPort), "--require-auth", "--no-web",
                 "--workspace", temporary.resolve("decoy").toString(),
-                "--managed-runtime-broker-url", "http://127.0.0.1:"
+                "--managed-runtime-broker-url", "http://127.0.0.1:" // 【補足】Broker プロキシの URL
                         + brokerProxy.getAddress().getPort(),
                 "--managed-runtime-broker-token", TOKEN)
                 .directory(temporary.resolve("decoy").toFile())
@@ -730,7 +804,7 @@ class HostedMcpResultDeliveryIT {
                     .as("Harness log: %s", temporary.resolve("harness.log"))
                     .isTrue();
             JsonNode capabilities = json.readTree(http.send(
-                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:"
+                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:" // 【補足】Harness の能力情報 API
                             + harnessPort + "/capabilities"))
                             .timeout(Duration.ofSeconds(2))
                             .header("Authorization", "Bearer " + TOKEN)
@@ -741,6 +815,8 @@ class HostedMcpResultDeliveryIT {
         });
     }
 
+    // 【補足】Awaitility で最大 120 秒、アサーションが通るまで繰り返す。起動途中の ConnectException は無視し、
+    // モデルスタブで例外が起きていたら待たずに即失敗させる（failFast）。
     private void waitFor(org.junit.jupiter.api.function.Executable assertion) {
         await().atMost(Duration.ofSeconds(120)).ignoreException(
                 java.net.ConnectException.class).failFast(() -> {
@@ -751,6 +827,9 @@ class HostedMcpResultDeliveryIT {
                 }).untilAsserted(assertion::execute);
     }
 
+    // 【補足】後片付け。Spring → プロキシ → モデル → Harness（強制終了）→ 永続ワーカー → MCP プロセスの順に止め、
+    // 最後に証跡を保存する。永続ワーカーや MCP プロセスは Harness とは独立して生き残るので個別に止める。
+    // 各段階は失敗しても後続を止めないよう try で囲む。
     @AfterEach
     void stop() {
         try {
@@ -809,6 +888,8 @@ class HostedMcpResultDeliveryIT {
         }
     }
 
+    // 【補足】調査用の証跡（proxy.json, wire.json, harness.log, processes.jsonl）を
+    // target/fg12-cases/fg12f/<tenant>/ にコピーし、パスを標準出力に出す。CI 失敗時の解析に使う。
     private void saveEvidence() {
         try {
             Path destination = Files.createDirectories(Path.of(
@@ -830,6 +911,8 @@ class HostedMcpResultDeliveryIT {
         }
     }
 
+    // 【補足】プロキシが中継した 1 リクエストの記録。kind / operationId は MCP 制御要求のときだけ入る。
+    // このファイルでは応答を破棄しないので dropped は常に false（FG12a と共通の形を保っている）。
     private record ProxyCall(String method, String path, String kind,
             int status, boolean dropped, String operationId) {
         ProxyCall complete(int value) {

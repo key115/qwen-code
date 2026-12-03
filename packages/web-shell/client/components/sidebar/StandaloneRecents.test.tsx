@@ -11,6 +11,23 @@ import {
 } from '@qwen-code/sdk/daemon';
 import { createSidebarMocks } from '../../test/sidebarHarness';
 
+// 【補足】このファイルの役割: Web Shell サイドバーの「ワークスペースなし（No workspace）」
+// セクションを描画する StandaloneRecents コンポーネント（./StandaloneRecents.tsx）の単体テスト。
+// StandaloneRecents は WebShellSidebar.tsx から呼ばれ、特定ディレクトリ（workspace）に紐づかない
+// 「スタンドアロン（standalone）セッション」の一覧を、デーモン（daemon）の API から
+// ページ単位（pageSize=50）で取得して表示する。アクティブ（active）とアーカイブ済み（archived）の
+// 2 グループがあり、それぞれ折りたたみ状態を localStorage に保存する。
+// 主な検証観点:
+//   1. 一覧取得・ページング（cursor）・先頭 5 件のプレビューと「さらに表示」（10 件ずつ）
+//   2. 折りたたみ状態の永続化と検索中の挙動
+//   3. アーカイブ/復元/削除/名前変更/エクスポートといった操作と、その失敗時の局所的なエラー表示
+//   4. 「ライターフェンス（writer fence）」系エラー（別プロセスがセッションを書き込み中など）の扱い
+// 【補足】@vitest-environment jsdom（1 行目）により、Node.js 上でブラウザ DOM を模擬して
+// React コンポーネントを実際にレンダリングする。Java でいえば Selenium なしで DOM を検証するイメージ。
+
+// 【補足】共通のサイドバー用モック（connection / workspace など）を生成する。
+// workspaceCapabilities.features に STANDALONE_SESSIONS_CAPABILITY を入れることで、
+// 「デーモンがスタンドアロンセッション機能に対応している」状態を再現する。
 const mocks = createSidebarMocks({
   workspaceCapabilities: {
     qwenCodeVersion: '1.2.3',
@@ -24,11 +41,22 @@ const unarchive = vi.fn();
 const deleteSession = vi.fn();
 const rename = vi.fn();
 const exportSession = vi.fn();
+// 【補足】i18n の翻訳関数 t のモック。キーをそのまま返すので、画面上の文字列は
+// 'sidebar.archive' のような翻訳キーになり、テストではキーで要素を探せる。
 const t = vi.fn((key: string) => key);
+// 【補足】useStreamingState() が返す値。'responding'（応答中）→ 'idle'（待機）への遷移で
+// 一覧の再読み込みが起きるかをテストで切り替えるため、let で可変にしている。
 let streamingState = 'idle';
 
 // Standalone client methods are suite-specific; they ride on the stable
 // workspace client the harness creates (the component never re-fetches it).
+//
+// 日本語
+// スタンドアロン用のクライアントメソッドはこのテストスイート固有のものなので、
+// ハーネスが作る安定した（同一インスタンスの）workspace クライアントに後付けで載せる
+// （コンポーネントはクライアントを取り直さないため、この後付けで十分）。
+// 【補足】Object.assign は既存オブジェクトにプロパティを上書き追加する。Java でいえば
+// モックオブジェクトに後からメソッド実装を差し込むようなもの。
 Object.assign(workspace.client, {
   listStandaloneSessionsPage: list,
   archiveStandaloneSessions: archive,
@@ -38,6 +66,12 @@ Object.assign(workspace.client, {
   exportStandaloneSession: exportSession,
 });
 
+// 【補足】vi.mock はモジュール単位の差し替え（Java の Mockito とは異なり import 自体を置き換える）。
+// vitest は vi.mock を巻き上げ（hoist）てファイル先頭で実行するため、下の
+// `import { StandaloneRecents }` より前に差し替えが効く。
+// - daemon-react-sdk: デーモン接続・ストリーミング状態・ワークスペースを上で用意したモックに固定
+// - i18n: 翻訳関数 t をキーそのまま返すモックに固定
+// - DialogShell: モーダルの外枠を子要素そのものに置き換え、ポータル等なしで中身を検証できるようにする
 vi.mock('@qwen-code/web-shell/daemon-react-sdk', () => ({
   useConnection: () => connection,
   useStreamingState: () => streamingState,
@@ -54,6 +88,9 @@ vi.mock('../dialogs/DialogShell', () => ({
 
 import { StandaloneRecents } from './StandaloneRecents';
 
+// 【補足】一覧 API が返すセッション要約（DaemonStandaloneSessionSummary 相当）を作るテスト用ファクトリ。
+// extra で isArchived や parentSessionId（子セッション）などを上書きできる。
+// workspaceCwd はテストで「画面に内部パスが漏れないこと」を確認するためのダミー値。
 const summary = (
   sessionId: string,
   displayName: string,
@@ -71,6 +108,13 @@ describe('StandaloneRecents', () => {
   let container: HTMLDivElement;
   let root: Root;
 
+  // 【補足】各テスト前の初期化:
+  //   1. localStorage（折りたたみ状態の保存先）を空にする
+  //   2. 全モックをリセットし、既定の戻り値を設定する
+  //   3. jsdom に無い URL.createObjectURL / revokeObjectURL を差し込む（エクスポートのダウンロード用）
+  //   4. <a>.click() を無効化し、実際のダウンロード遷移を起こさない
+  //   5. list は archiveState に応じて active 用 2 件（うち 1 件は子セッション）/ archived 用 1 件を返す
+  //   6. 描画先の div を body に追加し、React 18+ の createRoot でルートを作る
   beforeEach(() => {
     window.localStorage.clear();
     vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -120,6 +164,13 @@ describe('StandaloneRecents', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】StandaloneRecents を指定 props で描画（または再描画）するヘルパー。
+  // 同じ root に再度 render すると React は「props 更新」として扱うので、refreshKey や
+  // sortBy を変えて呼ぶことで再取得・並び替えの挙動を検証できる。
+  // renderSession は行の描画をコンポーネント外から差し込むレンダープロップ（render prop）で、
+  // ここでは各操作（開く/名前変更/エクスポート/アーカイブ/復元/削除）をボタンとして並べ、
+  // テストからテキストでクリックできるようにしている。
+  // act() は React の state 更新・副作用を確定させてから検証するためのラッパー。
   async function render(
     options: {
       archiveState?: DaemonSessionArchiveState;
@@ -186,6 +237,13 @@ describe('StandaloneRecents', () => {
     return { onError, onRenameSession, onMutated, renderSession };
   }
 
+  // 【補足】アクティブグループの基本表示を検証する。
+  // - 見出し（noWorkspaceSessions）とアイコン、新規タスクボタンがヘッダー右側に置かれること
+  // - ヘッダーのクリックで折りたたみ/展開（シェブロンの向き）が切り替わり、マウスクリック後に
+  //   フォーカスが残らないこと（detail: 1 はマウス由来のクリックを表す）
+  // - 子セッション（parentSessionId を持つもの）は一覧に出さず、トップレベルだけ表示すること
+  // - 内部パス（workspaceCwd）が画面に漏れないこと
+  // - 初回取得が { archiveState: 'active', pageSize: 50 } で呼ばれること
   it('lists only top-level active chats under No workspace', async () => {
     const onNewSession = vi.fn();
     await render({ onNewSession });
@@ -240,6 +298,12 @@ describe('StandaloneRecents', () => {
     });
   });
 
+  // 【補足】並び順（sortBy）を変えたとき、前の並び順で発行されたページングカーソルを
+  // 新しい並び順の次ページ取得に使わないことを検証する。カーソルはサーバー側の並び順に依存するため、
+  // 混ぜると重複・欠落したページが返る。手順:
+  //   1. updatedAt 順で取得 → 「すべて表示」ボタンが出る（nextCursor あり）
+  //   2. lastUserPromptAt 順に切り替え（取得は release まで保留）→ 古いカーソルのボタンは消える
+  //   3. refreshKey 付き再取得中は、取得中ガードでボタンが disabled になり追加呼び出しが起きない
   it('never pages with a cursor minted under the previous sort', async () => {
     let release: (() => void) | undefined;
     let cursor = 'cursor-from-updated-at';

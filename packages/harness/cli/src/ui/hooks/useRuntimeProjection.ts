@@ -70,6 +70,17 @@ import type {
   TurnEnd,
 } from './localSession.shared.js';
 
+// 【補足】このファイルの役割: ローカルで動くエージェント実行（モデル応答のストリーム、ツール呼び出し、ターンの開始・終了・取り消し）を
+// TUI の表示用データへ「投影（projection）」するフック。主な出力は次の 2 つ:
+//   - 確定済みの履歴（addItem で history に追加される: アシスタントのテキスト、思考、ツール結果グループ）
+//   - 未確定の表示（pendingHistoryItems: ストリーミング中のテキスト、実行中のツール群）
+// - 呼び出し元: packages/harness/cli/src/ui/AppContainer.tsx（localProjection）。返す controller を
+//   packages/harness/cli/src/ui/hooks/useLocalTuiSessionOrchestrator.ts が操作し、
+//   startTurn → handleRequestStart → handleStreamEvent/handleAssistantBlock … → finishTurn（または cancelTurn）の順に呼ぶ。
+// - ツールの状態管理は ./useToolScheduler.js、ストリーム差分のまとめ処理は ./streamDeltaBatcher.js に委譲する。
+// - `useStateAndRef` は「state と、同じ値を同期的に読める ref」を同時に持つ自作フック。コールバック内で
+//   最新値を読む必要がある箇所（再レンダー前に連続でイベントが届く）で使う。
+// 【補足】フック呼び出し側から受け取る依存（設定、履歴追加関数、外部エディターの種類を返す関数）。
 interface UseRuntimeProjectionOptions {
   config: Config;
   settings: LoadedSettings;
@@ -79,6 +90,8 @@ interface UseRuntimeProjectionOptions {
     | undefined;
 }
 
+// 【補足】以下の文字列定数は、コア側が「モデル応答が拒否（refusal）で終わり、ツールの実行結果が確認できない」
+// 場合に生成するツール結果と完全一致で照合するためのもの。文言を変えると照合が外れる点に注意。
 const USER_CANCELLED_SUMMARY = 'User cancelled.';
 const REFUSAL_UNKNOWN_TOOL_SUMMARY = 'Tool execution status unknown';
 const REFUSAL_UNKNOWN_TOOL_PAYLOAD =
@@ -94,6 +107,7 @@ function isRefusalUnknownToolDisplay(value: unknown): boolean {
   );
 }
 
+// 【補足】ツール呼び出しが終端状態（成功・エラー・取り消し）に達しているか。
 function isTerminalToolCall(call: TrackedToolCall): boolean {
   return (
     call.status === CoreToolCallStatus.Success ||
@@ -102,6 +116,8 @@ function isTerminalToolCall(call: TrackedToolCall): boolean {
   );
 }
 
+// 【補足】サブエージェント呼び出しの表示名を引数（subagent_name → name の順）から取り出す。無ければツールの表示名。
+// args は型が緩い（Record<string, unknown> 相当）ため、typeof で文字列か確認してから使う。
 function getAgentName(call: TrackedToolCall): string {
   const args = call.request.args;
   if (args && typeof args === 'object') {
@@ -117,6 +133,8 @@ function getAgentName(call: TrackedToolCall): string {
   return call.tool?.displayName ?? call.request.name;
 }
 
+// 【補足】サブエージェントの進捗情報（SubagentProgress）を、ツール呼び出しの中の複数の候補場所から探す。
+// `'response' in call` は「call にそのプロパティがあるか」で型を絞り込む TypeScript の型ガード（in 演算子による narrowing）。
 function getExistingSubagentProgress(
   call: TrackedToolCall,
 ): SubagentProgress | undefined {
@@ -148,6 +166,12 @@ function isTerminalSubagentProgress(progress: SubagentProgress): boolean {
   );
 }
 
+// 【補足】ユーザーがターンを取り消したとき、未完了のツール呼び出しを「取り消し済み」の表示用データに作り替える。
+//   - 既に終端状態ならそのまま返す。
+//   - 通常ツールは status=Cancelled と "User cancelled." の結果を持たせる。
+//   - サブエージェント（Kind.Agent）は進捗表示を残したいので、既存の進捗に cancelled 状態と
+//     「Request cancelled.」の活動記録を加え、status=Error として返す（サブエージェント用 UI で描画させるため【推測】）。
+// 末尾の `as TrackedToolCall` は型アサーション（Java のキャストに近いが実行時チェックは無い）。
 function buildCancelledDisplayCall(call: TrackedToolCall): TrackedToolCall {
   if (isTerminalToolCall(call)) {
     return call;
@@ -213,6 +237,7 @@ function buildCancelledDisplayCall(call: TrackedToolCall): TrackedToolCall {
   } as TrackedToolCall;
 }
 
+// 【補足】会話の話題（トピック）を更新する内部ツールかどうか。枠線（border）の付け方を決める際に特別扱いする。
 const isTopicTool = (name: string): boolean =>
   name === UPDATE_TOPIC_TOOL_NAME || name === UPDATE_TOPIC_DISPLAY_NAME;
 
@@ -220,6 +245,11 @@ function makeThinkingItem(thought: ThoughtSummary): HistoryItemThinking {
   return { type: 'thinking', thought } as HistoryItemThinking;
 }
 
+// 【補足】フック本体。主な状態:
+//   - isResponding: ターン処理中か。isModelTurnActive: そのターンにモデルが関わっているか。
+//   - thought: 表示中の思考要約。pendingHistoryItem: ストリーミング中で未確定の 1 項目（テキスト or 思考）。
+//   - pushedToolCallIds: 既に確定履歴へ追加したツール呼び出しの ID 集合（二重追加防止）。
+//   - isFirstToolInGroup: 次に追加するツール結果がグループの先頭か（上枠線を付けるか）の判定用。
 export function useRuntimeProjection(
   options: UseRuntimeProjectionOptions,
 ): RuntimeProjectionSnapshot & { controller: RuntimeProjectionController } {
@@ -265,6 +295,9 @@ export function useRuntimeProjection(
   // 取り消し後に React が一括クリアを処理する前に、スケジューラーのイベントが toolCallsMap を再び埋める競合を防ぐ。
   const turnCancelledRef = useRef(false);
 
+  // 【補足】useToolScheduler はツール呼び出しの承認待ち・実行中・完了などの状態を管理する。
+  // 戻り値は配列で、分割代入（destructuring）で必要なものだけ取り出している（`,` だけの位置は使わない要素を飛ばす書き方）。
+  // ここではツール完了時のコールバックは不要なので空関数を渡している。
   const handleToolComplete = useCallback(async () => {}, []);
   const [
     toolCalls,
@@ -274,6 +307,7 @@ export function useRuntimeProjection(
     ,
     retireToolCalls,
   ] = useToolScheduler(handleToolComplete, config, getPreferredEditor);
+  // 【補足】コールバック内から最新の toolCalls を読むための ref。描画のたびに上書きしている。
   const toolCallsRef = useRef(toolCalls);
   toolCallsRef.current = toolCalls;
 
@@ -288,6 +322,8 @@ export function useRuntimeProjection(
     [isResponding, toolCalls],
   );
 
+  // 【補足】ツール呼び出しの新しいまとまり（バッチ）が始まったか判定する。既に追加済みの ID を 1 つも含まなければ新バッチとみなし、
+  // 追加済み集合とグループ先頭フラグをリセットする。ツールが無く Idle になったときも同様にリセットする。
   useEffect(() => {
     if (toolCalls.length > 0) {
       const isNewBatch = !toolCalls.some((tc) =>
@@ -310,6 +346,13 @@ export function useRuntimeProjection(
   ]);
 
   useEffect(() => {
+    // 【補足】完了したツール呼び出しを、先頭から順番に「確定履歴」へ移す effect。手順:
+    //   1. 未追加のツールを先頭から見て、終端状態のものを toolsToPush に集める。未完了のものに当たったら止める
+    //      （表示順を崩さないため、途中が未完了なら後ろが完了していても待つ）。
+    //   2. サブエージェントは連続して並ぶもの全体が完了するまで待つ（並列実行中のエージェント群をまとめて表示するため）。
+    //   3. ストリーム中の未確定項目があれば先に確定させる。
+    //   4. 連続するサブエージェントは 1 グループに、それ以外は 1 ツール 1 グループにして addItem する。
+    //   5. コンパクト表示（compactToolOutput）の有無と前後のツールに応じて、上下の枠線を付けるか決める。
     const toolsToPush: TrackedToolCall[] = [];
     for (let i = 0; i < toolCalls.length; i++) {
       const tc = toolCalls[i];
@@ -465,6 +508,11 @@ export function useRuntimeProjection(
     settings.merged.ui?.compactToolOutput,
   ]);
 
+  // 【補足】まだ確定していないツール呼び出しを「進行中の表示」として組み立てる。
+  //   - 未確定ツールを 1 つのツールグループとして表示する（直前が全部トピックツールなら上枠線を付ける）。
+  //   - さらに、全部が完了・確定済みでなく、表示対象のツールがあり、最後の表示ツールがコンパクトでなければ、
+  //     下枠線だけを描く空のツールグループを足してグループの枠を閉じる。
+  // isToolVisible は、非表示にすべきツール（shouldHideToolCall）や承認待ち（Confirming、別の確認 UI で表示）を除外する。
   const pendingToolGroupItems = useMemo((): HistoryItemWithoutId[] => {
     const remainingTools = toolCalls.filter(
       (tc) => !pushedToolCallIds.has(tc.request.callId),
@@ -576,6 +624,8 @@ export function useRuntimeProjection(
     return items;
   }, [toolCalls, pushedToolCallIds, settings.merged.ui?.compactToolOutput]);
 
+  // 【補足】`(item): item is HistoryItemWithoutId => ...` はユーザー定義の型ガード。filter 後の配列から null/undefined を
+  // 除いた型として扱えるようにする（Java の Stream.filter(Objects::nonNull) と違い、型も絞り込まれる）。
   const pendingHistoryItems = useMemo(
     () =>
       [pendingHistoryItem, ...pendingToolGroupItems].filter(
@@ -602,9 +652,14 @@ export function useRuntimeProjection(
       lastTurnEnd,
     ],
   );
+  // 【補足】controller.getSnapshot() から常に最新のスナップショットを返すための ref。
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
 
+  // 【補足】バッチャー（後述）がまとめた差分を実際の state に反映する関数。
+  //   - text: 思考項目が保留中なら確定させ、テキスト項目（type: 'gemini'）に追記する。
+  //   - thinking: 生の思考テキストを蓄積し、parseThought() で要約（件名・本文）に解析できたら思考項目を更新する。
+  // 型名 'gemini' は上流（Gemini CLI）由来の名前で、実際にはアシスタントの応答テキスト全般を表す。
   const applyStreamDeltas = useCallback(
     (kind: StreamDeltaKind, text: string) => {
       if (kind === 'text') {
@@ -659,6 +714,7 @@ export function useRuntimeProjection(
     ],
   );
 
+  // 【補足】バッチャーは一度だけ作るので、常に最新の applyStreamDeltas を呼べるよう ref 経由で参照させる。
   const applyStreamDeltasRef = useRef(applyStreamDeltas);
   useEffect(() => {
     applyStreamDeltasRef.current = applyStreamDeltas;
@@ -685,6 +741,8 @@ export function useRuntimeProjection(
 
   useEffect(() => () => streamBatcher.discard(), [streamBatcher]);
 
+  // 【補足】モデルのストリーミングイベント（content_block_delta）を受け取り、テキスト／思考の差分をバッチャーに積む。
+  // ここでは state を直接更新せず、まとめて onApply（applyStreamDeltas）で反映する。
   const handleStreamEvent = useCallback(
     (event: ModelStreamEvent) => {
       // A late provider event after cancelTurn must not resurrect the
@@ -706,6 +764,8 @@ export function useRuntimeProjection(
     [streamBatcher],
   );
 
+  // 【補足】ストリームが 1 つのコンテンツブロックを確定したときに呼ばれる。テキストブロックは確定履歴に追加し、
+  // tool_use ブロックは後でツール名や引数を引けるよう streamedToolUsesRef に記録する。
   const handleAssistantBlock = useCallback(
     (message: ModelMessage, _index: number) => {
       // Cancellation already committed the pending output before its notice.
@@ -735,6 +795,10 @@ export function useRuntimeProjection(
     [addItem, setPendingHistoryItem, pendingHistoryItemRef, streamBatcher],
   );
 
+  // 【補足】ツール結果メッセージ（user ロールの tool_result）のうち、「拒否で終わり実行状況が不明」というエラー結果だけを特別に処理する。
+  // 該当ツールはスケジューラー上では完了扱いにならないため、ここで表示用データを作って確定履歴へ追加し、
+  // retireToolCalls() でスケジューラーから外す。ツール名や引数は実行中のツール呼び出し、なければストリームで記録した tool_use から取る。
+  // `Extract<Message, { type: 'user' }>` は「Message ユニオンのうち type が 'user' のもの」を取り出すユーティリティ型。
   const handleToolResultMessage = useCallback(
     (message: Extract<Message, { type: 'user' }>) => {
       if (!Array.isArray(message.message.content)) return;
@@ -819,6 +883,8 @@ export function useRuntimeProjection(
     ],
   );
 
+  // 【補足】アシスタントのメッセージ全体が確定したときに呼ばれる。ストリーミングで既に表示・確定済みのテキストを
+  // 二重に追加しないよう、shouldProjectFinalAssistantText()（./runtimeProjectionTextState.js）で追加要否を判定する。
   const handleAssistantMessage = useCallback(
     (message: Parameters<RuntimeProjectionController['handleAssistantMessage']>[0]) => {
       // The loop still emits partial assistant messages while draining an abort.
@@ -843,6 +909,7 @@ export function useRuntimeProjection(
     [addItem, setPendingHistoryItem, setThought, streamBatcher],
   );
 
+  // 【補足】未確定の項目を確定履歴へ移す。skipEmptyAssistant 指定時は、空のテキスト項目は追加せず捨てる。
   const flushPendingToHistory = useCallback(
     (options?: { skipEmptyAssistant?: boolean }) => {
       streamBatcher.flush();
@@ -864,6 +931,14 @@ export function useRuntimeProjection(
     [addItem, pendingHistoryItemRef, setPendingHistoryItem, streamBatcher],
   );
 
+  // 【補足】オーケストレーター（useLocalTuiSessionOrchestrator.ts）に渡す操作インターフェース。各メソッドの役割:
+  //   - startTurn: ターン開始。前ターンの残りをすべてリセットする。
+  //   - handleInputResolved: 入力がモデルへ送られるか（スラッシュコマンドだけで終わるか）確定したときに呼ぶ。
+  //   - handleRequestStart: モデルへの 1 回の要求の開始（1 ターン内でツール実行のたびに複数回起きる）。
+  //   - recordTurnEnd / finishTurn: ターンの結果を記録し、終了処理を行う。
+  //   - cancelTurn: ユーザーによる取り消し。未完了ツールを取り消し表示にして確定する。
+  //   - getStreamingState / getToolCalls / getAwaitingApprovalCalls: 現在状態の問い合わせ。
+  // `({ modelTurnActive = false } = {})` は「引数オブジェクトを分割代入し、省略時は既定値」を表す書き方。
   const controller = useMemo<RuntimeProjectionController>(
     () => ({
       getSnapshot: () => snapshotRef.current,
@@ -949,6 +1024,11 @@ export function useRuntimeProjection(
         setToolCallsForDisplay([]);
         accumulatedThinkingRef.current = '';
       },
+      // 【補足】取り消し処理の手順:
+      //   1. 二重実行を防ぐため turnCancelledRef を立てる（以後の遅延イベントは無視され、状態は強制的に Idle になる）。
+      //   2. バッファ中の差分を反映し、未確定項目を確定させる。
+      //   3. 未確定のツール呼び出しを取り消し表示に作り替えて 1 グループとして追加する。無ければ「Request cancelled.」を表示する。
+      //   4. 応答中フラグや思考表示などをリセットする。
       cancelTurn: () => {
         if (turnCancelledRef.current) {
           return;
@@ -993,6 +1073,7 @@ export function useRuntimeProjection(
           ? StreamingState.Idle
           : calculateStreamingState(isRespondingRef.current, toolCalls),
       getToolCalls: () => toolCalls,
+      // 【補足】ユーザーの承認待ちツール呼び出しを返す。forcedAsk（強制確認）のものは別経路で扱うため除外する【推測】。
       getAwaitingApprovalCalls: () =>
         toolCalls.filter(
           (tc): tc is TrackedWaitingToolCall =>
@@ -1028,6 +1109,8 @@ export function useRuntimeProjection(
   };
 }
 
+// 【補足】フック（hooks 設定のスクリプト）などが出した補足情報を "hook=<出所> event=<イベント> 本文" の 1 行に整形する。
+// 呼び出し元: packages/harness/cli/src/ui/hooks/useLocalTuiSessionOrchestrator.ts。
 function formatSupplementarySystemContent(item: HistoryItemInfo): string {
   const segments = [];
   if (item.source) {

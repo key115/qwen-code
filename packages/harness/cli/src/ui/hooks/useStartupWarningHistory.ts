@@ -13,6 +13,12 @@ import {
 import { persistentState } from '../../utils/persistentState.js';
 import { MessageType, type HistoryItemWithoutId } from '../types.js';
 
+// 【補足】このファイルの役割: 起動時に検出された警告（設定の問題、非推奨オプションなど）を会話履歴の
+// WARNING 項目として表示するフック。呼び出し元: ui/AppContainer.tsx の
+// useStartupWarningHistory(startupWarnings, historyManager.addItem)。
+
+// 【補足】低優先度の警告は、CLI を何回起動しても合計 3 回までしか表示しない（毎回出るとうるさいため）。
+// 回数は persistentState（ユーザーのホーム配下に保存される永続状態）の startupWarningCounts に記録される。
 const MAX_LOW_PRIORITY_SHOW_COUNT = 3;
 
 /**
@@ -32,6 +38,8 @@ export function useStartupWarningHistory(
   warnings: readonly StartupWarning[],
   addItem: (item: HistoryItemWithoutId, baseTimestamp?: number) => number,
 ): void {
+  // 【補足】この UI セッション中に処理済みの警告 ID。warnings 配列が作り直されて effect が再実行されても、
+  // 同じ警告を二重に履歴へ追加しないためのもの。
   const handledWarningIdsRef = useRef(new Set<string>());
 
   useEffect(() => {
@@ -39,6 +47,7 @@ export function useStartupWarningHistory(
       return;
     }
 
+    // 【補足】永続状態の表示回数をコピーして更新し、変化があったときだけ最後にまとめて保存する。
     const counts = {
       ...(persistentState.get('startupWarningCounts') ?? {}),
     };

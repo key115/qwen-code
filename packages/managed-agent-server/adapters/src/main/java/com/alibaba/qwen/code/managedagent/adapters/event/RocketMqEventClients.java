@@ -24,11 +24,23 @@ import java.nio.charset.StandardCharsets;
 import java.util.Optional;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
+// 【補足】このファイルの役割: イベント配信基盤（event transport）として使う RocketMQ の
+// Producer / Consumer を生成するファクトリ。server/.../config/EventTransportConfiguration で Bean 化され、
+// そこから次のメソッドが呼ばれる:
+//   - producer(): 送信用 Producer を 1 つ作る（起動時に LiteTopic が使えるか事前検証する）
+//   - journal() / publicEvents(): その Producer を共有する 2 つの送信経路（内部ジャーナル用と公開イベント用）
+//   - owner(): セッション所有者用の Consumer。セッションごとに LiteTopic を動的に購読する
+//   - wake(): 全ノード共通の起動要求（wake bootstrap）用 Consumer。固定の LiteTopic を 1 つ購読する
+// LiteTopic は RocketMQ 5.5 以降の機能で、1 つの親トピックの下に軽量なサブトピックを大量に作れる
+// （セッション単位の配信に使う）。Broker 側の事前設定が必要なため、起動時の検証で失敗したら
+// 運用者向けに mqadmin コマンドを含むエラーメッセージを出して起動を止める。
 public final class RocketMqEventClients {
+    // 【補足】起動時の能力確認（capability probe）に使う LiteTopic 名。
     public static final String CAPABILITY_PROBE_LITE = "capability-probe";
     private final ClientServiceProvider provider;
     public RocketMqEventClients() { this(ClientServiceProvider.loadService()); }
     public RocketMqEventClients(ClientServiceProvider provider) { this.provider = provider; }
+    // 【補足】Producer を外部に直接見せないためのラッパー。Bean の close で Producer の接続を閉じる。
     public static final class Publisher implements Closeable {
         private final Producer producer;
         private Publisher(Producer producer) { this.producer = producer; }
@@ -43,6 +55,11 @@ public final class RocketMqEventClients {
             ObjectMapper json, BiFunction<String, String, Optional<String>> workspaceOf) {
         return new LiteTopicPublicEventTransport(publisher.producer, provider, properties.getEventTransport().getTopic(), json, workspaceOf);
     }
+    // 【補足】送信用 Producer を作る。手順:
+    //   1. 受信側で LiteTopic を購読・解除できるか確認（verifyLiteTopicCapability）
+    //   2. Producer を構築
+    //   3. 実際に LiteTopic 付きメッセージを 1 件送れるか確認（verifyTopicAcceptsLiteMessages）
+    //   失敗したら Producer を閉じてから例外を再送出する（接続リーク防止）。
     public Publisher producer(ManagedAgentSettings properties) throws ClientException {
         var config = properties.getEventTransport();
         ClientConfiguration clientConfig = clientConfiguration(config);
@@ -62,6 +79,8 @@ public final class RocketMqEventClients {
         return new Publisher(producer);
     }
 
+    // 【補足】所有者用 Consumer。この時点では LiteTopic を購読せず、bind コールバックで
+    // OwnerSubscriptions に購読操作の口を渡し、セッションごとの購読はそちらが後から行う。
     public EventSubscriptions owner(
             ManagedAgentSettings properties,
             EventMessageListener listener,
@@ -78,6 +97,8 @@ public final class RocketMqEventClients {
         return RocketMqMessages.subscriptions(consumer);
     }
 
+    // 【補足】wake bootstrap 用 Consumer。固定の LiteTopic を購読できなければ、
+    // consumer group が LITE グループとして事前作成されていないのが原因なので、その作り方を含む例外を投げる。
     public EventSubscriptions wake(ManagedAgentSettings properties, EventMessageListener listener)
             throws ClientException {
         var config = properties.getEventTransport();
@@ -110,6 +131,7 @@ public final class RocketMqEventClients {
                 .build();
     }
 
+    // 【補足】後始末の close で起きた例外は、元の例外の suppressed に追加して握りつぶさず残す。
     private static void closeQuietly(Closeable closeable,
             Throwable failure) {
         try {
@@ -119,6 +141,8 @@ public final class RocketMqEventClients {
         }
     }
 
+    // 【補足】試験用 Consumer で LiteTopic の購読・解除を試し、Broker が LiteTopic に対応しているか、
+    // probe 用 group が LITE グループとして作成済みかを起動時に確認する（try-with-resources で必ず閉じる）。
     private static void verifyLiteTopicCapability(ClientServiceProvider provider,
             ClientConfiguration clientConfig, String topic, String group) {
         try (LitePushConsumer probe = provider.newLitePushConsumerBuilder()
@@ -142,6 +166,11 @@ public final class RocketMqEventClients {
         }
     }
 
+    // 【補足】空の JSON "{}" を LiteTopic 付きで 1 件送信し、トピックが LITE タイプとして作られているか確認する。
+    // 例外の種類で原因を切り分け、運用者に正しい対処を案内する:
+    //   - InternalError / ProxyTimeout → Broker 側の障害（ディスク・ストア・HA・経路）を確認
+    //   - 流量制御 / クォータ / 認可エラー → Broker が意図的に拒否（クォータや ACL を確認）
+    //   - その他 → トピックが LITE タイプでない（mqadmin updateTopic で作り直す）
     private static void verifyTopicAcceptsLiteMessages(
             ClientServiceProvider provider, Producer producer, String topic) {
         try {

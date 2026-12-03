@@ -2794,6 +2794,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(writer.recordMessages).toHaveBeenCalledWith([next]);
   });
 
+  // 【補足】Remote Control 用の成果物提示ツール（present_files）の登録・解除が、メインエージェント専用の
+  // ルートツールレジストリへ委譲されること。サブエージェントのレジストリに漏れると子エージェントからも呼べてしまう。
   it('hosts Remote Control artifact delivery in the root-only tool registry', async () => {
     const dirs = createDirs();
     const { config } = createConfig({
@@ -2834,6 +2836,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     );
   });
 
+  // 【補足】resume 時は、メッセージを再構築する前に Config のセッション ID を新しい ID に切り替えること。
+  // 再構築中に作られる記録・キャッシュが旧セッション ID に紐づくのを防ぐ。
   it('sets the config session id before rebuilding resumed messages', async () => {
     const dirs = createDirs();
     const { config } = createConfig({
@@ -2864,6 +2868,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     unmount();
   });
 
+  // 【補足】resume したセッションの使用量（credits）永続化のバインドが完了してから、タイトル生成（これも LLM 呼び出しで課金対象）を
+  // 始めること。順序が逆だとタイトル生成の使用量が記録先の無いまま失われる。
   it('restores credits before starting resumed-session title generation', async () => {
     const dirs = createDirs();
     const { config } = createConfig({
@@ -2914,6 +2920,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     );
   });
 
+  // 【補足】対話操作（巻き戻し・resume・履歴再読み込み）で前の使用量バインドを破棄するときは、精算待ちに上限
+  // （INTERACTIVE_USAGE_REQUEST_SETTLE_TIMEOUT_MS）を付けること。終了時用の 30 秒を使うと TUI が固まって見える。
   it('caps the settle wait when an interactive path disposes the previous credits binding', async () => {
     const dirs = createDirs();
     const { config } = createConfig({
@@ -2958,6 +2966,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     });
   });
 
+  // 【補足】セッション切替時、旧セッションの未保存記録は旧セッションの書き込み器で書き切ってから close すること。
+  // 新しい書き込み器に流れると、別セッションのファイルに混入する。
   it('drains pending records through their owning writer before closing it', async () => {
     const dirs = createDirs();
     const { config } = createConfig({
@@ -3003,6 +3013,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     ]);
   });
 
+  // 【補足】切替先セッションの書き込み器がまだ準備中（公開前）に発生した記録はキューに貯め、準備完了後に書くこと。
   it('queues target-session records until the target writer is published', async () => {
     const dirs = createDirs();
     const { config } = createConfig({
@@ -3061,6 +3072,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     ]);
   });
 
+  // 【補足】セッション切替前に、生成中のプロンプト候補（次の入力の提案）を中断し保存も済ませること。
+  // 旧セッション向けの候補が新セッションで表示されるのを防ぐ。
   it('aborts and flushes a prompt suggestion before switching sessions', async () => {
     const dirs = createDirs();
     const { config } = createConfig({
@@ -3100,6 +3113,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(coreMocks.flushSessionUsage).toHaveBeenCalledWith(previousStore);
   });
 
+  // 【補足】worktree 内から「worktree を使っていない通常セッション」を resume したら、cwd と Config（targetDir 等）を
+  // 元プロジェクトへ戻すこと。戻さないと通常セッションのツールが worktree 側のファイルを編集してしまう。
   it('resets cwd/config when resuming a non-worktree session from a worktree', async () => {
     const dirs = createDirs();
     process.chdir(dirs.oldWorktreeRoot);
@@ -3143,6 +3158,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     unmount();
   });
 
+  // 【補足】通常の resume で FileChanged フックの監視パスを新しい cwd に付け替え、切替が確定（commit）したときだけ
+  // 通知すること。失敗時（failure=true）は通知せず元の監視を維持する。
   it.each([false, true])(
     'rebinds FileChanged paths during ordinary resume and only notifies a committed switch (failure=%s)',
     async (failResume) => {
@@ -3228,6 +3245,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     },
   );
 
+  // 【補足】worktree への resume は、ファイル履歴（FileHistory）の復元が終わってから確定すること。
+  // 復元に失敗したら cwd・worktree 設定を元に戻す（中途半端に切り替わった状態を残さない）。
   it.each([false, true])(
     'commits worktree resume only after FileHistory rehydration (failure=%s)',
     async (failResume) => {
@@ -3332,6 +3351,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     },
   );
 
+  // 【補足】worktree セッションのトランスクリプト書き込み器は worktree ではなく元プロジェクト（originalCwd）配下に置くこと。
+  // worktree は削除されうるため、そこに置くと会話ログも一緒に消える。
   it('anchors a new worktree session writer at originalCwd before recording runtime state', async () => {
     const dirs = createDirs();
     process.chdir(dirs.oldWorktreeRoot);
@@ -3364,6 +3385,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     unmount();
   });
 
+  // 【補足】旧形式の保存場所を使い続ける（移動しない）書き込み器の場合、そのパスをランタイムバインディング経由で正しく報告すること。
   it('reports the retained legacy writer path through the runtime binding', async () => {
     const dirs = createDirs();
     const legacyTranscriptPath = nodePath.join(
@@ -3415,6 +3437,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     unmount();
   });
 
+  // 【補足】worktree を抜けた後の旧形式セッションを resume するときは、元プロジェクトで再開し、書き込み器のファイルは移動しないこと。
   it('resumes an exited legacy session in its original project without moving its writer', async () => {
     const dirs = createDirs();
     const legacyTranscriptPath = nodePath.join(
@@ -3443,6 +3466,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     unmount();
   });
 
+  // 【補足】resume 先セッションのワークスペースディレクトリが（既に使われなくなった）worktree 配下でも、そのまま維持すること。
   it('keeps target session workspace directories under the stale worktree root', async () => {
     const dirs = createDirs();
     process.chdir(dirs.oldWorktreeRoot);
@@ -3479,6 +3503,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     unmount();
   });
 
+  // 【補足】resume 時に適用する worktree 状態は、トランスクリプトに記録された状態を入力として使うこと（現在の Config ではなく）。
   it('uses the transcript worktree state as the resume input', async () => {
     const dirs = createDirs();
     process.chdir(dirs.mainRoot);
@@ -3516,6 +3541,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     unmount();
   });
 
+  // 【補足】worktree が見つからず代替先へフォールバックした場合は、旧形式のファイル履歴スナップショットを受け付けないこと
+  // （acceptLegacySnapshots=false）。別ディレクトリ前提のスナップショットで巻き戻すと無関係なファイルを上書きしかねない。
   it('rejects legacy FileHistory snapshots after missing-worktree fallback', async () => {
     const dirs = createDirs();
     const { config } = createConfig({
@@ -3553,6 +3580,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     unmount();
   });
 
+  // 【補足】トランスクリプトに worktree=null（＝worktree 不使用）が明示されていれば、それを正として扱うこと。
+  // 「記録が無い（undefined）」と「使っていない（null）」を区別している。
   it('treats an explicit transcript worktree null as authoritative on resume', async () => {
     const dirs = createDirs();
     process.chdir(dirs.oldWorktreeRoot);
@@ -3579,6 +3608,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     unmount();
   });
 
+  // 【補足】worktree 状態が null の通常セッションを resume するとき、明示されたトランスクリプトのルート
+  // （無し / 現 worktree のルート / worktree 内の子ディレクトリ）に応じて正しいプロジェクトルートを選ぶことを 3 パターンで検証する。
   it.each([
     ['without explicit transcript root', undefined],
     ['when explicit root is the current worktree root', 'root'],
@@ -3631,6 +3662,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     },
   );
 
+  // 【補足】resume 対象の worktree が既に削除されていたら、現在のプロジェクトのまま再開すること（存在しないディレクトリへ移動しない）。
   it('preserves the current project when a resumed transcript worktree has been removed', async () => {
     const dirs = createDirs();
     const missingWorktreeRoot = nodePath.join(
@@ -3667,6 +3699,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     unmount();
   });
 
+  // 【補足】明示ルートへのリセット中に失敗（setDirectories の例外）したら、cwd と Config を以前の値へロールバックすること。
   it('rolls back previous cwd/config when explicit root reset fails', async () => {
     const dirs = createDirs();
     process.chdir(dirs.oldWorktreeRoot);
@@ -3712,6 +3745,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     unmount();
   });
 
+  // 【補足】resume が失敗したら、セッション ID・メッセージ・書き込み器をすべて以前のまま保つこと（現在の会話を継続できる）。
   it('keeps the previous session identity, messages and writer when resume fails', async () => {
     const dirs = createDirs();
     process.chdir(dirs.oldWorktreeRoot);
@@ -3749,6 +3783,9 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     unmount();
   });
 
+  // 【補足】ここから数件は「起動・resume 直後で裏の準備が終わっていなくても、ローカルのスラッシュコマンドは即座に動く」ことの検証。
+  // /resume や /help が起動処理の完了待ちで固まると、ユーザーは何も操作できなくなる。
+  // このテストは、ワークスペース状態の保存が保留中（Promise 未解決）でもコマンドが実行されることを確認する。
   it('executes a local slash command while workspace state persistence is pending', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -3803,6 +3840,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     await new Promise((resolve) => setImmediate(resolve));
   });
 
+  // 【補足】トランスクリプトからの履歴再構築がまだ走っていなくても、ローカルのスラッシュコマンドを振り分けられること。
   it('dispatches a local slash command before transcript rebuild has run', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -3833,6 +3871,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(query).not.toHaveBeenCalled();
   });
 
+  // 【補足】回帰テスト: ツールレジストリ未初期化（isInitialized=false）でも、スラッシュコマンドだけの送信では
+  // ターン用プロンプトリゾルバーを作らずにコマンドを実行し、処理中状態を残さないこと。
   it('dispatches a local slash command while the tool registry is still initializing', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -3897,6 +3937,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     }
   });
 
+  // 【補足】createTurnPromptResolverAfterRegistryReady（遅延生成版のプロンプトリゾルバー）の単体検証。
+  // 1. 未初期化なら生成しない 2. 'base' ゲート（ツールレジストリ設定完了）を待つ 3. 準備完了後に 1 回だけ生成し、以後は再利用。
   it('waits for base initialization before building the deferred turn prompt resolver', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -3962,6 +4004,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(createResolver).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】Config が初期化済みでも、リゾルバーの生成は最初にプロンプトが要求される時点まで遅らせること
+  // （ポリシー等がまだ読み込み中の可能性があるため、早く作ると古い設定でシステムプロンプトが組まれる）。
   it('defers the turn prompt resolver until after request readiness even with initialized config', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -3991,6 +4035,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(createResolver).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】リモート設定（ensureConfigReadyForRequest）の取得が終わるまで、入力処理と最初のターンのポリシー確定を待つこと。
+  // 待たないと、管理者が配布した権限ポリシー等が反映される前に LLM へ送信してしまう。
   it('waits for remote configuration before processing input and capturing the first turn policy', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -4029,6 +4075,9 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(query).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】ここから数件は「フック出力・添付（attachment）コンテキスト」の引き継ぎ規則の検証。
+  // 添付コンテキストは、次の LLM 呼び出し時に会話へ差し込む追加情報（フック出力・スキル一覧・環境情報など）を保持する。
+  // 同じセッション内で cwd だけ変わった場合は、未送信のフック出力を捨てずに保持すること。
   it('preserves pending hook output when cwd changes within one session', async () => {
     const { mainRoot, oldWorktreeRoot } = createDirs();
     const { config } = createConfig({
@@ -4053,6 +4102,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     ).toEqual(['before worktree restore', 'after worktree restore']);
   });
 
+  // 【補足】resume 時に履歴から添付状態を復元し、履歴に既にある SessionStart フックの文脈を二重に注入しないこと。
   it('restores attachment state and skips duplicate SessionStart context', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -4108,6 +4158,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     ]);
   });
 
+  // 【補足】resume 時に、過去に呼び出したスキル（Skill）の本文をトランスクリプトから復元すること
+  // （restoreInvokedSkillsFromTranscript が呼ばれる）。復元しないと、圧縮後などにスキルの指示が失われる。
   it('restores invoked Skill bodies during session resume', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -4145,6 +4197,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     );
   });
 
+  // 【補足】キュー済みの SessionStart 文脈が、差し替え後の履歴に既に含まれているなら破棄すること（重複防止）。
   it('drops queued SessionStart context already present in replacement history', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -4179,6 +4232,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(attachmentCtx.pendingHookOutputs).toEqual([]);
   });
 
+  // 【補足】別セッションへ切り替えたら、旧セッションの未送信フック出力を持ち越さないこと。
   it('does not carry pending hook output into a new session', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -4205,6 +4259,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     ).toEqual(['new session output']);
   });
 
+  // 【補足】ワークスペース状態の保存が失敗した後でも、ローカルのスラッシュコマンドは引き続き使えること。
   it('keeps local slash dispatch available after workspace state persistence fails', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -4236,6 +4291,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(query).not.toHaveBeenCalled();
   });
 
+  // 【補足】worktree 状態の解決結果が null（通常セッション）になった後でも、通常の resume が問題なく使えること。
   it('keeps ordinary resume usable after the resolver selects null state', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -4267,6 +4323,9 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(query).not.toHaveBeenCalled();
   });
 
+  // 【補足】ここから入力処理（executeUserInput = スラッシュコマンド解釈・画像貼り付け・@ファイル参照などを行う入力プロセッサ）の検証。
+  // プロセッサが例外を投げたとき、加工なしの「生入力」経路にこっそり切り替えて LLM へ送らないこと。
+  // 生入力として送ると、/model [Image #1] のような入力がそのまま LLM に渡り、意図しない応答や画像の取りこぼしが起きる。
   it('does not downgrade processor failures to the raw input path', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -4309,6 +4368,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     });
   });
 
+  // 【補足】貼り付け画像が入力処理で拒否されたら、入力欄にプロンプトを戻すこと（ユーザーが打った文章を失わない）。
   it('restores the prompt when input processing rejects a pasted image', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -4340,6 +4400,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(onCancelSubmit).toHaveBeenCalledWith(true);
   });
 
+  // 【補足】入力処理中 / モデル呼び出し準備中にキャンセル（Esc）された入力は、履歴にも LLM にも渡さず破棄すること。
+  // deferred で各段階に処理を止め、そこでキャンセルして挙動を確認する。
   it.each([
     { stage: 'input processing', shouldQuery: true },
     { stage: 'input processing', shouldQuery: false },
@@ -4417,6 +4479,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     },
   );
 
+  // 【補足】中断（abort）された入力処理は、エラー表示も生入力経路への切替もせず静かに終えること。
   it('silently stops an aborted processor without entering the raw input path', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -4441,6 +4504,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(addItem).not.toHaveBeenCalled();
   });
 
+  // 【補足】「/foo」のようなコマンド風の入力が未知コマンドで通常テキストとして扱われた場合、ユーザーの入力として画面に表示（エコー）すること。
+  // 表示しないと、ユーザーには自分の入力が消えて LLM だけが応答したように見える。
   it('echoes command-style input that falls back to a plain text prompt', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -4499,6 +4564,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     });
   });
 
+  // 【補足】処理中に送ってキューに入ったコマンド風入力でも、同じくエコーされること。
   it('echoes queued command-style input that falls back to plain text', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -4568,6 +4634,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     });
   });
 
+  // 【補足】コマンド風入力がテキスト扱いになったとき、貼り付け画像を 1 回だけ（二重にならず）反映すること。
   it('mirrors pasted images once when command-style input falls back to text', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -4662,6 +4729,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     });
   });
 
+  // 【補足】既知のスラッシュコマンドで処理された入力は、コマンド側が表示を担うのでエコーしないこと（二重表示防止）。
   it('does not echo input handled by a known slash command', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -4697,6 +4765,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     ).toBe(false);
   });
 
+  // 【補足】画像入力の対応可否（vision 対応モデルか）は、起動準備が終わってモデルが確定してから判定すること。
+  // vision 非対応・キャンセルの各ケースで、貼り付け画像の一時データが後片付けされることも確認する。
   it.each(['vision', 'non-vision', 'cancelled'] as const)(
     'checks image capability after readiness and cleans up %s input',
     async (scenario) => {
@@ -4753,6 +4823,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     },
   );
 
+  // 【補足】ここからターン（1 回の送信 → 応答完了まで）の排他制御と起動待ちの検証。
+  // 起動準備（MCP 接続など）の完了前に送信しても、ターンは即座に「処理中」として確保し、二重送信を防ぐこと。
   it('claims a normal model turn before startup readiness completes', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -4793,6 +4865,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(runtimeProjection.handleInputResolved).toHaveBeenCalledWith(true);
   });
 
+  // 【補足】起動待ちの表示は一時的な進捗（onStartupWaitingChange）として出し、会話履歴（addItem）には残さないこと。
   it('shows startup readiness as transient progress instead of feed history', async () => {
     vi.useFakeTimers();
     try {
@@ -4833,6 +4906,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     }
   });
 
+  // 【補足】タスク起動の判定に、コア共通の「人間が入力したメッセージか」ルール（isHumanTaskInputMessage）を使うこと。
+  // TUI 独自の判定を持つと、SDK など他の入口と挙動がずれる。
   it('uses the shared human-input rule for raw TUI task triggers', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -4869,6 +4944,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     });
   });
 
+  // 【補足】管理ポリシー（組織が配布する権限・制限の設定）が最初に読み込まれるまで、LLM へのリクエストを送らないこと。
   it('waits for the first managed policy before submitting a TUI request', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -4918,6 +4994,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     }
   });
 
+  // 【補足】ポリシーで制限された権限モード（yolo = 全ツール自動承認、auto = 自動判定）ではメッセージ送信を拒否し、
+  // 制限が解除（reopen）された後は新しいメッセージを受け付けること。
   it.each(['yolo', 'auto'] as const)(
     'blocks a message in restricted %s mode and permits a new message after reopening',
     async (mode) => {
@@ -4973,6 +5051,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     },
   );
 
+  // 【補足】入力準備の後でポリシーに拒否された場合、拒否を報告してからターンを 1 回だけ完了させること（二重完了しない）。
   it('reports a policy rejection after input preparation before completing the turn once', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -5005,6 +5084,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     );
   });
 
+  // 【補足】処理中のセッションが新しい送信を拒否したとき、実行中の既存ターンを誤って完了扱いにしないこと。
   it('does not complete an existing turn when a busy session rejects a new submission', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -5026,6 +5106,11 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(runtimeProjection.finishTurn).not.toHaveBeenCalled();
   });
 
+  // 【補足】競合状態（race condition）の検証。手順:
+  // 1. ターン A を実行中に Esc で中断 → 表示は即座に Idle になる
+  // 2. キューの追加指示でターン B が開始（Responding）
+  // 3. その後でターン A の後片付けが終わっても、ターン B の「処理中」を解除してはいけない
+  // 4. ターン B 実行中の新規送信は、別のメインターンとして受け付けない
   it('keeps the next turn busy when an interrupted turn finishes tearing down after it starts', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -5101,6 +5186,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(streamingState).toBe(StreamingState.Idle);
   });
 
+  // 【補足】権限モードが制限されていても、ローカルのスラッシュコマンド（モード変更など）は使えること。使えないと制限から抜け出せない。
   it('keeps local slash commands available in a restricted mode', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -5121,6 +5207,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(query).not.toHaveBeenCalled();
   });
 
+  // 【補足】ローカルのスラッシュコマンドはモデル応答の進捗表示（Responding 状態）に入らないこと。
   it('keeps local slash commands outside model progress', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -5151,6 +5238,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(runtimeProjection.handleInputResolved).toHaveBeenCalledWith(false);
   });
 
+  // 【補足】LLM を使うスラッシュコマンド（入力処理結果の shouldQuery=true）は、モデルのターンへ昇格して query() を呼ぶこと。
   it('promotes model-backed slash commands from the shared shouldQuery result', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -5195,6 +5283,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
 
   });
 
+  // 【補足】ダイアログ内でユーザーが入力して送信したプロンプトは、システム生成ではなく「ユーザー本人の発言」として記録すること。
   it('records a submitted prompt the user typed in a dialog as their words', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -5231,6 +5320,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     ]);
   });
 
+  // 【補足】ツールが予約した「送信後プロンプト」（コマンド完了後に自動で続ける指示）では LLM を呼ぶこと。
   it('queries the model for a scheduled tool post-submit prompt', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -5257,6 +5347,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(query).toHaveBeenCalledOnce();
   });
 
+  // 【補足】ここから Bash 入力（!コマンド）と Hook の結合検証。respondToBashCommands=true でコマンドが完了したら LLM を呼ぶこと。
   it('queries the model after a completed bash outcome', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -5293,6 +5384,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     );
   });
 
+  // 【補足】Bash への LLM 応答が無効なら、コマンド結果を記録するだけで LLM は呼ばないこと。
   it('does not query the model for a bash command with model responses disabled', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -5327,6 +5419,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(query).not.toHaveBeenCalled();
   });
 
+  // 【補足】バックグラウンド化・キャンセル等の未完了 Bash 結果では、設定に関係なく LLM を呼ばないこと。
   it.each([
     {
       name: 'backgrounded',
@@ -5379,6 +5472,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     },
   );
 
+  // 【補足】LLM を呼ぶかどうかは、入力プロセッサの最終結果（shouldQuery）だけで決めること（途中の判定に依存しない最終関門）。
   it('uses the final processor result as a catch-all model request boundary', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -5404,6 +5498,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
 
   });
 
+  // 【補足】起動準備（SessionStart フック / リクエスト設定の取得）が失敗したら、通常のプロンプトを入力欄へ戻すこと。
   it.each(['SessionStart', 'request configuration'])(
     'restores a non-slash prompt when startup readiness fails in %s',
     async (failureSource) => {
@@ -5447,6 +5542,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     },
   );
 
+  // 【補足】ターン終了時のエラーを履歴に表示するとき、"API Error:" のような包み文字列を取り除いて読みやすくすること。
   it('strips API Error wrapper from terminal error history text', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -5478,6 +5574,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     );
   });
 
+  // 【補足】1 回の送信で LLM ↔ ツールを往復できる上限回数（maxTurns 設定）が query() に渡ること。'unlimited' は無制限。
   it('uses the configured TUI turn limit and supports unlimited runs', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -5499,6 +5596,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(vi.mocked(query).mock.calls[0]?.[0]?.maxTurns).toBeUndefined();
   });
 
+  // 【補足】上限回数で停止したときは、エラーではなく警告として理由を説明すること。
   it('explains a TUI max-turn stop as a warning', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -5526,6 +5624,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     );
   });
 
+  // 【補足】新しい添付コンテキストを作るとき、起動時に読み込み済みの静的メモリファイル（AGENTS.md 等）を「読了済み」として
+  // 登録すること。登録しないと、同じファイルを LLM に再度添付して重複・トークン浪費になる。
   it('seeds startup static memory read-state for new attachment contexts', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -5553,6 +5653,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     );
   });
 
+  // 【補足】生入力経路で生成された永続的な添付（resume 後も必要な情報）をトランスクリプトに記録すること。
   it('records durable attachments generated on the raw input path', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -5614,6 +5715,10 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(writer?.recordMessages).toHaveBeenLastCalledWith([reminder]);
   });
 
+  // 【補足】「リマインダー（reminder）添付の送信済み基準（baseline）」の検証群。
+  // 遅延読み込み MCP ツールの一覧（mcp_lazy_tools_delta）のような添付は、一度 LLM に届けば以後は差分だけ送る。
+  // ところがフックでプロンプトが止められる等で実際には届かなかった場合、「送信済み」と記録したままだと二度と送られない。
+  // そこで「本当に届いた（query が添付を yield した）ときだけ基準を進める」ことを確認する。
   describe('raw input reminder baseline', () => {
     const lazyReminder = {
       type: 'attachment',
@@ -5628,6 +5733,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
       },
     } as Message;
 
+    // 【補足】添付生成のモック: まだ通知していなければ lazyReminder を返し、通知済みとして記録する（実装の差分送信を模倣）。
     function announceCatalogWhenMissing() {
       vi.mocked(getAttachmentMessages).mockImplementation((async (
         _prompt: string,
@@ -5661,6 +5767,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
       initialInputAttachments?: Message[];
     };
 
+    // 【補足】添付が LLM に届く前にターンが終わる 2 パターン（フックがブロック / フックが停止）。
     const endsBeforeAttachments: Array<
       [string, (options: QueryOptions) => AsyncGenerator<Message>]
     > = [
@@ -5682,6 +5789,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
       ],
     ];
 
+    // 【補足】1 回目が添付到達前に終わったら、2 回目の送信で同じリマインダーを再送すること。
     it.each(endsBeforeAttachments)(
       're-sends the reminder after %s',
       async (_label, endedQuery) => {
@@ -5710,6 +5818,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
       },
     );
 
+    // 【補足】スキル添付だけ届いて MCP 添付が届かないまま途中終了（正常 return / 例外 / 書き込み失敗）した場合、
+    // 届いたスキルは送信済みのまま保ち、次回は MCP 添付だけを再送すること。
     it.each(['return', 'throw', 'write-failure'] as const)(
       'preserves accepted Skill delivery and retries only MCP after partial %s',
       async (failureKind) => {
@@ -5816,6 +5926,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
       },
     );
 
+    // 【補足】画面への反映（projection）側が例外で配信を中断したら、その例外で query を閉じ、基準は進めないこと。
     it('closes the query with the consumer error when projection interrupts delivery', async () => {
       const { mainRoot } = createDirs();
       const { config } = createConfig({
@@ -5864,6 +5975,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
       expect(finalized).toHaveBeenCalledOnce();
     });
 
+    // 【補足】リマインダーが一度 yield（＝LLM に届いた）されたら基準を保持し、次回は再送しないこと。
     it('keeps the baseline once the reminder is yielded', async () => {
       const { mainRoot } = createDirs();
       const { config } = createConfig({
@@ -5890,6 +6002,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     });
   });
 
+  // 【補足】生入力経路でも、コア共通のスキル一覧設定（getSkillListingConfig）と「呼び出せるスキル集合」を使うこと。
   it('uses the shared discovery config and callable Skill set on raw TUI input', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -5921,6 +6034,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(call[4]?.skillListingConfig).toBe(listingConfig);
   });
 
+  // 【補足】ここからセッションタイトル自動生成（ai-title。LLM に会話の要約タイトルを付けさせる機能）の検証。
+  // 最初の実質的なプロンプトを受けたら、ターン完了を待たずにタイトル生成を開始すること（一覧に早くタイトルを出すため）。
   it('starts ai-title generation from the first real prompt before the turn completes', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -5959,6 +6074,9 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     );
   });
 
+  // 【補足】バックグラウンドタスクの完了でエージェントが自動的に起こされる（background wake）ときの課金用 businessId の扱い。
+  // 起こされたターンは元のユーザーターンの businessId を引き継ぎつつ、リクエストセットは毎回新規に割り当て、
+  // ユーザーが新たに入力したらリセットされることを検証する。
   describe(
     'background wake businessId',
     () => {
@@ -6000,6 +6118,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     }
   );
 
+  // 【補足】タイトル生成に使うモデル（課金先）は最初に決めたものを保ち、後のターンで別モデルが選ばれても変えないこと。
   it('retains the first title business model while a later turn selects another model', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -6032,6 +6151,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(firstTitle?.model_key).toBe('ultimate');
   });
 
+  // 【補足】ローカルのスラッシュコマンド（/help 等）は会話の内容ではないので、タイトル生成のきっかけにしないこと。
   it('does not generate an ai-title for a local slash command', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -6062,6 +6182,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(onProvisionalSessionTitle).not.toHaveBeenCalled();
   });
 
+  // 【補足】LLM を使うスラッシュコマンドは実質的な依頼なので、タイトル生成の対象にすること。
   it('generates an ai-title for a model-backed slash command', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -6100,6 +6221,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     );
   });
 
+  // 【補足】ターンが完了しても、実行中のタイトル生成リクエストを中断しないこと（ターンとは独立した処理）。
   it('keeps the first prompt title request alive when the turn completes', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -6139,6 +6261,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(generateSessionTitleForCurrentSession).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】最初のターンでのタイトル生成（2 回の試行）が両方失敗したら、次の実質的なプロンプトで再挑戦すること。
   it('retries title generation on the next meaningful prompt after both first-turn attempts fail', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -6177,6 +6300,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     );
   });
 
+  // 【補足】既にタイトルが書き込まれていれば、3 回目のプロンプトで再生成しないこと（無駄な LLM 呼び出しを避ける）。
   it('does not regenerate a written local title on the third prompt', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -6215,6 +6339,9 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     );
   });
 
+  // 【補足】ここからプロンプト候補（ターン終了後に「次に入力しそうな文」を LLM に提案させる機能）の検証。
+  // モード: legacy（TUI 独自の上書き指示を使う）/ shared（コア共通の仕組み）。fork は会話を分岐させて候補を作る方式。
+  // プラグインの追加指示が無い場合でも、TUI 汎用の上書き指示を完全な形で渡すこと。
   it('passes the complete generic TUI prompt suggestion override without plugin contributions', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -6245,6 +6372,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     );
   });
 
+  // 【補足】mode × forkEnabled の 4 通りで、候補が複数あっても最初の空でない 1 件だけを UI に届けること。
+  // legacy では TUI の上書き指示（systemPromptOverride）を渡し、shared では渡さないことも確認する。
   it.each([
     { mode: 'legacy', forkEnabled: false },
     { mode: 'legacy', forkEnabled: true },
@@ -6299,6 +6428,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     },
   );
 
+  // 【補足】フックがターンを停止（hook_stopped）した場合は、fork 用の会話スナップショット取得を行わないこと。
   it.each([
     { mode: 'legacy', forkEnabled: false },
     { mode: 'legacy', forkEnabled: true },
@@ -6352,6 +6482,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     },
   );
 
+  // 【補足】fork 方式の候補生成中に、ツール一覧やシステムプロンプトがバックグラウンドで更新されても、その候補は配信すること。
   it.each(['tools', 'system prompt'])(
     'delivers an in-flight fork suggestion after a background refresh of %s',
     async (refresh) => {
@@ -6418,6 +6549,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     },
   );
 
+  // 【補足】新しい query が始まったら、生成中の候補は古くなるので捨てること（ユーザーが既に次を入力している）。
   it('ignores an in-flight fork prompt suggestion after a new query starts', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -6456,6 +6588,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     ).toBe(true);
   });
 
+  // 【補足】候補生成はバックグラウンド処理なので、ターン完了はその終了を待たないこと（待つと入力可能になるのが遅れる）。
   it('finishes the turn without waiting for a background prompt suggestion', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -6484,6 +6617,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     }
   });
 
+  // 【補足】設定で無効なら候補を要求しないこと。
   it('does not request prompt suggestions when they are disabled', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -6500,6 +6634,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(coreMocks.tryGeneratePromptSuggestion).not.toHaveBeenCalled();
   });
 
+  // 【補足】生成中に設定が無効化されたら、届いた候補を表示しないこと。
   it('ignores an in-flight prompt suggestion after the setting is disabled', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -6529,6 +6664,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(onPromptSuggestions).not.toHaveBeenCalled();
   });
 
+  // 【補足】組み込みプラグインが提供する追加指示を、TUI の候補用上書き指示に含めて渡すこと。
   it('passes builtin plugin guidance to the TUI prompt suggestion override', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -6553,6 +6689,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     );
   });
 
+  // 【補足】shared モードではプラグイン指示も上書き指示も使わず、legacy モードへ戻したら再び使うこと（モード切替の往復）。
   it('skips plugin contributions and the prompt suggestion override in shared mode, then restores them in legacy mode', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -6605,11 +6742,14 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     );
   });
 
+  // 【補足】プロンプト候補の機能ゲート（QCS = 設定サービスから配信される有効/無効・モード設定）が
+  // 実行中に変わったときの配信規則の検証群。候補が出来上がった後でも、TUI に届ける直前に最新の設定で再確認する。
   describe('prompt suggestion feature gate delivery', () => {
     type FeatureConfig = ReturnType<
       typeof coreMocks.getPromptSuggestionFeatureConfig
     >;
 
+    // 【補足】機能ゲートの購読（subscribe）をモックし、テストから notify() で設定変更イベントを発火できるようにする。
     function mockFeatureGateSubscription() {
       let listener:
         | Parameters<typeof coreMocks.subscribePromptSuggestionFeatureGate>[0]
@@ -6629,6 +6769,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
       };
     }
 
+    // 【補足】候補が既に出来上がった後、TUI に届ける前に設定が変わったら（無効化 / fork のみ / shared へ / shared→legacy）その候補を破棄すること。
+    // テストは queueMicrotask で「コア側の処理確定後・TUI 再開前」という狭いタイミングに変更通知を差し込む。
     it.each([
       {
         change: 'disabled',
@@ -6692,6 +6834,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
       },
     );
 
+    // 【補足】変更通知が来なくても、配信直前に設定を読み直してモードが変わっていれば候補を出さないこと（通知漏れへの保険）。
     it('blocks an already-resolved prompt suggestion when a fresh QCS read changes mode without notification', async () => {
       const { mainRoot } = createDirs();
       const { config } = createConfig({
@@ -6726,6 +6869,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
       expect(unsubscribe).toHaveBeenCalledOnce();
     });
 
+    // 【補足】同じモードのまま設定がホット更新されただけなら候補は配信し、コールバック後に購読を解除すること（リスナーの残留防止）。
     it.each(['legacy', 'shared'] as const)(
       'delivers a prompt suggestion after a same-mode QCS hot update in %s mode and unsubscribes after the callback',
       async (mode) => {
@@ -6775,6 +6919,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
       },
     );
 
+    // 【補足】最初から機能が無効なら、候補生成そのものを行わないこと。
     it.each(['legacy', 'shared'] as const)(
       'does not generate a prompt suggestion when QCS is initially disabled in %s mode',
       async (mode) => {
@@ -6811,6 +6956,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     );
   });
 
+  // 【補足】ここから API エラー表示の検証。今回のターンで起きたエラー（クォータ超過 429 など）について、
+  // エラーコードに応じた分かりやすい案内文（例: プロバイダーの使用量と上限を確認）を表示すること。
   it.each([
     {
       code: 'insufficient_quota',
@@ -6863,6 +7010,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     },
   );
 
+  // 【補足】モデルカタログに無いモデル（コード 10404）を使った場合、コードとモデル切替の案内を表示すること。
   it('renders the model catalog error with code 10404 and a model switch hint', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -6883,6 +7031,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(addItem).toHaveBeenCalledWith({ type: MessageType.ERROR, text });
   });
 
+  // 【補足】エラーの発生元がプロバイダー（外部 LLM API）かローカルかに応じて、TUI 側の表示文言を境界（host boundary）で選ぶこと。
+  // プロバイダーの内部診断メッセージ（Provider diagnostic）をそのまま画面に出さないことも確認する。
   it.each([
     { code: '112', provider: true },
     { code: '140', provider: true },
@@ -6934,6 +7084,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     },
   );
 
+  // 【補足】認証エラー（401 等）を、プロバイダーの種類（自社 qoder / カスタムプロバイダー）に応じた文言で表示すること。
+  // カスタムプロバイダーに自社製品向けの案内文を出すと誤誘導になるため、発生元で出し分ける。
   it.each([
     {
       code: '401',
@@ -7011,6 +7163,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     },
   );
 
+  // 【補足】実行中に起きた HTTP 403 / コード 122 のエラー文言を、発生元プロバイダーの範囲に限定して出し分けること。
   it.each([
     {
       providerSource: 'qoder',
@@ -7071,6 +7224,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     },
   );
 
+  // 【補足】エラー用に内部生成された（synthetic）アシスタントメッセージは、通常の応答として表示しないこと（エラーは別途 1 回だけ表示）。
   it('does not render synthetic API error assistant messages', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -7134,6 +7288,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     );
   });
 
+  // 【補足】出力トークン上限（max output tokens）で途中終了した場合、そこまでの部分テキストは残し、終了エラーを 1 件だけ表示すること。
   it('max output tokens preserves partial text and displays one terminal error', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -7212,6 +7367,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     ).toEqual([displayMessage]);
   });
 
+  // 【補足】モデルが回答を拒否（refusal）した場合も、部分テキストは残し、拒否は 1 件のエラー項目として表示すること。
   it('preserves partial text and renders refusal as one error item', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -7302,6 +7458,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     ).toHaveLength(1);
   });
 
+  // 【補足】同じツール呼び出しの繰り返しを許可するリスト（allowlist）を、TUI の複数 query 間で同一インスタンスとして使い回すこと。
+  // query ごとに作り直すと、「同じ呼び出しの繰り返し」検知が毎回リセットされてしまう。
   it('reuses repeated tool call allowlist across direct TUI queries', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -7372,6 +7530,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     unmount();
   });
 
+  // 【補足】テスト名の訳: 「TUI の既定モデルは上書き（modelOverride）として渡さない。1 回限りの effort=%s」。
+  // スキル等が effort（推論の深さ）だけを指定した場合、モデルは既定のまま querySelection に effort だけを載せることを確認する。
   it.each([undefined, 'low'] as const)(
     'TUI 默认模型不作为覆盖传递，单次 effort=%s',
     async (effort) => {
@@ -7403,6 +7563,10 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     },
   );
 
+  // 【補足】テスト名の訳: 「TUI の frontmatter（スキル定義ファイル先頭のメタデータ）で指定したモデルと effort は後で解決する。
+  // モデルカタログに無くても、query の前に先回りして止めない」。
+  // カタログ未登録のモデル名をここで getModel して弾くと、後から登録されるモデルや query 側の正式な解決処理を妨げるため、
+  // querySelection にキーと effort をそのまま渡すことを確認する。
   it('TUI frontmatter 模型与 effort 延后兑换，目录缺失不提前阻断查询', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -7438,6 +7602,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     }
   });
 
+  // 【補足】モデル既定のコンテキストウィンドウ（扱える最大トークン数）は Config に残し、query 側のモデル選択時に解決させること。
   it('leaves model-default context windows in Config for query selection', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -7452,6 +7617,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     );
   });
 
+  // 【補足】resume 後のトークン数は、復元した履歴だけでなく現在のシステムプロンプト・ツール定義・メモリ接頭辞を含めた
+  // 「実際に送るリクエスト全体」で数え直すこと。履歴だけで数えると残りコンテキスト量の表示や自動圧縮の判断がずれる。
   it('recounts the complete resumed request with current prompt, tools and memory prefix', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -7513,6 +7680,9 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     unmount();
   });
 
+  // 【補足】ここから会話圧縮（compact。長くなった履歴を要約に置き換えてトークンを節約する処理）の検証。
+  // 手動 / 自動の圧縮後、/btw（本筋を邪魔せず脇で質問する機能）が使う会話スナップショットを「起動時接頭辞 + 要約 + 新しい環境情報」に
+  // 更新すること。一方、既に実行中の fork（分岐した会話）が持つスナップショットは書き換えないこと（実行中の処理の前提を壊さない）。
   it.each(['manual', 'auto'] as const)(
     'refreshes the btw snapshot after %s compact without mutating in-flight forks',
     async (trigger) => {
@@ -7650,6 +7820,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     },
   );
 
+  // 【補足】TUI の手動圧縮は、親のスナップショット（キャッシュ共有用に保存された過去の状態）ではなく現在の会話コンテキストから組み立てること。
   it('builds TUI manual compact from the current context instead of the parent snapshot', async () => {
     const { mainRoot } = createDirs();
     const { config, modelManager } = createConfig({
@@ -7749,6 +7920,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     }
   });
 
+  // 【補足】設定モデルが変わった後は、旧モデル用の親スナップショットを使わないこと（モデルが違うとプロンプトキャッシュも共有できない）。
   it('ignores the parent snapshot after the configured model changes', async () => {
     const { mainRoot } = createDirs();
     const { config, modelManager } = createConfig({
@@ -7840,6 +8012,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     });
   });
 
+  // 【補足】手動圧縮のモデル振り分け（routing）が失敗したら、現在のコンテキストでの圧縮にフォールバックすること。
   it('falls back to the current context when TUI manual compact routing fails', async () => {
     const { mainRoot } = createDirs();
     const { config, modelManager } = createConfig({
@@ -7907,6 +8080,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     });
   });
 
+  // 【補足】圧縮用モデル選択のアダプター経由でも、prepareParent の 404（モデル未検出）からの回復処理と SDK 向けラベルが保たれること。
   it('preserves prepareParent 404 recovery and SDK labels through the compact selection adapter', async () => {
     const { mainRoot } = createDirs();
     const { config, modelManager } = createConfig({
@@ -7939,6 +8113,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(pipeline.options.modelProviderManager).toBe(manager);
   });
 
+  // 【補足】テスト名の訳: 「TUI の手動圧縮が NOOP（何もしない）なら、SDK のモデルポリシーを先回りして呼ばない」。
+  // 圧縮不要と判明した時点で、圧縮用モデルの選択（ホストのポリシー問い合わせ）を行わず、'main' 用の選択だけで済むことを確認する。
   it('TUI manual compact 的 NOOP 不提前调用 SDK 策略', async () => {
     const { mainRoot } = createDirs();
     const { config, modelManager } = createConfig({
@@ -7947,6 +8123,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     });
     const { result } = await renderOrchestrator(config);
     const host = vi.fn(async () => {
+      // 【補足】エラーメッセージの訳: 「NOOP ではホストを呼ぶべきではない」。呼ばれたらテストを失敗させる見張り役。
       throw new Error('NOOP 不应调用宿主');
     });
     Object.assign(config, { getModelPolicy: host });
@@ -7968,6 +8145,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(host).not.toHaveBeenCalled();
   });
 
+  // 【補足】手動圧縮のモデル振り分け中にキャンセルされたら、フォールバックせずキャンセルをそのまま再送出すること。
   it('rethrows TUI manual compact routing cancellation', async () => {
     const { mainRoot } = createDirs();
     const { config, modelManager } = createConfig({
@@ -7994,6 +8172,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     );
   });
 
+  // 【補足】ターンごとに requestSetId（そのターン内の LLM リクエスト群を束ねる ID）を 1 つ事前に割り当て、
+  // query と課金情報（businessInfo）の両方で同じ値を使うこと。
   it('preallocates one requestSetId shared by the turn query and its business info', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -8019,6 +8199,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     );
   });
 
+  // 【補足】同じセッションを別々の TUI（別プロセス等）で resume した場合でも、ユーザーメッセージの UUID が衝突しないこと。
+  // 衝突すると重複排除で片方のメッセージが消えたり、トランスクリプトの親子関係が壊れたりする。
   it('generates distinct user message UUIDs for separate TUI owners of the same resumed session', async () => {
     const { mainRoot } = createDirs();
     const firstConfig = createConfig({
@@ -8082,6 +8264,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     );
   });
 
+  // 【補足】ローカルセッションの入力メタデータ（入力モードなど）が、元のユーザー入力エントリを通じて最後まで引き継がれること。
   it('preserves local session input metadata through the original user input entry', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -8137,6 +8320,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     ).toHaveBeenCalledWith(userMessage.uuid);
   });
 
+  // 【補足】呼び出し側が指定したユーザーメッセージ UUID を、query とファイル履歴（スナップショットの紐付け先）の両方でそのまま使うこと。
+  // 一致しないと、そのメッセージを指定した巻き戻しでファイルを復元できない。
   it('preserves a caller-provided user message UUID across query and file history', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({

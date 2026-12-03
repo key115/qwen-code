@@ -10,6 +10,11 @@ import { mergeModelConfig, runLogger, type Config } from '@qwen-code/core';
 import type { TextBuffer } from '../components/shared/text-buffer.js';
 import { isSlashCommand } from '../utils/commandUtils.js';
 
+// 【補足】このファイルの役割: 入力途中のプロンプトの続きを LLM に予測させ、入力欄に薄い文字
+// （ゴーストテキスト / ghost text）で表示する「プロンプト補完」フック。
+// - 呼び出し元: packages/harness/cli/src/ui/hooks/useCommandCompletion.tsx（スラッシュコマンド補完などと統合される）。
+// - 【注意】下の isPromptCompletionEnabled が false 固定のため、現状この機能は実質無効で、LLM への要求は送られない。
+// 定数: 最低 5 文字から補完、入力停止後 250ms 待って要求（デバウンス）、温度 0.3・最大 64 トークンで短く決定的に生成。
 export const PROMPT_COMPLETION_MIN_LENGTH = 5;
 export const PROMPT_COMPLETION_DEBOUNCE_MS = 250;
 const PROMPT_COMPLETION_TEMPERATURE = 0.3;
@@ -33,6 +38,11 @@ export function usePromptCompletion({
   buffer,
   config,
 }: UsePromptCompletionOptions): PromptCompletion {
+  // 【補足】主な状態:
+  //   - ghostText / isLoadingGhostText: 表示中の補完候補と、生成中かどうか。
+  //   - abortControllerRef: 実行中の LLM 要求を中断するための AbortController（Java の Future.cancel に近い）。
+  //   - justSelectedSuggestion / lastSelectedTextRef: 補完を確定した直後に、同じテキストで再度補完要求しないためのフラグ。
+  //   - lastRequestedTextRef: 同じテキストに対する重複要求を防ぐ。
   const [ghostText, setGhostText] = useState<string>('');
   const [isLoadingGhostText, setIsLoadingGhostText] = useState<boolean>(false);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -62,6 +72,13 @@ export function usePromptCompletion({
     lastSelectedTextRef.current = selectedText;
   }, []);
 
+  // 【補足】補完候補を生成する。手順:
+  //   1. 前回と同じテキストなら何もしない。実行中の要求があれば中断する。
+  //   2. 短すぎる・スラッシュコマンド・@ 参照を含む・無効設定の場合は候補を消して終わる。
+  //   3. 用途 'suggestion' でモデルを選び、温度と最大出力トークンを上書きした設定で選び直す。
+  //   4. 推論（inference）を実行し、応答のテキストブロックを連結する。
+  //   5. 応答がユーザー入力で始まっていれば候補として表示し、そうでなければ消す。
+  // 中断（AbortError）は正常系とみなしてログを出さない。
   const generatePromptSuggestions = useCallback(async () => {
     const trimmedText = buffer.text.trim();
 
@@ -157,6 +174,7 @@ export function usePromptCompletion({
     }
   }, [buffer.text, config, clearGhostText, isPromptCompletionEnabled]);
 
+  // 【補足】カーソルが入力全体の末尾（最終行の行末）にあるか。末尾以外で編集中は補完を出さない。
   const isCursorAtEnd = useCallback(() => {
     const [cursorRow, cursorCol] = buffer.cursor;
     const totalLines = buffer.lines.length;
@@ -168,6 +186,8 @@ export function usePromptCompletion({
     return cursorCol === lastLine.length;
   }, [buffer.cursor, buffer.lines]);
 
+  // 【補足】デバウンス後に呼ばれる入口。確定直後で文面が変わっていなければ再要求しない。
+  // 下の eslint-disable は「await しない Promise」を許可するための特殊コメント（ここでは結果を待たない）。
   const handlePromptCompletion = useCallback(() => {
     if (!isCursorAtEnd()) {
       clearGhostText();
@@ -228,6 +248,7 @@ export function usePromptCompletion({
   // アンマウント時に後片付けを行う。
   useEffect(() => () => abortControllerRef.current?.abort(), []);
 
+  // 【補足】補完機能が「今この入力に対して働きうるか」の判定。generatePromptSuggestions の早期 return 条件と同じ基準。
   const isActive = useMemo(() => {
     if (!isPromptCompletionEnabled) return false;
 

@@ -16,6 +16,11 @@ import {
 } from '@qwen-code/core';
 import { useI18nService } from '../i18n/index.js';
 
+// 【補足】このファイルの役割: セッション再開（/resume など）中にステータス行へ出す文言を作るフック。
+// 再開中に MCP サーバーの接続が進むと「セッションを再開中（MCP 2/5 接続済み、待機中: a, b, c 他 2 件）」のような
+// 進捗を i18n 文言で組み立てて返す。
+// - 呼び出し元: packages/harness/cli/src/ui/components/StatusRow.tsx（uiState.isResuming を active に渡す）。
+// 定数は「待機中サーバー名を何件まで列挙するか」。それ以上は「他 N 件」とまとめる。
 const MAX_DISPLAYED_WAITING_SERVERS = 3;
 
 interface McpConnectionSnapshot {
@@ -24,6 +29,7 @@ interface McpConnectionSnapshot {
   connecting: string[];
 }
 
+// 【補足】MCP クライアント一覧から、接続済み件数・総数・未接続（接続中）サーバー名を集計する。
 function snapshotMcpConnection(
   clients: Map<string, McpClient>,
 ): McpConnectionSnapshot {
@@ -78,6 +84,8 @@ export function useResumeStatus(active: boolean): string {
     null,
   );
 
+  // 【補足】active になるたびに前回の集計を消し、再開中だけ McpClientUpdate を購読する。
+  // クライアントが 1 つもなければ MCP 部分は表示しない（null）。
   useEffect(() => {
     setMcpSnapshot(null);
     if (!active) {

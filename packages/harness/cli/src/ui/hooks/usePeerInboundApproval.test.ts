@@ -13,6 +13,17 @@ import { PeerInboundApprovalChoice } from '../components/PeerInboundApprovalDial
 import { usePeerInboundApproval } from './usePeerInboundApproval.js';
 import type { LoadedSettings } from '../../config/settings.js';
 
+// 【補足】このファイルの役割: usePeerInboundApproval.ts（AppContainer.tsx から呼ばれる）の単体テスト。
+// 別の Qwen Code セッション（ピア / peer）から届き、受信ゲート（inbound gate）で保留されたメッセージについて、
+// TUI に承認ダイアログを出し、承認（approve）・拒否（deny）・期限切れ（expire）・取り下げを正しく扱うかを検証する。
+// テスト名の [AC13] [RA8] などは、設計書の受け入れ条件（Acceptance Criteria）やレビュー指摘の番号と思われる【推測】。
+
+// 【補足】core 側のゲート API をすべてモックにする。vi.hoisted で vi.mock より先に生成し、
+// 各テストから mocks.xxx として呼び出し履歴の確認や戻り値の変更ができるようにしている。
+// - setHeldMessageListener: フックがリスナー（保留メッセージ到着時のコールバック）を登録する関数
+// - resolveHeldMessage: ユーザーの判断（approve/deny/expire）をゲートへ返す関数
+// - withdrawHeldMessageClaim: 「このダイアログで確認を引き受けた」状態を返上する関数
+
 const mocks = vi.hoisted(() => ({
   isCrossSessionMessagingEnabled: vi.fn(() => true),
   setHeldMessageListener: vi.fn(),
@@ -27,6 +38,7 @@ vi.mock('@qwen-code/core', async (importOriginal) => {
   return { ...actual, ...mocks };
 });
 
+// 【補足】期限（タイムアウト）解決に使う設定。中身は空なので既定の期限（テストから 300 秒と読み取れる）が使われる。
 const settings = {
   user: { path: '/home/dev/.qwen/settings.json', settings: {} },
   project: { path: '/repo/.qwen/settings.json', settings: {} },
@@ -36,6 +48,8 @@ const settings = {
 
 /** The listener the hook registered with the gate. */
 // フックがゲートに登録したリスナーです。
+// 【補足】setHeldMessageListener のモック呼び出し履歴から、最後に登録された（undefined でない）リスナーを取り出す。
+// テストはこのリスナーを直接呼ぶことで「ゲートが保留メッセージを通知した」状況を再現する。
 function registeredListener(): (request: HeldApprovalRequest) => boolean {
   const calls = mocks.setHeldMessageListener.mock.calls;
   const listener = calls.map(([fn]) => fn).filter(Boolean).at(-1);
@@ -43,6 +57,9 @@ function registeredListener(): (request: HeldApprovalRequest) => boolean {
   return listener as (request: HeldApprovalRequest) => boolean;
 }
 
+// 【補足】保留メッセージの通知（HeldApprovalRequest）を作るテストデータ生成関数。
+// AbortController を一緒に返すので、controller.abort() で「ゲート側が要求を取り下げた」ことを再現できる。
+// knownPeer はレジストリに登録済みの既知の送信元かどうか。
 function heldRequest(
   id: string,
   controller = new AbortController(),
@@ -68,6 +85,7 @@ function heldRequest(
 }
 
 describe('usePeerInboundApproval', () => {
+  // 【補足】期限切れを検証するためフェイクタイマーを使い、モックの呼び出し履歴と既定の戻り値を毎回リセットする。
   beforeEach(() => {
     vi.useFakeTimers();
     for (const mock of Object.values(mocks)) mock.mockClear();
@@ -77,6 +95,7 @@ describe('usePeerInboundApproval', () => {
 
   afterEach(() => vi.useRealTimers());
 
+  // 【補足】リスナーに保留メッセージが届くと、ダイアログ表示用の状態（peerInboundApprovalRequest）が立つこと。
   it('raises a request for a held message', async () => {
     const { result } = await renderHook(() => usePeerInboundApproval({ settings, canPrompt: true }));
     const { request } = heldRequest('abc');
@@ -113,6 +132,7 @@ describe('usePeerInboundApproval', () => {
     expect(result.current.peerInboundApprovalRequest?.id).toBe('first');
   });
 
+  // 【補足】1 件目に回答した後は、次の保留メッセージを引き受けられる（true を返す）こと。
   it('accepts a new request once the first is answered', async () => {
     const { result } = await renderHook(() => usePeerInboundApproval({ settings, canPrompt: true }));
     act(() => registeredListener()(heldRequest('first').request));
@@ -130,6 +150,7 @@ describe('usePeerInboundApproval', () => {
     expect(asked).toBe(true);
   });
 
+  // 【補足】承認・拒否の選択が resolveHeldMessage に正しく伝わり、回答後はダイアログが閉じること。
   it('[AC2] resolves the message on approve and on deny', async () => {
     const { result } = await renderHook(() => usePeerInboundApproval({ settings, canPrompt: true }));
 
@@ -155,6 +176,8 @@ describe('usePeerInboundApproval', () => {
   // nobody was there, where `denied` says a human considered it and refused.
   // [AC11] 期限切れは独立した結果です。
   // expired は確認する人がいなかったことを、denied は人が内容を確認して拒否したことを、送信側のモデルに伝えます。
+  // 【補足】299 秒時点ではまだ期限前、さらに 2 秒進めた（計 301 秒）時点で 'expire' が送られることから、
+  // 既定期限が 300 秒であることを境界値で確認している。
   it('expires an unanswered request on the resolved deadline', async () => {
     const { result } = await renderHook(() => usePeerInboundApproval({ settings, canPrompt: true }));
     act(() => registeredListener()(heldRequest('slow').request));
@@ -167,6 +190,7 @@ describe('usePeerInboundApproval', () => {
     expect(result.current.peerInboundApprovalRequest).toBeNull();
   });
 
+  // 【補足】回答済みなら期限タイマーは解除され、後から 'expire' が二重に送られないこと。
   it('does not expire a request that was already answered', async () => {
     const { result } = await renderHook(() => usePeerInboundApproval({ settings, canPrompt: true }));
     act(() => registeredListener()(heldRequest('quick').request));
@@ -196,6 +220,7 @@ describe('usePeerInboundApproval', () => {
     expect(mocks.resolveHeldMessage).not.toHaveBeenCalled();
   });
 
+  // 【補足】取り下げ後は「表示中」の枠が空くので、次の要求を引き受けられること。
   it('accepts a new request after a withdrawal', async () => {
     const { result } = await renderHook(() => usePeerInboundApproval({ settings, canPrompt: true }));
     const { request, controller } = heldRequest('withdrawn');
@@ -206,6 +231,7 @@ describe('usePeerInboundApproval', () => {
     expect(result.current.peerInboundApprovalRequest?.id).toBe('next');
   });
 
+  // 【補足】heldCount（保留総数）4 件のうち表示中の 1 件を除いた 3 件が「他に待っている数」として表示されること。
   it('reports how many other messages are waiting', async () => {
     const { result } = await renderHook(() => usePeerInboundApproval({ settings, canPrompt: true }));
     const { request } = heldRequest('busy');
@@ -293,6 +319,8 @@ describe('usePeerInboundApproval', () => {
     expect(mocks.setHeldMessageListener).not.toHaveBeenCalled();
   });
 
+  // 【補足】アンマウント時に setHeldMessageListener(undefined) でリスナー登録を解除すること。
+  // 解除しないと、画面が無いのにゲートが TUI に確認を依頼し続けてしまう。
   it('unregisters on unmount', async () => {
     const { unmount } = await renderHook(() => usePeerInboundApproval({ settings, canPrompt: true }));
     unmount();

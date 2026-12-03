@@ -8,6 +8,20 @@ import React from 'react';
 import { tokenizeMessage } from '@qwen-code/core';
 import type { MessageParams, UiMessageKey } from './types.js';
 import { useI18nService } from './I18nServiceContext.js';
+
+// 【補足】このファイルの役割: 翻訳文の中に React 要素（色付きテキストやリンクなど）を埋め込める
+// コンポーネント <T> を提供する。文字列だけでよい場合は i18n.get(key, params) を使えばよいが、
+// 「{command} を実行してください」の {command} 部分だけ太字にしたい、のように一部を JSX で
+// 差し込みたい場合にこれを使う。index.ts から T として再エクスポートされる。
+//
+// 使用例: <T id="some.key" values={{ count: 3 }} slots={{ command: <Text bold>/help</Text> }} />
+// 処理手順:
+//   1. 現在のロケールのテンプレート文字列（例: "Run {command} to see {count} items"）を取得
+//   2. tokenizeMessage で「テキスト」と「プレースホルダー {name}」のトークン列に分解
+//   3. 各プレースホルダーは slots（React 要素）を優先し、無ければ values（文字列/数値）で置換
+//   4. どちらにも無ければ "{name}" をそのまま表示（翻訳漏れ・引数漏れに気づけるようにするため）
+// 戻り値は配列（React は配列の ReactNode をそのまま描画できる）。slot 要素には key を付けて
+// React の「リストの要素には key が必要」という警告を避けている。
 export function T({
   id,
   values = {},

@@ -9,6 +9,11 @@ import { useReducer, useCallback, useEffect, useRef } from 'react';
 import { useRegisterKeyboardContext } from '../contexts/KeyboardContextRegistry.js';
 import { useRegisterActionHandlers } from '../contexts/ActionHandlerRegistry.js';
 
+// 【補足】このファイルの役割: タブ切り替え式の画面で、左右キーや Tab キーによるタブ移動を扱うヘッドレスフック。
+// 構造は useSelectionList.ts とほぼ同じで、reducer で現在のタブ位置を管理し、タブ変更の通知（onTabChange）は
+// pendingTabChange フラグを介して useEffect で行う（reducer 内では副作用を起こさないため）。
+// 【推測】現時点で本番コードからの呼び出しは見当たらない（ui/components/AskUserDialog.tsx は意図的に使っていないと
+// コメントしている）。汎用部品として残されているものと思われる。
 /**
  * Options for the useTabbedNavigation hook.
  */
@@ -69,6 +74,7 @@ export interface UseTabbedNavigationResult {
   isLastTab: boolean;
 }
 
+// 【補足】reducer の内部状態。pendingTabChange は「onTabChange を呼ぶべき」という予約フラグ。
 interface TabbedNavigationState {
   currentIndex: number;
   tabCount: number;
@@ -76,6 +82,7 @@ interface TabbedNavigationState {
   pendingTabChange: boolean;
 }
 
+// 【補足】reducer のアクション（判別可能なユニオン型。type の値で payload の形が決まる）。
 type TabbedNavigationAction =
   | { type: 'NEXT_TAB' }
   | { type: 'PREV_TAB' }
@@ -86,6 +93,8 @@ type TabbedNavigationAction =
     }
   | { type: 'CLEAR_PENDING' };
 
+// 【補足】タブ位置を更新する reducer。wrapAround=false なら端で止まり、true なら反対側へ回り込む。
+// 位置が変わらない場合は state をそのまま返して、不要な再描画と onTabChange の呼び出しを防ぐ。
 function tabbedNavigationReducer(
   state: TabbedNavigationState,
   action: TabbedNavigationAction,
@@ -127,6 +136,7 @@ function tabbedNavigationReducer(
       return { ...state, currentIndex: index, pendingTabChange: true };
     }
 
+    // 【補足】タブ数などの設定が変わったときに呼ばれ、現在位置を 0〜(tabCount-1) の範囲に収め直す。
     case 'INITIALIZE': {
       const { tabCount, initialIndex, wrapAround } = action.payload;
       const validIndex = Math.max(0, Math.min(initialIndex, tabCount - 1));
@@ -158,7 +168,13 @@ function tabbedNavigationReducer(
  * - Optional wrap-around navigation
  * - Navigation blocking callback (for text input scenarios)
  */
-// 主な機能
+// タブ形式の画面向けに、キーボードでの移動を提供するヘッドレスフック。
+//
+// 主な機能:
+// - 左右の矢印キーによる移動
+// - Tab キーによる移動（任意）
+// - 端から反対側への折り返し（任意）
+// - 移動を禁止するコールバック（テキスト入力中など向け）
 export function useTabbedNavigation({
   tabCount,
   initialIndex = 0,
@@ -176,6 +192,8 @@ export function useTabbedNavigation({
     pendingTabChange: false,
   });
 
+  // 【補足】前回の設定値を ref に覚えておき、実際に変わったときだけ INITIALIZE する。
+  // 初回描画では値が同じなので INITIALIZE は走らず、useReducer の初期値がそのまま使われる。
   const prevTabCountRef = useRef(tabCount);
   const prevInitialIndexRef = useRef(initialIndex);
   const prevWrapAroundRef = useRef(wrapAround);
@@ -203,6 +221,8 @@ export function useTabbedNavigation({
     }
   }, [state.pendingTabChange, state.currentIndex, onTabChange]);
 
+  // 【補足】isNavigationBlocked?.() はオプショナルチェーン付きの関数呼び出しで、
+  // コールバックが未指定（undefined）なら呼ばずに undefined を返す（= ブロックしない）。
   const goToNextTab = useCallback(() => {
     if (isNavigationBlocked?.()) return;
     dispatch({ type: 'NEXT_TAB' });
@@ -236,6 +256,10 @@ export function useTabbedNavigation({
 
   // ─── Tabs Action Handlers (Phase 2, Step 2.9) ───
   // Tabs のアクションハンドラー（第 2 段階、手順 2.9）。
+  // 【補足】'tabs:next' / 'tabs:previous' に対応するキー（左右矢印や Tab）はキーバインド定義側
+  // （ui/key/contextBindings.ts）で決まり、このフックはアクション名だけを扱う。true を返すと処理済みになる。
+  // 【補足】enableArrowNavigation / enableTabKey はコンテキスト登録の可否にしか使われておらず、
+  // どちらか一方だけを false にしても、そのキー種別だけを無効にする分岐はこのフック内にはない。
   useRegisterActionHandlers(
     'Tabs',
     {

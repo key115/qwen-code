@@ -13,6 +13,20 @@ import {
   type BranchPoint,
 } from './branch-points.js';
 
+// 【補足】このファイルの役割: branch-points.ts の単体テスト。
+// 「分岐点（branch point）」とは、セッション記録（ChatRecord の列、親子関係は parentUuid で連結）の中で
+// 会話をフォーク（分岐・複製）してよい安全な位置のこと。条件は「ターンが完全に終わっている」こと:
+//   - そのターンで発行したツール呼び出し（functionCall）がすべて対応する結果（functionResponse）で閉じている
+//   - 最後のツール結果の後に、可視テキストを持つアシスタント応答がちょうど 1 つある
+// 記録側（chatRecordingService.ts）はターン完了時に resolveCompletedTurnBranchCandidateFromRecords() で判定し、
+// 'branch_checkpoint' の system レコードを書く。読み取り側（sessionService.ts など）は resolveBranchPoints() で
+// チェックポイントを記録と同じ規則で再検証し、一致したものだけを信用する。
+// ここでは正常系に加え、ツール呼び出しの未完了・不一致・重複 ID・壊れたペイロードなど、
+// 「分岐点として採用してはいけない」ケースを網羅的に検証する（誤って採用するとフォーク後の会話が壊れるため）。
+
+// 【補足】テスト用の ChatRecord を作るヘルパー。type に応じて provenance（出所: 実ユーザー入力／モデル出力／
+// ツール結果／システム）と message.role（assistant なら 'model'、それ以外は 'user'）を自動で決める。
+// parentUuid で前のレコードとつなぎ、会話のチェーンを表現する。
 function record(
   uuid: string,
   parentUuid: string | null,
@@ -39,6 +53,9 @@ function record(
   };
 }
 
+// 【補足】subtype='branch_checkpoint' の system レコードを作るヘルパー。
+// parentUuid: 直前のレコード、assistantRecordUuid: そのターンの最終応答、
+// startExclusiveRecordUuid: ターン開始の直前レコード（null はトランスクリプト先頭から）。
 function checkpoint(
   uuid: string,
   parentUuid: string,
@@ -56,11 +73,16 @@ function checkpoint(
   };
 }
 
+// 【補足】resolveBranchPoints() は「チェックポイント uuid → 分岐点」の Map を返す。その最初の 1 件だけを取り出す。
 function resolveSingle(records: ChatRecord[]): BranchPoint | undefined {
   return resolveBranchPoints(records).values().next().value;
 }
 
 describe('branch points', () => {
+  // 【補足】Code Mode（モデルが exec ツールでスクリプトを実行し、その中から read_file などを呼ぶ方式）のターン。
+  // 内部で呼ばれたツールの結果は subtype='code_mode_tool_result' として記録されるが、これはモデルが直接発行した
+  // 呼び出しではないので、未対応の結果（孤立したレスポンス）扱いしてはいけない。
+  // 外側の exec 呼び出しと結果が閉じ、最後に 'answer' があれば分岐候補になり、チェックポイントからも復元できる。
   it('creates and recovers checkpoints for turns with internal Code Mode evidence', () => {
     const records = [
       record('calls', null, 'assistant', [
@@ -106,6 +128,7 @@ describe('branch points', () => {
       resolveSingle([...records, checkpoint('c1', 'answer', 'answer')]),
     ).toMatchObject({ checkpointUuid: 'c1', assistantRecordUuid: 'answer' });
   });
+  // 【補足】最も単純な正常系: ユーザー質問 → テキスト応答 → チェックポイント。全フィールドが期待どおりに復元される。
   it('resolves a durable checkpoint for a completed text turn', () => {
     const user = record('u1', null, 'user', [{ text: 'question' }]);
     const assistant = record('a1', 'u1', 'assistant', [{ text: 'answer' }]);
@@ -120,6 +143,8 @@ describe('branch points', () => {
     });
   });
 
+  // 【補足】parts 配列に null が混ざっていても（古い／破損した記録を想定）、それを無視して判定できること。
+  // `as unknown as Part[]` は型チェックを意図的にすり抜けて不正なデータを作るための二段キャスト。
   it('accepts a closed tool loop with null transcript parts', () => {
     const records = [
       record('u1', null, 'user', [{ text: 'question' }]),
@@ -149,6 +174,14 @@ describe('branch points', () => {
     ).toBe('a-final');
   });
 
+  // 【補足】分岐点として拒否すべきパターンの表形式テスト（'$name' に各行の name が入る）:
+  //   - ツール呼び出しに結果が無い（ぶら下がり）
+  //   - 結果の id が呼び出しと一致しない
+  //   - id が無く name だけで、同名の呼び出しが 2 つあり対応が曖昧
+  //   - 呼び出しの無い結果（孤立）
+  //   - ターン内に可視のアシスタント応答が 2 つ
+  //   - 思考（thought）だけで可視テキストの無い応答
+  // いずれもチェックポイントを付けても resolveBranchPoints() は空の Map を返す。
   it.each([
     {
       name: 'a dangling tool call',
@@ -236,6 +269,10 @@ describe('branch points', () => {
     ).toEqual(new Map());
   });
 
+  // 【補足】過去に（クラッシュ等で）結果の無いツール呼び出しが残っていても、それ以降のターンは分岐点になれること。
+  // c1 は区間が先頭から（startExclusive=null）で未完了の 'crashed' 呼び出しを含むため不採用。
+  // 一方 c2 の区間は c1 の後から始まり、閉じたターンなので採用される。
+  // 一度の失敗で以降すべてのフォークが不可能になるのを防ぐための確認。
   it('allows later balanced turns after an earlier dangling call', () => {
     const chain: ChatRecord[] = [
       record('u0', null, 'user', [{ text: 'first' }]),
@@ -255,6 +292,8 @@ describe('branch points', () => {
     expect(points.get('c2')?.assistantRecordUuid).toBe('a2');
   });
 
+  // 【補足】ターン開始時点で前のターンから持ち越した未完了呼び出し（pendingCallsAtStart）と、
+  // 新しいターン内の同名の呼び出しを混同しないこと。新ターンの read_file はその結果で閉じているので候補になる。
   it('keeps carried pending calls separate from calls in the new turn', () => {
     const records = [
       record('u1', 'old-tail', 'user', [{ text: 'continue' }]),
@@ -278,6 +317,7 @@ describe('branch points', () => {
     ).toBe('a1');
   });
 
+  // 【補足】レコード uuid の重複や、同じアシスタント応答を指すチェックポイントの重複は、記録の破損・改ざんとみなして拒否する。
   it('rejects duplicate record and checkpoint identifiers', () => {
     const duplicateRecord = [
       record('duplicate', null, 'user', [{ text: 'question' }]),
@@ -295,6 +335,8 @@ describe('branch points', () => {
     );
   });
 
+  // 【補足】チェックポイント自体の不整合を拒否する: 親が終了レコードでない（切り離されている）、
+  // 存在しない開始境界を参照している、別のアシスタント応答を主張している。
   it.each([
     {
       name: 'detached from its parent',
@@ -314,6 +356,8 @@ describe('branch points', () => {
     expect(resolveBranchPoints([user, assistant, invalid])).toEqual(new Map());
   });
 
+  // 【補足】ペイロードの形式不正を拒否する: 未知のバージョン（v: 2）、空の assistantRecordUuid、文字列でない開始位置。
+  // '%#' はテスト名にケースの番号を入れるプレースホルダー。
   it.each([
     { v: 2, startExclusiveRecordUuid: null, assistantRecordUuid: 'a1' },
     { v: 1, startExclusiveRecordUuid: null, assistantRecordUuid: '' },
@@ -329,6 +373,7 @@ describe('branch points', () => {
     expect(resolveBranchPoints([user, assistant, invalid])).toEqual(new Map());
   });
 
+  // 【補足】c1 の後に c2 が続く連続ターンで、両方が分岐点として Map のキー順（記録順）に返ること。
   it('resolves successive checkpoints without rescanning through a wrapper API', () => {
     const chain = [
       record('u1', null, 'user', [{ text: 'first' }]),

@@ -64,6 +64,16 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 // メモリにある。Harness の再起動後はレコードの元の所有者を通して受領記録を読み、結果を確定できる。
 // ワーカー自体が失われれば確認できないので不明のままとする。テストは同梱の Harness、永続ワーカー、
 // Hook コマンドを実際に終了させ、JDBC の状態と照合する。
+//
+// 【補足】このファイルの役割: 「フック実行中に何かのプロセスが死んだら、フックの実行レコードはどうなるべきか」を
+// 3 パターンで検証する障害注入テスト（FG = Fault Gate）。
+//   1. Harness が死ぬ  → ワーカーは生きていて受領記録（receipt）を持っているので、新しい Harness 経由で結果を確定できる
+//   2. ワーカーが死ぬ  → 受領記録ごと失われるので、結果は「不明（outcome_unknown）」のまま。Session は閉じさせない
+//   3. フックのコマンド自体が死ぬ → non_blocking_error として確定し、failClosed によりツールは実行されない
+// 【補足】登場するプロセスの関係: Spring（制御プレーン + Runtime Broker）→ Broker が起動する永続ワーカー（Node.js）
+// → ワーカーが cgroup ユニット内で起動するフックのコマンド（hosted-hook-fault-process.mjs）→ その子プロセス。
+// Harness（Node.js）は LLM との対話を担い、ツール実行前にワーカーへフック実行を依頼する。
+// 兄弟クラス HostedHookCancelFaultGatesIT（キャンセル・タイムアウト）とほぼ同じ起動手順を使う。
 @EnabledOnOs(OS.LINUX)
 class HostedHookFaultGatesIT {
     private static final String PROFILE = "hosted-workspace-files/1";
@@ -93,6 +103,10 @@ class HostedHookFaultGatesIT {
     private JdbcTemplate jdbc;
     private Process harness;
 
+    // 【補足】パターン 1: フック実行中（30 秒保留）に Harness を SIGKILL して再起動する。
+    // 期待: 1) 再起動直後の新規入力は 409 で拒否される 2) フックは最終的に allow を返して終了する
+    //       3) ワーカーも Runtime 世代も変わらない（作り直していない）
+    //       4) Harness の状態ルートを照会すると、元のワーカーの受領記録からレコードが settled に確定する
     @Test
     @Timeout(300)
     void fg13cHarnessKillDuringCommandSettlesFromTheOriginalReceiptOnMySql() throws Exception {
@@ -145,6 +159,7 @@ class HostedHookFaultGatesIT {
         // メモリ内の受領記録からレコードを確定する。同じ状態ルートは接続の確認にも使い、404 ならこの
         // Harness はまだ Session を提供していない。その場合だけ受動的な再接続を要求する。
         HarnessConnector connector = spring.getBean(HarnessConnector.class);
+        // 【補足】ラムダ内から書き換えるため、長さ 1 の配列にしている（Java のラムダは外側のローカル変数を再代入できない）。
         long[] attachedAt = {0};
         waitFor(() -> {
             HarnessSessionRef attach = attachment(connector, session);
@@ -193,6 +208,9 @@ class HostedHookFaultGatesIT {
         assertThat(modelFailure.get()).isNull();
     }
 
+    // 【補足】パターン 2: フックを無期限に保留させ、その間に Runtime ワーカーを SIGKILL する。
+    // 期待: レコードは recovery_blocked / outcome_unknown になり、フックと子プロセスは回収処理で止められ、
+    // Session のクローズは 409 または 503 で拒否される（結果不明のまま閉じると、後から整合性を確認できなくなるため）。
     @Test
     @Timeout(300)
     void fg13cWorkerKillLeavesTheHookUnknownAndKeepsTheSessionOnMySql() throws Exception {
@@ -241,6 +259,9 @@ class HostedHookFaultGatesIT {
         assertThat(modelFailure.get()).isNull();
     }
 
+    // 【補足】パターン 3: hook-solo モード（子プロセスを作らない）でフックのコマンドだけを SIGKILL する。
+    // 期待: レコードは settled・結果 non_blocking_error になり、LLM には "Hook evaluation failed." が返って
+    // proof.txt の内容（PROOF）は渡らない＝ツールはブロックされた。
     @Test
     @Timeout(300)
     void fg13cCommandKillBlocksAndRecordsNonBlockingErrorOnMySql() throws Exception {
@@ -272,6 +293,10 @@ class HostedHookFaultGatesIT {
         assertThat(modelFailure.get()).isNull();
     }
 
+    // 【補足】テスト環境を起動する。holdMs はフィクスチャーが判定を返すまでの待ち時間（"-1" は無期限）、
+    // signalMode はフィクスチャーの動作モード（"default" は子プロセスあり、"hook-solo" は子プロセスなし）。
+    // 手順: cgroup のサブツリー作成 → フィクスチャーのコピー → hooks.json（PreToolUse フック 1 件、failClosed）
+    // → worker.mjs → 偽 LLM → Spring（Broker 内蔵）→ DB にワークスペース登録 → Harness 起動。
     private void boot(String holdMs, String signalMode) throws Exception {
         assertThat(System.getProperty("mysql.url")).as("Hook fault gates require disposable MySQL 8.4")
                 .startsWith("jdbc:mysql:");
@@ -333,6 +358,7 @@ class HostedHookFaultGatesIT {
                         "--qwen.managed-agent.harness.enabled=true",
                         "--qwen.managed-agent.harness.workspace-files-enabled=true",
                         "--qwen.managed-agent.harness.base-url=http://127.0.0.1:" + harnessPort,
+                        // 【補足】Harness への接続先（上）と、Harness 側の起動設定と一致させるトークン・ダイジェスト（下）。
                         "--qwen.managed-agent.harness.token=" + TOKEN,
                         "--qwen.managed-agent.harness.capability-digest=" + CAPABILITY,
                         "--qwen.managed-agent.runtime-broker.enabled=true",
@@ -388,6 +414,8 @@ class HostedHookFaultGatesIT {
                 "input", List.of(Map.of("type", "input_text", "text", prompt))), prompt, 409);
     }
 
+    // 【補足】DB の拡張レコード（domain=hook_execution）から PreToolUse フックの実行レコードを 1 件取得する。
+    // "__plan__" はフック実行計画の管理用レコードなので除外する。
     private JsonNode hookExecution(String session) {
         List<JsonNode> records = HostedGateTestSupport.extensionRecords(jdbc, tenant, session, "hook_execution").stream()
                 .filter(record -> !"__plan__".equals(record.path("hookId").asText()))
@@ -397,6 +425,7 @@ class HostedHookFaultGatesIT {
         return records.getFirst();
     }
 
+    // 【補足】実行レコードの resultRef が指すリソース（ma_resource）から、フック結果（outcome など）の JSON を読む。
     private JsonNode hookResult(String session) throws Exception {
         JsonNode ref = hookExecution(session).path("resultRef");
         assertThat(ref.isNull()).as("hook result ref").isFalse();
@@ -407,9 +436,13 @@ class HostedHookFaultGatesIT {
         return json.readTree(body);
     }
 
+    // 【補足】Harness の内部ルート GET /session/<id>/hooks/operations/<実行ID> でフック実行の状態を照会する。
+    // 内部ルートは接続時に発行されたクライアント ID と Harness の起動 ID で呼び出し元を識別するため、
+    // Spring のコネクターが持つ接続情報（attach）の値をヘッダーに付ける。
     private HttpResponse<String> hookStatus(String session, String executionId, HarnessSessionRef attach) throws Exception {
         var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + harnessPort
                         + "/session/" + session + "/hooks/operations/" + executionId))
+                // 【補足】404 などの失敗応答も呼び出し元で判定するため、ここではステータスを検査せずに返す。
                 .timeout(Duration.ofSeconds(10)).header("Authorization", "Bearer " + TOKEN)
                 .header("X-Qwen-Client-Id", attach.getHarnessClientId())
                 .header("X-Qwen-Harness-Protocol-Version", "1")
@@ -417,11 +450,14 @@ class HostedHookFaultGatesIT {
         return http.send(request, HttpResponse.BodyHandlers.ofString());
     }
 
+    // 【補足】Session の Runtime バインディングの世代番号。ワーカーが作り直されると増えるので、
+    // 「同じワーカーが使い続けられたか」の確認に使う。
     private int generation(String session) {
         return jdbc.queryForObject("SELECT runtime_generation FROM ma_runtime_binding WHERE tenant_id = ? AND isolation_key = ?",
                 Integer.class, tenant, session);
     }
 
+    // 【補足】Harness を SIGKILL で強制終了（終了コード 137 = 128 + 9）し、新しいプロセスとして再起動する。
     private void replaceHarness() throws Exception {
         long original = harness.pid();
         harness.destroyForcibly();
@@ -431,10 +467,12 @@ class HostedHookFaultGatesIT {
         assertThat(harness.pid()).isNotEqualTo(original);
     }
 
+    // 【補足】Harness（qwen CLI の serve）を起動する。HOME は起動ごとに新しく作り、前回の状態を持ち越さない。
     private void startHarness() throws Exception {
         Path home = Files.createDirectory(temporary.resolve("home-" + ++boots));
         Path config = Files.createDirectory(home.resolve(".qwen"));
         String modelUrl = "http://127.0.0.1:" + model.getAddress().getPort() + "/v1";
+        // 【補足】settings.json で OpenAI 互換プロバイダーを選び、接続先を偽 LLM（modelUrl）に向ける。
         json.writeValue(config.resolve("settings.json").toFile(), Map.of("security", Map.of("auth", Map.of("selectedType", "openai")),
                 "telemetry", Map.of("enabled", false), "model", Map.of("name", "hook-fault-fixture"),
                 "modelProviders", Map.of("openai", List.of(Map.of("id", "hook-fault-fixture", "envKey", "OPENAI_API_KEY", "baseUrl", modelUrl)))));
@@ -442,6 +480,7 @@ class HostedHookFaultGatesIT {
                 "--http-bridge", "--hostname", "127.0.0.1", "--port", Integer.toString(harnessPort), "--require-auth",
                 "--no-web", "--workspace", temporary.resolve("decoy").toString(), "--managed-runtime-broker-url",
                 "http://127.0.0.1:" + brokerPort, "--managed-runtime-broker-token", TOKEN)
+                // 【補足】作業ディレクトリは decoy（囮）。拡張が誤ってここで動いても workspace とは区別できる。
                 .directory(temporary.resolve("decoy").toFile()).redirectErrorStream(true)
                 .redirectOutput(temporary.resolve("harness-" + boots + ".log").toFile());
         var env = builder.environment();
@@ -458,11 +497,14 @@ class HostedHookFaultGatesIT {
         waitFor(() -> {
             assertThat(harness.isAlive()).as("Harness log: %s", temporary.resolve("harness-" + boots + ".log")).isTrue();
             assertThat(http.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + harnessPort + "/capabilities"))
+                    // 【補足】/capabilities が 200 を返せば Harness の起動完了とみなす。
                     .timeout(Duration.ofSeconds(2)).header("Authorization", "Bearer " + TOKEN).build(),
                     HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(200);
         });
     }
 
+    // 【補足】偽 LLM。最後の "FG13_..." プロンプトを取り出し、まだツール結果が無ければ read_file(proof.txt) を呼ぶ
+    // （その前に PreToolUse フックが走る）。ツール結果が返ってきたら "FG13_DONE_<プロンプト>" で終える。
     private void modelReply(HttpExchange exchange) throws IOException {
         try {
             JsonNode request = json.readTree(exchange.getRequestBody());
@@ -515,6 +557,7 @@ class HostedHookFaultGatesIT {
         }
     }
 
+    // 【補足】Session のワーカープロセスの PID・起動時刻・OS 起動 ID を、DB と Broker の登録ファイルから組み立てる。
     private JsonNode worker(String session) throws Exception {
         String binding = jdbc.queryForObject("SELECT binding_id FROM ma_runtime_binding WHERE tenant_id = ? AND isolation_key = ?",
                 String.class, tenant, session);
@@ -526,6 +569,8 @@ class HostedHookFaultGatesIT {
                 .put("bootId", handle.path("bootId").asText());
     }
 
+    // 【補足】/proc/<pid>/stat を読み、同じプロセス（OS 起動 ID と起動時刻が一致）がゾンビでなく生きているかを判定する。
+    // PID は再利用され得るので、PID だけでなく起動時刻も比べる。
     private boolean running(JsonNode process) throws Exception {
         if (!Files.readString(Path.of("/proc/sys/kernel/random/boot_id")).strip().equals(process.path("bootId").asText())) {
             return false;
@@ -541,12 +586,15 @@ class HostedHookFaultGatesIT {
         return !"Z".equals(fields[0]) && fields[19].equals(process.path("startTicks").asText());
     }
 
+    // 【補足】プロセスが記録した /proc/self/cgroup の値（"0::/..."）から cgroup のディレクトリを求め、
+    // それがフック用サブツリーの配下にあることを確認する。
     private Path cgroup(JsonNode process) {
         Path path = Path.of("/sys/fs/cgroup" + process.path("cgroup").asText().substring(3));
         assertThat(path).startsWith(hookRoot);
         return path;
     }
 
+    // 【補足】フック用の全ユニットが空（populated 0）であることを確認する。
     private void assertHookUnitsEmpty() throws Exception {
         try (var units = Files.list(hookRoot)) {
             for (Path unit : units.filter(Files::isDirectory).toList()) {
@@ -555,6 +603,7 @@ class HostedHookFaultGatesIT {
         }
     }
 
+    // 【補足】フィクスチャーの証拠ファイル（JSON Lines）から指定種別の行を取り出す（hook.call / hook.child / hook.allow など）。
     private List<JsonNode> events(String kind) throws Exception {
         if (!Files.exists(evidence)) {
             return List.of();
@@ -571,6 +620,7 @@ class HostedHookFaultGatesIT {
 
     private JsonNode api(String method, String path, Object body, String key, int... expected) throws Exception {
         var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
+                // 【補足】trusted-actor-header 設定により、下のテナント／アクターのヘッダーが呼び出し元として扱われる。
                 .timeout(Duration.ofSeconds(60)).header("X-Qwen-Tenant-Id", tenant).header("X-Qwen-Actor-Id", "actor")
                 .header("Content-Type", "application/json").method(method, body == null ? HttpRequest.BodyPublishers.noBody()
                         : HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body)));
@@ -582,6 +632,8 @@ class HostedHookFaultGatesIT {
         return json.readTree(response.body());
     }
 
+    // 【補足】Awaitility で最大 60 秒、アサーションが通るまで繰り返す。接続拒否と DB ロック競合は一時的として無視し、
+    // 偽 LLM の失敗があれば即座に打ち切る。
     private void waitFor(org.junit.jupiter.api.function.Executable assertion) {
         await().atMost(Duration.ofSeconds(60))
                 .ignoreExceptionsMatching(e -> e instanceof java.net.ConnectException
@@ -594,6 +646,8 @@ class HostedHookFaultGatesIT {
                 .untilAsserted(assertion::execute);
     }
 
+    // 【補足】後片付け。assertAll で全手順を必ず実行する。残ったフックの cgroup には cgroup.kill を書いて
+    // 全プロセスを止めてから、ディレクトリを深い順に削除する（空でない cgroup ディレクトリは削除できないため）。
     @AfterEach
     void stop() {
         assertAll(this::saveEvidence,
@@ -640,6 +694,7 @@ class HostedHookFaultGatesIT {
                 }, http::close);
     }
 
+    // 【補足】失敗調査用に、証拠・Harness のログ・DB の状態を target/failsafe-reports 配下へ保存する。
     private void saveEvidence() throws Exception {
         if (temporary == null) {
             return;

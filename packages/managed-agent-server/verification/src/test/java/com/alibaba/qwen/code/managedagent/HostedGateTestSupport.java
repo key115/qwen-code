@@ -459,6 +459,8 @@ public final class HostedGateTestSupport {
         return List.of(
                 "--qwen.managed-agent.tool-publication.enabled=true",
                 "--qwen.managed-agent.tool-publication.oss-endpoint=https://oss-cn-hangzhou.aliyuncs.com",
+                // 【補足】OSS のエンドポイント（上）とリージョン（下）。実際には stubPublicationOss がクライアントを
+                // メモリ上のスタブに置き換えるので、外部へは接続しない。
                 "--qwen.managed-agent.tool-publication.oss-region=cn-hangzhou",
                 "--qwen.managed-agent.tool-publication.oss-bucket=" + bucket,
                 "--qwen.managed-agent.tool-publication.service-base-url=http://127.0.0.1:"

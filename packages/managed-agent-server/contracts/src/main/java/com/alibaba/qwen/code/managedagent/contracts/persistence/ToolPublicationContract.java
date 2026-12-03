@@ -24,7 +24,17 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Set;
 
+// 【補足】このファイルの役割: 「ツール公開（tool publication）」プロトコル managed-tool-publication/1 の
+// メッセージ（JSON）を厳密に検証する契約（contract）クラス。ツール公開とは、ランタイムで実行した
+// Shell / Monitor ツールの出力（標準出力・標準エラーなど）を、管理サーバー側のストレージへ
+// 逐次アップロードして保存する仕組み。内部 API /internal/managed-tool-publications/v1/... で使われる。
+// 主な利用元: persistence/.../ToolPublicationStore（request / grant の検証）、
+// server/.../api/ToolPublicationController、persistence/.../JdbcManagedToolResultStore など。
+// TypeScript 側（packages/cli）にも同じ規則の実装があり、両者が同じ入力を受理・拒否するよう揃えている。
+// 方針: 未知のキーは一切許さない（closed）、数値・ID・ダイジェストの形式と範囲を厳密に確認し、
+// 違反はすべて ContractViolationException（IllegalArgumentException のサブクラス）にする。
 public final class ToolPublicationContract {
+    // 【補足】プロトコル名と版。各メッセージの "publication" フィールドがこれと一致する必要がある。
     public static final String PROTOCOL = "managed-tool-publication/1";
     /** The tool families a capture publication may bind to. Every reserve-path
      * gate must take the family list from here — a second hard-coded copy is
@@ -36,19 +46,29 @@ public final class ToolPublicationContract {
      * contract (#13533, A1). */
     public static final Set<String> PUBLISHABLE_TOOL_NAMES = Set.of(
             "run_shell_command", "monitor");
+    // 【補足】サイズ・個数の上限:
+    //   MAX_BODY_BYTES    … 1 メッセージ（JSON）の最大 64KiB
+    //   MAX_CAPTURE_BYTES … 取得する出力の最大 2TiB（1 << 41）
+    //   PRODUCER_BYTES / ADMISSION_BYTES … メタデータ用に割り当てる固定バイト数（grant で一致を確認）
+    //   MAX_COUNT         … JavaScript の安全な整数の上限（2^53-1）未満。TS 側と数値を正確にやり取りするため
     public static final int MAX_BODY_BYTES = 64 * 1024;
     public static final long MAX_CAPTURE_BYTES = 1L << 41;
     public static final long PRODUCER_BYTES = 2_686_976;
     public static final long ADMISSION_BYTES = 2_097_152;
     public static final long MAX_COUNT = 9_007_199_254_740_990L;
+    // 【補足】重複キー（{"a":1,"a":2}）をエラーにする設定の JSON パーサー。重複キーは実装ごとに
+    // 解釈（先勝ち・後勝ち）が違い、検証をすり抜ける原因になるため拒否する。
     private static final ObjectMapper JSON = new ObjectMapper(JsonFactory.builder()
             .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION).build());
+    // 【補足】binding（公開物とツール実行の紐付け情報）が持つべきキーの完全な集合。
     private static final Set<String> BINDING_KEYS = Set.of("publication",
             "publicationId", "sessionKey", "turnId", "executionCallId",
             "modelCallId", "runtimeBindingId", "reference", "bindingGeneration",
             "captureId", "revision", "captureScope", "capturePolicy", "argsRef",
             "requestDigest", "writerId", "writerGeneration", "activationId",
             "activationEpoch", "intentSequence", "checkpointRef");
+    // 【補足】ツール結果（manifest / page / result）を検証する JSON Schema。クラスロード時に
+    // リソース /contracts/managed-tool-result-v1.schema.json から一度だけ読み込む。
     private static final JsonNode RESULT_SCHEMA = resultSchema();
 
     private ToolPublicationContract() {
@@ -59,6 +79,8 @@ public final class ToolPublicationContract {
         return parse(kind, readJson(bytes));
     }
 
+    // 【補足】kind（binding / request / grant）に応じて検証し、問題なければ複製（deepCopy）を返す。
+    // 複製を返すのは、呼び出し元が後で元の JsonNode を変更しても検証済みの値に影響しないようにするため。
     public static JsonNode parse(String kind, JsonNode value) {
         require(value != null && value.toString().getBytes(StandardCharsets.UTF_8)
                 .length <= MAX_BODY_BYTES, "Publication body is too large");
@@ -71,6 +93,11 @@ public final class ToolPublicationContract {
         return value.deepCopy();
     }
 
+    // 【補足】binding の検証。公開物（publicationId）を、どのセッション・ターン・ツール呼び出し・
+    // ランタイムに紐づけるかを表す。主な確認: スコープキー（tenant/workspace/session）、各種 ID、
+    // ツール引数のダイジェスト（argsDigest / requestDigest は "sha256:<hex>" 形式）、
+    // bindingGeneration（1 以上で long に収まる 10 進数文字列）、取得ポリシー（process_pipes /
+    // complete_required のみ対応）、引数とチェックポイントへの参照（ref）、各種カウンター。
     private static void binding(JsonNode b) {
         closed(b, BINDING_KEYS);
         protocol(b);
@@ -103,6 +130,13 @@ public final class ToolPublicationContract {
         }
     }
 
+    // 【補足】ランタイムからの要求の検証。operation は次のいずれか:
+    //   reserve           … 公開枠の予約。binding と取得予定バイト数を含み、binding の所有者
+    //                       （sessionKey / writerId / writerGeneration）が要求の owner と一致すること
+    //   renew             … 予約の延長
+    //   fence             … 以後の書き込みを締め切る
+    //   close_not_started … 開始しないまま閉じる
+    // owner（writerId と世代）は、古い世代のランタイムからの要求を排除するために使う。
     private static void request(JsonNode r) {
         String op = text(r, "operation");
         if ("reserve".equals(op)) {
@@ -133,6 +167,9 @@ public final class ToolPublicationContract {
         }
     }
 
+    // 【補足】サーバーがランタイムに返す許可（grant）の検証。state が OPEN のときだけ有効期限
+    // （expiresAt、ミリ秒の時刻）を持ち、FENCED / NOT_STARTED では null。メタデータ用の割り当てバイト数が
+    // 定数と一致することも確認する。
     private static void grant(JsonNode g) {
         closed(g, Set.of("publication", "publicationId", "bindingDigest", "state",
                 "expiresAt", "captureBytes", "producerBytes", "admissionBytes"));
@@ -153,6 +190,11 @@ public final class ToolPublicationContract {
                 "Metadata allocation conflicts");
     }
 
+    // 【補足】ツール呼び出しの元のペイロード（{"toolName":..,"input":{..}}、256KiB まで）が binding と整合するか検証する。
+    //   1. ツール名が公開可能なもの（Shell / Monitor）で、入力がそのツールの許可された形であること
+    //   2. ペイロードのバイト列の SHA-256 が binding.requestDigest と一致すること
+    //   3. 入力を正規化（キーをソート、数値を整数化）した JSON の SHA-256 が binding.reference.argsDigest と一致すること
+    // これにより「binding に書かれた呼び出し」と「実際の呼び出し内容」のすり替えを防ぐ。
     public static void requirePayload(JsonNode binding, String payload) {
         binding(binding);
         byte[] bytes = payload.getBytes(StandardCharsets.UTF_8);
@@ -194,6 +236,8 @@ public final class ToolPublicationContract {
                 "Canonical Shell input digest conflicts");
     }
 
+    // 【補足】run_shell_command の入力: command（必須、空文字不可）、timeout（1〜600000 ミリ秒）、
+    // description、is_background、directory（空文字不可）以外のキーは不可。
     private static void requireShellInput(JsonNode input) {
         require(input.has("command") && input.get("command").isTextual()
                 && !input.get("command").textValue().isEmpty(), "Shell command is invalid");
@@ -209,6 +253,8 @@ public final class ToolPublicationContract {
                 && !input.get("directory").textValue().isEmpty(), "Shell directory is invalid");
     }
 
+    // 【補足】monitor ツールの入力: command（必須）、description、max_events（1〜10000）、
+    // idle_timeout_ms（1〜600000）、directory、is_monitor 以外のキーは不可。
     private static void requireMonitorInput(JsonNode input) {
         require(input.has("command") && input.get("command").isTextual()
                 && !input.get("command").textValue().isEmpty(), "Monitor command is invalid");
@@ -250,11 +296,15 @@ public final class ToolPublicationContract {
                 && number.compareTo(BigDecimal.valueOf(maximum)) <= 0, reason);
     }
 
+    // 【補足】binding を検証・正規化した JSON の SHA-256（16 進）。grant の bindingDigest として、
+    // 許可がどの binding に対するものかを示すのに使う。
     public static String bindingDigest(JsonNode binding) {
         return sha256(canonicalText(canonical(parse("binding", binding)))
                 .getBytes(StandardCharsets.UTF_8));
     }
 
+    // 【補足】公開用トークン（256 ビットの乱数を Base64URL・パディングなしで 43 文字にしたもの）を検証し、
+    // その SHA-256 を返す。DB にはトークン自体ではなくハッシュだけを保存する（漏洩時の悪用を防ぐ）【推測】。
     public static String tokenHash(String token) {
         require(token != null && token.matches("[A-Za-z0-9_-]{43}"),
                 "Invalid publication token");
@@ -269,6 +319,8 @@ public final class ToolPublicationContract {
         return readJson(bytes, 0, bytes.length);
     }
 
+    // 【補足】バイト列を厳密に JSON として読む。不正な UTF-8 はエラーにし（置換文字で黙って直さない）、
+    // JSON の後ろに余計なトークンが続く場合もエラーにする（FAIL_ON_TRAILING_TOKENS）。
     public static JsonNode readJson(byte[] bytes, int offset, int length) {
         try {
             String text = StandardCharsets.UTF_8.newDecoder()
@@ -282,11 +334,14 @@ public final class ToolPublicationContract {
         }
     }
 
+    // 【補足】ツール結果のレコード（manifest / page / result のいずれか）を JSON Schema（Draft 2020-12）で検証する。
+    // 全体スキーマの $defs から kind に対応する定義だけを $ref で参照する小さなスキーマを組み立てて使う。
     public static JsonNode parseToolResult(String kind, byte[] bytes, int maxBytes) {
         require(Set.of("manifest", "page", "result").contains(kind)
                 && bytes != null && bytes.length <= maxBytes, "Invalid tool-result record size");
         JsonNode value = readJson(bytes);
         ObjectNode selected = JSON.createObjectNode().put("$schema", "https://json-schema.org/draft/2020-12/schema")
+                // 【補足】例: kind="page" なら {"$ref":"#/$defs/page","$defs":{...全定義...}} というスキーマになる。
                 .put("$ref", "#/$defs/" + kind);
         selected.set("$defs", RESULT_SCHEMA.path("$defs"));
         Schema schema = SchemaRegistry.withDefaultDialect(SpecificationVersion.DRAFT_2020_12).getSchema(selected);
@@ -310,6 +365,9 @@ public final class ToolPublicationContract {
         return DigestUtils.sha256Hex(bytes);
     }
 
+    // 【補足】JSON を正規化する: オブジェクトのキーを辞書順に並べ、数値は整数（long）に揃える。
+    // ダイジェストが表記の違い（キー順や 6e5 と 600000 など）に左右されないようにするため。
+    // 【補足】配列の中身は再帰的に正規化しない（Shell / Monitor の入力に配列がない前提と【推測】）。
     private static JsonNode canonical(JsonNode node) {
         if (!node.isObject()) {
             return node.isNumber() ? JSON.getNodeFactory().numberNode(node.longValue()) : node;
@@ -322,6 +380,9 @@ public final class ToolPublicationContract {
         return result;
     }
 
+    // 【補足】正規化した JSON を、TypeScript の JSON.stringify と同じ文字列表現にする（空白なし、
+    // 制御文字は \b \t \n \f \r か \uXXXX、対になっていないサロゲートも \uXXXX でエスケープ）。
+    // Java と TypeScript で同じダイジェストを得るため、Jackson の出力に頼らず自前で文字列化している。
     private static String canonicalText(JsonNode node) {
         if (node.isTextual()) {
             String value = node.textValue();
@@ -373,6 +434,8 @@ public final class ToolPublicationContract {
         return node.toString();
     }
 
+    // 【補足】別に保存したリソース（ツール引数やチェックポイント）への参照を検証する。
+    // 種類・スキーマ版・サイズ（種類ごとの上限以内）・ダイジェストを確認する。
     private static void ref(JsonNode r, String kind) {
         closed(r, Set.of("resourceId", "kind", "schemaVersion", "byteLength", "digest"));
         id(r.get("resourceId"));
@@ -391,6 +454,7 @@ public final class ToolPublicationContract {
         key.forEach(ToolPublicationContract::id);
     }
 
+    // 【補足】node がオブジェクトで、keys とちょうど同じキーの集合を持つこと（不足も余分も不可）。
     private static void closed(JsonNode node, Set<String> keys) {
         require(node != null && node.isObject() && node.size() == keys.size(),
                 "Invalid publication fields");
@@ -398,6 +462,8 @@ public final class ToolPublicationContract {
                 "Unknown publication field"));
     }
 
+    // 【補足】ID 文字列の検証: 空でない、制御文字（C0 / DEL / C1）を含まない、サロゲートが正しく対になっている、
+    // UTF-8 で 512 バイト以下、Unicode 正規化形式 NFC である（見た目が同じで別のバイト列になる ID を防ぐ）。
     private static String id(JsonNode node) {
         require(node != null && node.isTextual() && !node.textValue().isEmpty(),
                 "Invalid publication ID");
@@ -431,6 +497,8 @@ public final class ToolPublicationContract {
                 && node.textValue().matches("sha256:[0-9a-f]{64}"), "Invalid wire digest");
     }
 
+    // 【補足】1 以上 maximum 以下の整数値であることを確認して long で返す。600000.0 のような
+    // 整数に等しい小数表記も受け付ける（TypeScript 側の JSON.parse 後の値と範囲を揃えるため）。
     private static long count(JsonNode node, long maximum) {
         BigDecimal value = node != null && node.isNumber()
                 && Double.isFinite(node.doubleValue()) ? node.decimalValue() : null;
@@ -441,6 +509,7 @@ public final class ToolPublicationContract {
         return value.longValueExact();
     }
 
+    // 【補足】フィールドを文字列で取り出す。存在しなければ空文字（null を返さない）。
     public static String text(JsonNode node, String key) {
         return node == null ? "" : node.path(key).asText("");
     }
@@ -458,6 +527,7 @@ public final class ToolPublicationContract {
         return text(key, "tenantId") + "/" + text(key, "workspaceId") + "/" + text(key, "sessionId");
     }
 
+    // 【補足】契約違反を表す例外。コンストラクタが private なので、このクラス内（require 等）からしか作れない。
     public static final class ContractViolationException extends IllegalArgumentException {
         private ContractViolationException(String message) {
             super(message);

@@ -15,6 +15,14 @@ import { useUIState } from '../contexts/UIStateContext.js';
 import { persistentState } from '../../utils/persistentState.js';
 import { AppEvent, appEvents, TransientMessageType } from '../../utils/events.js';
 
+// 【補足】このファイルの役割: Ctrl+S で入力中の下書きを一時退避（stash）し、もう一度 Ctrl+S で取り出す機能のフック。
+// Git の stash に似た発想で、書きかけのプロンプトを残したまま別の質問をしたいときに使う。
+// - 呼び出し元: packages/harness/cli/src/ui/contexts/InputStateProvider.tsx（InputPrompt より外側で保持する）。
+//   packages/harness/cli/src/ui/components/InputPrompt.tsx が toggleStash() と、
+//   スラッシュコマンド送信時に markRestorePending()（「終わったら下書きを戻して」の予約）を呼ぶ。
+// - 退避先はメモリ上の 1 枠だけ（ファイルには保存しない）。会話が切り替わると破棄する。
+// - 「一度だけ Ctrl+S を案内する」ヒントの表示済みフラグは persistentState（ディスクに永続化される小さな状態）に保存する。
+
 /**
  * Length thresholds for the one-time stash hint. A draft that peaked above
  * HINT_PEAK_LENGTH and was whittled down below HINT_REMAINING_LENGTH one
@@ -44,6 +52,8 @@ export interface PromptStashState {
   markRestorePending: () => void;
 }
 
+// 【補足】snapshot: 退避中の下書き（テキストとカーソル位置などのスナップショット）。null なら未退避。
+// restorePending: 入力欄が再び有効になったら自動で戻す予約が入っているか。
 interface StashState {
   snapshot: TextBufferSnapshot | null;
   restorePending: boolean;
@@ -68,6 +78,8 @@ const initialStashState: StashState = {
  */
 // snapshot を null と非 null の間で切り替える操作では、必ず restorePending も消す。
 // 予約だけが残ると、次の下書きを退避した直後にその下書きを取り出してしまう。
+// 【補足】各アクションの意味: push=退避、pop=取り出し完了、reset=会話切り替えで破棄、
+// armRestore=自動復元を予約（退避が無ければ無視）、consumeRestore=予約だけ消して退避内容は残す。
 function stashReducer(state: StashState, action: StashAction): StashState {
   switch (action.type) {
     case 'push':
@@ -126,6 +138,9 @@ export function usePromptStash({
   const stateRef = useRef(state);
   stateRef.current = state;
 
+  // 【補足】Ctrl+S の処理。入力欄に文字があれば退避して空にする（push）。空で退避があれば復元する（pop）。
+  // どちらでもなければ noop。一度退避を使ったら案内ヒントはもう不要なので表示済みにする。
+  // `bufferRef.current ?? buffer` は「最新のバッファーがあればそれを、なければ引数の buffer を使う」の意味。
   const toggleStash = useCallback((): StashToggleResult => {
     const live = bufferRef.current ?? buffer;
     if (!isComposerEmpty(live)) {
@@ -148,6 +163,8 @@ export function usePromptStash({
     dispatch({ type: 'armRestore' });
   }, []);
 
+  // 【補足】自動復元の effect。予約があり、入力欄が有効で、入力欄が空なら退避内容を戻す。
+  // 入力欄に既に別の文字があれば、上書きせず予約だけ取り消す（退避内容は次の Ctrl+S で取り出せる）。
   useEffect(() => {
     const { snapshot, restorePending } = state;
     if (!restorePending || !snapshot) return;
@@ -167,6 +184,8 @@ export function usePromptStash({
     }
   }, [state, isInputActive, bufferRef]);
 
+  // 【補足】conversationKey（会話の識別子）が変わった＝別の会話に切り替わったら、古い会話の下書きを持ち越さないよう破棄する。
+  // 初回レンダーでは変化とみなさないよう、前回値を ref で比較している。
   const previousConversationKeyRef = useRef(conversationKey);
   useEffect(() => {
     if (previousConversationKeyRef.current === conversationKey) return;
@@ -174,6 +193,10 @@ export function usePromptStash({
     dispatch({ type: 'reset' });
   }, [conversationKey]);
 
+  // 【補足】一度だけ Ctrl+S を案内するための監視。具体例:
+  //   - 30 文字書いて Backspace で 1 文字ずつ 4 文字まで消した → 「別の質問のために消している」とみなし案内を出す。
+  //   - 30 文字を Ctrl+U で一気に消した → 意図的な破棄とみなし案内しない。
+  // peakLength はこれまでの最大長、previousLength は直前の長さ。空になったら最大長をリセットする。
   const previousLengthRef = useRef(buffer.text.length);
   const peakLengthRef = useRef(buffer.text.length);
   useEffect(() => {
@@ -208,6 +231,7 @@ export function usePromptStash({
     });
   }, [buffer.text]);
 
+  // 【補足】戻り値オブジェクトを useMemo で安定させ、利用側の不要な再描画や依存配列の変化を防ぐ。
   return useMemo(
     () => ({
       hasStash: state.snapshot !== null,

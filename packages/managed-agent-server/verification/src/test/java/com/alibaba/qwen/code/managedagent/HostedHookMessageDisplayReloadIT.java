@@ -52,6 +52,14 @@ import static org.awaitility.Awaitility.await;
 // next model request must not carry the suppressed text.
 // FG13f（#14449）。MessageDisplay のコマンド Hook が応答を抑制した後、Harness を再起動してストア
 // から Session をロードする。モデルへの次のリクエストに抑制したテキストが含まれないことを確認する。
+//
+// 【補足】このファイルの役割: MessageDisplay フック（アシスタントの応答を表示する前に呼ばれるフック）が
+// 「この応答を表示しない（suppressOutput: true）」と判定したとき、その応答テキストが
+//   1. 公開イベント（ma_public_event、クライアントに見える記録）に残らない
+//   2. Harness を再起動して Session をストアから読み直した後も、LLM に送る会話履歴に含まれない
+// ことを検証する統合テスト。抑制したはずの内容が再読み込みで「復活」して LLM に漏れるのを防ぐのが目的。
+// 偽 LLM は 1 ターン目に秘密の文字列 SECRET を返し、フィクスチャー（hosted-hook-fault-process.mjs の
+// hook-suppress モード）がそれを抑制する。2 ターン目の LLM リクエストに SECRET が無いことを確認する。
 @EnabledOnOs(OS.LINUX)
 class HostedHookMessageDisplayReloadIT {
     private static final String PROFILE = "hosted-workspace-files/1";
@@ -83,6 +91,11 @@ class HostedHookMessageDisplayReloadIT {
     private JdbcTemplate jdbc;
     private Process harness;
 
+    // 【補足】各テストの前に環境一式を起動する（@BeforeEach は JUnit 5 の「各テスト前に実行」注釈）。
+    // 1. cgroup v2 のサブツリーを用意し、フィクスチャーをコピーする
+    // 2. MessageDisplay フック 1 件（hook-suppress モード、failClosed=false）の hooks.json と worker.mjs を書く
+    // 3. 偽 LLM を起動し、Spring をポート競合時の再試行付きで起動する（Runtime Broker も Spring に内蔵）
+    // 4. DB にワークスペースとアクセス権を登録し、Harness を起動する
     @BeforeEach
     void boot() throws Exception {
         assertThat(System.getProperty("mysql.url"))
@@ -212,6 +225,11 @@ class HostedHookMessageDisplayReloadIT {
         startHarness();
     }
 
+    // 【補足】手順:
+    //   1. FG13F_TURN1 を送る → 偽 LLM が SECRET を返す → MessageDisplay フックが呼ばれて抑制する → ターン完了
+    //   2. 公開イベントのどの行にも SECRET が含まれないことを DB で確認
+    //   3. Harness を強制終了・再起動（Session はストアから読み直される）
+    //   4. FG13F_TURN2 を送り、その LLM リクエスト（再構築された履歴を含む）に SECRET が無いことを確認
     @Test
     @Timeout(300)
     void fg13fMessageDisplaySuppressionSurvivesReloadOnMySql()
@@ -276,12 +294,15 @@ class HostedHookMessageDisplayReloadIT {
                 String.class, tenant, session, turn);
     }
 
+    // 【補足】Session の公開イベントの data_json をすべて文字列で取得する（SECRET の漏れを検索するため）。
     private List<String> publicRows(String session) {
         return jdbc.queryForList("SELECT data_json FROM ma_public_event"
                 + " WHERE tenant_id = ? AND session_id = ?", String.class,
                 tenant, session);
     }
 
+    // 【補足】偽 LLM。1 ターン目は SECRET を、2 ターン目は "FG13F_DONE" を返す。
+    // 2 ターン目のリクエストに SECRET が含まれていたら、その場でアサーション失敗として modelFailure に記録する。
     private void modelReply(HttpExchange exchange) throws IOException {
         try {
             JsonNode request = json.readTree(exchange.getRequestBody());
@@ -331,6 +352,8 @@ class HostedHookMessageDisplayReloadIT {
         }
     }
 
+    // 【補足】Harness を SIGKILL で強制終了（終了コード 137）し、新しいプロセスとして再起動する。
+    // 新しい Harness は自分のメモリに Session を持たないため、次の入力時にストアから読み直すことになる。
     private void replaceHarness() throws Exception {
         long original = harness.pid();
         harness.destroyForcibly();
@@ -340,6 +363,8 @@ class HostedHookMessageDisplayReloadIT {
         assertThat(harness.pid()).isNotEqualTo(original);
     }
 
+    // 【補足】Harness（qwen CLI の serve）を起動し、/capabilities が 200 を返すまで待つ。
+    // settings.json で偽 LLM を接続先にし、環境変数は必要なものだけを渡す。
     private void startHarness() throws Exception {
         Path home = Files.createDirectory(temporary.resolve("home-" + ++boots));
         Path config = Files.createDirectory(home.resolve(".qwen"));
@@ -392,6 +417,7 @@ class HostedHookMessageDisplayReloadIT {
         });
     }
 
+    // 【補足】フィクスチャーの証拠ファイル（JSON Lines）から指定種別（hook.call / hook.suppress など）の行を取り出す。
     private List<JsonNode> events(String kind) throws Exception {
         if (!Files.exists(evidence)) {
             return List.of();
@@ -410,6 +436,7 @@ class HostedHookMessageDisplayReloadIT {
             int... expected) throws Exception {
         var request = HttpRequest.newBuilder(URI.create(
                 "http://127.0.0.1:" + port + path))
+                // 【補足】trusted-actor-header 設定により、下のテナント／アクターのヘッダーが呼び出し元として扱われる。
                 .timeout(Duration.ofSeconds(10))
                 .header("X-Qwen-Tenant-Id", tenant)
                 .header("X-Qwen-Actor-Id", "actor")
@@ -440,6 +467,9 @@ class HostedHookMessageDisplayReloadIT {
                 }).untilAsserted(assertion::execute);
     }
 
+    // 【補足】後片付け。証拠を保存してから、偽 LLM・Harness・Spring・永続ワーカーを止め、
+    // 残ったフックの cgroup に cgroup.kill を書いてからディレクトリを深い順に削除する。
+    // ここでの失敗は無視する（後片付けの失敗でテスト結果を上書きしないため）。
     @AfterEach
     void stop() {
         saveEvidence();
@@ -489,6 +519,7 @@ class HostedHookMessageDisplayReloadIT {
         http.close();
     }
 
+    // 【補足】失敗調査用に、公開イベント・LLM へのリクエスト・証拠・Harness のログを target/fg13-cases/fg13f/<テナント> に保存する。
     private void saveEvidence() {
         if (jdbc == null) {
             return;

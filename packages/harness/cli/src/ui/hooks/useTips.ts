@@ -8,6 +8,9 @@
 import { useCallback, useState } from 'react';
 import { persistentState } from '../../utils/persistentState.js';
 
+// 【補足】このファイルの役割: 起動時のヘッダー（ui/components/AppHeader.tsx）に表示する「使い方のヒント」を、
+// インストールごとに最大 10 回まで表示するためのフック。表示回数は persistentState
+// （グローバル設定ディレクトリの state.json に保存される永続状態）の tipsShown キーに記録する。
 interface UseTipsResult {
   /** Whether tips are still within the per-install impression budget. */
   // インストールごとのヒントの表示回数に、まだ余裕があるかどうか。
@@ -38,6 +41,8 @@ export function _clearTipsShownForTest(): void {
   tipsCountedThisLaunch = false;
 }
 
+// 【補足】表示回数は初回描画時に一度だけ読み込む（useState の初期化関数）。
+// markShown は 1 回の起動中に 1 回だけ回数を増やす。上限（10 回）に達していれば何もしない。
 export function useTips(): UseTipsResult {
   const [tipsCount] = useState(() => persistentState.get('tipsShown') ?? 0);
 

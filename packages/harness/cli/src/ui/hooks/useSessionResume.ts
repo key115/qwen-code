@@ -34,9 +34,29 @@ import {
   type WorktreeStartupRequest,
 } from '../../utils/worktreeStartupRequest.js';
 
+// 【補足】このファイルの役割: 過去のセッション（会話）を現在の CLI に読み込んで「再開」する処理の中核フック。
+// - 呼び出し元: ui/AppContainer.tsx の useSessionResume({...})。
+// - 戻り値の loadHistoryForResume は useSessionBrowser.ts の onLoadHistory として渡され、
+//   /resume・/continue・セッション一覧からの再開すべてがここを通る。
+// - 起動時の --resume（resumedSessionData）や --worktree 指定（worktreeStartupRequest）も、
+//   ランタイムの準備ができた時点でこのフックが自動的に処理する。
+// 再開では「UI の履歴表示」と「LLM に送るランタイム側のメッセージ列（会話コンテキスト）」の両方を
+// 再開先の内容に置き換える必要があり、さらに統計・トークン数・モデル設定・計画ファイル・worktree なども復元する。
+
+// 【補足】要求された worktree に入れなかったときにユーザーへ表示する警告文（英語の UI 文言）。
+// 「自動入力を一時停止した。新しいプロンプトを送れば現在のディレクトリで続行し、キュー内の入力も再開する。
+// 再試行したければ再起動する。最初の CLI プロンプトをまだ実行したいなら再送信する」という意味。
 const WORKTREE_STARTUP_FAILURE_MESSAGE =
   'The requested worktree could not be entered. Automatic input is paused. Send a new prompt to continue in the current directory and resume queued input, or restart to retry. Resubmit the initial CLI prompt if you still want to run it.';
 
+// 【補足】フックの引数。主なもの:
+// - historyManager: UI の履歴表示を管理するオブジェクト（useHistoryManager.ts）。
+// - requestTranscriptReplacement: 端末に描画済みの古い出力（スクロールバック）を消して描き直す要求。
+// - isRuntimeReady: エージェントのランタイム（Config・クライアント）の初期化が終わったか。
+// - resumedSessionData: 起動時の --resume で読み込んだ再開データ（なければ通常起動）。
+// - replaceMessages: ランタイム側の会話メッセージ列を置き換える関数（localSession.shared.ts の型）。
+// - onProjectResume: 再開先が別プロジェクトのとき、Config ごと作り直して再開する処理（AppContainer から渡される）。
+// - onInitialResumeComplete: 起動時の再開が終わったら成否を通知するコールバック。
 interface UseSessionResumeParams {
   config: Config;
   historyManager: UseHistoryManagerReturn;
@@ -64,13 +84,15 @@ interface UseSessionResumeParams {
   onInitialResumeComplete?: (success: boolean) => void | Promise<void>;
 }
 
+// 【補足】別プロジェクトのセッションを再開するハンドラーの型。成功したら true を返す。
+// 実体は interactiveProjectRuntime.ts 側の処理で、Config を作り直してからそのプロジェクトで再開する。
 export type ProjectResumeHandler = (
   data: SessionResumeData,
   options: SessionResumeOptions,
 ) => Promise<boolean>;
 
 export interface SessionResumeOptions {
-  /** 浏览器选择会话时也必须在恢复事务内完成 Worktree 切换。 */
+  /** 浏览器选择会话时也必须在恢复事务内完成 Worktree 切换。 （セッションブラウザーで選んだ場合も、worktree への切り替えは再開処理の一連の流れ（トランザクション）の中で完了させなければならない。） */
   worktreeStartupRequest?: WorktreeStartupRequest;
   /**
    * Fire SessionEnd(resume) for the outgoing session right before the
@@ -84,6 +106,7 @@ export interface SessionResumeOptions {
   initialSessionTitle?: string;
 }
 
+// 【補足】警告ログを出すラッパー。ログ出力自体が例外を投げても握りつぶし、再開処理を止めない。
 function logSessionResumeWarning(
   event: string,
   error: unknown,
@@ -97,6 +120,7 @@ function logSessionResumeWarning(
   }
 }
 
+// 【補足】ユーザーへのフィードバック（警告・エラー表示）を出すラッパー。表示に失敗したらログに記録するだけにする。
 function emitSessionResumeFeedback(
   severity: 'warning' | 'error',
   message: string,
@@ -114,6 +138,8 @@ function emitSessionResumeFeedback(
   }
 }
 
+// 【補足】UI 履歴に表示されているツール呼び出し（tool_group 内の各ツール）の callId を集める。
+// サブエージェントの実行記録を、どのツール呼び出し（task ツールなど）に紐づけるかの判定に使う。
 function collectVisibleToolCallIds(
   items: readonly HistoryItemWithoutId[],
 ): ReadonlySet<string> {
@@ -131,6 +157,7 @@ function collectVisibleToolCallIds(
   return visibleToolCallIds;
 }
 
+// 【補足】次の 2 関数は、ログ用に「種類:件数」の要約文字列（例: "user:3,assistant:5"）を作るだけの補助関数。
 function summarizeMessageTypes(messages: readonly Message[]): string {
   const counts = new Map<string, number>();
   for (const message of messages) {
@@ -175,22 +202,30 @@ export function useSessionResume({
   onInitialResumeComplete,
 }: UseSessionResumeParams) {
   // 自动 Prompt/队列也会在首轮 effect 中检查此状态，不能等恢复 effect 才封锁输入。
+  // 自動送信されるプロンプトやキューも最初の effect でこの状態を確認するため、
+  // 再開用の effect が動くのを待ってから入力を止めるのでは遅い。そこで初期値の時点で「再開中」にしておく。
+  // 【補足】useState(() => ...) は初期値を関数で渡す書き方（初回描画時に一度だけ評価される）。
   const [isResuming, setIsResuming] = useState(
     () => resumedSessionData !== undefined,
   );
+  // 【補足】--resume なしで worktree 指定だけがある起動のとき、その適用が終わるまで true。
   const [isApplyingInitialWorktree, setIsApplyingInitialWorktree] = useState(
     () =>
       worktreeStartupRequest !== undefined && resumedSessionData === undefined,
   );
   const worktreeStartupRequestRef = useRef(worktreeStartupRequest);
   const hasAppliedInitialWorktreeRequest = useRef(false);
+  // 【補足】worktree に入れなかった場合に true にし、自動入力（初期プロンプトやキュー）の送信を止める。
+  // 意図しないディレクトリでエージェントが動き出すのを防ぐため。ユーザーが新しいプロンプトを送ると resumeAutomaticInput で解除される。
   const [isAutomaticInputBlocked, setIsAutomaticInputBlocked] = useState(false);
   const resumeAutomaticInput = useCallback(() => {
     setIsAutomaticInputBlocked(false);
   }, []);
+  // 【補足】起動時の再開でプロジェクトの復元が完了するまで true。成功時に false へ戻す。
   const [isRestoringProject, setIsRestoringProject] = useState(
     () => onInitialResumeComplete !== undefined,
   );
+  // 【補足】再開処理の二重実行を防ぐフラグ。state ではなく ref なので、同じ描画内の連続呼び出しでも即座に反映される。
   const resumeInFlightRef = useRef(false);
   // Held in a ref so an inline callback from the caller does not recreate
   // loadHistoryForResume on every render.
@@ -200,6 +235,12 @@ export function useSessionResume({
     onResumedCustomTitleRef.current = onResumedCustomTitle;
   }, [onResumedCustomTitle]);
 
+  // 【補足】UI 履歴に、サブエージェント（task ツールなどで起動された子エージェント）の実行記録を結合する。
+  // 手順:
+  // 1. 履歴に表示されているツール呼び出しの callId を集める。
+  // 2. 各サブエージェント記録を、親のツール呼び出し ID（parentToolUseId）ごとにまとめる（表示されていないものは捨てる）。
+  // 3. tool_group 内の各ツールに、対応する記録のうち最新のものを attachResumedSubagentTrace で付け足す。
+  // これにより、再開後もサブエージェントの進行内容をツール表示の中で確認できる。
   const mergeResumedHistory = useCallback(
     (
       uiHistory: HistoryItemWithoutId[],
@@ -270,6 +311,17 @@ export function useSessionResume({
     requestTranscriptReplacementRef.current = requestTranscriptReplacement;
   });
 
+  // 【補足】再開処理の本体。uiHistory（UI 表示用の履歴）と resumedData（ランタイム用の再開データ）を受け取り、
+  // 成功なら true を返す。おおまかな手順:
+  // 1. ランタイム未準備、または別の再開が実行中なら即座に false（読み込み枠 resumeAttempt は返却）。
+  // 2. 再開先が別プロジェクトなら onProjectResume に丸ごと任せる（必要なら先に SessionEnd フックを発火）。
+  // 3. 統計を再開先のメッセージから復元し、必要なら旧セッションの SessionEnd フックを発火する。
+  // 4. replaceMessages でランタイム側の会話を差し替える。ここが「戻れない地点（コミット）」で、
+  //    以降の失敗は runtimeSwitchCommitted=true として「再開はしたが UI 更新に失敗」と扱う。
+  // 5. worktree 要求の適用、モデル等のランタイム設定の復元、コンテキストのトークン数の再計算、タイトル保存。
+  // 6. サブエージェント記録を読み込み、UI 履歴を一括で入れ替え、端末の古い表示を消す。
+  // 7. 計画ファイルのコピー、worktree 状態の記録を行って true を返す。
+  // finally では必ず読み込み枠の解放・二重実行フラグの解除・isResuming の解除を行う。
   const loadHistoryForResume = useCallback(
     async (
       uiHistory: HistoryItemWithoutId[],
@@ -285,6 +337,7 @@ export function useSessionResume({
       setIsResuming(true);
       let runtimeSwitchCommitted = false;
       try {
+        // 【補足】再開先のプロジェクトルートが現在と違う場合（interactiveProjectRuntime.ts の needsProjectRebuild）。
         if (onProjectResume && needsProjectRebuild(config, resumedData)) {
           if (resumeOptions.endOutgoingSession) {
             await config
@@ -323,6 +376,7 @@ export function useSessionResume({
           `project_root=${config.getProjectRoot()}`,
           `target_dir=${config.getTargetDir()}`,
         );
+        // 【補足】トークン使用量などのセッション統計を、再開先のメッセージ履歴から復元する。
         sessionStatsService.hydrateFromMessages(
           resumedData.sessionId,
           resumedData.messages,
@@ -353,6 +407,10 @@ export function useSessionResume({
         const startupWorktreeRequest = worktreeStartupRequestRef.current;
         const pendingWorktreeRequest =
           resumeOptions.worktreeStartupRequest ?? startupWorktreeRequest;
+        // 【補足】`import('...').型名` は、ファイル先頭で import せずにその場で型だけ参照する TypeScript の書き方。
+        // replaceMessages に渡すオプション。restoreExistingSession=true で「既存セッションの復元」として扱い、
+        // coldResume があれば transcript ファイルから読み直す（コールド再開）。setConfigSessionId=true で
+        // Config のセッション ID も再開先に切り替える。
         const replaceOptions: import('./localSession.shared.js').ReplaceMessagesOptions =
           {
             restoreExistingSession: true,
@@ -363,6 +421,9 @@ export function useSessionResume({
             sourceSessionId: resumedData.sourceSessionId,
             // fork transcript 由 ForkSessionService 一次写入快照；TUI resume 只恢复
             // 内存与备份，不再逐条补写。非 fork 仍按 source != target 决定。
+            // フォークの transcript には ForkSessionService がスナップショットを一括で書き込み済み。
+            // そのため TUI の再開ではメモリ上の状態とバックアップだけを復元し、1 件ずつの書き足しはしない（false）。
+            // フォーク以外は undefined のままにし、従来どおり「元 ID と再開先 ID が異なるか」で判断させる。
             persistFileHistoryToTranscript:
               resumedData.forkTranscriptPath === undefined ? undefined : false,
             copyFileHistoryBackups:
@@ -374,6 +435,9 @@ export function useSessionResume({
             originalCwd: resumedData.originalCwd,
             worktreeSession: resumedData.worktreeSession,
           };
+        // 【補足】transcript の書き込み側（Writer）を取得する途中でファイルのスナップショットが古くなり読み直された場合に、
+        // 読み直した内容を resumedData にも反映させるための仕組み。onRefresh を包み、反映（commit）の際に
+        // replaceOptions と uiHistory も新しい内容で作り直して、メッセージと表示が同じ版から作られるようにしている。
         const resumeBinding = createSessionResumeWriterBinding(
           resumedData,
           config.getSessionArtifactProjectRoot(),
@@ -401,6 +465,8 @@ export function useSessionResume({
         );
         runtimeSwitchCommitted = true;
         // 显式启动请求还可能进入另一个 checkout，先保留 Restore 推导的子目录。
+        // 明示的な起動要求（worktree 指定）によって別のチェックアウトへ移る可能性があるので、
+        // その前に、復元処理（Restore）が導いた worktree 設定を控えておく（後で worktree 状態の記録に使う）。
         const restoredWorktreeSettings = config.getWorktreeSettings();
         onResumedCustomTitleRef.current?.(
           resumedData.customTitle,
@@ -410,6 +476,8 @@ export function useSessionResume({
           '[session.resume] replace_messages.done',
           `target_session=${resumedData.sessionId}`,
         );
+        // 【補足】worktree 要求があれば適用する。失敗しても再開自体は成功扱いにし、自動入力だけを止めて警告を出す。
+        // 起動時の要求を使い切ったら ref を空にして、次の再開で二重に適用しないようにする。
         if (pendingWorktreeRequest) {
           try {
             await applyWorktreeStartupRequest(config, pendingWorktreeRequest);
@@ -432,6 +500,8 @@ export function useSessionResume({
             }
           }
         }
+        // 【補足】再開先で使っていたモデル・推論強度（reasoning effort）などを復元し（utils/resumeModel.ts）、
+        // 直前のプロンプトのトークン数を 0 に戻してから、復元後の内容でコンテキストのトークン数を数え直す。
         await restoreRuntimeConfigFromResumeData(config, resumedData);
         sessionStatsService.setLastPromptTokenCount(0);
         try {
@@ -449,6 +519,8 @@ export function useSessionResume({
           );
         }
 
+        // 【補足】サブエージェントの記録を読み込む。読み込みに失敗しても空配列として続行する（.catch で [] を返す）。
+        // 元 ID と再開先 ID が同じなら現在の transcript パス、フォークなら元セッションのパスから読む。
         const resumedSubagentHistory = await loadResumedSubagentHistory(
           resumedData.worktreeSession?.originalCwd ??
             resumedData.transcriptProjectRoot ??
@@ -501,6 +573,8 @@ export function useSessionResume({
             // 計画をコピーできなくても致命的なエラーにせず、セッションの再開を続ける。
           });
 
+        // 【補足】復元時点と現在の worktree 設定を、セッション成果物の worktree 状態として Config に記録する。
+        // 後で終了時の後始末やセッション一覧の表示に使われる。transcriptReadState は再開時だけの一時データなので削除する。
         const currentWorktreeSettings = config.getWorktreeSettings();
         config.setSessionArtifactWorktreeStates(
           getResumeArtifactWorktreeStates(resumedData, [
@@ -526,6 +600,8 @@ export function useSessionResume({
         );
         return true;
       } catch (error) {
+        // 【補足】ランタイムの切り替え（replaceMessages）が済んだ後の失敗は、セッション自体は切り替わっているので
+        // true（成功）を返し、警告だけ表示する。false を返すと呼び出し側がフォークを削除するなど、状態が食い違ってしまう。
         if (runtimeSwitchCommitted) {
           logSessionResumeWarning(
             '[session.resume] post_commit_refresh_failed',
@@ -573,6 +649,8 @@ export function useSessionResume({
   // Only once startup is no longer held and the client is initialized, though.
   // -p/--prompt-interactive を伴わない -r/--resume による対話的な再開を扱う。
   // 起動の待機が解除され、クライアントが初期化されてから実行する。
+  // 【補足】起動時の --resume を一度だけ処理するためのフラグ。effect は依存値が変わるたびに再実行されるので、
+  // これがないと同じセッションを何度も読み込んでしまう。
   const hasLoadedResumedSession = useRef(false);
   useEffect(() => {
     if (
@@ -602,6 +680,10 @@ export function useSessionResume({
     onInitialResumeComplete,
   ]);
 
+  // 【補足】--resume なしで worktree 指定だけがある起動のときの処理。
+  // 空のメッセージで新規セッションの Writer を作ってから worktree に切り替える。失敗したら自動入力を止めて警告する。
+  // `void (async () => { ... })()` は、useEffect 内で async 処理を走らせるための即時実行関数
+  // （useEffect のコールバック自体は async にできないため）。
   useEffect(() => {
     const pendingWorktreeRequest = worktreeStartupRequestRef.current;
     if (
@@ -618,6 +700,7 @@ export function useSessionResume({
     void (async () => {
       try {
         // 先由编排器创建稳定归属的 Writer，再切换到 Worktree 运行根。
+        // まず制御側（オーケストレーター）で所有者が確定した Writer を作り、その後で worktree の実行ルートへ切り替える。
         await replaceMessages([], config.getSessionId(), {
           restoreExistingSession: false,
         });
@@ -647,6 +730,8 @@ export function useSessionResume({
     resumedSessionData,
   ]);
 
+  // 【補足】isResuming は「再開・初期 worktree 適用・プロジェクト復元のいずれかが進行中」を表し、
+  // 呼び出し側（AppContainer.tsx）はこれが true の間、入力欄やキュー処理を止める。
   return {
     loadHistoryForResume,
     isResuming: isResuming || isApplyingInitialWorktree || isRestoringProject,

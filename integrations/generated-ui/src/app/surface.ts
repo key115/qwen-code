@@ -6,6 +6,17 @@
 import createDOMPurify from 'dompurify';
 import type { InputValues, UiEvent, UiPatch } from './runtime-contract.js';
 
+// 【補足】このファイルの役割: 生成された HTML/CSS を表示する iframe（「描画面」）を管理する ViewSurface。
+// - スクリプトを実行しない iframe（sandbox="allow-same-origin" のみ＋CSP の script-src 'none'）に、
+//   DOMPurify（HTML サニタイザー）で許可タグ/属性だけに絞った HTML を描画する
+// - 要素数・入力数・ID 規則・入力値長などの上限を検証する（../check.ts の readMarkup() はこのルールの近似版）
+// - iframe 内の input/change/click を UiEvent に変換して onEvent で ViewController（controller.ts）へ渡す
+// - Worker が返したパッチを、まず複製した DOM で試し適用して検証し、問題なければ本物に適用する（apply()）
+// - 内容の高さに合わせて iframe の高さを調整する（fit()）
+// 生成 JS はこの iframe 内では一切動かない（Worker 内の QuickJS で動く）。ここはあくまで表示と入力の受け口。
+
+// 【補足】上限値: 要素 512 個、入力コントロール 64 個、入力スナップショット 16,000 バイト、HTML 断片 16,000 文字。
+// TAGS / ATTRS は DOMPurify に渡す許可リスト（ホワイトリスト）。リンク・フォーム・画像・script・イベント属性などは含まれない。
 const MAX_NODES = 512;
 const MAX_INPUTS = 64;
 const MAX_INPUT_BYTES = 16_000;
@@ -31,6 +42,12 @@ const INPUT_TYPES = new Set(['text', 'number', 'range', 'checkbox', 'radio']);
 // Base styles for generated markup. Colors, fonts and radii come from the
 // host's standard MCP App style variables when present, so ordinary elements
 // match the host theme without generated CSS choosing colors.
+//
+// 日本語
+// 生成マークアップ用の基本スタイル。色・フォント・角丸は、ホストが提供する標準の MCP App スタイル変数が
+// あればそれを使う。そのため生成 CSS が色を指定しなくても、通常の要素がホストのテーマ（ライト/ダーク）に合う。
+// 【補足】var(--color-text-primary, CanvasText) のように、ホスト変数が無いときのフォールバックを第 2 引数に持つ。
+// .panel / .grid / .stat / .num / .muted / .danger はモデルが使えるレイアウト用クラス（skills/generated-ui/SKILL.md で案内している）。
 export const VIEW_BASE_STYLE = [
   ':root{color-scheme:light dark;' +
     '--gu-text:var(--color-text-primary,CanvasText);' +
@@ -64,6 +81,8 @@ export const VIEW_BASE_STYLE = [
   'pre{white-space:pre-wrap}svg{max-width:100%;height:auto}',
 ].join('');
 
+// 【補足】iframe の srcdoc に入れる空の HTML。meta の CSP で、スクリプト・外部リソース・フォーム送信・
+// 埋め込み・子フレームをすべて禁止し、インラインの style だけを許す（&#39; は単一引用符のエスケープ）。
 const FRAME_DOCUMENT =
   '<!doctype html><html><head><meta charset="utf-8">' +
   '<meta http-equiv="Content-Security-Policy" content="default-src &#39;none&#39;; ' +
@@ -73,13 +92,20 @@ const FRAME_DOCUMENT =
 
 // The view grows with its content, so the card scrolls with the page instead
 // of nesting a scroll area; the bound only stops runaway layouts.
+//
+// 日本語
+// ビューは内容に合わせて伸びるので、カードの中に入れ子のスクロール領域を作らず、ページと一緒にスクロールする。
+// 上限は暴走したレイアウトを止めるためだけのもの（高さは 80〜3600 px の範囲）。
 export const MIN_VIEW_HEIGHT = 80;
 export const MAX_VIEW_HEIGHT = 3600;
 
 // Only standard style variables with plain values reach the view document.
+// （ビュー文書に渡すのは、単純な値を持つ標準スタイル変数（--color-* / --font-* / --border-radius-*）だけ。
+//  値に ; { } < > \ を含むものは CSS インジェクションの恐れがあるので除外する）
 const STYLE_VARIABLE = /^--(color|font|border-radius)-[a-z0-9-]+$/;
 const STYLE_VALUE = /^[^;{}<>\\]*$/;
 
+// 【補足】ホストから受け取るテーマ情報（main.ts の syncHostContext() が setHostStyle() で渡す）。
 export interface HostStyle {
   theme?: 'light' | 'dark';
   variables?: Record<string, string | undefined>;
@@ -87,6 +113,8 @@ export interface HostStyle {
 
 type Control = HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
 
+// 【補足】apply() の結果。applied = 適用した、superseded = ユーザーの新しい入力を上書きするので丸ごと破棄した、
+// stopped = 既に停止済みで何もしなかった。inputs は結果後の入力スナップショット。
 export type ApplyOutcome =
   | { kind: 'applied'; inputs: InputValues }
   | { kind: 'superseded'; inputs: InputValues }
@@ -101,6 +129,8 @@ export class ViewSurface {
   private hostStyle: HostStyle = {};
   private fittedWidth = 0;
 
+  // 【補足】DOMPurify は iframe の親ウィンドウ（App 側の window）を使って初期化する。
+  // onEvent はユーザー操作の通知先、onError は入力上限超過などの失敗通知先（いずれも main.ts が controller に繋ぐ）。
   constructor(
     private readonly frame: HTMLIFrameElement,
     private readonly onEvent: (event: UiEvent) => void,
@@ -109,6 +139,9 @@ export class ViewSurface {
     this.purify = createDOMPurify(frame.ownerDocument.defaultView!);
   }
 
+  // 【補足】iframe を準備して HTML/CSS を描画し、初期入力値を返す。
+  // srcdoc を設定すると非同期に読み込まれるので、onload で attach() を実行して Promise を resolve する。
+  // 読み込み前に stop() されたら cancelMount で reject する。
   mount(html: string, css: string): Promise<InputValues> {
     this.frame.setAttribute('sandbox', 'allow-same-origin');
     this.frame.referrerPolicy = 'no-referrer';
@@ -131,12 +164,14 @@ export class ViewSurface {
     });
   }
 
-  /** Applies the host theme now and to any document mounted later. */
+  /** Applies the host theme now and to any document mounted later. （ホストのテーマを今すぐ、および後でマウントされる文書にも適用する） */
   setHostStyle(style: HostStyle): void {
     this.hostStyle = style;
     if (this.content) this.applyHostStyle(this.content);
   }
 
+  // 【補足】iframe 文書のルート要素に color-scheme とホストの CSS 変数を設定する。
+  // 既存の "--" で始まる変数をいったん全部消してから、STYLE_VARIABLE/STYLE_VALUE の検査を通った変数だけを入れ直す。
   private applyHostStyle(doc: Document): void {
     const root = doc.documentElement;
     const { theme, variables = {} } = this.hostStyle;
@@ -157,6 +192,10 @@ export class ViewSurface {
     }
   }
 
+  // 【補足】文書に生成 CSS と（サニタイズ・検証済みの）HTML を入れ、高さ調整と各種イベントリスナーを設定する。
+  // イベントは body に 1 つずつ（input/change/click）リスナーを置くイベント委譲で受け、発生元から最も近い
+  // ID 付き要素（click は ID 付き button を優先）を探して UiEvent に変換する。
+  // cleanup には後で外すための処理を保存しておく（stop() や再 attach 時に呼ぶ）。
   attach(doc: Document, html: string, css: string): void {
     this.cleanup?.();
     this.content = doc;
@@ -169,6 +208,11 @@ export class ViewSurface {
     this.fit();
     // Content reflows with width, never with the height fit() writes, so a
     // resize that keeps the width is the frame's own and needs no refit.
+    //
+    // 日本語
+    // 内容は幅に応じて折り返しが変わるが、fit() が書き込む高さでは変わらない。したがって幅が変わらない resize は
+    // fit() 自身が起こしたものであり、再調整は不要（無限ループ防止）。
+    // 【補足】toggle（<details> の開閉）では高さが変わるので再調整する。
     const resize = () => {
       if (this.frame.clientWidth !== this.fittedWidth) this.fit();
     };
@@ -208,18 +252,25 @@ export class ViewSurface {
     };
   }
 
+  // 【補足】HTML 文字列を DOMPurify で許可リストに従って無害化し、DocumentFragment（DOM 断片）として返す。
+  // 初回描画と ui.html パッチの両方で使う。
   private markup(html: string): DocumentFragment {
     if (html.length > MAX_MARKUP)
       throw new Error('Generated markup is too large.');
     const fragment = this.purify.sanitize(html, {
       // Keep the parser root: stripping it clones radios into their own group
       // and clears the original checked state in Chromium. Only children return.
+      // （パーサーのルートである body は残す。外すと Chromium ではラジオボタンが複製されて別グループになり、
+      //   元の checked 状態が消えてしまう。返るのは子要素だけ）
       ALLOWED_TAGS: ['body', ...TAGS],
       ALLOWED_ATTR: ATTRS,
       ALLOW_DATA_ATTR: false,
       ALLOW_ARIA_ATTR: false,
       // Preserve IDs such as "reset". Forms/named-document elements are excluded;
       // the trusted renderer uses explicit references, never named window globals.
+      // （"reset" のような ID を保持する。SANITIZE_DOM は DOM Clobbering（ID 名で window/document のプロパティを
+      //   上書きする攻撃）対策で ID を削るが、form などはそもそも許可していないし、この描画コードは
+      //   名前付きのグローバル参照を使わず明示的な参照だけを使うので、無効にしても安全）
       SANITIZE_DOM: false,
       RETURN_DOM_FRAGMENT: true,
     });
@@ -228,6 +279,9 @@ export class ViewSurface {
     return fragment;
   }
 
+  // 【補足】描画後（およびパッチ 1 件ごと）の DOM を検証する: 要素数・ID の規則と一意性・入力数・
+  // 入力の ID 必須・input type の制限・複数選択 select の禁止・maxlength の上限 2048・option 値の長さ。
+  // 最後に readInputs() を呼んで、入力スナップショットのサイズ上限も確認する。
   private validate(body: HTMLElement): void {
     if (body.querySelectorAll('*').length > MAX_NODES)
       throw new Error('The view contains too many elements.');
@@ -254,11 +308,13 @@ export class ViewSurface {
       ) {
         // An input snapshot carries one value per control, so a multi-select's
         // state cannot be represented.
+        // （入力スナップショットはコントロールごとに 1 つの値しか持てないので、複数選択の状態は表現できない）
         throw new Error('This input type is not supported.');
       }
       if (control.tagName === 'INPUT' || control.tagName === 'TEXTAREA') {
         const field = control as HTMLInputElement | HTMLTextAreaElement;
         // Bound typing without raising a smaller declared maxlength.
+        // （入力できる文字数を制限する。ただし、より小さい maxlength が宣言されていればそれを引き上げない）
         if (field.maxLength < 0 || field.maxLength > 2048)
           field.maxLength = 2048;
       }
@@ -270,6 +326,7 @@ export class ViewSurface {
     this.readInputs(body);
   }
 
+  // 【補足】現在表示中の全入力コントロールの値を読み取る（controller.ts から頻繁に呼ばれる）。
   inputs(): InputValues {
     return this.readInputs(this.content!.body);
   }
@@ -302,6 +359,15 @@ export class ViewSurface {
     return inputs;
   }
 
+  // 【補足】Worker が返したパッチ一式（1 ラウンド分）を適用する。controller.ts の Worker 応答処理から呼ばれる。手順:
+  //   1. 件数・サイズの上限を確認
+  //   2. 現在の body を複製（projected）し、別の空文書に入れて「試し適用」する。select の選択状態は複製で失われるので手動コピー
+  //   3. 試し適用でエラーが出れば例外（本物の DOM は一切変わらない＝全か無か）
+  //   4. inflightInputs（要求送信時の入力）があれば、ユーザーがその後に変えたコントロールを
+  //      このラウンドが上書き・変更・削除するかを調べ、該当すれば派生表示も含めて丸ごと破棄（superseded）
+  //   5. 問題なければ本物の body に同じパッチを適用し、高さを再調整
+  // 例: ユーザーがスライダーを 10→20 に動かした直後に、10 を前提にした古い応答が ui.value でスライダーを 10 に戻そうとした場合、
+  //     その応答はまるごと捨てられ、ユーザーの 20 が保たれる。
   apply(patches: UiPatch[], inflightInputs?: InputValues): ApplyOutcome {
     if (this.stopped) return { kind: 'stopped' };
     if (
@@ -314,9 +380,11 @@ export class ViewSurface {
     const body = this.content!.body;
     const projected = body.cloneNode(true) as HTMLElement;
     // Radio groups normalize only in a document; keep that state isolated.
+    // （ラジオボタンのグループ排他は文書内でしか働かないので、試し適用用の別文書に入れて本物と状態を分離する）
     const preview = body.ownerDocument.implementation.createHTMLDocument();
     preview.body.replaceWith(projected);
     // Input/textarea cloning preserves live state; option selection needs copying.
+    // （input/textarea は複製しても現在の値が保たれるが、option の選択状態は手動でコピーする必要がある）
     for (const select of body.querySelectorAll('select')) {
       const copy = projected.querySelector<HTMLSelectElement>(
         `[id="${select.id}"]`,
@@ -327,12 +395,19 @@ export class ViewSurface {
       if (select.selectedIndex === -1) copy.selectedIndex = -1;
     }
     // Validate the whole round before changing live nodes, preserving input focus.
+    // （本物のノードを変える前にラウンド全体を検証する。失敗時に途中まで変わることがなく、入力中のフォーカスも保たれる）
     this.applyTo(projected, patches);
     if (inflightInputs) {
       const current = this.readInputs(body);
       const next = this.readInputs(projected);
       // HTML/text can change controls beyond the patch target or remove them.
       // Discard the entire stale round, including its derived outputs.
+      //
+      // 日本語
+      // HTML/テキストの更新は、パッチ対象以外のコントロールを変えたり削除したりしうる。
+      // （その場合も含めて）古くなったラウンドは、派生的な出力も含めて丸ごと破棄する。
+      // 【補足】判定条件: 送信後に値が変わったコントロール（before と now が違う）について、
+      //   ui.value で直接書き換えようとしている、または試し適用後の値（next）が今の値と違う → superseded。
       const superseded = Object.entries(current).some(([id, now]) => {
         const before = inflightInputs[id];
         return (
@@ -349,6 +424,9 @@ export class ViewSurface {
     return { kind: 'applied', inputs: this.inputs() };
   }
 
+  // 【補足】パッチを順に 1 件ずつ body に適用し、そのたびに validate() で全体を再検証する。
+  // text は textContent（HTML として解釈しないので安全）、html はサニタイズしてから子要素を置換（要素数上限を事前計算）、
+  // value は入力系要素の値だけを変更する。
   private applyTo(body: HTMLElement, patches: UiPatch[]): void {
     for (const patch of patches) {
       if (
@@ -389,18 +467,25 @@ export class ViewSurface {
     }
   }
 
-  /** Sizes the frame to its content within the view height bounds. */
+  /** Sizes the frame to its content within the view height bounds. （フレームの高さを、上下限の範囲内で内容に合わせる） */
   fit(): void {
     const body = this.content?.body;
     const view = this.content?.defaultView;
     // A hidden or zero-width frame lays its text out one character per line;
     // measuring then would flash a card thousands of pixels tall.
+    // （非表示や幅 0 のフレームではテキストが 1 文字ずつ改行されるので、そのとき測ると
+    //   一瞬だけ数千ピクセルの高さのカードが表示されてしまう。だから測らない）
     if (!body || !view || this.frame.hidden || this.frame.clientWidth === 0)
       return;
     // The root's scroll height never drops below the frame, so measure the
     // body and its margins to let the frame shrink as well as grow. Measure at
     // the minimum height so content sized by the viewport (100vh, height:100%)
     // cannot grow the frame on every fit.
+    //
+    // 日本語
+    // ルート要素の scrollHeight はフレームの高さ未満にはならない（縮められない）ので、body とその余白を測って
+    // 伸びるだけでなく縮むこともできるようにする。また、いったん最小の高さにしてから測ることで、
+    // ビューポート基準で大きさが決まる内容（100vh や height:100%）が fit のたびにフレームを拡大し続けるのを防ぐ。
     this.fittedWidth = this.frame.clientWidth;
     this.frame.style.height = `${MIN_VIEW_HEIGHT}px`;
     const style = view.getComputedStyle(body);
@@ -415,6 +500,8 @@ export class ViewSurface {
     this.frame.style.height = `${height}px`;
   }
 
+  // 【補足】停止処理。マウント待ちを中断し、イベントリスナーを外し、body を inert（操作不可）にする。
+  // 表示内容自体は残るので、停止後もユーザーは最後の結果を見られる。
   stop(): void {
     this.stopped = true;
     this.cancelMount?.();

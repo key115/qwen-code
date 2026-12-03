@@ -10,6 +10,13 @@ import com.aliyun.oss.common.comm.SignVersion;
 import org.apache.commons.lang3.StringUtils;
 
 import java.net.URI;
+// 【補足】このファイルの役割: Alibaba Cloud OSS（Object Storage Service、S3 相当のオブジェクトストレージ）の
+// SDK クライアントを生成・保持する薄いラッパー。ツール公開（tool publication）の成果物を保存する
+// AliyunToolPublicationObjectStore を bucket ごとに作る入口になる。
+// - environment(): server/.../config/AliyunToolPublicationStorageAutoConfiguration から呼ばれる（通常運用）
+// - regional(): server/.../maintenance/MaintenanceObjectStores から呼ばれる（保守用ツール）
+// 認証情報はどちらも環境変数（OSS_ACCESS_KEY_ID 等）から SDK が読み込む。署名は V4。
+// AutoCloseable なので try-with-resources で使え、close() で SDK の接続を解放する。
 public final class AliyunObjectStoreClient implements AutoCloseable {
     private final OSS client;
     public AliyunObjectStoreClient(OSS client) { this.client = client; }
@@ -28,6 +35,10 @@ public final class AliyunObjectStoreClient implements AutoCloseable {
     public void shutdown() { client.shutdown(); }
     @Override
     public void close() { shutdown(); }
+    // 【補足】設定値から OSS クライアントを作る。エンドポイントは
+    // "https://oss-<region>.aliyuncs.com" と完全に一致する形しか許さない（パス・クエリ・user-info も不可）。
+    // 任意のホストを指定できると、認証付きリクエストを想定外のサーバーへ送ってしまうため（設定ミス・改ざん対策）。
+    // bucket は必須チェックだけ行い、実際の bucket 指定は objects(bucket) で行う。
     public static OSS buildOss(ManagedAgentSettings properties, CredentialsProvider credentials) {
         var settings = properties.getToolPublication();
         URI endpoint = URI.create(required(settings.getOssEndpoint(), "OSS endpoint"));

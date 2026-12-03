@@ -10,6 +10,14 @@ import { renderHook } from '../../test-utils/render.js';
 import { useMouse } from './useMouse.js';
 import { useMouseContext } from '../contexts/MouseContext.js';
 
+// 【補足】このファイルの役割: useMouse.ts の単体テスト。
+// useMouse はコンポーネントが端末のマウスイベント（クリック・スクロール等）を受け取るためのフックで、
+// MouseContext（contexts/MouseContext.tsx）の subscribe/unsubscribe にハンドラーを登録・解除する。
+// ScrollProvider.tsx などから使われる。isActive が false の間は購読しないことが重要な仕様。
+
+// 【補足】useMouseContext をモックにし、毎回同じ subscribe/unsubscribe のモック関数を返す。
+// 同じ関数インスタンスを返すので、テスト内で useMouseContext() を呼び直して呼び出し履歴を検証できる。
+
 vi.mock('../contexts/MouseContext.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('../contexts/MouseContext.js')>();
@@ -55,6 +63,8 @@ describe('useMouse', () => {
     expect(unsubscribe).toHaveBeenCalledWith(mockOnMouseEvent);
   });
 
+  // 【補足】isActive が true→false に変わったとき、アンマウントを待たずに購読解除されること。
+  // 非アクティブなダイアログ等がマウスイベントを横取りしないようにするため。
   it('should unsubscribe when isActive becomes false', async () => {
     const { rerender } = await renderHook(
       ({ isActive }: { isActive: boolean }) =>

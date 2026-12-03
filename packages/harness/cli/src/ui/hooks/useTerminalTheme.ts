@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 端末の背景色（明るい/暗い）を監視し、設定 ui.theme が auto のときに
+// 明るいテーマと暗いテーマを自動で切り替えるフック。呼び出し元: ui/AppContainer.tsx の useTerminalTheme(config, requestRender)。
+// 端末の背景色は OSC 11 というエスケープシーケンス（ESC ]11;? ESC \）で問い合わせ、端末が
+// 「rgb:rrrr/gggg/bbbb」形式で返答する。問い合わせと返答の受け渡しは ui/contexts/TerminalContext.tsx が担い、
+// このフックは返答を subscribe で受け取ってテーマを決める。
 import { useEffect, useRef } from 'react';
 import { parseColor } from '../themes/color-utils.js';
 import { themeManager, isAutoThemeSetting } from '../themes/theme-manager.js';
@@ -34,9 +39,12 @@ export function useTerminalTheme(config: Config, requestRender: () => void) {
   // re-apply and re-render on every single poll.
   // 前回決定したテーマ名。
   // NO_COLOR が設定されると themeManager.getThemeName() は実際のテーマを NoColorTheme で隠し、比較が常に不一致になって確認のたびに再適用と再描画が起きるため、そこからは読み直さない。
+  // 【補足】ref に保存するので、値を更新しても再描画は起きない（比較用の記憶として使うだけ）。
   const appliedThemeRef = useRef<string | undefined>(undefined);
 
   useEffect(() => {
+    // 【補足】ユーザーが自動切り替えを明示的に無効にしていれば何もしない。
+    // settings.merged はユーザー設定・ワークスペース設定などを統合した最終的な設定値。
     if (settings.merged.ui.autoThemeSwitching === false) {
       return;
     }
@@ -66,6 +74,8 @@ export function useTerminalTheme(config: Config, requestRender: () => void) {
     // theme blending reads.
     // ユーザーが固定したテーマは上書きしないので定期確認は不要。
     // ただし、/theme を開くなど他の場所から依頼した背景通知でも、混色に使う背景のキャッシュを更新する必要があるため、後続の購読は続ける。
+    // 【補足】auto のときだけ、設定された間隔（秒）ごとに背景色を問い合わせる。
+    // 問い合わせの結果は戻り値ではなく、下で subscribe したハンドラーに非同期で届く。
     const pollIntervalId = isAuto
       ? setInterval(
           () => {
@@ -84,15 +94,21 @@ export function useTerminalTheme(config: Config, requestRender: () => void) {
         );
       if (!match) return;
 
+      // 【補足】各色成分（16 進 1〜4 桁）を #rrggbb 形式に変換する。解析できなければ無視する。
       const hexColor = parseColor(match[1], match[2], match[3]);
       if (!hexColor) return;
 
+      // 【補足】背景色が変わっていれば、Config と themeManager の両方に新しい背景色を記録する
+      // （テーマの混色計算などが参照するため）。
       const backgroundChanged = config.getTerminalBackground() !== hexColor;
       if (backgroundChanged) {
         config.setTerminalBackground(hexColor);
         themeManager.setTerminalBackground(hexColor);
       }
 
+      // 【補足】auto の場合は新しい背景色からテーマを決め直す。前回のテーマ（appliedThemeRef.current）を渡すのは、
+      // 明暗の境界付近で背景色がわずかに揺れたときにテーマが行ったり来たりしないようにするため
+      // （ヒステリシス: 切り替えの閾値に幅を持たせる仕組み）。テーマが変わったら適用して再描画を要求する。
       if (isAuto) {
         const resolved = themeManager.resolveThemeSetting(
           themeSetting,
@@ -120,6 +136,7 @@ export function useTerminalTheme(config: Config, requestRender: () => void) {
 
     subscribe(handleTerminalBackground);
 
+    // 【補足】設定が変わったりアンマウントされたりしたら、定期問い合わせと購読を解除する。
     return () => {
       if (pollIntervalId !== undefined) {
         clearInterval(pollIntervalId);

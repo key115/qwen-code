@@ -20,6 +20,11 @@ import {
   coreEvents,
 } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: useMcpStatus.ts（AppContainer.tsx から呼ばれる）の単体テスト。
+// useMcpStatus は McpClientManager から MCP サーバーの検出状態（discoveryState）・
+// サーバー数・要認証サーバー数を読み取り、coreEvents の McpClientUpdate イベントで再取得する。
+// isMcpReady は「MCP ツールを使える状態か」（サーバー 0 件なら即 true、あれば検出完了で true）。
+// 最後のテストは useMcpAuthHeaderNotice・McpAuthHeaderNotice と組み合わせた結合寄りの検証。
 describe('useMcpStatus', () => {
   let mockConfig: Config;
   let mockMcpClientManager: {
@@ -28,6 +33,8 @@ describe('useMcpStatus', () => {
     getNeedsAuthServerCount: Mock<() => number>;
   };
 
+  // 【補足】各テスト前に「検出未開始・サーバー 0 件・要認証 0 件」の状態にリセットする。
+  // 個々のテストは mockReturnValue で必要な値だけ上書きする。
   beforeEach(() => {
     mockMcpClientManager = {
       getDiscoveryState: vi.fn().mockReturnValue(MCPDiscoveryState.NOT_STARTED),
@@ -41,6 +48,8 @@ describe('useMcpStatus', () => {
     } as unknown as Config;
   });
 
+  // 【補足】フックを実際のコンポーネント内で動かし、最新の戻り値を result.current で読めるようにする自作ヘルパー。
+  // getter にしているのは、再描画後に参照しても常に最新の hookResult が見えるようにするため。
   const renderMcpStatusHook = async (config: Config) => {
     let hookResult: ReturnType<typeof useMcpStatus>;
     function TestComponent({ config }: { config: Config }) {
@@ -57,6 +66,7 @@ describe('useMcpStatus', () => {
     };
   };
 
+  // 【補足】MCP サーバーが 0 件なら検出未開始でも isMcpReady=true（待つものが無い）。
   it('should initialize with correct values (no servers)', async () => {
     const { result } = await renderMcpStatusHook(mockConfig);
 
@@ -66,6 +76,7 @@ describe('useMcpStatus', () => {
     expect(result.current.isMcpReady).toBe(true);
   });
 
+  // 【補足】サーバーがあるのに検出未開始なら、まだ準備できていない（false）。
   it('should initialize with correct values (with servers, not started)', async () => {
     mockMcpClientManager.getMcpServerCount.mockReturnValue(1);
     const { result } = await renderMcpStatusHook(mockConfig);
@@ -83,6 +94,9 @@ describe('useMcpStatus', () => {
     expect(result.current.isMcpReady).toBe(false);
   });
 
+  // 【補足】coreEvents（core パッケージ共通のイベントバス）に McpClientUpdate を発行すると、
+  // フックが McpClientManager の値を読み直して状態が更新されることを確認する。
+  // act() は React の状態更新を同期的に反映させるためのラッパー。
   it('should update state when McpClientUpdate is emitted', async () => {
     mockMcpClientManager.getMcpServerCount.mockReturnValue(1);
     mockMcpClientManager.getNeedsAuthServerCount.mockReturnValue(2);
@@ -111,6 +125,9 @@ describe('useMcpStatus', () => {
     expect(result.current.isMcpReady).toBe(true);
   });
 
+  // 【補足】実際に Ink で描画した端末出力（lastFrame）を見て、要認証件数が 2→1→0 と減るにつれ
+  // ヘッダー通知の文言が更新され、最後は通知が消えることを確認する。
+  // 'frame-anchor' は「通知が消えても描画自体は行われている」ことを確かめる目印。
   it('updates the current notice frame from 2 to 1 to 0 after MCP events', async () => {
     mockMcpClientManager.getNeedsAuthServerCount.mockReturnValue(2);
 

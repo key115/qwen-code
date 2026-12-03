@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: landlock-execution.ts（Landlock をバックエンドにしたサンドボックス実行）の単体テスト。
+// 検証内容は大きく 4 つ:
+// 1. ネイティブ補助バイナリ qwen-landlock-run の配置パス解決（ソース実行／バンドル実行の違い、対応アーキテクチャ）
+// 2. 実行ビットが落ちた同梱バイナリの修復（chmod）と、その失敗時の扱い
+// 3. probeLandlock()（Landlock が使えるかの事前確認）が受け付ける報告形式と、Landlock で守れないポリシーの拒否
+// 4. executeLandlock() がリレー（landlock-relay.js）を正しい引数・最小限の環境変数で起動すること
+// 実際のサンドボックス起動は executeSandboxRelay と ShellExecutionService.executeLaunch をモック／スパイして避けている。
 import * as fs from 'node:fs';
 import {
   chmodSync,
@@ -23,10 +30,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ShellExecutionService } from '../services/shellExecutionService.js';
 import type { ProcessLaunch } from '../services/shellExecutionService.js';
 
+// 【補足】node:fs を「本物の中身をそのまま持つモック」にしている。ESM のモジュール名前空間は通常読み取り専用で
+// vi.spyOn(fs, 'realpathSync') のような差し替えができないため、vi.mock 経由で書き換え可能なオブジェクトにする意図。
 vi.mock('node:fs', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:fs')>()),
 }));
 
+// 【補足】sandbox-execution.js は本物を読み込みつつ、共通のリレー起動処理 executeSandboxRelay をモックに、
+// sandboxAsset（ビルド済みリレースクリプトのパス解決）を固定パスに差し替える。
+// これで executeLandlock が「どんな起動内容を組み立てるか」だけを検査できる。
 const executeSandboxRelay = vi.hoisted(() => vi.fn());
 vi.mock('./sandbox-execution.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./sandbox-execution.js')>()),
@@ -52,6 +64,9 @@ describe('Landlock execution adapter', () => {
     landlockPath?: string;
   };
 
+  // 【補足】各テストの準備: process.platform を 'linux' に見せかけ（macOS 等でもテストできるように）、
+  // 一時ディレクトリに workspace / installation / state を作り、偽の補助バイナリ（中身は 'fixture'）を置く。
+  // policy.landlockPath でその偽バイナリを明示指定している。
   beforeEach(() => {
     vi.restoreAllMocks();
     executeSandboxRelay.mockReset();
@@ -75,6 +90,9 @@ describe('Landlock execution adapter', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  // 【補足】ソース実行時、x64 / arm64 それぞれの補助バイナリのパスが packages/core/vendor/landlock-run/<arch>-linux/ を
+  // 指し、実際にファイルが存在すること（リポジトリに同梱されていること）を確認する。
+  // Linux 以外（darwin）は未対応としてエラーになる。
   it('resolves source and packaged helper locations by target architecture', () => {
     const coreRoot = fileURLToPath(new URL('../../', import.meta.url));
     for (const arch of ['x64', 'arm64'] as const) {
@@ -95,6 +113,10 @@ describe('Landlock execution adapter', () => {
     );
   });
 
+  // 【補足】インストール先のパスにたまたま 'src/sandbox' に似た部分（src/sandbox-review）が含まれていても、
+  // 「ソースから実行中」と誤判定せず、バンドルディレクトリ直下の vendor を指すこと。
+  // vi.resetModules() + vi.doMock() で bundlePaths.js だけを差し替えたうえで landlock-execution.js を読み込み直している
+  // （doMock は vi.mock と違い巻き上げられないので、テストの途中で動的にモックを切り替えられる）。
   it('does not treat an installation ancestor as the source sandbox directory', async () => {
     const bundleRoot = path.join(root, 'src', 'sandbox-review', 'dist');
     vi.resetModules();
@@ -119,6 +141,10 @@ describe('Landlock execution adapter', () => {
   });
 
   it.skipIf(process.platform === 'win32')(
+    // 【補足】一部のリリースでは同梱バイナリの実行ビットが落ちていた（landlock-runner-path.ts のコメント参照）。
+    // 1. ユーザーが明示指定したパス（landlockPath あり）の場合は権限を変更しない（0644 のまま）
+    // 2. 同梱バイナリ（landlockPath なし）の場合だけ 0755 に修復する
+    // realpathSync をスパイして既定パスも偽バイナリに解決させ、executeLaunch はプローブ到達を示すエラーで止めている。
     'restores missing executable bits only on the bundled helper',
     async () => {
       vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');
@@ -143,6 +169,8 @@ describe('Landlock execution adapter', () => {
   );
 
   it.skipIf(process.platform === 'win32')(
+    // 【補足】読み取り専用のインストール等で chmod 自体が失敗した場合は、そのエラーで止まり、
+    // プローブ（executeLaunch）もリレー起動（executeSandboxRelay）も行わないこと。
     'fails before probing when the bundled helper cannot be made executable',
     async () => {
       vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');
@@ -164,6 +192,11 @@ describe('Landlock execution adapter', () => {
     },
   );
 
+  // 【補足】probeLandlock() の 2 段階の確認を検証する:
+  // 1. 機能プローブ（executeLaunch のモック）が {"abi":6,"enforcement":"partial"} を返し、
+  //    ポリシープローブ（executeSandboxRelay のモック）が confirmed・終了コード 0 なら成功し、ABI と enforcement を返す
+  // 2. network: 'closed' は Landlock では守れないので、プローブの前に拒否する
+  // 3. ポリシープローブが unconfirmed・終了コード 1 なら「policy probe failed」で失敗する
   it('accepts only the helper capability report and requires open networking', async () => {
     executeSandboxRelay.mockResolvedValue({
       result: Promise.resolve({
@@ -212,6 +245,9 @@ describe('Landlock execution adapter', () => {
     ).rejects.toThrow('Landlock policy probe failed');
   });
 
+  // 【補足】maskedPaths（サンドボックス内から隠すパス）は Landlock バックエンドでは実現できないため、
+  // 中身が空文字や空白だけでも「指定がある」限り、プローブ・実行ともに起動前に拒否する。
+  // 守れない制約を黙って無視すると、ユーザーは隠したつもりのファイルが見えてしまうため。
   it.each([['/workspace/secret'], [''], ['   ']])(
     'rejects a nonempty mask list before capability probing or launching: %j',
     async (mask) => {
@@ -238,6 +274,17 @@ describe('Landlock execution adapter', () => {
     },
   );
 
+  // 【補足】executeLandlock() が組み立てるリレー起動内容を検証する。executeSandboxRelay のモック内で、
+  // 第 4 引数の createLaunch コールバックを本番と同じ形のコンテキストで呼び出し、返された起動内容を取り出す。
+  // 確認していること:
+  // - 実行ファイルは JS インタープリター（ここでは bun に見せかけたもの）の実パス
+  // - インタープリターのディレクトリが「書き込み禁止にする保護ルート」（第 3 引数）に含まれる
+  // - リレー自体の環境変数は最小限（PATH・LANG・PWD・TERM）。実行対象の env（NODE_OPTIONS など）は混ぜない
+  //   （混ぜるとリレーの Node プロセスに任意のフックを読み込ませられてしまう。実行対象の env はファイル経由で渡る）
+  // - 引数の順序: リレースクリプト、親 PID、状態ファイル、環境変数ファイル、入力ブリッジ、ランナー、
+  //   続いてランナーへの引数（--status-fd 3、ルート全体を読み取り専用、/dev/null・scratch・ワークスペースを書き込み可、
+  //   -- の後に実行するコマンド）
+  // inheritStdin: true なので入力ブリッジとしてもランナーのパスが使われる（同じバイナリが 2 回並ぶ）。
   it('launches the helper through the relay with read and write grants', async () => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');
     const interpreter = path.join(policy.installation, 'bun', 'bin', 'bun');
@@ -267,6 +314,7 @@ describe('Landlock execution adapter', () => {
           stdin: undefined,
           inheritStdin: true,
         });
+        // 【補足】戻り値はこのテストでは使わないので、型チェックを通すために `as never` で何にでも代入可能にしている。
         return {} as never;
       },
     );

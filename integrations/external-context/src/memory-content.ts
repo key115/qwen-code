@@ -4,27 +4,27 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// \u3010\u88dc\u8db3\u3011\u3053\u306e\u30d5\u30a1\u30a4\u30eb\u306e\u5f79\u5272: \u5916\u90e8\u30e1\u30e2\u30ea\u3078\u66f8\u304d\u8fbc\u3080\u5185\u5bb9\uff08context_remember \u30c4\u30fc\u30eb\u306e content\uff09\u306e\u691c\u8a3c\u3068\u3001
-// \u78ba\u8a8d\u30c0\u30a4\u30a2\u30ed\u30b0\u7528\u306e\u5b89\u5168\u306a\u8868\u793a\u5f62\u5f0f\u3078\u306e\u5909\u63db\u3002
-// - isValidMemoryContent(): mcp.ts \u306e\u5165\u529b\u30b9\u30ad\u30fc\u30de\u3068 write-confirmation.ts \u306e\u30d5\u30c3\u30af\u306e\u4e21\u65b9\u3067\u4f7f\u3046
-// - renderMemoryContentForConfirmation(): write-confirmation.ts \u304c\u30e6\u30fc\u30b6\u30fc\u306b\u898b\u305b\u308b\u78ba\u8a8d\u6587\u306e\u751f\u6210\u306b\u4f7f\u3046
-// \u300c\u30e6\u30fc\u30b6\u30fc\u304c\u78ba\u8a8d\u753b\u9762\u3067\u898b\u305f\u5185\u5bb9\u300d\u3068\u300c\u5b9f\u969b\u306b\u4fdd\u5b58\u3055\u308c\u308b\u5185\u5bb9\u300d\u3092\u4e00\u81f4\u3055\u305b\u308b\u3053\u3068\u304c\u4e3b\u306a\u76ee\u7684\u3002
+// 【補足】このファイルの役割: 外部メモリへ書き込む内容（context_remember ツールの content）の検証と、
+// 確認ダイアログ用の安全な表示形式への変換。
+// - isValidMemoryContent(): mcp.ts の入力スキーマと write-confirmation.ts のフックの両方で使う
+// - renderMemoryContentForConfirmation(): write-confirmation.ts がユーザーに見せる確認文の生成に使う
+// 「ユーザーが確認画面で見た内容」と「実際に保存される内容」を一致させることが主な目的。
 
-// \u3010\u88dc\u8db3\u3011\u66f8\u304d\u8fbc\u307f\u5185\u5bb9\u306e\u6700\u5927\u6587\u5b57\u6570\uff08\u30b3\u30fc\u30c9\u30dd\u30a4\u30f3\u30c8\u5358\u4f4d\uff09\u3002
+// 【補足】書き込み内容の最大文字数（コードポイント単位）。
 export const MAX_MEMORY_CONTENT_CHARACTERS = 4000;
 
-// \u3010\u88dc\u8db3\u3011\u6b63\u898f\u8868\u73fe\u306e `u` \u30d5\u30e9\u30b0\u306f Unicode \u30e2\u30fc\u30c9\u3067\u3001\p{...} \u306e Unicode \u30d7\u30ed\u30d1\u30c6\u30a3\u304c\u4f7f\u3048\u308b\u3002
-// NON_CONTENT_CHARACTER: \u7a7a\u767d\uff08White_Space\uff09\u3001\u5236\u5fa1\u6587\u5b57\uff08Cc\uff09\u3001\u66f8\u5f0f\u6587\u5b57\uff08Cf: \u30bc\u30ed\u5e45\u30b9\u30da\u30fc\u30b9\u7b49\uff09\u306e\u3069\u308c\u304b 1 \u6587\u5b57\u3002
-// DISPLAY_ESCAPE_CHARACTER: \u8868\u793a\u6642\u306b\u30a8\u30b9\u30b1\u30fc\u30d7\u3059\u3079\u304d\u6587\u5b57\uff08DEL \u3068 C1 \u5236\u5fa1\u6587\u5b57\u3001\u884c/\u6bb5\u843d\u533a\u5207\u308a U+2028/2029\u3001
-//   \u66f8\u5f0f\u6587\u5b57\uff09\u3002\u3053\u308c\u3089\u306f\u753b\u9762\u4e0a\u3067\u898b\u3048\u306a\u3044\u30fb\u8868\u793a\u3092\u4e71\u3059\u305f\u3081\u3001\u78ba\u8a8d\u753b\u9762\u3067 \uXXXX \u5f62\u5f0f\u306b\u3057\u3066\u53ef\u8996\u5316\u3059\u308b\u3002
+// 【補足】正規表現の `u` フラグは Unicode モードで、\p{...} の Unicode プロパティが使える。
+// NON_CONTENT_CHARACTER: 空白（White_Space）、制御文字（Cc）、書式文字（Cf: ゼロ幅スペース等）のどれか 1 文字。
+// DISPLAY_ESCAPE_CHARACTER: 表示時にエスケープすべき文字（DEL と C1 制御文字、行/段落区切り U+2028/2029、
+//   書式文字）。これらは画面上で見えない・表示を乱すため、確認画面で \uXXXX 形式にして可視化する。
 const NON_CONTENT_CHARACTER = /^[\p{White_Space}\p{Cc}\p{Cf}]$/u;
 const DISPLAY_ESCAPE_CHARACTER = /[\u007f-\u009f\u2028\u2029\p{Cf}]/gu;
 
-// \u3010\u88dc\u8db3\u3011\u66f8\u304d\u8fbc\u307f\u5185\u5bb9\u3068\u3057\u3066\u59a5\u5f53\u304b\u3092\u5224\u5b9a\u3059\u308b\u3002\u6761\u4ef6:
-//   - 4000 \u30b3\u30fc\u30c9\u30dd\u30a4\u30f3\u30c8\u4ee5\u4e0b
-//   - \u5bfe\u306b\u306a\u3063\u3066\u3044\u306a\u3044\u30b5\u30ed\u30b2\u30fc\u30c8\uff08\u4e0d\u6b63\u306a UTF-16\uff09\u3092\u542b\u307e\u306a\u3044\uff08\u5916\u90e8 API \u3067\u6587\u5b57\u5316\u3051\u3084\u62d2\u5426\u306e\u539f\u56e0\u306b\u306a\u308b\uff09
-//   - \u7a7a\u767d\u30fb\u5236\u5fa1\u6587\u5b57\u30fb\u66f8\u5f0f\u6587\u5b57\u4ee5\u5916\u306e\u300c\u76ee\u306b\u898b\u3048\u308b\u6587\u5b57\u300d\u3092\u5c11\u306a\u304f\u3068\u3082 1 \u3064\u542b\u3080
-//     \uff08\u4f8b: \u30bc\u30ed\u5e45\u30b9\u30da\u30fc\u30b9\u3060\u3051\u306e\u6587\u5b57\u5217\u306f\u3001\u78ba\u8a8d\u753b\u9762\u3067\u306f\u7a7a\u306b\u898b\u3048\u308b\u306e\u306b\u4fdd\u5b58\u3055\u308c\u3066\u3057\u307e\u3046\u306e\u3067\u62d2\u5426\uff09
+// 【補足】書き込み内容として妥当かを判定する。条件:
+//   - 4000 コードポイント以下
+//   - 対になっていないサロゲート（不正な UTF-16）を含まない（外部 API で文字化けや拒否の原因になる）
+//   - 空白・制御文字・書式文字以外の「目に見える文字」を少なくとも 1 つ含む
+//     （例: ゼロ幅スペースだけの文字列は、確認画面では空に見えるのに保存されてしまうので拒否）
 export function isValidMemoryContent(value: string): boolean {
   if (
     Array.from(value).length > MAX_MEMORY_CONTENT_CHARACTERS ||
@@ -41,7 +41,7 @@ export function isValidMemoryContent(value: string): boolean {
 // 【補足】確認画面用に、内容を JSON 文字列リテラルとして表示する。
 // JSON.stringify で改行・引用符・C0 制御文字はエスケープされるが、それ以外の不可視文字は残るため、
 // DISPLAY_ESCAPE_CHARACTER に当たる文字を UTF-16 コード単位ごとに \uXXXX へ置き換える。
-// 例: "abc​"（ゼロ幅スペース付き）→ 画面に "abc​" と見え、隠れた文字に気付ける。
+// 例: 末尾にゼロ幅スペース（U+200B）を含む abc → 画面には "abc\u200b" と表示され、隠れた文字に気付ける。
 export function renderMemoryContentForConfirmation(value: string): string {
   return JSON.stringify(value).replace(DISPLAY_ESCAPE_CHARACTER, (character) =>
     character

@@ -141,14 +141,18 @@ describe('Interactive Mode', () => {
       const longPrompt =
         'Dont do anything except returning a 1000 token long paragragh with the <name of the scientist who discovered theory of relativity> at the end to indicate end of response. This is a moderately long sentence.';
 
+      // 【補足】プロンプト文の内容は実モデル用の名残で、実際の応答は偽サーバーが決める
+      // （"history " の繰り返し + Einstein）。type() は 1 文字ずつ入力するヘルパー。
       await type(ptyProcess, longPrompt);
       await type(ptyProcess, '\r');
 
+      // 【補足】応答末尾の目印が見えたら、圧縮対象となる履歴ができたと判断する（大文字小文字は区別しない）。
       const seedCompleted = await rig.waitForText('einstein');
       expect(seedCompleted, 'seed response did not complete').toBe(true);
 
       await type(ptyProcess, '/compress');
       // A small delay to allow React to re-render the command list.
+      // React（Ink）がコマンド候補一覧を再描画できるよう、少しだけ待つ。
       await new Promise((resolve) => setTimeout(resolve, 100));
       await type(ptyProcess, '\r');
 
@@ -163,6 +167,8 @@ describe('Interactive Mode', () => {
     },
   );
 
+  // 【補足】（現在スキップ中）履歴が空のまま /compress すると、圧縮で逆にトークンが増える（token inflation）
+  // ため圧縮されず「Nothing to compress.」と表示されることを確認するケース。偽サーバーを使っていない。
   it.skip('should handle compression failure on token inflation', async () => {
     await rig.setup('interactive-compress-test', {
       settings: SUITE_SETTINGS,
@@ -174,6 +180,7 @@ describe('Interactive Mode', () => {
     ptyProcess.onData((data: string) => (fullOutput += data));
 
     // Wait for the app to be ready
+    // アプリの準備完了を待つ。
     const isReady = await rig.waitForText('Type your message', 25000);
     expect(isReady, 'CLI did not start up in interactive mode correctly').toBe(
       true,
@@ -197,6 +204,8 @@ describe('Interactive Mode', () => {
     expect(compressionFailed).toBe(true);
   });
 
+  // 【補足】`/compress <追加指示>` の引数が、圧縮用 side-query までエンドツーエンドで届き、
+  // 圧縮が成功することを確認する。
   it.skipIf(process.platform === 'win32')(
     'should forward /compress instructions through to the side-query',
     async () => {
@@ -219,6 +228,7 @@ describe('Interactive Mode', () => {
       ).toBe(true);
 
       // Seed history so /compress has material to summarize.
+      // /compress が要約する材料となる履歴を作っておく。
       const seedPrompt =
         'Dont do anything except returning a 1000 token long paragragh with the <name of the scientist who discovered theory of relativity> at the end to indicate end of response. This is a moderately long sentence.';
 
@@ -232,6 +242,13 @@ describe('Interactive Mode', () => {
       // content, but do require the deterministic fixture to reduce tokens.
       // Earlier unit tests cover prompt composition; this pins the end-to-end
       // argument path and a successful compression result.
+      //
+      // 日本語
+      // 後ろに追加指示を付けて /compress を実行する。要約の中身は検証しないが、決まった応答を返す
+      // テスト用フィクスチャでトークンが減ることは必須とする。プロンプトの組み立てはユニットテストで
+      // 検証済みなので、ここでは「引数がエンドツーエンドで渡る経路」と「圧縮が成功する結果」を押さえる。
+      // 【補足】偽サーバーは引数の有無に関係なく同じ要約を返すため、このテストは「引数付きでも
+      // コマンドが壊れず圧縮まで到達する」ことの確認であり、引数の中身が届いたかまでは検査していない。
       await type(ptyProcess, '/compress focus on the scientist mentioned');
       await new Promise((resolve) => setTimeout(resolve, 100));
       await type(ptyProcess, '\r');

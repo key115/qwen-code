@@ -18,6 +18,10 @@ import { useState, useEffect, useRef } from 'react';
 // isActive が無効になったら、経過時間を保持して一時停止する。
 // resetKey が変わると経過時間を 0 に戻す。
 // 戻り値は経過秒数。
+// 【補足】このファイルの役割: 上記フックの定義のみ。呼び出し元は ui/hooks/useLoadingIndicator.ts
+// （モデル応答待ちの経過秒数表示）、ui/components/BtwDialog.tsx など。
+// resetKey は unknown 型（どんな値でもよいが、使う前に型の確認が必要な型。any より安全）で、
+// 値が変わったかどうかの比較（!==）にだけ使う。
 export const useTimer = (isActive: boolean, resetKey: unknown) => {
   const [elapsedTime, setElapsedTime] = useState(0);
   const timerRef = useRef<NodeJS.Timeout | null>(null);
