@@ -11,6 +11,12 @@
  * The input carries `notebook_path`. The judgement is the write-shaped flow
  * shared with Write and Edit (`file-check-flow.ts`); each tool keeps its own
  * entry so every checker is a standalone file.
+ *
+ * 日本語
+ * NotebookEdit ツール（Jupyter ノートブックの編集）の権限チェック。
+ *
+ * 入力は `notebook_path` を持つ。判定は Write・Edit と共通の書き込み型の流れ
+ * （`file-check-flow.ts`）を使う。各ツールは独立したファイルとして自分のエントリーを持つ。
  */
 
 import { checkWriteToolInput, logCheckedPaths } from '../file-check-flow.js';
@@ -21,6 +27,8 @@ import {
   type InternalPathDeps,
 } from '../../filesystem-permissions/internal-path-deps.js';
 
+// 【補足】このファイルの役割: NotebookEdit 用のチェッカーを作る。checker-registry.ts で登録される。
+// 内部パス情報を補い、判定根拠をログに出してから checkWriteToolInput() に委ねる。
 export function createNotebookEditToolChecker(
   deps: InternalPathDeps = qwenInternalPathDeps,
 ): HostToolChecker {
@@ -42,4 +50,5 @@ export function createNotebookEditToolChecker(
     },
   };
 }
+// 【補足】既定の依存で作った共有インスタンス。
 export const notebookEditToolChecker = createNotebookEditToolChecker();

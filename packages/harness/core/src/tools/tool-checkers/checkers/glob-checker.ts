@@ -11,6 +11,12 @@
  * The input carries `pattern` and an optional `path`. The judgement is the
  * read-shaped flow shared with Read and Grep (`file-check-flow.ts`); each tool
  * keeps its own entry so every checker is a standalone file.
+ *
+ * 日本語
+ * Glob ツールの権限チェック。
+ *
+ * 入力は `pattern` と省略可能な `path` を持つ。判定は Read・Grep と共通の読み取り型の流れ
+ * （`file-check-flow.ts`）を使う。各ツールは独立したファイルとして自分のエントリーを持つ。
  */
 
 import { checkReadToolInput, logCheckedPaths } from '../file-check-flow.js';
@@ -27,6 +33,13 @@ import {
   type InternalPathDeps,
 } from '../../filesystem-permissions/internal-path-deps.js';
 
+// 【補足】このファイルの役割: Glob ツールのチェッカーを作る。checker-registry.ts で登録される。
+// 処理の流れ:
+// 1. pattern がネットワーク上の場所（例: Windows の `\\server\share` のような UNC パス）を指し、
+//    かつネットワークパスの制限が有効なら ask（NTLM 資格情報の漏えい対策。utils/pathShape.ts 参照）
+// 2. resolveSearchRoot() で検索の基準ディレクトリを決める（path 未指定ならセッションの検索 cwd、
+//    pattern が絶対パスならそこから導く等）
+// 3. 判定根拠をログに出し、checkReadToolInput() で通常の読み取り判定を行う
 export function createGlobToolChecker(
   getSearchCwd?: () => string,
   internalPaths: InternalPathDeps = qwenInternalPathDeps,
@@ -40,6 +53,8 @@ export function createGlobToolChecker(
       };
       // Glob patterns can name filesystem locations. Grep patterns are content
       // regular expressions, so this check belongs only to Glob.
+      // Glob のパターンはファイルシステム上の場所を指せる。Grep のパターンはファイル内容に対する
+      // 正規表現なので、このチェックは Glob にだけ必要。
       const pattern = stringField(input, 'pattern');
       if (pattern && isNetworkPathEnforced() && isNetworkShapedPath(pattern)) {
         return {
@@ -76,4 +91,5 @@ export function createGlobToolChecker(
   };
 }
 
+// 【補足】既定の依存で作った共有インスタンス。
 export const globToolChecker = createGlobToolChecker();

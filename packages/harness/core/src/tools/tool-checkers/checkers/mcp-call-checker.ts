@@ -11,6 +11,12 @@
  *
  * Rules are re-filtered under the qualified name, the same as the eager
  * checker in `mcp-checker.ts`.
+ *
+ * 日本語
+ * 遅延 MCP ディスパッチャーの権限チェック。このディスパッチャーは 1 つのツール（`mcp_call`）として
+ * 呼ばれ、実際の呼び出し先を入力の中で指定する。
+ *
+ * ルールは、`mcp-checker.ts` の即時（eager）チェッカーと同様に、完全修飾名で絞り直して評価する。
  */
 
 import type { ToolCheckContext } from '../../../permissions/manager/decision/index.js';
@@ -22,18 +28,26 @@ import type {
 import { runLogger } from '../../../utils/runLogger.js';
 import { denyWithoutIdentity, judgeQualified } from './mcp-checker.js';
 
-/** What the lazy dispatcher's check needs to know about the tools on offer. */
+// 【補足】このファイルの役割: MCP（Model Context Protocol、外部ツールサーバーとの接続規格）の
+// ツールを「遅延（lazy）」方式で呼ぶ場合のチェッカー。遅延方式では MCP ツールを 1 つずつモデルに
+// 登録せず、`mcp_call` という単一のツールに `toolName`（例: `mcp__github__create_issue`）を渡して
+// 呼ぶ。そのため権限チェックも入力の toolName を取り出し、mcp-checker.ts の judgeQualified() で
+// 通常の MCP ツールと同じ判定を行う。checker-registry.ts で MCP_CALL_TOOL_NAME に登録される。
+
+/** What the lazy dispatcher's check needs to know about the tools on offer. （遅延ディスパッチャーのチェックが、提供中のツールについて知る必要があること） */
 export interface McpCallCheckerDeps {
-  /** Whether any connected server offers this qualified name. */
+  /** Whether any connected server offers this qualified name. （接続中のどれかのサーバーがこの完全修飾名のツールを提供しているか） */
   isKnownTool(
     qualifiedName: string,
     ctx?: ToolCheckContext<ToolPermissionReason>,
   ): boolean;
+  // 【補足】サーバーの別名（権限ルール照合用）を返す任意のメソッド。メソッド名の後の `?` は
+  // 「実装しなくてもよい」の意味（Java のインターフェースの default メソッドに近い使われ方）。
   getPermissionAliases?(
     serverName: string,
     ctx?: ToolCheckContext<ToolPermissionReason>,
   ): readonly string[];
-  /** Split a qualified name; a missing part means the name is malformed. */
+  /** Split a qualified name; a missing part means the name is malformed. （完全修飾名をサーバー名とツール名に分割する。どちらかが欠けていれば不正な名前） */
   parseQualifiedName(name: string): {
     serverName?: string;
     toolName?: string;
@@ -44,6 +58,15 @@ export interface McpCallCheckerDeps {
  * An unknown name is refused here rather than at execution: this is the earliest
  * point that can tell a typo from a tool the user has not been asked about, and
  * refusing later would mean having shown a prompt for something that cannot run.
+ *
+ * 日本語
+ * 未知の名前は実行時ではなくここで拒否する: タイプミスと「まだユーザーに確認していないツール」を
+ * 区別できる最も早い地点がここであり、後で拒否すると、実行できないものについて確認プロンプトを
+ * 出してしまったことになるため。
+ *
+ * 【補足】判定手順: 1. toolName がなければ deny 2. 接続中サーバーにないツールなら deny
+ * 3. サーバー名/ツール名に分解できなければ deny 4. judgeQualified() で通常の MCP 判定。
+ * 即時実行関数式（IIFE、`(() => {...})()`）で結果を作り、最後にデバッグログを 1 行出す。
  */
 export function createMcpCallToolChecker(
   deps: McpCallCheckerDeps,

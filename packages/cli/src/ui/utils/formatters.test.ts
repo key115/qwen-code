@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: CLI 画面の表示用フォーマット関数（./formatters.ts）のテスト。
+// 相対時刻（"5 minutes ago"）、所要時間（"1h 2m 3s"）、トークン数（"5.4k"）、
+// コンテキスト使用率、時刻ラベルなど、フッターやセッション一覧・統計表示で使う文字列を検証する。
+// 表示が端末幅や実行環境（タイムゾーン・現在時刻）に左右されないよう、時刻は固定して検証している。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   contextUsageLabel,
@@ -17,7 +21,10 @@ import {
 
 describe('formatters', () => {
   describe('formatRelativeTime', () => {
-    const NOW = 1700000000000; // Fixed timestamp for testing
+    const NOW = 1700000000000; // Fixed timestamp for testing （テスト用の固定タイムスタンプ）
+
+    // 【補足】vi.useFakeTimers() + setSystemTime() で Date.now() を NOW に固定する。
+    // 実時刻のままだと実行タイミングで結果が揺れるため。各テスト後に実時計へ戻す。
 
     beforeEach(() => {
       vi.useFakeTimers();
@@ -101,6 +108,11 @@ describe('formatters', () => {
   // (`packages/core/src/utils/formatters.test.ts`); this module only
   // re-exports it. These pin the re-export itself, including the unit
   // rollover that used to differ between the copies.
+  //
+  // 日本語
+  // 実装と全ケース表は core（`packages/core/src/utils/formatters.test.ts`）にあり、
+  // このモジュールは再エクスポートしているだけ。ここでは再エクスポート自体を固定する。
+  // かつて 2 つのコピー間で食い違っていた単位の繰り上がり（例: 1024*1024-1 バイト → "1.0 MB"）も含む。
   describe('formatMemoryUsage', () => {
     it.each([
       [12345, '12.1 KB'],
@@ -164,12 +176,16 @@ describe('formatters', () => {
       // 59.95s and up round to "60.0" at one decimal, which is not a valid
       // sub-minute reading; it should render as the minute it rounds to,
       // matching formatDuration(60000) === '1m'.
+      // 59.95 秒以上は小数 1 桁で "60.0" に丸まり、1 分未満の表示として不正になる。
+      // そのため丸め先の 1 分として描画し、formatDuration(60000) === '1m' と揃える。
       expect(formatDuration(59949)).toBe('59.9s');
       expect(formatDuration(59950)).toBe('1m');
       expect(formatDuration(59999)).toBe('1m');
       expect(formatDuration(59950, { hideTrailingZeros: true })).toBe('1m');
     });
 
+    // 【補足】hideTrailingZeros オプション: 1 分未満の整数秒で末尾の ".0" を省く。
+    // ミリ秒表示や複数単位の表示には影響しないことも確認する。
     describe('with hideTrailingZeros', () => {
       it('drops .0 suffix for whole seconds under a minute', () => {
         expect(formatDuration(5000, { hideTrailingZeros: true })).toBe('5s');
@@ -218,6 +234,8 @@ describe('formatters', () => {
     });
   });
 
+  // 【補足】コンテキストウィンドウの使用率（0〜1 の割合）を百分率文字列にする。
+  // 上限超え（1 より大きい）は具体的な数値ではなく ">100" と表示する。
   describe('formatPercentageUsed', () => {
     it('renders the used fraction with one decimal', () => {
       expect(formatPercentageUsed(0)).toBe('0.0');
@@ -233,6 +251,7 @@ describe('formatters', () => {
     });
   });
 
+  // 【補足】端末の列数に応じてラベルを短くする（狭い端末でフッターが折り返さないように）。
   describe('contextUsageLabel', () => {
     it('uses the full label at 100 columns and wider', () => {
       expect(contextUsageLabel(100)).toBe('% context used');
@@ -249,6 +268,10 @@ describe('formatters', () => {
     // The label is built from the host locale clock, so pin the zone: without
     // this the same instant renders differently on a contributor's machine and
     // on CI.
+    // ラベルはホストのロケール時計から作られるのでタイムゾーンを固定する。固定しないと、
+    // 同じ時刻でも開発者のマシンと CI で表示が変わってしまう。
+    // 【補足】process.env['TZ'] を書き換えると Node の Date のタイムゾーンが変わる。
+    // 他のテストに影響しないよう afterEach で元の値に戻している。
     const originalTz = process.env['TZ'];
 
     beforeEach(() => {

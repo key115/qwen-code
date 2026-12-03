@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: core の Config クラスと CLI のコマンドツリー（commands/index.ts の
+// createCommand()）を組み合わせた結合テスト（integration test）。次を検証する:
+//   - ファイルフィルタリング（.gitignore を尊重するか）・チェックポイント設定が Config に反映されるか
+//   - --help / --version / サブコマンドではルートの起動処理と起動テレメトリーが走らないか
+//   - --permission-mode / --yolo などの権限モード指定が正しく解析・正規化されるか
+// msw（Mock Service Worker）で HTTP 通信を横取りし、外部ネットワークへ出ないようにしている。
 import { createEmptyLoadedSettings } from '@qwen-code/core';
 import {
   afterAll,
@@ -23,6 +29,8 @@ import type { ConfigParameters } from '@qwen-code/core';
 import { Config, DEFAULT_FILE_FILTERING_OPTIONS } from '@qwen-code/core';
 import { setupServer } from 'msw/node';
 
+// 【補足】msw のサーバー。ハンドラーを登録していないので、テスト中の HTTP リクエストは
+// 実ネットワークに出ず msw に捕捉される（未登録リクエストは警告扱い）。
 export const server = setupServer();
 
 // TODO(richieforeman): Consider moving this to test setup globally.
@@ -63,6 +71,8 @@ vi.mock('@qwen-code/core', async () => {
   };
 });
 
+// 【補足】テストごとに一時ディレクトリ（targetDir 用）を作り、API キーをダミー値で環境変数に設定する。
+// vi.stubEnv は process.env を一時的に書き換え、vi.unstubAllEnvs で元に戻す仕組み。
 describe('Configuration Integration Tests', () => {
   let tempDir: string;
 
@@ -79,6 +89,10 @@ describe('Configuration Integration Tests', () => {
     }
   });
 
+  // 【補足】ConfigParameters.fileFiltering の有無・内容に応じて、getFileFilteringRespectGitIgnore()
+  // が既定値（DEFAULT_FILE_FILTERING_OPTIONS）または指定値を返すこと。
+  // この値は、ファイル検索系ツールが .gitignore に書かれたファイルを除外するかどうかに影響する。
+  // it.each に渡したオブジェクトの description が '$description' でテスト名に埋め込まれる。
   describe('File Filtering and Configuration', () => {
     it.each([
       {
@@ -123,6 +137,8 @@ describe('Configuration Integration Tests', () => {
     });
   });
 
+  // 【補足】セキュリティ重視（.gitignore を尊重）と CI/CD（尊重しない）という現実的な 2 パターンで、
+  // 指定値がそのまま反映されることを確認する。
   describe('Real-world Configuration Scenarios', () => {
     it.each([
       {
@@ -153,6 +169,8 @@ describe('Configuration Integration Tests', () => {
     });
   });
 
+  // 【補足】fileCheckpointing: true を渡すと、ファイル編集前のチェックポイント（復元用スナップショット）
+  // 機能が有効になることを確認する。
   describe('File Checkpointing Configuration', () => {
     it('should enable file checkpointing when the setting is true', async () => {
       const configParams: ConfigParameters = {
@@ -172,6 +190,14 @@ describe('Configuration Integration Tests', () => {
     });
   });
 
+  // 【補足】describe 名（中国語）の意味: 「匿名の起動ルート分離」。テスト名「非 root 路由不触发启动上报」は
+  // 「root 以外のルートでは起動レポートを送らない」の意味。
+  // --help / --version / `mcp --help` / 独自に追加した startup-probe サブコマンドを実行したとき、
+  //   1. ルートコマンド本体（handleRootCommand = 対話セッション起動処理）が呼ばれない
+  //   2. 起動イベントのテレメトリー送信（reportCliStartedEvent）が呼ばれない
+  //   3. startup-probe の場合だけ、そのアクションが 1 回呼ばれる
+  // ことを確認する。--help 等は Commander が exitCode 0 の例外を投げて終了するため、catch で受けている。
+  // configureOutput で出力を捨て、テストログがヘルプ文で埋まらないようにしている。
   describe('匿名启动路由隔离', () => {
     it.each([['--help'], ['--version'], ['mcp', '--help'], ['startup-probe']])(
       '非 root 路由不触发启动上报：%j',
@@ -208,8 +234,14 @@ describe('Configuration Integration Tests', () => {
     );
   });
 
+  // 【補足】権限モード（ツール実行時にユーザー確認を求めるかどうかの方針）を指定する CLI 引数の解析テスト。
+  // キャメルケース（acceptEdits / bypassPermissions / dontAsk）もスネークケースに正規化されること、
+  // --yolo と --dangerously-skip-permissions が bypass_permissions の別名として扱われること、
+  // 不正な値はエラーで拒否されることを確認する。
   describe('Permission Mode Integration Tests', () => {
     let createCommand: typeof import('../commands/index.js').createCommand;
+    // 【補足】typeof import('...').X は「そのモジュールの X の型」を取り出す TypeScript の書き方。
+    // 実体は beforeEach で動的 import して代入する（vi.mock の適用後のモジュールを取得するため）。
     let handleRootCommand: typeof import('../startup/rootCommandHandler.js').handleRootCommand;
 
     beforeEach(async () => {
@@ -246,6 +278,9 @@ describe('Configuration Integration Tests', () => {
       return call[0];
     }
 
+    // 【補足】各ケースで process.argv を差し替えてコマンドツリーを実行し、スタブ化した
+    // handleRootCommand に渡された解析結果の permissionMode と prompt（-p の値）を検証する。
+    // finally で argv を必ず元に戻し、他のテストへ影響させない。
     it.each([
       {
         description: 'should parse --permission-mode=accept_edits correctly',
@@ -355,6 +390,7 @@ describe('Configuration Integration Tests', () => {
       }
     });
 
+    // 【補足】不正な --permission-mode の値では、解析（runCommandTree）が例外で失敗すること。
     it.each([
       {
         description: 'should reject invalid permission mode values',

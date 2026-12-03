@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: エクスポート処理の「正規化」段階（./normalize.ts の
+// normalizeSessionData()）のテスト。エクスポートは大きく
+//   1. collect.ts の collectSessionData(): 保存済みチャット記録（ChatRecord）を表示用メッセージに変換
+//   2. normalize.ts の normalizeSessionData(): ツール結果をツール呼び出しに結び付け、使用量
+//      （usageMetadata）を付け替え、diff 等を整形する
+// の 2 段で行われ、その後 HTML/Markdown などの各フォーマッターに渡される。
+// ここでは 2 の段階で、ツール結果の対応付け・トークン使用量の付け替え・シェル出力やファイル diff の
+// 扱い・端末制御文字の無害化が正しく行われることを確認する。
 import { describe, expect, it, vi } from 'vitest';
 import type { ChatRecord, Config } from '@qwen-code/qwen-code-core';
 import { collectSessionData } from './collect.js';
@@ -11,10 +19,16 @@ import { normalizeSessionData } from './normalize.js';
 import type { ExportConfig } from './types.js';
 
 describe('normalizeSessionData', () => {
+  // 【補足】Config のモック。ツールレジストリを返さないので、ツールのタイトル等は
+  // 記録に残った名前から組み立てられる。`as unknown as Config` は必要なメソッドだけの
+  // オブジェクトを Config 型として扱うための二段キャスト。
   const config = {
     getToolRegistry: vi.fn().mockReturnValue(undefined),
   } as unknown as Config;
 
+  // 【補足】code mode（コードを実行してその中から別ツールを呼ぶモード）の内部ツール結果
+  // （subtype: 'code_mode_tool_result'）は外側の呼び出しの「中身」なので、独立したツール呼び出しとして
+  // エクスポートしてはいけない。外側（outer）と直接呼ばれたもの（direct-goal）だけが残ることを確認する。
   it('normalizes outer results without inventing calls for internal evidence', () => {
     const records: ChatRecord[] = [
       { id: 'outer', name: 'exec', provenance: 'execution_output' as const },
@@ -61,6 +75,9 @@ describe('normalizeSessionData', () => {
     ).toEqual(['outer', 'direct-goal']);
   });
 
+  // 【補足】1 つのアシスタント記録は「思考（thought）」と「回答」に分割されて 2 メッセージになる。
+  // トークン使用量は回答側のメッセージに付け、思考側には付けないこと（二重計上しないため）。
+  // parts の並び順（思考が先/後）に依存しないことも検証する。
   it.each(['thought-first', 'thought-last'])(
     'attaches assistant usage to the answer after collection (%s)',
     async (order) => {
@@ -170,6 +187,8 @@ describe('normalizeSessionData', () => {
     },
   );
 
+  // 【補足】回答テキストが無い（思考のみ、または思考 + ツール呼び出し）場合は、
+  // 使用量を思考メッセージに残す。付け先が無いせいで使用量が消えないようにするため。
   it.each([false, true])(
     'keeps usage on thinking when there is no answer (tool call: %s)',
     async (withToolCall) => {
@@ -226,6 +245,7 @@ describe('normalizeSessionData', () => {
     },
   );
 
+  // 【補足】すでに usageMetadata を持っているメッセージは、記録側の値で上書きしないこと。
   it.each(['assistant', 'thinking'])(
     'preserves existing usage on the selected %s message',
     (role) => {
@@ -262,6 +282,10 @@ describe('normalizeSessionData', () => {
     },
   );
 
+  // 【補足】シェルコマンド結果は構造化データ（shell_result: 終了コード・pid・出力ファイル等）として
+  // そのまま rawOutput に残すこと。モデル向けのテキスト（Legacy model-facing text）で置き換えたり、
+  // 空文字や '(empty)' の出力を書き換えたりしない。ツール呼び出し（pending）は結果と結合され
+  // completed になり、メッセージは 1 つにまとまる。%j は it.each で値を JSON 表記するプレースホルダー。
   it.each(['', '(empty)', 'Error: literal stdout\n😀'])(
     'preserves structured shell output and metadata during export: %j',
     (output) => {
@@ -335,6 +359,8 @@ describe('normalizeSessionData', () => {
     },
   );
 
+  // 【補足】巨大な diff はセッション保存時にプレビューへ切り詰められる（truncatedForSession）。
+  // その断片を完全な diff として出すと誤解を招くので、「省略された」旨の文言に置き換えること。
   it('does not export truncated saved-session previews as full diffs', () => {
     const record: ChatRecord = {
       uuid: 'tool-1',
@@ -392,6 +418,8 @@ describe('normalizeSessionData', () => {
     ]);
   });
 
+  // 【補足】diff のパスには短いファイル名（fileName）ではなくフルパス（filePath）を使う。
+  // 同名ファイルが複数ディレクトリにあっても区別できるようにするため。
   it('exports the diff path from filePath rather than the fileName basename', () => {
     const record: ChatRecord = {
       uuid: 'tool-2',
@@ -445,6 +473,7 @@ describe('normalizeSessionData', () => {
     ]);
   });
 
+  // 【補足】filePath を記録していなかった古いセッションでは fileName にフォールバックする（後方互換）。
   it('falls back to the fileName basename when filePath is absent (pre-fix persisted sessions)', () => {
     const record: ChatRecord = {
       uuid: 'tool-2b',
@@ -497,6 +526,8 @@ describe('normalizeSessionData', () => {
     ]);
   });
 
+  // 【補足】デーモン（常駐サーバー）経由のエクスポートでは Config 全体が無く、空の ExportConfig
+  // しか渡されない。その場合でもツール名をタイトルとして使って正規化できること。
   it('accepts the minimal daemon export config shape', () => {
     const minimalConfig: ExportConfig = {};
     const record: ChatRecord = {
@@ -538,6 +569,9 @@ describe('normalizeSessionData', () => {
     expect(normalized.messages[0].toolCall?.title).toBe('read_file');
   });
 
+  // 【補足】vision bridge = 画像/PDF を視覚モデル（例: qwen3-vl-plus）で文字起こしする仕組み。
+  // 画像を外部サービスへ送った事実（disclosure: 開示）はエクスポートにも必ず残すこと。
+  // 成功時は completed、エラー付きなら failed になり、開示文の後にツール出力が続く。
   it.each([
     { failed: false, expectedStatus: 'completed' },
     { failed: true, expectedStatus: 'failed' },
@@ -610,6 +644,8 @@ describe('normalizeSessionData', () => {
     },
   );
 
+  // 【補足】開示文に含まれる ANSI エスケープ（\u001b[31m 等）は可視の文字列 `\\u001b` に変換し、
+  // 文字の表示方向を反転させる U+202E（RLO）は除去する。表示を偽装されるのを防ぐセキュリティ対策。
   it('sanitizes terminal control characters in exported vision bridge disclosures', () => {
     const record: ChatRecord = {
       uuid: 'tool-pdf-sanitized',
@@ -659,6 +695,8 @@ describe('normalizeSessionData', () => {
     });
   });
 
+  // 【補足】toolCallResult.callId が無い記録でも、functionResponse.id で既存のツール呼び出しと
+  // 対応付けて completed にすること（呼び出しと結果が別メッセージに分かれないため）。
   it('matches tool results by functionResponse id when callId is absent', () => {
     const record: ChatRecord = {
       uuid: 'tool-result-record',

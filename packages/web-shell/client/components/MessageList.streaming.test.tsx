@@ -10,6 +10,20 @@ import {
 import { I18nProvider } from '../i18n';
 import { TranscriptRenderModeProvider } from '../transcriptRenderMode';
 
+// 【補足】このファイルの役割: MessageList.tsx の「実効ストリーミング状態」の判定を検証するテスト。
+// 背景: 復元したリプレイ（過去セッションの再表示）では、セッション全体はアイドル（応答していない）なのに
+// assistant / thinking メッセージに isStreaming: true が残ってしまうことがある。MessageList は
+//   1. アイドル描画のときにそうした行を「確定済み（settled）」として表示し、
+//   2. その行の ID と内容を「ラッチ（latch）」に記録し、
+//   3. 次に応答中（isResponding=true）になっても、内容が変わらない限り確定済みのまま保つ。
+// ここでは customization の transformMarkdown フックをモックし、引数 context.isStreaming が
+// true なら 'citation pending'、false なら 'citation settled' を返させることで、
+// 各行が「ストリーミング中」として描画されたか「確定済み」として描画されたかを観測している。
+// 関連: MessageList.tsx の settledStaleMessagesRef / staleStreamingContentSignature。
+
+// 【補足】WebShellContexts を最小限のモックに差し替える。本物は多くの依存を持つため、
+// テストに必要な 3 つの Context（コンパクト表示フラグ、TODO 関連）だけを用意する。
+// vi.mock は import より先に評価されるため、本体側はこの後の動的 import（await import）で読み込む。
 vi.mock('../WebShellContexts', async () => {
   const { createContext } = await import('react');
   return {
@@ -22,9 +36,12 @@ vi.mock('../WebShellContexts', async () => {
 const { CompactModeContext } = await import('../WebShellContexts');
 const { MessageList } = await import('./MessageList');
 
+// 【補足】React に「act() 環境で動いている」ことを伝えるフラグ。無いと act 外更新の警告が出る。
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 const mounted: Array<{ root: Root; container: HTMLDivElement }> = [];
 
+// 【補足】各テスト後にマウントした React ルートを全てアンマウントし、DOM と
+// stubGlobal した ResizeObserver を元に戻す（テスト間で状態が漏れないようにする）。
 afterEach(() => {
   for (const { root, container } of mounted.splice(0)) {
     act(() => root.unmount());
@@ -34,8 +51,12 @@ afterEach(() => {
 });
 
 type StreamingRole = 'assistant' | 'thinking' | 'tool_group';
+// 【補足】閉じ括弧の無い Markdown リンク（ストリーミング途中で切れた引用を模したもの）。
+// 実際の transformMarkdown は「ストリーミング中なら未完成の引用を pending 表示」のような処理を想定している。
 const content = 'Answer [source](https://example.com/incomplete';
 
+// 【補足】ロールごとのテスト用メッセージを作る。tool_group の場合は本文ではなく
+// thoughts（ツール呼び出しに付随する思考テキスト）側に content / isStreaming を持たせる。
 function messageFor(role: StreamingRole, isStreaming: boolean): Message {
   if (role === 'tool_group') {
     return {
@@ -48,6 +69,7 @@ function messageFor(role: StreamingRole, isStreaming: boolean): Message {
   return { id: 'response', role, content, isStreaming };
 }
 
+// 【補足】transformMarkdown に渡される context.source の期待値。tool_group 内の思考も 'thinking' 扱い。
 function markdownSource(role: StreamingRole): 'assistant' | 'thinking' {
   return role === 'assistant' ? 'assistant' : 'thinking';
 }
@@ -58,6 +80,11 @@ interface RenderOptions {
   sessionKey?: string;
 }
 
+// 【補足】MessageList を jsdom にマウントし、同じルートへ props を変えて再描画できる render 関数を返す。
+// 戻り値の render(isResponding, nextMessages, options) を何度も呼ぶことで、
+// 「アイドル → 応答中」「メッセージが増える」などの状態遷移を 1 つのコンポーネントインスタンス上で再現する
+// （ラッチは useRef に保持されるので、同じインスタンスで再描画しないと検証にならない）。
+// ResizeObserver は jsdom に無いため、何もしないダミークラスで差し替えている。
 function mountMessages(
   messages: Message[],
   renderMode: 'document' | 'interactive' = 'document',
@@ -106,6 +133,7 @@ function mountMessages(
   return { container, transformMarkdown, render };
 }
 
+// 【補足】「ユーザーの質問 + 指定ロールの応答 1 件」という最小のトランスクリプトをマウントする。
 function mountTranscript(
   role: StreamingRole,
   isStreaming: boolean,
@@ -120,6 +148,8 @@ function mountTranscript(
 }
 
 describe('MessageList effective Markdown streaming state', () => {
+  // 【補足】interactive モードで、応答中は pending 表示だった assistant 行が、
+  // セッションがアイドルになった時点（メッセージ自体の isStreaming は true のまま）で確定表示に切り替わること。
   it('settles the visible interactive assistant row when the session becomes idle', () => {
     const { container, transformMarkdown, render } = mountTranscript(
       'assistant',
@@ -137,6 +167,9 @@ describe('MessageList effective Markdown streaming state', () => {
     expect(container.textContent).not.toContain('citation pending');
   });
 
+  // 【補足】it.each は同じテストを引数を変えて繰り返す（JUnit の @ParameterizedTest 相当）。%s にロール名が入る。
+  // 応答状態だけがアイドルに変わった場合に、3 種のロールすべてが再描画されて確定表示になること、
+  // かつ元の message オブジェクトは書き換えられていない（コピーで確定させている）ことを確認する。
   it.each(['assistant', 'thinking', 'tool_group'] as const)(
     'settles stale %s content when only the session response state completes',
     (role) => {
@@ -166,6 +199,7 @@ describe('MessageList effective Markdown streaming state', () => {
     },
   );
 
+  // 【補足】履歴を開いた直後（最初の描画からアイドル）でも、isStreaming が残った行を確定表示すること。
   it.each(['assistant', 'thinking', 'tool_group'] as const)(
     'renders stale historical %s content as settled on initial idle mount',
     (role) => {
@@ -183,6 +217,7 @@ describe('MessageList effective Markdown streaming state', () => {
     },
   );
 
+  // 【補足】もともと isStreaming: false の行は、セッションが応答中になってもストリーミング扱いされないこと。
   it.each(['assistant', 'thinking', 'tool_group'] as const)(
     'keeps an already-settled %s row settled when the session becomes active',
     (role) => {
@@ -203,6 +238,8 @@ describe('MessageList effective Markdown streaming state', () => {
     },
   );
 
+  // 【補足】ラッチの中心的な検証: アイドル時に確定させた古い行が、次に応答中になっても
+  // pending 表示に「復活」しないこと（復活すると過去の回答が再び書きかけ表示になってしまう）。
   it.each(['assistant', 'thinking', 'tool_group'] as const)(
     'does not revive a settled stale %s row when the session becomes active',
     (role) => {
@@ -224,6 +261,8 @@ describe('MessageList effective Markdown streaming state', () => {
     },
   );
 
+  // 【補足】古い行の確定と新しいターンのストリーミングが共存できること。
+  // ラッチは ID 単位なので、新しく追加された 'live' 行には影響せず pending 表示のままになる。
   it('keeps a new live turn streaming while a settled stale row stays settled', () => {
     const prompt: Message = { id: 'prompt', role: 'user', content: 'Question' };
     const stale = messageFor('assistant', true);
@@ -269,6 +308,8 @@ describe('MessageList effective Markdown streaming state', () => {
 
       // The same row later goes live; never having been latched, it must not
       // be force-settled.
+      // 同じ行が後でライブ（ストリーミング中）になる。一度もラッチされていないので、
+      // 強制的に確定扱いにしてはならない。
       render(true, [
         { id: 'prompt', role: 'user', content: 'Question' },
         messageFor(role, true),
@@ -286,6 +327,10 @@ describe('MessageList effective Markdown streaming state', () => {
       // A genuinely live row caught in a false-idle window (e.g. the
       // failed-prompt-retry suppression window) gets latched; it must stream
       // again as soon as its content moves past the settle point.
+      // 本当にライブな行が「偽のアイドル期間」（例: 失敗したプロンプトの再試行中に応答状態を
+      // 抑制している期間）に捕まるとラッチされてしまう。その行は、内容が確定時点より先に
+      // 伸びた時点ですぐ再びストリーミング表示に戻らなければならない。
+      // 【補足】ラッチは「ID → 確定時の内容」を記録しているため、内容が変わればラッチ対象外になる仕組み。
       const prompt: Message = {
         id: 'prompt',
         role: 'user',
@@ -318,6 +363,8 @@ describe('MessageList effective Markdown streaming state', () => {
     },
   );
 
+  // 【補足】メッセージ ID は投影（projection）ごとの連番なので、トランスクリプト再読み込みで
+  // 同じ ID が別の行を指すことがある。内容が違えば別物と判断し、確定扱いにしないこと。
   it('does not settle a re-projected row that reuses a latched id', () => {
     const { transformMarkdown, render } = mountMessages([
       { id: 'user-3', role: 'user', content: 'Question' },
@@ -336,6 +383,8 @@ describe('MessageList effective Markdown streaming state', () => {
 
     // A transcript reload re-derives the projection and rewinds the block
     // ordinal counter, so the same id now denotes a different, live row.
+    // トランスクリプトの再読み込みで投影が作り直され、ブロックの連番カウンタも巻き戻るため、
+    // 同じ ID が今は別の（ライブな）行を指している。
     render(true, [
       { id: 'user-1', role: 'user', content: 'Question' },
       {
@@ -351,6 +400,8 @@ describe('MessageList effective Markdown streaming state', () => {
     );
   });
 
+  // 【補足】ID も内容も一致していても、sessionKey が異なるなら別セッションのラッチは使わないこと
+  // （セッション切り替え直後に新セッションのライブ行が誤って確定表示されるのを防ぐ）。
   it('ignores the settled latch of another session', () => {
     const { transformMarkdown, render } = mountMessages([
       { id: 'user-3', role: 'user', content: 'Question' },
@@ -369,6 +420,8 @@ describe('MessageList effective Markdown streaming state', () => {
 
     // Session B's first commit reuses the block ordinal for a live row whose
     // content happens to match the settled stale row's.
+    // セッション B の最初のコミットが、同じブロック連番をライブ行に再利用し、
+    // しかもその内容がたまたま確定済みの古い行と一致している。
     render(
       true,
       [
@@ -388,6 +441,7 @@ describe('MessageList effective Markdown streaming state', () => {
     });
   });
 
+  // 【補足】トランスクリプトが空になった（クリア/再構築）らラッチも破棄されること。
   it('clears the settled latch when the transcript empties', () => {
     const { transformMarkdown, render } = mountMessages([
       { id: 'user-3', role: 'user', content: 'Question' },
@@ -403,6 +457,7 @@ describe('MessageList effective Markdown streaming state', () => {
 
     // The rebuilt projection reuses the block ordinal for a row whose content
     // happens to match.
+    // 作り直された投影がブロック連番を再利用し、その行の内容がたまたま一致している。
     render(true, [
       { id: 'user-1', role: 'user', content: 'Question' },
       {

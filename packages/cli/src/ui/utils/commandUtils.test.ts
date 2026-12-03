@@ -1246,9 +1246,10 @@ describe('findSlashCommandTokens', () => {
     const tokens = findSlashCommandTokens(text, mockCommands);
     expect(tokens).toHaveLength(1);
     expect(tokens[0].start).toBe(4);
-    expect(tokens[0].end).toBe(11); // '/review' is 7 chars, starts at 4
+    expect(tokens[0].end).toBe(11); // '/review' is 7 chars, starts at 4 （'/review' は 7 文字で位置 4 から始まる。end は終端の次の位置）
   });
 
+  // 【補足】コマンドの別名（altNames。ここでは /stats の別名 /usage）でも有効と判定されること。
   it('marks altName token as valid (line-start)', () => {
     const commandsWithAlt = [
       ...mockCommands,
@@ -1272,6 +1273,13 @@ describe('findSlashCommandTokens', () => {
 // ---------------------------------------------------------------------------
 // getBestSlashCommandMatch
 // ---------------------------------------------------------------------------
+// 【補足】getBestSlashCommandMatch(partial, commands, recentCommands?): 文中で入力途中の /コマンド に対し、
+// ゴースト補完（カーソルの後ろに薄く表示する続きの文字）に使う最良の候補を 1 つ選ぶ。選び方:
+//   1. モデルが呼べる（modelInvocable）コマンドのうち、名前が partial で始まるものに絞る
+//   2. completionPriority の高い順。同点なら最近使った（recentCommands）ものを優先
+//   3. 完全一致は、引数ヒント（argumentHint）がある場合だけ候補に残す（補完する続きがないため）
+// 戻り値は fullCommand（コマンド名全体）、suffix（入力済み部分の続き）、argumentHint など。
+// makeCommand はテスト用のコマンドオブジェクトを既定値付きで作るヘルパー。
 describe('getBestSlashCommandMatch', () => {
   const makeCommand = (
     name: string,
@@ -1315,6 +1323,7 @@ describe('getBestSlashCommandMatch', () => {
 
   it('returns the best prefix match by completionPriority', () => {
     // 'r' matches review(5), refactor(3), run(1) — highest priority wins
+    // （訳）'r' は review(5)・refactor(3)・run(1) に一致する — 優先度が最も高いものが選ばれる
     const result = getBestSlashCommandMatch('r', cmds);
     expect(result).not.toBeNull();
     expect(result!.fullCommand).toBe('review');
@@ -1330,11 +1339,16 @@ describe('getBestSlashCommandMatch', () => {
   it('respects recentCommands ordering (recent overrides lower priority)', () => {
     // 'r' matches review(5), refactor(3), run(1)
     // Make 'run' recently used — but completionPriority takes precedence
+    // （訳）'r' は review(5)・refactor(3)・run(1) に一致する。'run' を最近使ったことにする — ただし
+    // completionPriority のほうが優先される。
+    // 【注意: 実装との差異】テスト名は「recent overrides lower priority（最近使ったものが低い優先度を上書き）」
+    // だが、実際に検証しているのは逆で、completionPriority が最近の使用より優先されること。
     const recentCommands: RecentSlashCommands = new Map([
       ['run', { name: 'run', usedAt: Date.now(), count: 10 }],
     ]);
     const result = getBestSlashCommandMatch('r', cmds, recentCommands);
     // completionPriority is checked first, so review (priority=5) still wins
+    // （訳）completionPriority が先に比較されるので、review（優先度 5）が依然として選ばれる
     expect(result!.fullCommand).toBe('review');
   });
 
@@ -1352,6 +1366,7 @@ describe('getBestSlashCommandMatch', () => {
 
   it('excludes exact-match commands without argumentHint', () => {
     // 'review' exactly matches 'review' with no argumentHint → excluded
+    // （訳）'review' は 'review' に完全一致し、argumentHint もない → 補完する続きがないので除外
     const result = getBestSlashCommandMatch('review', cmds);
     expect(result).toBeNull();
   });
@@ -1367,6 +1382,12 @@ describe('getBestSlashCommandMatch', () => {
 // ---------------------------------------------------------------------------
 // consumesContextAnnouncementLatch
 // ---------------------------------------------------------------------------
+// 【補足】consumesContextAnnouncementLatch(prompt, options): 入力の送信が「メインモデルへの 1 ターン」に
+// なるかを判定し、true なら「Read context files: …」（QWEN.md などコンテキストファイルを読み込んだ旨）の
+// 告知を一度だけ表示するためのラッチ（1 回で消費されるフラグ）を消費する。
+// 呼び出し元: ../AppContainer.tsx、../opentui/opentui-app-shell.tsx。
+// モデルに届かない入力（空、/btw、ローカルのスラッシュコマンド、未知のコマンド、シェルモード中の入力）では
+// 消費せず、次の本当のプロンプトまで告知を取っておく。
 describe('consumesContextAnnouncementLatch', () => {
   const makeCommand = (name: string, modelInvocable: boolean): SlashCommand =>
     ({
@@ -1434,6 +1455,7 @@ describe('consumesContextAnnouncementLatch', () => {
 
   it('admits model-invocable slash commands even while shell mode is active', () => {
     // Slash commands are routed before the shell-mode intercept.
+    // （訳）スラッシュコマンドは、シェルモードによる横取りより先に振り分けられる。
     expect(
       consumesContextAnnouncementLatch('/feat-dev implement X', options(true)),
     ).toBe(true);
@@ -1446,6 +1468,9 @@ describe('consumesContextAnnouncementLatch', () => {
   });
 });
 
+// 【補足】isContextFilesAnnouncement(item): 履歴アイテムがコンテキストファイル告知かを判定する。
+// 種別が INFO で、かつ本文が CONTEXT_FILES_ANNOUNCEMENT_PREFIX で始まる場合だけ true。
+// 履歴の巻き戻し・復元時に告知の重複表示を防ぐために使われる。
 describe('isContextFilesAnnouncement', () => {
   it('matches an INFO item with the announcement prefix', () => {
     expect(
@@ -1459,6 +1484,8 @@ describe('isContextFilesAnnouncement', () => {
   it('rejects a non-INFO item even when text starts with the prefix', () => {
     // A user prompt literally starting with "Read context files:" must
     // not be treated as the announcement after a rewind.
+    // （訳）ユーザーのプロンプトが文字どおり "Read context files:" で始まっていても、巻き戻し（rewind）後に
+    // それを告知として扱ってはならない。
     expect(
       isContextFilesAnnouncement({
         type: 'user',

@@ -5,6 +5,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: commands/hooks/migrate.ts の `qwen hooks migrate --from-claude`
+// （handleMigrateFromClaude / createMigrateCommand）を検証するユニットテスト。
+// Claude Code の .claude/settings(.local).json に書かれたフック設定を読み取り、
+// この CLI のプロジェクト設定（.qwen/settings.json の hooks）へ移す処理を対象とする。
+// 検証の観点:
+//   - 移行元ファイルの有無・優先順位（settings.local.json が優先）・JSON（コメント付き含む）の解析
+//   - イベント種別・matcher・timeout・sequential などの各項目が保持されること
+//   - $CLAUDE_PROJECT_DIR → $QWEN_PROJECT_DIR への置換
+//   - 既存フックとのマージ、保存失敗時のエラー処理、終了コード
+// 実ファイルには触れず、node:fs と設定サービスをすべてモックして入出力だけを観察する。
+// 【補足】import 群の途中に vi.mock がある点に注意。vi.mock は巻き上げ（hoist）されて
+// どの import よりも先に実行されるため、記述位置に関係なくモックが効く。
 import { resolveCommandSettings as loadSettings } from '../../config/createCliSettingsService.js';
 vi.mock('../../config/createCliSettingsService.js', () => ({
   resolveCommandSettings: vi.fn(),
@@ -25,11 +37,15 @@ import { runLogger, CONFIG_DIR } from '@qwen-code/core';
 import { createMigrateCommand, handleMigrateFromClaude } from './migrate.js';
 import { exitCli } from '../../utils/exitCli.js';
 
+// 【補足】node:fs を自動モック化し、existsSync / readFileSync の戻り値をテストごとに指定する。
+// exitCli はプロセス終了を伴うため、呼ばれた引数（終了コード）だけ記録するモックにする。
 vi.mock('node:fs');
 vi.mock('../../utils/exitCli.js', () => ({
   exitCli: vi.fn(),
 }));
 
+// 【補足】settings.js は本物（vi.importActual）を使い SettingScope などの定数は残しつつ、
+// loadSettings だけをモック関数に差し替える部分モック。Java の Mockito.spy に近い使い方。
 vi.mock('../../config/settings.js', async () => {
   const actual = await vi.importActual('../../config/settings.js');
   return {
@@ -38,6 +54,8 @@ vi.mock('../../config/settings.js', async () => {
   };
 });
 
+// 【補足】vi.mocked(fs) は型だけを「モック済み」に変える補助関数で、実行時の値はそのまま。
+// これにより mockedFs.existsSync.mockReturnValue(...) を型エラーなしで書ける。
 const mockedLoadSettings = loadSettings as Mock;
 const mockedFs = vi.mocked(fs);
 
@@ -48,6 +66,13 @@ describe('migrate command', () => {
   let debugLoggerErrorSpy: MockInstance;
   let originalCwd: () => string;
 
+  // 【補足】各テスト共通の準備:
+  //   1. すべてのモックをリセット
+  //   2. mutateScope（設定スコープを書き換える API）を偽装し、mutation コールバック内の
+  //      set(['hooks', イベント名], 値) を hooks オブジェクトに集め、最後に mockSetValue に渡す。
+  //      → テストは mockSetValue.mock.calls[0][2] で「保存されたフック全体」を取り出して検査できる。
+  //   3. runLogger の log / error をスパイして出力メッセージを検証可能にする
+  //   4. process.cwd を固定パスに差し替え、.claude ディレクトリの探索先を決定的にする
   beforeEach(() => {
     vi.resetAllMocks();
 
@@ -82,11 +107,18 @@ describe('migrate command', () => {
     });
   });
 
+  // 【補足】cwd を元に戻し、spyOn で差し替えた関数を本物へ復元する（他テストへの影響防止）。
   afterEach(() => {
     process.cwd = originalCwd;
     vi.restoreAllMocks();
   });
 
+  // 【補足】it.each は表形式のパラメーター化テスト（JUnit の @ParameterizedTest 相当）。
+  // 中国語のケース名は順に「保存成功」「保存失敗」「移行対象なし」「移行元ファイルなし」「移行元の解析失敗」。
+  // コマンド経由（parseAsync）で実行し、exitCli に渡る終了コードが実際の結果を反映することを確認する。
+  // 失敗時（code !== 0）に「Migration complete!」と誤って表示しないことも併せて検証する。
+  // 「移行対象なし」が 0 で終わるのは、エラーではなく単に何もしなかっただけだから。
+  // parseAsync の { from: 'user' } は「argv にノードやスクリプト名が含まれていない」ことを commander に伝える指定。
   it.each([
     {
       name: '保存成功',
@@ -134,6 +166,7 @@ describe('migrate command', () => {
     }
   });
 
+  // 【補足】.claude 配下に設定ファイルが無い場合、エラーメッセージを出して何も保存しないこと。
   it('should log error when no Claude settings files exist', async () => {
     mockedFs.existsSync.mockReturnValue(false);
 
@@ -145,6 +178,8 @@ describe('migrate command', () => {
     expect(mockSetValue).not.toHaveBeenCalled();
   });
 
+  // 【補足】settings.json だけが存在するケース（existsSync はパス末尾で判定）。
+  // matcher / command / type / timeout がそのまま移行され、進捗メッセージが出力されることを確認。
   it('should migrate hooks from settings.json when it exists', async () => {
     const claudeSettings = {
       hooks: {
@@ -201,6 +236,7 @@ describe('migrate command', () => {
     );
   });
 
+  // 【補足】両方存在する場合は個人用の settings.local.json を読むこと（readFileSync の引数で確認）。
   it('should prefer settings.local.json over settings.json', async () => {
     const localSettings = {
       hooks: {
@@ -235,6 +271,7 @@ describe('migrate command', () => {
     );
   });
 
+  // 【補足】サポートする 9 種類のフックイベントがすべて移行先に存在することを確認。
   it('should migrate all supported event types', async () => {
     const claudeSettings = {
       hooks: {
@@ -268,6 +305,8 @@ describe('migrate command', () => {
     expect(migratedHooks).toHaveProperty('Notification');
   });
 
+  // 【補足】matcher 内のツール名変換の検証。期待値が入力と同じなのは、
+  // これらのツール名が移行先でも同名のまま通用するため（変換しても値が変わらない）。
   it('should transform tool names in matchers', async () => {
     const claudeSettings = {
       hooks: {
@@ -291,6 +330,8 @@ describe('migrate command', () => {
     );
   });
 
+  // 【補足】フックのシェルコマンド内の環境変数名を移行先の名前に置換すること。
+  // 置換しないとフック実行時に変数が空になり、意図しないディレクトリでコマンドが動いてしまう。
   it('should replace $CLAUDE_PROJECT_DIR with $QWEN_PROJECT_DIR during migration', async () => {
     const claudeSettings = {
       hooks: {
@@ -318,6 +359,7 @@ describe('migrate command', () => {
     );
   });
 
+  // 【補足】sequential（フックを順番に実行するフラグ）が保持されること。
   it('should preserve sequential flag', async () => {
     const claudeSettings = {
       hooks: {
@@ -339,6 +381,7 @@ describe('migrate command', () => {
     expect(migratedHooks.PreToolUse[0].sequential).toBe(true);
   });
 
+  // 【補足】フックごとの timeout（秒）が保持されること。
   it('should preserve timeout values', async () => {
     const claudeSettings = {
       hooks: {
@@ -365,6 +408,8 @@ describe('migrate command', () => {
     expect(migratedHooks.PreToolUse[0].hooks[0].timeout).toBe(60);
   });
 
+  // 【補足】移行先に既存のフック（PostToolUse）がある場合、上書きせず追加でマージされること。
+  // mutateScope を個別に差し替え、既存値を持つ next オブジェクトに set が書き込む形で再現している。
   it('should merge with existing Gemini hooks', async () => {
     const claudeSettings = {
       hooks: {
@@ -420,6 +465,9 @@ describe('migrate command', () => {
     expect(migratedHooks.PreToolUse[0].hooks[0].command).toBe('echo "claude"');
   });
 
+  // 【補足】Claude の設定ファイルには // や /* */ コメントが入ることがあるため、
+  // コメント付き JSON（JSONC）も解析できることを確認する。
+  // 下のテンプレート文字列内のコメントはテストデータ（ファイル内容）であり、ソースのコメントではない。
   it('should handle JSON with comments', async () => {
     const claudeSettingsWithComments = `{
       // This is a comment
@@ -452,6 +500,7 @@ describe('migrate command', () => {
     );
   });
 
+  // 【補足】壊れた JSON でも例外で落ちず、「Error reading」を含むエラーを出して保存しないこと。
   it('should handle malformed JSON gracefully', async () => {
     mockedFs.existsSync.mockReturnValue(true);
     mockedFs.readFileSync.mockReturnValue('{ invalid json }');
@@ -464,6 +513,7 @@ describe('migrate command', () => {
     expect(mockSetValue).not.toHaveBeenCalled();
   });
 
+  // 【補足】hooks キーが無い設定では「移行対象なし」と案内し、保存しないこと。
   it('should log info when no hooks are found in Claude settings', async () => {
     const claudeSettings = {
       someOtherSetting: 'value',
@@ -480,6 +530,7 @@ describe('migrate command', () => {
     expect(mockSetValue).not.toHaveBeenCalled();
   });
 
+  // 【補足】mutateScope が false（書き込み失敗）を返した場合にエラーメッセージを出すこと。
   it('should handle settings mutation failures gracefully', async () => {
     const claudeSettings = {
       hooks: {
@@ -502,6 +553,7 @@ describe('migrate command', () => {
     );
   });
 
+  // 【補足】command が欠けた不完全なフックでも落ちずに、そのままの形で移行されること。
   it('should handle hooks with matcher but no command', async () => {
     const claudeSettings = {
       hooks: {
@@ -528,6 +580,7 @@ describe('migrate command', () => {
     expect(migratedHooks.PreToolUse[0].hooks[0].type).toBe('command');
   });
 
+  // 【補足】空の hooks 配列は空のまま保持されること。
   it('should handle empty hooks array', async () => {
     const claudeSettings = {
       hooks: {
@@ -548,6 +601,7 @@ describe('migrate command', () => {
     expect(migratedHooks.PreToolUse[0].hooks).toEqual([]);
   });
 
+  // 【補足】イベント設定が配列でない（不正形式）場合はそのイベントだけ飛ばし、他は移行すること。
   it('should handle non-array event config gracefully', async () => {
     const claudeSettings = {
       hooks: {
@@ -570,6 +624,7 @@ describe('migrate command', () => {
     expect(migratedHooks).toHaveProperty('PostToolUse');
   });
 
+  // 【補足】成功時に、保存先と「移行結果を確認してください」という案内が出力されること。
   it('should display migration instructions after successful migration', async () => {
     const claudeSettings = {
       hooks: {

@@ -1587,6 +1587,8 @@ describe('Hosted Harness tool approvals', () => {
     }
     // The same outrank pins the files/rewind gate: it carries the busy code
     // before any body validation, so a stopped writer is named here too.
+    // （日本語）同じ優先順位が files/rewind（ファイル巻き戻し）のゲートも固定する。このゲートはボディ検証より前に
+    // ビジーコードを返すので、ここでも書き込み停止が理由として示される。
     const rewound = await headers(
       supertest(server).post(`/session/${SESSION_ID}/files/rewind`),
     )
@@ -1597,6 +1599,10 @@ describe('Hosted Harness tool approvals', () => {
     expect(rewound.body.reason).toBe('writes_stopped');
   });
 
+  // 【補足】承認後のファイル編集の実行応答が失われた（execute が失敗）場合、ファイル履歴に保留中のターン（pendingTurn）が残る。
+  // その状態で detach → load すると、409 hosted_turn_recovery_required（reason: file_history_unsettled）で拒否され、
+  // 拒否理由の詳細が stderr に記録され、Workspace の取得・実行・ファイル履歴操作・モデル呼び出しが一切起きないことを検証する。
+  // 編集が反映されたか不明なまま再実行すると二重編集になりうるため。
   it('retains the turn recovery error on cold load of a pending file edit', async () => {
     const log = vi
       .spyOn(stdio, 'writeStderrLineSafe')
@@ -1639,6 +1645,11 @@ describe('Hosted Harness tool approvals', () => {
     expect(state.model).not.toHaveBeenCalled();
   });
 
+  // 【補足】ファイル編集の実行自体は成功したが、その後の段階で中断した場合、再ロードで保存済みの結果を使って続行し、
+  // ツールを再配送（redispatch）しないことを検証する。
+  //   - pending-snapshot: 実行後のスナップショット取得の応答が失われた → 再ロード時に snapshot をやり直す
+  //   - history-settled: 履歴は確定したが、モデル継続の前に中断した → 再ロード時は bind だけ行う
+  // どちらも execute は合計 1 回、release も 1 回で、さらに再ロードしても増えない。
   it.each(['pending-snapshot', 'history-settled'])(
     'reloads settled file results after %s without redispatch',
     async (phase) => {
@@ -1733,12 +1744,21 @@ describe('Hosted Harness tool approvals', () => {
     },
   );
 
+  // 【補足】承認待ちで生きているターンがある常駐セッションに対する /load の振る舞いを検証する。
+  //   - テナント / Workspace / ストア URL が違う load はすべて 409 で拒否（固定された束縛で守る）
+  //   - 回復フラグなし、または別プロファイル指定の load も 409
+  //   - passiveManagedRuntimeRecovery: true の load は、同じ clientId で既存ターンに再接続（新しい writer を開かない）
+  // その後 cancel するとターンは cancelled で終わり、遅れて届いた回答は 409 action_cancelled になる。
   it('passively reattaches a live Turn and cancels it without opening another writer', async () => {
     const { server, clientId, answer, status } = await waitingSession();
     // The frozen binding fences both resident reattach branches: a foreign
     // tenant or Workspace meets the budget-bounded already_attached refusal,
     // while a drifted Session Store address refuses with the retryable
     // conflict its only caller needs to retry instead of failing the Turn.
+    // （日本語）固定された束縛（binding）は、常駐セッションへの再接続の両経路（passive / drive）を守る。
+    // 別のテナントや Workspace は、予算付き（回数上限のある）already_attached 拒否に当たる。
+    // 一方、Session Store のアドレスがずれた場合は、唯一の呼び出し元がターンを失敗させず再試行できるよう、
+    // 再試行可能な衝突（409）で拒否する。
     for (const [changed, expected] of [
       [{ tenantId: 'other' }, 409],
       [{ workspaceId: 'other' }, 409],
@@ -1805,6 +1825,8 @@ describe('Hosted Harness tool approvals', () => {
     expect(late.body.code).toBe('action_cancelled');
   });
 
+  // 【補足】cancel 処理中に resolveAction が失敗（'fenced'＝別の writer に締め出された）してセッションが recoveryBlocked に
+  // なった後は、回答が 409 hosted_turn_recovery_required（reason: turn_blocked）で拒否されることを検証する。
   it('refuses answers once the Session is recovery-blocked', async () => {
     const log = vi
       .spyOn(stdio, 'writeStderrLineSafe')
@@ -1830,6 +1852,8 @@ describe('Hosted Harness tool approvals', () => {
     expect(log).toHaveBeenCalledWith(expect.stringContaining('fenced'));
   });
 
+  // 【補足】あるターンで承認を拒否（deny）した後でも、次のターンでは同じ種類の呼び出しについて改めて承認を求めることを検証する
+  // （拒否を「以後ずっと拒否」と覚えない）。2 ターン目で allow → 実行は 1 回、両ターンとも turn_complete になる。
   it('asks again in the Turn after one whose calls were all refused', async () => {
     const { server, clientId, answer, status, submit } = await waitingSession();
     const finished = () =>
@@ -1865,6 +1889,10 @@ describe('Hosted Harness tool approvals', () => {
     ).toEqual([PROMPT_ID, second]);
   });
 
+  // 【補足】ジャーナル書き込みが止まったセッションでも、書き込み前に失敗した回答の再送（replay）は再試行可能なままであることを検証する。
+  //   1. allow で決定済みにした後、タイトル変更の書き込みを失敗させる（503）。書き込み停止後は次の書き込みも 503
+  //   2. 同じ回答の再送で options 読み取りが失敗 → 503 action_resolution_failed
+  //   3. もう一度再送すると 200（決定済みの同じ回答なので冪等に成功）、異なる回答 deny は 409 action_already_resolved
   it('keeps a replay retryable when it fails before writing on a stopped Session', async () => {
     const log = vi
       .spyOn(stdio, 'writeStderrLineSafe')
@@ -1883,6 +1911,7 @@ describe('Hosted Harness tool approvals', () => {
       .send({ title: 'renamed' })
       .expect(503);
     // Only a Session whose writes stopped refuses the next write as well.
+    // （日本語）書き込みが停止したセッションだけが、次の書き込みも同様に拒否する。
     await headers(supertest(server).post(`/session/${SESSION_ID}/title`))
       .set('X-Qwen-Client-Id', clientId)
       .send({ title: 'renamed again' })
@@ -1903,6 +1932,8 @@ describe('Hosted Harness tool approvals', () => {
     );
   });
 
+  // 【補足】未回答のまま期限切れになった承認について、期限後の回答は 409 action_expired で拒否され、
+  // 次のターンでは改めて承認を求めて allow で実行されることを検証する。Date.now をモックして時間経過を模擬する。
   it('asks again in the next Turn after an approval expired unanswered', async () => {
     const { answer, status, submit } = await waitingSession();
     const finished = () =>
@@ -1913,6 +1944,7 @@ describe('Hosted Harness tool approvals', () => {
         }),
       );
     // An answer after the expiry time expires the Action at once.
+    // （日本語）期限時刻を過ぎてからの回答は、その場で Action を期限切れ（expired）にする。
     const now = vi
       .spyOn(Date, 'now')
       .mockReturnValue(Date.now() + HOSTED_APPROVAL_TIMEOUT_MS);

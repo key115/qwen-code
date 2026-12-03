@@ -27,9 +27,25 @@ import {
 } from '@google/genai';
 import { testListedModel } from '../test-utils/listed-model.js';
 
+// 【補足】このファイルの役割: generateContentResponseUtilities.ts の単体テスト。
+// このユーティリティは @google/genai 形式（Gemini API 由来のデータ構造。Qwen Code でも内部共通形式として使う）の
+// LLM 応答・メッセージ部品（Part）を扱う:
+//   - convertToFunctionResponse: ツールの実行結果（llmContent）を、モデルへ返す functionResponse Part に変換する。
+//     Tool Calling の「ツール結果をモデルに戻す」部分で、tool-executor/streaming/pre-execution-gate.ts などから使われる
+//   - getResponseText* / getFunctionCalls* / getStructuredResponse*: 応答からテキストや関数呼び出しを取り出す
+//   - getCitations: 応答の引用元（citationMetadata）を表示用文字列にする
+// Part は { text } / { inlineData }（base64 の画像など）/ { fileData }（URI 参照）/ { functionCall } /
+// { functionResponse } のいずれかを持つオブジェクト（Java でいえば 1 つだけ値が入るユニオン的な DTO）。
+
+// 【補足】DEFAULT_MODEL は「ツール結果に画像を入れ子にできない（マルチモーダル functionResponse 非対応）」モデル、
+// PREVIEW_MODEL は対応しうるモデルとして使い分けている【推測】（対応判定は config/models.ts の
+// supportsMultimodalFunctionResponse() で、モデル一覧の capabilities.vision を見る）。テスト名に残る "Gemini 3" は元実装（Gemini CLI）の名残で、
+// 現在は qwen-vl が対応側の代わりになっている。
 const DEFAULT_MODEL = testListedModel('qwen-max');
 const PREVIEW_MODEL = testListedModel('qwen-vl');
 
+// 【補足】以下はテスト用の Part / 応答オブジェクトを作るヘルパー。mockResponse は候補（candidate）1 件の
+// 典型的な応答を作り、minimalMockResponse は candidates を任意に指定したいとき（空配列や undefined など）に使う。
 const mockTextPart = (text: string): Part => ({ text });
 const mockFunctionCallPart = (
   name: string,
@@ -79,6 +95,15 @@ const minimalMockResponse = (
 });
 
 describe('generateContentResponseUtilities', () => {
+  // 【補足】convertToFunctionResponse の変換ルール:
+  //   1. 文字列 → { output: 文字列 } の functionResponse 1 件
+  //   2. テキスト Part は改行で連結して output に入れる
+  //   3. fileData はモデルに関係なく functionResponse の「兄弟（sibling）」として後ろに並べる
+  //   4. inlineData は対応モデルなら functionResponse.parts に入れ子、非対応なら兄弟として並べる
+  //   5. テキストがなくバイナリだけなら output に 'Binary content provided (N item(s)).' を入れる
+  //   6. 既に functionResponse の Part が来たら、その response を保ち id/name だけ今回の呼び出しに差し替える
+  //   7. それ以外（functionCall など）の Part は無視する
+  // id（callId）は、どの functionCall に対する結果かをモデルが対応付けるために必須。
   describe('convertToFunctionResponse', () => {
     const toolName = 'testTool';
     const callId = 'call1';
@@ -182,6 +207,9 @@ describe('generateContentResponseUtilities', () => {
     });
 
     // skip: 现存失败
+    // （skip: 既存の失敗。現状では失敗するためスキップしている）
+    // 【補足】PREVIEW_MODEL（qwen-vl）が supportsMultimodalFunctionResponse() で対応と判定されないため、
+    // 入れ子（parts）にならず失敗していると思われる【推測】。下の 2 件の it.skip も同じ理由。
     it.skip('should handle llmContent with inlineData for Gemini 3 model (should be nested)', () => {
       const llmContent: Part = {
         inlineData: { mimeType: 'image/png', data: 'base64...' },
@@ -226,6 +254,8 @@ describe('generateContentResponseUtilities', () => {
       ]);
     });
 
+    // 【補足】ツールが自前で functionResponse を組み立てて返した場合（パススルー）、その response の中身
+    // （flags や isError など）は保ちつつ、id/name は外側の呼び出し（callId / toolName）に置き換えられること。
     it('should preserve existing functionResponse metadata', () => {
       const innerId = 'inner-call-id';
       const innerName = 'inner-tool-name';
@@ -258,6 +288,7 @@ describe('generateContentResponseUtilities', () => {
     });
 
     // skip: 现存失败
+    // （skip: 既存の失敗。現状では失敗するためスキップしている）
     it.skip('should handle llmContent as an array of multiple Parts (text and inlineData)', () => {
       const llmContent: PartListUnion = [
         { text: 'Some textual description' },
@@ -289,6 +320,7 @@ describe('generateContentResponseUtilities', () => {
     });
 
     // skip: 现存失败
+    // （skip: 既存の失敗。現状では失敗するためスキップしている）
     it.skip('should handle llmContent as an array with a single inlineData Part', () => {
       const llmContent: PartListUnion = [
         { inlineData: { mimeType: 'image/gif', data: 'gifdata...' } },
@@ -369,7 +401,7 @@ describe('generateContentResponseUtilities', () => {
     });
 
     it('should handle llmContent as a Part with undefined inlineData/fileData/text', () => {
-      const llmContent: Part = {}; // An empty part object
+      const llmContent: Part = {}; // An empty part object （中身が空の Part オブジェクト）
       const result = convertToFunctionResponse(
         toolName,
         callId,
@@ -388,6 +420,8 @@ describe('generateContentResponseUtilities', () => {
     });
   });
 
+  // 【補足】getCitations は先頭候補の citationMetadata から、タイトルがあれば '(タイトル) URI'、なければ URI だけの
+  // 文字列配列を作る。URI のない引用は除外する。応答の末尾に引用元を表示する用途。
   describe('getCitations', () => {
     it('should return empty array for no candidates', () => {
       expect(getCitations(minimalMockResponse(undefined))).toEqual([]);
@@ -464,6 +498,9 @@ describe('generateContentResponseUtilities', () => {
     });
   });
 
+  // 【補足】ここから下は「応答から中身を取り出す」系。xxxFromParts は Part 配列を直接、
+  // xxx（FromParts なし）は GenerateContentResponse の先頭候補から取り出す版。
+  // 該当なしは空文字や空配列ではなく undefined を返す点を各テストで確認している。
   describe('getResponseTextFromParts', () => {
     it('should return undefined for no parts', () => {
       expect(getResponseTextFromParts([])).toBeUndefined();
@@ -619,6 +656,8 @@ describe('generateContentResponseUtilities', () => {
     });
   });
 
+  // 【補足】getStructuredResponse はテキストと関数呼び出し（JSON 文字列化）を改行でつないだ 1 つの文字列にする。
+  // 片方だけならその片方、どちらもなければ undefined。
   describe('getStructuredResponse', () => {
     it('should return only text if only text exists', () => {
       const response = mockResponse([mockTextPart('Hello World')]);

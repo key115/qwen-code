@@ -19,6 +19,13 @@ import {
   fileExistsSync,
 } from './fsOperations.js';
 
+// 【補足】このファイルの役割: fsOperations.ts（シェル出力ファイルなど大きなファイルを部分的に読むための
+// 低レベル I/O 関数群）の単体テスト。主な利用元は services/shellExecutionService.ts（コマンド出力の
+// 一部だけを LLM に渡す）や services/stallDetection.ts。巨大な出力を丸ごとメモリに読むと
+// コンテキストウィンドウもメモリも圧迫するため、バイト範囲指定・末尾読み取り・行数計算を提供している。
+// テストは OS の一時ディレクトリに本物のファイルを作って検証する（fs はモックしない）。
+
+// 【補足】衝突しない一時ファイルパスを作る（ランダムな 16 桁の 16 進数を付与）。ファイル自体は作らない。
 function tmpPath(): string {
   return path.join(
     os.tmpdir(),
@@ -36,17 +43,23 @@ describe('fsOperations', () => {
     return p;
   }
 
+  // 【補足】各テスト後に作成した一時ファイルを削除する。length = 0 は配列を空にする JS の慣用句。
   afterEach(() => {
     for (const f of tempFiles) {
       try {
         fs.unlinkSync(f);
       } catch {
         // ignore
+        // （削除済み・存在しない場合のエラーは）無視する
       }
     }
     tempFiles.length = 0;
   });
 
+  // 【補足】readFileRange(path, offset, maxBytes): offset バイト目から最大 maxBytes を読む。
+  // 戻り値の bytesRead は実際に読めた量、bytesTotal はファイル全体のサイズ。
+  // offset がファイルサイズ以上なら「読むものがない」として null（呼び出し側が追記待ちなどを判断できる）。
+  // `result!` の `!` は「null ではない」と TS コンパイラに伝える非 null アサーション。
   describe('readFileRange', () => {
     it('reads from offset 0', async () => {
       const filePath = createTempFile('hello world');
@@ -86,6 +99,8 @@ describe('fsOperations', () => {
     });
   });
 
+  // 【補足】tailFile(path, maxBytes): ファイル末尾の最大 maxBytes を読む（Unix の tail -c 相当）。
+  // ファイルが maxBytes より小さければ全体を返す。
   describe('tailFile', () => {
     it('reads the last N bytes of a file', async () => {
       const filePath = createTempFile('hello world');
@@ -111,6 +126,7 @@ describe('fsOperations', () => {
     });
   });
 
+  // 【補足】行数カウント。空文字は 0 行、末尾の改行は余分な 1 行として数えない（'a\nb\nc\n' は 3 行）。
   describe('countLines', () => {
     it('returns 0 for an empty string', () => {
       expect(countLines('')).toBe(0);
@@ -133,6 +149,7 @@ describe('fsOperations', () => {
     });
   });
 
+  // 【補足】末尾 N 行の抽出（tail -n 相当）。末尾改行による空要素は数えず、n <= 0 や空文字では '' を返す。
   describe('lastNLines', () => {
     it('extracts the last N lines', () => {
       expect(lastNLines('a\nb\nc\nd', 2)).toBe('c\nd');
@@ -156,6 +173,7 @@ describe('fsOperations', () => {
     });
   });
 
+  // 【補足】同期的な存在確認。例外を投げず true/false を返すこと。
   describe('fileExistsSync', () => {
     it('returns true for an existing file', () => {
       const filePath = createTempFile('test');
