@@ -8,6 +8,20 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: 前フレームと今フレームの画面バッファー（Screen）をセル単位で比較し、
+// 端末に送るべき最小限の操作列（Patch[] = Diff）を生成する「差分描画エンジン」LogUpdate を定義する。
+// 描画パイプラインの第 2 段階（renderer.ts → 【ここ】→ optimizer.ts → terminal.ts の writeDiffToTerminal）。
+// - ink.tsx の onRender() が毎フレーム `this.log.render(prevFrame, frame, altScreen, SYNC_OUTPUT_SUPPORTED)` を呼ぶ。
+// - サイズ変更・復旧時は ink.tsx が forceReset() / forceTranscriptReplacement() を予約し、次の render() で画面を作り直す。
+// 主な考え方:
+//   1. メイン画面（通常モード）では、画面からあふれて端末のスクロールバック（scrollback）に流れた行は
+//      カーソル移動で書き換えられないので、変更があっても書かない（viewportStart / visibleStart で管理）。
+//   2. 代替画面（alt screen、全画面モード）では全行がカーソルで届くので、差分だけ書く。
+//   3. 差分で追い切れない状況（大きく縮んだ、スクロールバック側が変わった等）は表示領域の再構築（renderViewportReset）にする。
+//   4. カーソルは相対移動で動かすため、VirtualScreen が「端末のカーソルが今どこにあるか」を仮想的に追跡する。
+// 【補足】用語: SGR = 文字色・太字などの属性指定シーケンス、CHA = 列への絶対移動（CSI n G）、
+// CSI K = 行末までの消去、DECSTBM = スクロール範囲の設定、LF = 改行（\n）、CR = 復帰（\r）。
+
 import {
   type AnsiCode,
   ansiCodesToString,
@@ -42,6 +56,7 @@ import {
 } from './termio/csi.js';
 import { LINK_END, link as oscLink } from './termio/osc.js';
 
+// 【補足】previousOutput は現状 '' にリセットされるだけで読まれていない、npm 版 Ink 由来の名残と思われる【推測】。
 type State = {
   previousOutput: string;
 };
@@ -51,6 +66,9 @@ type Options = {
   stylePool: StylePool;
 };
 
+// 【補足】次の render() で行う予約済みリセットの種類（判別共用体）。
+// - 'preserve-scrollback': スクロールバックを残したまま表示領域だけを消して描き直す（eraseViewport）。
+// - 'replace-transcript': 端末全体（スクロールバック含む）を消して全フレームを描き直す（clearTerminal）。
 type PendingReset =
   | {
       strategy: 'preserve-scrollback';
@@ -61,6 +79,7 @@ type PendingReset =
       reason: 'transcript-switch';
     };
 
+// 【補足】よく使うパッチを定数化し、毎回オブジェクトを生成しないようにしている（as const で不変のリテラル型）。
 const CARRIAGE_RETURN = { type: 'carriageReturn' } as const;
 const NEWLINE = { type: 'stdout', content: '\n' } as const;
 const ERASE_TO_END_OF_LINE = {
@@ -68,6 +87,7 @@ const ERASE_TO_END_OF_LINE = {
   content: eraseToEndOfLine(),
 } as const;
 
+// 【補足】Ink インスタンス 1 つにつき 1 つ作られる（ink.tsx のコンストラクターで new LogUpdate(...)）。
 export class LogUpdate {
   private state: State;
   private pendingReset: PendingReset | null = null;
@@ -77,12 +97,15 @@ export class LogUpdate {
   // 一時画面を閉じた後、その部分を端末のスクロールバックに残す。
   private viewportStart = 0;
 
+  // 【補足】`private readonly options` はコンストラクター引数にアクセス修飾子を付けた「パラメータープロパティ」で、
+  // 同名フィールドの宣言と代入を自動で行う（Java でフィールド宣言＋ this.options = options を書くのと同じ）。
   constructor(private readonly options: Options) {
     this.state = {
       previousOutput: '',
     };
   }
 
+  // 【補足】アンマウント（終了）時に ink.tsx から呼ばれ、最後の後始末（カーソルを再表示する等）のパッチを返す。
   renderPreviousOutput_DEPRECATED(prevFrame: Frame): Diff {
     if (!this.options.isTTY) {
       // Non-TTY output is no longer supported (string output was removed)
@@ -99,10 +122,14 @@ export class LogUpdate {
     this.viewportStart = 0;
   }
 
+  // 【補足】次の render() で表示領域を作り直すよう予約する。ink.tsx からリサイズ（'resize'）や
+  // 復旧（'recovery'）時に呼ばれる。ここでは予約するだけで、実際のパッチ生成は renderFrame() で行う。
   forceReset(reason: ViewportResetReason = 'recovery'): void {
     this.pendingReset = { strategy: 'preserve-scrollback', reason };
   }
 
+  // 【補足】会話記録（transcript）を丸ごと差し替えるとき（ink.tsx の requestTranscriptReplacement()）に、
+  // スクロールバックごと消して描き直すよう予約する。
   forceTranscriptReplacement(): void {
     this.pendingReset = {
       strategy: 'replace-transcript',
@@ -110,6 +137,8 @@ export class LogUpdate {
     };
   }
 
+  // 【補足】TTY でない出力先（パイプやファイル）用。差分ではなく画面全体を 1 つの文字列にして返す。
+  // 各セルの文字の前に、必要なときだけスタイルやリンクの切り替えコードを挟む。
   private renderFullFrame(frame: Frame): Diff {
     const { screen } = frame;
     const lines: string[] = [];
@@ -171,6 +200,9 @@ export class LogUpdate {
     return [];
   }
 
+  // 【補足】公開の差分生成メソッド。prev（表示中）と next（新しいフレーム）を比べて Diff を返す。
+  // 本体は renderFrame() で、ここでは描画後にスクロールバックへ保持中の先頭位置（viewportStart）を
+  // 解除してよいか（全消去した、または自然な表示開始位置がそこに追いついた）を判定する。
   render(
     prev: Frame,
     next: Frame,
@@ -192,6 +224,14 @@ export class LogUpdate {
     return diff;
   }
 
+  // 【補足】差分生成の中核。処理の順序:
+  //   1. 非 TTY → renderFullFrame()。
+  //   2. 端末サイズ変更 or 'replace-transcript' 予約 → 全消去して描き直し（buildDestructiveResetPatches）。
+  //   3. 'preserve-scrollback' 予約 → 表示領域の再構築（renderViewportReset）。
+  //   4. 代替画面でスクロールヒントがあれば DECSTBM のハードウェアスクロールを先に出す。
+  //   5. 大きく縮んだ場合は再構築、届く範囲の縮小なら末尾行を clear。
+  //   6. diffEach() で既存行のセル差分を書く（スクロールバックに入った行は書かない）。
+  //   7. 伸びた分の新しい行を renderFrameSlice() でまとめて書き、最後にカーソルを所定位置へ戻す。
   private renderFrame(
     prev: Frame,
     next: Frame,
@@ -208,6 +248,10 @@ export class LogUpdate {
     const nextHeight = next.screen.height;
     const prevViewportHeight = prev.viewport.height;
     const nextViewportHeight = next.viewport.height;
+    // 【補足】以下は「端末に今見えているのは論理フレームの何行目からか」を求める計算。
+    // メイン画面では内容が端末の行数を超えると、上の行がスクロールバックへ流れて見えなくなる。
+    // visibleStart より上の行はカーソルで届かない（書き換えられない）行、overflowHint は再構築時の開始行の目安。
+    // cursorRestoreScroll は、前フレームがあふれていてカーソルが最終行の次の行にある場合の 1 行分のずれ。
     const heightDelta =
       Math.max(nextHeight, 1) - Math.max(prevHeight, 1);
     const shrinking = heightDelta < 0;
@@ -232,6 +276,7 @@ export class LogUpdate {
         ) + (prevHeight >= prevViewportHeight ? 1 : 0),
       );
 
+    // 【補足】予約済みリセットを取り出して消費する（1 回限り）。
     const forcedReset = this.pendingReset;
     this.pendingReset = null;
     const widthChanged =
@@ -315,6 +360,8 @@ export class LogUpdate {
       }
     }
 
+    // 【補足】縮んだ行数が表示領域より多い、または前フレームがあふれていて今回は収まる場合は、
+    // スクロールバック側の行が見えるようになるため、差分では対応できず表示領域を作り直す。
     const linesToClear = shrinking ? prevHeight - nextHeight : 0;
     if (
       shrinking &&
@@ -330,6 +377,7 @@ export class LogUpdate {
       );
     }
 
+    // 【補足】前フレーム描画後のカーソル位置から仮想カーソルの追跡を始める。以降のパッチはこの screen.diff に溜まる。
     const screen = new VirtualScreen(prev.cursor, next.viewport.width);
 
     // Handle a reachable tail shrink before applying cell diffs.
@@ -361,6 +409,8 @@ export class LogUpdate {
     let visibleRowsChanged = false;
     // First pass: render changes to existing rows (rows < prev.screen.height)
     // 1回目の走査で、前フレームの高さの範囲内にある既存行の変更を描く。
+    // 【補足】diffEach() は変化したセルごとにコールバックを呼ぶ（removed = 旧セル、added = 新セル）。
+    // コールバックが true を返すと走査を打ち切る（ここでは再構築が必要と分かった時点で中断する）。
     diffEach(prev.screen, next.screen, (x, y, removed, added) => {
       // Skip new rows - we'll render them directly after
       // 新しく増えた行は後で直接描くので、ここでは飛ばす。
@@ -585,11 +635,18 @@ export class LogUpdate {
       );
     }
 
+    // 【補足】DECSTBM のスクロール命令は、セル差分より先に端末へ送る必要があるので先頭に連結する。
     return scrollPatch.length > 0
       ? [...scrollPatch, ...screen.diff]
       : screen.diff;
   }
 
+  // 【補足】表示領域の再構築。スクロールバックに残っている部分は消さず、端末に見えている範囲だけを消して
+  // 論理フレームの startY 行目以降を描き直す。startY の決め方:
+  //   - 代替画面なら 0（全体が見えている）。
+  //   - メイン画面なら、前フレームと変わらない先頭行数（unchangedPrefixRows）と、表示領域に入る末尾の開始位置
+  //     （visibleTailStart）から、スクロールバックの既存内容を最大限残せる行を選ぶ。
+  // 選んだ startY は viewportStart に記録し、次回以降の差分計算で「ここより上は書かない」基準にする。
   private renderViewportReset(
     prev: Frame,
     next: Frame,
@@ -602,6 +659,8 @@ export class LogUpdate {
       !altScreen &&
       prev.screen.width === next.screen.width
     ) {
+      // 【補足】最初の差分セルで true を返して走査を打ち切り、「最初に変わった行」を unchangedPrefixRows に得る。
+      // 差分がなければ初期値（両フレームの低い方の高さ）のまま。
       unchangedPrefixRows = Math.min(prev.screen.height, next.screen.height);
       diffEach(prev.screen, next.screen, (_x, y) => {
         unchangedPrefixRows = y;
@@ -638,6 +697,8 @@ export class LogUpdate {
   }
 }
 
+// 【補足】現在のリンク状態から目標のリンク状態へ切り替えるパッチ（OSC 8）を必要なときだけ追加し、新しい状態を返す。
+// uri が '' のパッチはリンクの終了を意味する。
 function transitionHyperlink(
   diff: Diff,
   current: Hyperlink,
@@ -650,6 +711,7 @@ function transitionHyperlink(
   return current;
 }
 
+// 【補足】スタイル ID currentId → targetId の切り替え文字列（SGR）を StylePool から取得し、空でなければパッチを追加する。
 function transitionStyle(
   diff: Diff,
   stylePool: StylePool,
@@ -663,6 +725,7 @@ function transitionStyle(
   return targetId;
 }
 
+// 【補足】表示領域だけを消す（代替画面なら全消去）パッチ＋ startY 以降の再描画パッチを作る。
 function buildViewportResetPatches(
   frame: Frame,
   reason: ViewportResetReason,
@@ -691,6 +754,8 @@ function buildViewportResetPatches(
   ];
 }
 
+// 【補足】スクロールバックも含めて端末全体を消し、フレームを 0 行目から描き直すパッチを作る。
+// リサイズ時（折り返し位置が変わり、既存の表示と論理フレームの対応が取れなくなるため）などに使う。
 function buildDestructiveResetPatches(
   frame: Frame,
   reason: RendererResetReason,
@@ -722,6 +787,8 @@ function renderResetSlice(
   return screen.diff;
 }
 
+// 【補足】描画後、端末のカーソルを frame.cursor の位置へ移す。メイン画面では通常、内容の最終行の
+// 次の行（cursor.y = screen.height）に置くので、必要な分だけ改行（LF）を出して新しい行を作る。
 function restoreCursor(
   screen: VirtualScreen,
   frame: Frame,
@@ -896,6 +963,7 @@ function renderFrameSlice(
   return screen;
 }
 
+// 【補足】txn() で 1 回の操作後にカーソルが動く量（相対値）。
 type Delta = { dx: number; dy: number };
 
 /**
@@ -979,6 +1047,8 @@ function writeCellWithStyleStr(
   return true;
 }
 
+// 【補足】仮想カーソルの現在位置から (targetX, targetY) への移動パッチを作る。
+// 行が変わるなら CR（列 0 へ）＋相対移動、同じ行なら CHA（列への絶対移動、1 始まりなので +1）を使う。
 function moveCursorTo(screen: VirtualScreen, targetX: number, targetY: number) {
   screen.txn((prev) => {
     const dx = targetX - prev.x;
@@ -1052,6 +1122,9 @@ function needsWidthCompensation(char: string): boolean {
   return false;
 }
 
+// 【補足】端末のカーソル位置を仮想的に追跡しながらパッチを溜めるクラス。
+// 端末には「今のカーソル位置」を問い合わせずに相対移動を送るため、自分で正確に追跡しておく必要がある。
+// ずれると以降の描画がすべて 1 行・1 列ずれて表示が崩れる。
 class VirtualScreen {
   // Public for direct mutation by writeCellWithStyleStr (avoids txn overhead).
   // File-private class — not exposed outside log-update.ts.
@@ -1067,6 +1140,8 @@ class VirtualScreen {
     this.cursor = { ...origin };
   }
 
+  // 【補足】「トランザクション」風の更新: fn に現在のカーソルを渡し、返されたパッチ列を diff に追加して、
+  // 移動量 Delta をカーソルに反映する。パッチとカーソル更新を必ず対で行うための仕組み。
   txn(fn: (prev: Point) => [patches: Diff, next: Delta]): void {
     const [patches, next] = fn(this.cursor);
     for (const patch of patches) {

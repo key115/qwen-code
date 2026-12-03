@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: managed-side-query-model.ts の generateManagedSideQuery（サイドクエリを
+// プロバイダー SDK で 1 回だけ送信）と classifyManagedSideQueryResponse（応答の outcome 分類）を検証する。
+// Gemini / Anthropic / OpenAI Responses / OpenAI Chat Completions の各 SDK をモックし、
+// (1) SDK の自動リトライが無効（1 回だけ呼ぶ）、(2) 明示的な認証情報だけを使い環境由来の設定を引き継がない、
+// (3) 途中までのテキスト（partial）を残しつつ、打ち切り・フィルタ・拒否・ツール要求などの終了理由を正しく分類する、
+// (4) 思考（reasoning/thought）テキストを結果や進捗通知に漏らさない、ことを確認する。
 import { FinishReason, GenerateContentResponse } from '@google/genai';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuthType } from '../core/contentGenerator.js';
@@ -12,6 +18,9 @@ import {
   generateManagedSideQuery,
 } from './managed-side-query-model.js';
 
+// 【補足】vi.hoisted は vi.mock のファクトリより先に評価される値を作る（vi.mock はファイル先頭へ巻き上げられるため、
+// 通常の const はファクトリ実行時にまだ未初期化）。各 SDK のクライアント生成（*Client / client）と
+// API 呼び出し（create / responses / anthropic / gemini）を別々のモック関数で記録する。
 const mocks = vi.hoisted(() => ({
   create: vi.fn(),
   client: vi.fn(),
@@ -21,6 +30,10 @@ const mocks = vi.hoisted(() => ({
   gemini: vi.fn(),
   geminiClient: vi.fn(),
 }));
+// 【補足】SDK のモック: @google/genai は実モジュールを読み込んだ上で GoogleGenAI クラスだけ差し替える
+// （FinishReason 等の実物は使いたいため）。Anthropic / OpenAI SDK は default export のクラスを丸ごと差し替え、
+// コンストラクタ引数（認証・リトライ設定）と API 呼び出しをモックに記録する。
+// beforeEach の vi.clearAllMocks() で各テスト前に呼び出し履歴をリセットする。
 vi.mock('@google/genai', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@google/genai')>()),
   GoogleGenAI: class {
@@ -49,8 +62,24 @@ vi.mock('openai', () => ({
 }));
 beforeEach(() => vi.clearAllMocks());
 
+// 【補足】各テストの検証内容:
+// - Gemini: SDK リトライ無効（attempts: 1）・vertexai: false（ホスト環境の Vertex モードを引き継がない）・
+//   MAX_TOKENS で途中テキストを残したまま 'truncated' になること。
+// - Anthropic: 互換プロキシでは apiKey を null にして authToken（Bearer）で認証し、maxRetries: 0、
+//   ツール定義を送らず、ストリームのテキストで progress が呼ばれること。
+// - Responses API: 途中出力後の content_filter を 'filtered' として保持し、/v1 付き baseURL・
+//   organization/project を null・store: false で 1 回だけ呼ぶこと。
+// - it.each（Responses）: 不明理由の incomplete は 'unknown_completion'、拒否パート付き完了は 'filtered'
+//   （変換器の既定値に丸めず生の意味を保つ）。
+// - Chat Completions: delta.refusal は本文に含めつつ 'filtered'、finish_reason 'length' は 'truncated'
+//   （reasoning_content は進捗に出さない）、delta の無い終端チャンクでも 'success' になること。
+// - classifyManagedSideQueryResponse: テキストがあっても finishReason に従って分類し、thought パートは除外、
+//   functionCall を含む STOP は 'tool_request'。
+// - 最後のテスト: 接続エラー時もリトライせず 1 回で失敗し、明示的な apiKey/baseURL だけを使うこと。
 describe('isolated Managed model attempt', () => {
   it('disables Gemini SDK retries and host Vertex mode while preserving partial completion', async () => {
+    // 【補足】`(async function* () { ... })()` は非同期ジェネレーターを即時実行して AsyncIterable を作る。
+    // SDK のストリーミング応答（for await で読む）の代わりとして使う。
     mocks.gemini.mockResolvedValueOnce(
       (async function* () {
         const response = new GenerateContentResponse();
@@ -94,6 +123,8 @@ describe('isolated Managed model attempt', () => {
         delta: { type: 'text_delta', text: 'answer' },
       };
     })();
+    // 【補足】Anthropic SDK の stream() は「AsyncIterable かつ finalMessage() を持つオブジェクト」を返すので、
+    // Object.assign でジェネレーターに finalMessage メソッドを生やして再現している。
     mocks.anthropic.mockReturnValueOnce(
       Object.assign(stream, {
         finalMessage: async () => ({
@@ -395,6 +426,8 @@ describe('isolated Managed model attempt', () => {
     expect(classifyManagedSideQueryResponse(response).outcome).toBe(
       'tool_request',
     );
+    // 【補足】`!` は非 null アサーション（undefined でないとコンパイラに伝えるだけで実行時チェックはない）。
+    // functionCall があっても MAX_TOKENS / SAFETY の方が優先されることを確認する。
     response.candidates[0]!.finishReason = FinishReason.MAX_TOKENS;
     expect(classifyManagedSideQueryResponse(response).outcome).toBe(
       'truncated',

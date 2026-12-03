@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: lib/docs-nav-profile.ts の 2 つの関数を検証する。
+// - isStaticDocsNavDiff(): 差分が「docs/**/_meta.ts（Nextra のナビゲーション定義）の表示名・表示/非表示だけを
+//   変える小さな変更」かを判定する。true なら fetch-pr.ts が軽量な `docs-nav` レビュープロファイルを付ける。
+// - automaticReviewRequested(): 環境変数 QWEN_REVIEW_AUTOMATIC が運用者によって "true" に設定されているかを判定する。
+// 誤って true を返すとコード変更が軽量レビューで済まされるため、テストの大半は「false（通常の
+// フルレビュー）に倒すべき入力」を列挙している。
 import { createTwoFilesPatch } from 'diff';
 import { describe, expect, it, vi } from 'vitest';
 import { PROJECT_ENV_HARDCODED_EXCLUSIONS } from '../../../config/shared-env-keys.js';
@@ -13,6 +19,8 @@ import {
   isStaticDocsNavDiff,
 } from './docs-nav-profile.js';
 
+// 【補足】テスト用の _meta.ts の変更前（BASE）と変更後（HEAD）。examples を非表示（display: 'hidden'）から
+// 通常の表示名 'Examples' に変える、許可されるべき典型的な変更。
 const PATH = 'docs/developers/_meta.ts';
 const BASE = `export default {
   architecture: 'Architecture',
@@ -27,11 +35,14 @@ const HEAD = `export default {
 };
 `;
 
+// 【補足】diff パッケージの createTwoFilesPatch で unified diff を作り、git diff 形式のヘッダー
+// （`diff --git` と `index` 行）を前に付けて parseDiff() が読める形にする。
 function diff(base = BASE, head = HEAD, path = PATH): string {
   const patch = createTwoFilesPatch(`a/${path}`, `b/${path}`, base, head);
   return `diff --git a/${path} b/${path}\nindex aaaaaaa..bbbbbbb 100644\n${patch.slice(patch.indexOf('---'))}`;
 }
 
+// 【補足】判定のヘルパー。第 2 引数は base/head 側のファイル内容を返す読み取り関数（本番では git show で取得する）。
 function classify(base = BASE, head = HEAD, patch = diff(base, head)): boolean {
   return isStaticDocsNavDiff(patch, (side) => (side === 'base' ? base : head));
 }
@@ -42,6 +53,8 @@ describe('static documentation navigation profile', () => {
     expect(classify(HEAD, BASE)).toBe(true);
   });
 
+  // 【補足】#11426 は実際の PR 番号。引用符付きキーや separator を含む実物に近い _meta.ts で true になること、
+  // および separator の type 変更や '__proto__' キーへの置き換えでは false になることを確認する。
   it('accepts the quoted keys and separators from #11426', () => {
     const base = `export default {
   'Contribute to Qwen Code': {
@@ -105,6 +118,8 @@ describe('static documentation navigation profile', () => {
     expect(classify(HEAD, HEAD.replace('Examples', '示例'))).toBe(true);
   });
 
+  // 【補足】U+2028/U+2029 は JavaScript では改行として扱われる。行コメントがそこで終わり、後ろのコードが
+  // 実行されうるため、コメント内に隠したコードを見逃さず拒否することを確認する。
   it.each(['\u2028', '\u2029'])(
     'rejects code after a Unicode line-comment terminator on either side',
     (separator) => {
@@ -114,6 +129,7 @@ describe('static documentation navigation profile', () => {
     },
   );
 
+  // 【補足】プロトタイプ汚染（prototype pollution）につながる名前のキーは、引用の有無や入れ子の位置にかかわらず拒否する。
   it.each(['__proto__', 'constructor', 'prototype'])(
     'refuses a prototype-named entry on both sides: %s',
     (key) => {
@@ -130,6 +146,9 @@ describe('static documentation navigation profile', () => {
     },
   );
 
+  // 【補足】関数呼び出し、変数参照、テンプレートリテラル、スプレッド構文、計算されたキー、getter、import、
+  // 余分な文、エスケープを含む文字列など、静的なリテラルとして読めない JavaScript はすべて false
+  // （フルレビューの経路）にする。
   it.each([
     "export default { architecture: 'Architecture', examples: getTitle() };",
     "export default { architecture: 'Architecture', examples: title };",
@@ -146,6 +165,8 @@ describe('static documentation navigation profile', () => {
     expect(classify(source, HEAD)).toBe(false);
   });
 
+  // 【補足】表示名・表示状態以外の変更（リンク先 href、display の別値、type、キー名の変更、並べ替え）は
+  // 構造の変更とみなし false にする。
   it.each([
     HEAD.replace(
       "examples: 'Examples'",
@@ -219,6 +240,7 @@ describe('static documentation navigation profile', () => {
     expect(classify(head, base)).toBe(false);
   });
 
+  // 【補足】変更行以外も含めてファイル全体を検査すること（変更されていない行に関数呼び出しがあれば false）を確認する。
   it('checks the entire files, including unchanged executable content', () => {
     expect(
       classify(
@@ -228,6 +250,8 @@ describe('static documentation navigation profile', () => {
     ).toBe(false);
   });
 
+  // 【補足】_meta.ts 以外のファイル（ここでは認可コード）を含む差分は、ファイル内容を読み込む前に拒否されることを
+  // vi.fn() のモックで確認する（read が一度も呼ばれない）。
   it('rejects a permission change and a mixed PR before reading contents', () => {
     const read = vi.fn(() => HEAD);
     const code = diff(
@@ -240,6 +264,8 @@ describe('static documentation navigation profile', () => {
     expect(read).not.toHaveBeenCalled();
   });
 
+  // 【補足】シンボリックリンク化（120000）、実行権限の付与、リネーム、新規作成、コピーといった
+  // ファイルの同一性やモードの変更は、内容が同じでも拒否する。
   it.each([
     (patch: string) => patch.replace('100644', '120000'),
     (patch: string) =>
@@ -259,6 +285,8 @@ describe('static documentation navigation profile', () => {
     expect(classify(BASE, HEAD, change(diff()))).toBe(false);
   });
 
+  // 【補足】変更行数（追加 + 削除）の上限の境界テスト。13 行の書き換え（26 行）は false、
+  // 12 行（24 行）は true、ちょうど 25 行でも false（「25 未満」が条件）であることを確認する。
   it('requires fewer than 25 changed lines', () => {
     const base = `export default {\n${Array.from({ length: 13 }, (_, i) => `  p${i}: 'old',`).join('\n')}\n};\n`;
     const head = base.replaceAll("'old'", "'new'");
@@ -275,6 +303,8 @@ describe('static documentation navigation profile', () => {
     expect(classify(at25Base, at25Head)).toBe(false);
   });
 
+  // 【補足】空の差分、内容の取得失敗（例外）、構文の壊れたファイル、大きすぎる入力（32 KiB 超のコメント）は
+  // いずれも安全側（false）に倒す。
   it('keeps unknown, malformed and oversized inputs on the full path', () => {
     expect(isStaticDocsNavDiff('', () => HEAD)).toBe(false);
     expect(
@@ -288,8 +318,10 @@ describe('static documentation navigation profile', () => {
 });
 
 describe('automaticReviewRequested', () => {
+  // 【補足】automaticReviewRequested の第 2 引数（ファイル由来かの判定関数）を常に false にするスタブ。
   const never = () => false;
 
+  // 【補足】ワークフローが設定する "true" という文字列（前後の空白は許容）のときだけ true になる。
   it('is on for true alone — the literal the workflow welds', () => {
     expect(
       automaticReviewRequested({ QWEN_REVIEW_AUTOMATIC: 'true' }, never),
@@ -299,6 +331,7 @@ describe('automaticReviewRequested', () => {
     ).toBe(true);
   });
 
+  // 【補足】'1' や 'TRUE' など "true" 以外の値は、すべて false として扱う（大文字小文字も区別する）。
   it('is off when unset and for every other value', () => {
     expect(automaticReviewRequested({}, never)).toBe(false);
     for (const value of ['', '0', '1', 'false', 'TRUE', 'True', 'yes']) {
@@ -330,6 +363,8 @@ describe('automaticReviewRequested', () => {
     );
   });
 
+  // 【補足】値が .env ファイルから読み込まれたもの（判定関数が true を返す）なら、"true" でも無視する。
+  // リポジトリ側が自分のレビューの深さを選べないようにするための防御。
   it('ignores a value sourced from a .env file', () => {
     expect(
       automaticReviewRequested(

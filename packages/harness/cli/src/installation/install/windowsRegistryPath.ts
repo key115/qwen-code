@@ -5,13 +5,23 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Windows のユーザー PATH（HKCU\Environment\Path）を、
+// 文字化けや型の取り違えなしに読み取る。
+// - 呼び出し元: install/pathConfigWindows.ts の readRegistryPath()。
+// - `reg export` で一時ファイルに書き出し、BOM 付き UTF-16LE の .reg 形式を自前で解析する。
+// - 想定外の形式はすべて例外にする（不確かな値で PATH を上書きしないため）。
+
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+// 【補足】一時ディレクトリ名の接頭辞。BRAND_REGISTRY_PATH_PREFIX 環境変数で差し替えられる
+// （別ブランドのビルド向け【推測】）。
 const registryPathPrefix =
   process.env['BRAND_REGISTRY_PATH_PREFIX'] || 'qwen-code-registry-path-';
 
+// 【補足】読み取った PATH の値と型。REG_EXPAND_SZ は %USERPROFILE% などの環境変数を
+// 展開する文字列型、REG_SZ は展開しない文字列型。書き戻すときに同じ型を使う。
 export interface RegistryPathEntry {
   value: string;
   type: 'REG_SZ' | 'REG_EXPAND_SZ';
@@ -42,6 +52,14 @@ export function readWindowsRegistryPath(
   }
 }
 
+// 【補足】.reg ファイルの解析手順:
+// 1. 先頭が UTF-16LE の BOM（FF FE）で、ヘッダー行と末尾の空行がそろっているか検証する。
+// 2. 行末の "\" による継続行を連結してから行に分割する。
+// 3. [HKEY_CURRENT_USER\Environment] セクション内の "Path" 行だけを探す。
+// 4. 値の形式で型を判定する:
+//    "Path"="C:\\foo;..."       → JSON 文字列として解釈し REG_SZ。
+//    "Path"=hex(2):43,00,...     → UTF-16LE のバイト列。hex(2) は REG_EXPAND_SZ、hex(1) は REG_SZ。
+// 5. Path 行が重複・不正なら例外。Path が無ければ null（新規作成してよい状態）を返す。
 function parseRegistryPathExport(bytes: Buffer): RegistryPathEntry | null {
   if (bytes.length % 2 !== 0 || bytes[0] !== 0xff || bytes[1] !== 0xfe) {
     throw new Error('Registry export is not BOM-marked UTF-16LE');

@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: client モジュール（出站 HTTP クライアント層）の公開窓口（barrel ファイル）。
+// 外部からはここ経由で CustomClientImpl・出站パイプライン・リクエスト/レスポンス型・各種ユーティリティを使う。
+// client 層の全体像:
+//   1. CustomClientImpl（customClientImpl.ts）が buildCustomOutboundPipeline() でバルブ（Valve）の連鎖を組み立てる。
+//   2. impl/inference/* が CustomRequest を作り Pipeline.execute() で送信、SSE を解析してイベントを返す。
+//   3. パイプラインは resilience → endpoint → bearer → api-key → proxy → retry → transport の順に処理する。
+// `export type { ... }` は型だけの再エクスポート（実行時には消える）、`export * from` はモジュールの全公開シンボルの再エクスポート。
 export type { CustomClient } from './customClient.js';
 export { streamInferenceSse, type InferenceSseCall } from './impl/inference/inferenceSse.js';
 export {

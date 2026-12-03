@@ -5,6 +5,19 @@ Qwen Concurrent Runner - Execute multiple CLI tasks across different models conc
 This tool creates isolated git worktrees for each task/model combination and executes
 the Qwen CLI in parallel with status tracking and output capture.
 """
+# 日本語（上のモジュール docstring の訳）
+# Qwen Concurrent Runner - 複数の CLI タスクを、異なるモデルで並行実行するツール。
+# タスク×モデルの組み合わせごとに独立した git worktree を作り、状態の追跡と出力の取得を行いながら
+# Qwen CLI を並列に実行する。
+#
+# 【補足】このファイルの役割: 評価・比較用の並行実行ランナー（Python 製の単独スクリプト）。
+# 使い方は `python runner.py <config.json>`（設定例は同じディレクトリの config.example.json / README.md）。
+# 全体の流れ: main() → run_all() → generate_run_matrix() でタスク×モデルの実行一覧を作成 →
+# asyncio.Semaphore で同時実行数を制限しつつ execute_single_run() を並行実行 →
+# 各実行は (1) worktree 作成 (2) `qwen --prompt ...` を順に実行 (3)(4) 差分とセッションログを保存
+# (5) worktree 削除、という流れ。状態は StatusTracker が results.json と index.html に随時書き出す。
+# セッションログの HTML 化には同じディレクトリの export-html-from-chatrecord-jsonl.js を使う。
+# 非同期処理は asyncio（Node.js のイベントループに近いシングルスレッドの協調的マルチタスク）で書かれている。
 
 from __future__ import annotations
 
@@ -34,6 +47,8 @@ import aiofiles.os
 
 class RunStatus(Enum):
     """Execution status for a single run."""
+    # 【補足】1 回の実行（タスク×モデル）の状態。QUEUED → PREPARING（worktree 作成）→ RUNNING（CLI 実行）→
+    # SUCCEEDED / FAILED と遷移する。CLEANING は定義されているが本ファイル内では設定されない。
     QUEUED = "queued"
     PREPARING = "preparing"
     RUNNING = "running"
@@ -45,6 +60,8 @@ class RunStatus(Enum):
 @dataclass
 class Task:
     """A task definition containing one or more prompts."""
+    # 【補足】@dataclass は Java の record / Lombok @Data に近く、フィールド定義からコンストラクタ等を自動生成する。
+    # prompts は順番に実行され、2 件目以降は `--continue` で同じチャット履歴を引き継ぐ（QwenRunner.run 参照）。
     id: str
     name: str
     prompts: List[str]
@@ -53,6 +70,7 @@ class Task:
 @dataclass
 class ModelSpec:
     """One model to run: name and optional auth_type (e.g. anthropic)."""
+    # 【補足】設定 JSON の models 配列の 1 要素に対応する（_parse_models() で文字列またはオブジェクトから生成）。
     name: str
     auth_type: Optional[str] = None
 
@@ -60,6 +78,9 @@ class ModelSpec:
 @dataclass
 class RunConfig:
     """Configuration for the concurrent execution."""
+    # 【補足】load_config() が設定 JSON から組み立てる実行全体の設定。field(default_factory=...) は
+    # インスタンスごとに既定値を生成する指定（可変オブジェクトを全インスタンスで共有しないため）。
+    # yolo=True のとき CLI に --yolo（ツール実行の承認を自動化）を付ける。
     tasks: List[Task]
     models: List[ModelSpec]  # name + optional auth_type per model（モデルごとの名前と、省略可能な auth_type。）
     concurrency: int = 4
@@ -86,6 +107,10 @@ class PromptResult:
 @dataclass
 class RunRecord:
     """Record of a single task/model execution."""
+    # 【補足】1 回の実行の記録。StatusTracker が保持し、to_dict() で results.json に書き出す。
+    # from_dict() は JSON から復元するためのもの（本ファイル内では呼ばれていない）。
+    # 【注意: 実装との差異】QwenRunner.run() は run.stdout_file / run.stderr_file を設定するが、
+    # この dataclass にはそのフィールドが定義されておらず、to_dict() にも含まれない（動的属性として付くだけ）。
     run_id: str
     task_id: str
     task_name: str
@@ -186,16 +211,21 @@ class GitWorktreeManager:
         self.console.print(f"[yellow]Source repo is not a git repository. Initializing...[/yellow]")
 
         # git init
+        # （git init: ソースディレクトリを Git リポジトリとして初期化する。）
+        # 【補足】worktree は Git リポジトリからしか作れないため、ソースが Git 管理下でなければ
+        # init → 全ファイル add → 初回コミット を行ってから worktree を作れるようにする。
         result = await self._run_command(["git", "init"], cwd=self.source_repo)
         if result.returncode != 0:
             raise RuntimeError(f"Failed to initialize git repo: {result.stderr}")
 
         # git add .
+        # （git add .: すべてのファイルをステージする。）
         result = await self._run_command(["git", "add", "."], cwd=self.source_repo)
         if result.returncode != 0:
             raise RuntimeError(f"Failed to stage files: {result.stderr}")
 
         # git commit
+        # （git commit: 初回コミットを作成する。）
         result = await self._run_command(
             ["git", "commit", "-m", "Initial commit"],
             cwd=self.source_repo
@@ -207,6 +237,8 @@ class GitWorktreeManager:
 
     async def create(self, source_repo: Path, worktree_dir: Path, branch: Optional[str] = None) -> Path:
         """Create a new git worktree from the source repository."""
+        # 【補足】実行ごとに独立した作業ディレクトリ（git worktree）を作り、並行実行される CLI 同士が
+        # 互いのファイル変更に干渉しないようにする。worktree_dir は `<worktree_base>/run-<run_id>`。
         worktree_dir.parent.mkdir(parents=True, exist_ok=True)
 
         # Build worktree command（worktree を作成するコマンドを組み立てる。）
@@ -248,6 +280,8 @@ class GitWorktreeManager:
 
     async def get_diff(self, worktree_dir: Path) -> str:
         """Get git diff showing all changes in the worktree."""
+        # 【補足】CLI（エージェント）が worktree に加えた変更を diff.patch として残すために使う
+        # （execute_single_run() の finally 内、worktree 削除前に呼ばれる）。
         self.console.print(f"[dim]Capturing git diff from {worktree_dir.name}...[/dim]")
 
         # First, stage all changes (including untracked files) so we can get a complete diff（完全な差分を取得するため、未追跡のファイルを含む変更を先にすべてステージする。）
@@ -273,6 +307,15 @@ class GitWorktreeManager:
         Returns:
             Tuple of (output_path, session_id, rendered_html_path) or None if not found.
         """
+        # 日本語（上の docstring の訳）
+        # worktree のチャット記録からセッションログファイルを収集する。
+        # セッションログは ~/.qwen/projects/{projectId}/chats/{sessionId}.jsonl に保存されており、
+        # projectId は worktree のパスを整形（英数字以外を - に置換）したものである。
+        # 戻り値: (出力先パス, セッション ID, 描画済み HTML のパス) のタプル。見つからなければ None。
+        # 【補足】手順: (1) projectId を計算 (2) chats ディレクトリから最新の .jsonl を選ぶ
+        # (3) 各行の cwd を書き換えながら出力先にコピー (4) node で JS エクスポーターを起動して HTML 化。
+        # HTML 化に失敗しても警告を出すだけで、HTML のパスは（未生成でも）返される。
+        # 【補足】messages と start_time は収集されているが、この関数内では後続で使われていない。
         import re
 
         # Compute projectId by sanitizing the worktree path (same as storage.ts)（storage.ts と同じ規則で worktree のパスを整形し、projectId を求める。）
@@ -355,6 +398,8 @@ class GitWorktreeManager:
         timeout: int = 60
     ) -> subprocess.CompletedProcess:
         """Run a command asynchronously."""
+        # 【補足】外部コマンドを非同期で実行し、結果を subprocess.CompletedProcess（同期版 subprocess.run と同じ型）
+        # に詰めて返す。timeout 秒を超えたらプロセスを kill して RuntimeError を送出する。
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=cwd,
@@ -380,6 +425,9 @@ class GitWorktreeManager:
 
 class StatusTracker:
     """Thread-safe status tracking with JSON persistence."""
+    # 【補足】全実行の状態を保持し、変更のたびに results.json と index.html（HTML レポート）へ書き出す。
+    # asyncio.Lock で、並行に走るコルーチンからの更新と書き込みを直列化している
+    # （docstring は "Thread-safe" だが、実際にはスレッドではなく asyncio のコルーチン間の排他）。
 
     def __init__(self, results_file: Path, console: Console):
         self.results_file = results_file
@@ -401,6 +449,8 @@ class StatusTracker:
         **kwargs
     ) -> None:
         """Update the status of a run."""
+        # 【補足】status に加え、kwargs（例: exit_code=..., ended_at=...）で渡された属性のうち
+        # RunRecord に存在するものだけを setattr で更新し、その都度ファイルへ永続化する。
         async with self._lock:
             if run_id in self._runs:
                 run = self._runs[run_id]
@@ -423,12 +473,16 @@ class StatusTracker:
             await f.write(json.dumps(data, indent=2))
         
         temp_file.replace(self.results_file)
+        # 【補足】一時ファイルに書いてから rename（replace）することで、読み手が書きかけの JSON を見ないようにしている。
 
         # Generate HTML report（HTML レポートを生成する。）
         await self._generate_html(data)
 
     async def _generate_html(self, data: Dict[str, Any]) -> None:
         """Generate a beautiful HTML report."""
+        # 【補足】results.json と同じディレクトリに index.html を生成する。各実行の出力・差分・チャット HTML・
+        # worktree へ file:// リンクを張る。ユーザー由来の文字列（タスク名・モデル名・エラー）は html.escape で
+        # エスケープしている。f-string 内の {{ }} は波括弧そのものを出力するためのエスケープ。
         html_file = self.results_file.with_name("index.html")
         
         # Calculate summary（集計値を計算する。）
@@ -593,6 +647,8 @@ class StatusTracker:
 
 class ProgressDisplay:
     """Rich-based progress display."""
+    # 【補足】rich ライブラリの Live 表示で、ターミナルに集計・実行中一覧・最近の完了一覧を随時描き直す。
+    # run_all() 内の update_progress() から 0.5 秒ごとに update() が呼ばれる。
 
     def __init__(self, console: Console):
         self.console = console
@@ -714,6 +770,8 @@ class ProgressDisplay:
 
 class QwenRunner:
     """Executes the Qwen CLI for a specific task and model."""
+    # 【補足】1 つの実行について、タスクのプロンプトを順に `qwen` コマンドとして子プロセス起動する。
+    # 子プロセスの cwd は worktree で、環境変数 QWEN_CODE_ROOT も worktree を指す。
 
     def __init__(self, config: RunConfig, console: Console):
         self.config = config
@@ -769,6 +827,8 @@ class QwenRunner:
             )
 
             # Capture output（出力を取得する。）
+            # 【補足】stdout と stderr を asyncio.gather で同時に読み、行ごとにファイルへ書き出す。
+            # 片方だけを読み続けると、もう一方のパイプのバッファが満杯になり子プロセスが停止しうるため。
             async def read_stream(stream, file_path):
                 async with aiofiles.open(file_path, 'w') as f:
                     while True:
@@ -811,6 +871,8 @@ class QwenRunner:
 
     def _build_command(self, run: RunRecord, prompt_text: str, use_continue: bool = False) -> List[str]:
         """Build the qwen CLI command for a single prompt."""
+        # 【補足】生成例: qwen --model <m> [--auth-type <a>] [--yolo] --openai-logging --openai-logging-dir <dir>
+        # [--continue] --prompt "<text>"。--prompt により非対話（ヘッドレス）モードで 1 回実行して終了する。
         cmd = ["qwen"]
 
         # Add model（モデルを指定する。）
@@ -840,6 +902,7 @@ class QwenRunner:
 
 def generate_run_matrix(config: RunConfig) -> List[RunRecord]:
     """Generate all task × model combinations."""
+    # 【補足】タスク数 × モデル数 の RunRecord を QUEUED 状態で生成する。run_id は UUID の先頭 8 文字。
     runs = []
     for task in config.tasks:
         for model in config.models:
@@ -856,6 +919,8 @@ def generate_run_matrix(config: RunConfig) -> List[RunRecord]:
 
 def _parse_models(data_models: List[Any]) -> List[ModelSpec]:
     """Parse models: string or {name, auth_type/authType}; returns list of ModelSpec."""
+    # 【補足】models の各要素は "qwen3-coder" のような文字列か、{"name": ..., "auth_type"/"authType": ...}
+    # のオブジェクト。name の無い要素やそれ以外の型は黙ってスキップする。
     specs: List[ModelSpec] = []
     for item in data_models or []:
         if isinstance(item, str):
@@ -871,6 +936,8 @@ def _parse_models(data_models: List[Any]) -> List[ModelSpec]:
 
 def load_config(config_path: Path) -> RunConfig:
     """Load configuration from JSON file."""
+    # 【補足】設定 JSON を RunConfig に変換する。未指定の項目は既定値（concurrency=4, yolo=True 等）。
+    # source_repo は絶対パス化、worktree_base は `~` を展開する。
     with open(config_path, 'r') as f:
         data = json.load(f)
     tasks = [Task(**t) for t in data.get("tasks", [])]
@@ -898,6 +965,9 @@ async def execute_single_run(
     console: Console,
 ) -> None:
     """Execute a single run with proper cleanup."""
+    # 【補足】1 回の実行のライフサイクル全体。try で成功/失敗を記録し、finally で（成否にかかわらず）
+    # 差分・セッションログを回収して worktree を片付ける。例外はここで握りつぶされ、他の実行には波及しない。
+    # 【注意: 実装との差異】下のコメントは Step 1〜5 の後に Step 7 となっており、Step 6 は存在しない。
     worktree_dir = None
     
     try:
@@ -983,6 +1053,8 @@ async def execute_single_run(
 
 async def run_all(config: RunConfig, console: Console) -> ExecutionState:
     """Run all task/model combinations concurrently."""
+    # 【補足】全実行を並行に走らせ、最終状態（ExecutionState）を返す。進捗表示コルーチンと実行群を
+    # asyncio.gather で同時に待ち、全実行が完了（completed >= total）すると進捗表示も終了する。
     # Setup directories（ディレクトリを準備する。）
     config.worktree_base.mkdir(parents=True, exist_ok=True)
     config.outputs_dir.mkdir(parents=True, exist_ok=True)
@@ -1044,6 +1116,8 @@ async def run_all(config: RunConfig, console: Console) -> ExecutionState:
     return final_state
 
 
+# 【補足】エントリーポイント。引数は設定 JSON のパスのみ。asyncio.run() でイベントループを起動して run_all() を実行し、
+# 失敗した実行が 1 つでもあれば終了コード 1、Ctrl+C なら 130（SIGINT の慣例値）で終了する。
 def main():
     parser = argparse.ArgumentParser(
         description="Qwen Concurrent Runner - Execute multiple CLI tasks across models"

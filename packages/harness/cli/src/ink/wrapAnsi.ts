@@ -8,12 +8,22 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: ANSI エスケープを含みうる文字列を指定列数で折り返す wrapAnsi() を提供する。
+// 実装は次の優先順で選ばれる（モジュール読み込み時に一度だけ決定）:
+// 1. Bun 実行時は Bun 組み込みの Bun.wrapAnsi（ネイティブ実装）
+// 2. npm の wrap-ansi パッケージが require でき、試し呼び出しが成功すればそれ
+// 3. どちらも使えなければこのファイル内の fallbackWrapAnsi()
+// 主な呼び出し元: packages/harness/cli/src/ink/wrap-text.ts の wrapText()（textWrap='wrap' / 'wrap-trim'）、
+// packages/harness/cli/src/ui/components/messages/ShellToolMessage.tsx、ThinkingMessage.tsx。
+// テストは同じディレクトリの wrapAnsi.test.ts。
 import { createRequire } from 'node:module';
 import stripAnsi from 'strip-ansi';
 import { getGraphemeSegmenter } from './stubs/intl.js';
 import sliceAnsi from './stubs/sliceAnsi.js';
 import { stringWidth } from './stringWidth.js';
 
+// 【補足】npm wrap-ansi と同じオプション。hard=幅を超える単語を強制分割、wordWrap=空白位置で折り返す、trim=行頭/行末の空白を削除。
+// fallbackWrapAnsi() は hard を参照せず、常に長い単語を分割する（hard: true 相当）。
 type WrapAnsiOptions = {
   hard?: boolean;
   wordWrap?: boolean;
@@ -32,12 +42,14 @@ const globalWithOptionalBun = globalThis as typeof globalThis & {
   Bun?: { wrapAnsi?: WrapAnsiFunction };
 };
 
+// 【補足】Bun ランタイムで動いていれば Bun.wrapAnsi を使い、Node.js では null。`?.` はオプショナルチェーンで、Bun が未定義でも例外にならない。
 const wrapAnsiBun =
   typeof globalThis !== 'undefined' &&
   typeof globalWithOptionalBun.Bun?.wrapAnsi === 'function'
     ? globalWithOptionalBun.Bun.wrapAnsi
     : null;
 
+// 【補足】先頭と末尾のスペース/タブを除く。下の trimWrappedLine() と処理は同じだが、用途（空白だけかの判定／出力行の整形）で名前を分けている。
 function stripVisibleWhitespace(value: string): string {
   return value.replace(/^[ \t]+|[ \t]+$/g, '');
 }
@@ -46,6 +58,8 @@ function trimWrappedLine(value: string): string {
   return value.replace(/^[ \t]+|[ \t]+$/g, '');
 }
 
+// 【補足】ANSI を含む文字列の「見た目上の」先頭空白を除く。ANSI を除いたテキストで空白の数を数え、
+// sliceAnsi() でその位置以降を切り出すので、先頭にあった色指定などのスタイルは保たれる。
 function trimLeadingVisibleWhitespace(value: string): string {
   const visibleValue = stripAnsi(value);
   let leadingWhitespaceWidth = 0;
@@ -140,6 +154,10 @@ function fastWrapPlainLine(
     return line.slice(start, end);
   };
 
+  // 【補足】ここからが折り返しの本体。pos は現在の行の開始位置（書記素インデックス）。
+  // cumulative[i] は先頭から i 個目の書記素までの累積表示幅なので、区間 [a, b) の幅は cumulative[b] - cumulative[a] で O(1) に求まる。
+  // 1 行ごとに: (1) 残り全体が収まれば終了、(2) 収まる最長の先頭部分を求め、(3) wordWrap なら最後の空白で区切り、
+  // (4) 出力して次の行の開始位置へ進む、を繰り返す。
   let pos = trim ? skipLeadingWhitespace(0) : 0;
   if (pos >= graphemeCount) {
     wrappedLines.push('');
@@ -223,6 +241,12 @@ function fastWrapPlainLine(
   }
 }
 
+// 【補足】ANSI を含む行用に、先頭から columns 列に収まる最長の部分（best）を探し、単語境界で区切った 1 行分を返す。
+// 戻り値: chunk=出力する行、nextStart=残りの開始位置（sliceAnsi の表示文字インデックス）、keptWhitespace=区切りの空白を行末に残したか。
+// 候補を 1 文字ずつ伸ばして毎回幅を測るため、1 行あたり O(columns) 回の sliceAnsi/stringWidth が走る（fastWrapPlainLine より遅い）。
+// 【注意: 実装との差異】【推測】sliceAnsi のインデックスは UTF-16 のコード単位、nextStart に使う stringWidth は表示幅（全角は 2）なので、
+// 全角文字を含む行では両者がずれる。例: fallbackWrapAnsi('\x1b[31mあいうえおかきくけこ\x1b[39m', 6) は 'あいう' の次の行が 'きくけ' になり、
+// 'えおか' が欠落する（tsx で実行して確認）。ANSI を含まない行は fastWrapPlainLine() を通るためこの問題は起きない。
 function selectVisibleChunk(
   text: string,
   columns: number,
@@ -306,6 +330,8 @@ function selectVisibleChunk(
   return { chunk: wordBoundary, nextStart, keptWhitespace: false };
 }
 
+// 【補足】ANSI を含む 1 行の折り返し（従来アルゴリズム）。残りの文字列を sliceAnsi で切り出しては測り直すため二次時間（O(n^2)）になりうる。
+// 切り出しのたびに sliceAnsi が開始位置で有効なスタイルを先頭に補うので、折り返した各行も元の色を保つ。
 function legacyWrapAnsiLine(
   line: string,
   columns: number,
@@ -340,6 +366,9 @@ function legacyWrapAnsiLine(
   }
 }
 
+// 【補足】npm/Bun の実装が使えない場合の自前実装。入力を改行で分割し、各行について
+// ESC（\x1b）を含めば legacyWrapAnsiLine()、含まなければ高速な fastWrapPlainLine() を使い分ける。
+// trim と wordWrap の既定値は npm wrap-ansi と同じく true。
 function fallbackWrapAnsi(
   input: string,
   columns: number,
@@ -364,6 +393,9 @@ function fallbackWrapAnsi(
   return wrappedLines.join('\n');
 }
 
+// 【補足】ESM のファイルから CommonJS の require を使うため createRequire(import.meta.url) で require 関数を作る。
+// パッケージが関数を直接 export する形（CommonJS）と default export の形（ESM 互換）の両方に対応する。
+// 読み込み失敗や試し呼び出しの例外はすべて握りつぶして null を返し、フォールバックに切り替える。
 function loadWrapAnsiFromNpm(): WrapAnsiFunction | null {
   try {
     const require = createRequire(import.meta.url);
@@ -397,6 +429,7 @@ function loadWrapAnsiFromNpm(): WrapAnsiFunction | null {
 
 const wrapAnsiNpm = loadWrapAnsiFromNpm();
 
+// 【補足】`??` は左辺が null/undefined のときだけ右辺を使う。Bun → npm → 自前実装の順に最初に使えるものを採用する。
 const wrapAnsi: WrapAnsiFunction =
   wrapAnsiBun ?? wrapAnsiNpm ?? fallbackWrapAnsi;
 

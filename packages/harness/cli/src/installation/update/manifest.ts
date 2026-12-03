@@ -36,6 +36,14 @@ import {
   LATEST_VERSION_FILENAME,
 } from './updateTypes.js';
 
+// 【補足】このファイルの役割: リリース配信元（CDN/OSS）とのやり取りをまとめる。
+// - fetchManifest()/fetchVersionManifest(): manifest.json を取得する（qwen/releasePolicy.ts から）。
+// - pickFile()/pickFileForPlatform(): OS・CPU・Windows のビルド番号から適切な実行ファイルを選ぶ。
+// - downloadFile()/verifySHA256(): 成果物のダウンロードと改ざん検知
+//   （nativeInstallationService.ts の withArtifact() から）。
+// - CPU 機能の検出（AVX2 など）は、Bun の最適化版とベースライン版のどちらを選ぶかの判断に使う。
+// ネットワークエラーには URL などの文脈を付け足し（annotateNetworkError）、原因を追いやすくする。
+
 const USER_AGENT = `${BRAND_FIXED_CLI_BIN}-updater`;
 
 // ---------------------------------------------------------------------------
@@ -56,6 +64,8 @@ export class ErrDownloadStalled extends Error {
   }
 }
 
+// 【補足】マニフェスト取得の HTTP エラー。status を保持し、fetchVersionManifest() が 404 を
+// 「指定したバージョンが存在しない」というエラーに置き換えるために使う。
 class ManifestFetchError extends Error {
   constructor(
     readonly status: number,
@@ -77,6 +87,7 @@ const PROXY_ENV_NAMES = [
   'NODE_EXTRA_CA_CERTS',
 ];
 
+// 【補足】設定済みのプロキシ関連環境変数の「名前だけ」を列挙する（値には認証情報が含まれ得るため出さない）。
 function proxyEnvSummary(): string {
   const set = PROXY_ENV_NAMES.filter((name) => process.env[name]);
   return set.length ? `proxy env: ${set.join(', ')}` : 'no proxy env set';
@@ -145,6 +156,9 @@ export function annotateNetworkError(
  */
 // URL が HTTPS を使用していることを確認する。
 // ローカル開発の localhost/127.0.0.1 を除き、平文 HTTP の URL は例外にする。
+// 【補足】http:// で始まる場合だけを拒否する単純な前方一致判定。https:// 以外の
+// スキーム（file: など）はここでは拒否しない。また前方一致なので、
+// "http://localhost.example.com" のようなホスト名も例外扱いで通ってしまう点に注意。
 export function enforceHTTPS(url: string): void {
   const lower = url.toLowerCase();
   if (
@@ -167,6 +181,11 @@ export function enforceHTTPS(url: string): void {
  */
 // 接続の停止やネットワークの問題など、再試行できるエラーかどうかを判定する。
 // HTTP 4xx のエラーは再試行しない。
+//
+// 【補足】downloadFileOnce() の HTTP エラーは "Download failed: 503 ..." の形式で、
+// 上のネットワーク系キーワードにも "http 4"/"status 4" にも一致しないため、4xx だけでなく
+// 5xx も実際には再試行されない（最後の return false に落ちる）。再試行されるのは
+// 受信停止（ErrDownloadStalled）と、メッセージにネットワーク系キーワードを含むエラーだけ。
 export function isRetryableError(error: unknown): boolean {
   if (error instanceof ErrDownloadStalled) return true;
   if (error instanceof Error) {
@@ -225,6 +244,9 @@ const ARCH_MAP: Record<string, string> = {
 // A test in __tests__/manifest.test.ts asserts this stays in sync.
 // 基準値は scripts/build-config.json の windows.bunMinBuild。
 // __tests__/manifest.test.ts で一致を確認する。
+// 【補足】17763 は Windows 10 1809 のビルド番号。これより古い x64 Windows では Bun 版が
+// 動かないため、Node-SEA（Node.js の単一実行ファイル）版のレガシー成果物を選ぶ（needsNodeSEA()）。
+// AVX2 の判定は PowerShell から Win32 API を呼ぶスクリプトで行い、3 秒でタイムアウトする。
 const WINDOWS_BUN_MIN_BUILD = 17763;
 const WINDOWS_AVX2_FEATURE_ID = 40;
 const WINDOWS_AVX2_CHECK_TIMEOUT_MS = 3000;
@@ -242,6 +264,8 @@ try {
 }
 `.trim();
 
+// 【補足】os.release() の "10.0.19045" のような文字列から 3 番目の数値（ビルド番号）を取り出す。
+// 取り出せなければ null。
 export function getWindowsBuildNumber(release = osRelease()): number | null {
   const parts = release.split('.');
   const build = Number(parts[2]);
@@ -260,6 +284,8 @@ function isLegacyWindowsFile(file: ManifestFile): boolean {
   return file.variant === 'legacy' || file.runtime === 'node-sea';
 }
 
+// 【補足】マニフェストの min/max_windows_build と現在のビルド番号を比べる。Windows 以外の
+// ファイルやビルド番号不明のときは常に true。enforceMaxBuild=false なら上限は無視する。
 function isWindowsBuildCompatible(
   file: ManifestFile,
   windowsBuild: number | null,
@@ -296,6 +322,9 @@ export function parseWindowsAvx2Support(output: string): boolean | null {
 // ---------------------------------------------------------------------------
 // CPU 機能の検出
 
+// 【補足】Bun の x64 版が要求する CPU 機能フラグ（/proc/cpuinfo の flags 行の名前）。
+// `as const` は配列を読み取り専用のタプル型にし、要素の型を string ではなく
+// 'sse4_2' などのリテラル型として扱わせる（Java にはない TypeScript 固有の機能）。
 export const BUN_BASELINE_X64_REQUIRED_CPU_FLAGS = [
   'sse4_2',
   'popcnt',
@@ -345,6 +374,10 @@ export function linuxCpuSupportsBunOptimizedX64(cpuinfo: string): boolean {
 // プロファイルを満たすか確認する。Bun の文書上は Haswell/Excavator 世代相当。
 // 最適化版は BMI/FMA 命令も使うので、
 // AVX2 だけでは足りない。
+//
+// 【補足】結果はモジュール変数にキャッシュし、2 回目以降はファイルを読まない。
+// Linux x64 以外は判定不要として true。/proc/cpuinfo を読めなければ安全側の false
+// （ベースライン版を選ぶ）にする。
 let _hasBunOptimizedX64Cpu: boolean | null = null;
 export function hasBunOptimizedX64Cpu(): boolean {
   if (_hasBunOptimizedX64Cpu !== null) return _hasBunOptimizedX64Cpu;
@@ -393,8 +426,12 @@ export function hasAVX2(): boolean {
  * Returns null when the OS API cannot be queried.
  */
 // Windows で AVX2 を実行できるか OS の API で調べる。
-// = 40) は、CPU の対応と必要な状態を Windows が有効にしているかの両方を考慮する。
+// IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE = 40) は、CPU の対応と、
+// 必要なプロセッサー状態を Windows が有効にしているかの両方を考慮する。
 // OS の API に問い合わせられない場合は null を返す。
+//
+// 【補足】キャッシュは 3 状態: undefined = 未判定、null = 判定不能、true/false = 判定結果。
+// powershell.exe → pwsh.exe の順に試し、起動できない（result.error）ものは飛ばす。
 let _hasWindowsAVX2: boolean | null | undefined;
 export function getWindowsAvx2Support(
   platform: NodeJS.Platform | string = process.platform,
@@ -496,6 +533,10 @@ export async function fetchVersionManifest(
   return manifest;
 }
 
+// 【補足】manifest.json を fetch する共通処理。AbortController で 20 秒のタイムアウトを
+// かけ（時間切れで fetch が中断される）、finally でタイマーを必ず解除する。
+// HTTP エラーは ManifestFetchError のまま投げ、それ以外のエラーには URL などの文脈を付ける。
+// JSON の検証は latest と files の有無だけの最小限。
 async function fetchManifestFromURL(url: string): Promise<ManifestJSON> {
   runLogger.debug(`[Manifest] Fetching: ${url}`);
 
@@ -588,6 +629,14 @@ export function pickFile(files: ManifestFile[]): ManifestFile | null {
   return pickFileForPlatform(files, process.platform, process.arch);
 }
 
+// 【補足】選択の手順:
+// 1. platform/arch をマニフェスト表記（OS_MAP/ARCH_MAP）に変換する。未対応なら null。
+// 2. Linux x64 で最適化版の CPU 要件を満たさなければ、x64-baseline 等のベースライン版を探す。
+// 3. OS とアーキテクチャが一致する候補を集める（マニフェスト側の別名も ARCH_MAP で正規化）。
+// 4. Windows なら、1809 より前の x64 は Node-SEA 版（見つからなければ null）、
+//    それ以外はビルド番号の範囲に合う標準版を優先する。
+// 5. 最後に一致候補の先頭を返す（なければ null）。
+// windowsBuild と linuxHasBunOptimizedX64 は引数で差し替えられ、テストで環境を模擬できる。
 export function pickFileForPlatform(
   files: ManifestFile[],
   platform: NodeJS.Platform | string,
@@ -719,6 +768,9 @@ export function pickFileForPlatform(
 // 大きなファイルもメモリーに一括で読み込まずに処理できるよう、ストリームでハッシュを計算する。
 // 一致しない場合は例外を投げる。
 // Go の `VerifySHA256()` と動作をそろえる。
+//
+// 【補足】ストリームの 'data' / 'end' / 'error' イベントを Promise に包んで await する
+// （コールバック形式の API を async/await で扱う定番の書き方）。比較は大文字小文字を区別しない。
 export async function verifySHA256(
   filePath: string,
   expected: string,
@@ -757,6 +809,14 @@ export async function verifySHA256(
 // - ダウンロード全体の待ち時間は DOWNLOAD_TIMEOUT_MS（5 分）を上限とする。
 // - 停止の判定は DOWNLOAD_STALL_TIMEOUT_MS（60 秒）。
 // この間にデータが届かなければ、ErrDownloadStalled でダウンロードを中止する。
+//
+// 【補足】3 種類のタイマーを使う:
+// - authTimer: assertAllowed が渡された場合、250ms ごとに権限を確認し、失敗したら中断する。
+// - overallTimeout: 全体で 5 分を超えたら AbortController で fetch を中断する。
+// - stallCheckInterval: 5 秒ごとに最終受信時刻を確認し、60 秒届かなければ中断して
+//   ErrDownloadStalled で Promise を拒否する。
+// privateUrl のときは redirect: 'error' でリダイレクトを禁止する（別のホストへ誘導されないように）。
+// どの経路で終わっても finally の clearTimers() でタイマーを解除する。
 async function downloadFileOnce(
   url: string,
   destPath: string,
@@ -905,6 +965,10 @@ async function downloadFileOnce(
 // - 安全のため全体の待ち時間を 5 分に制限する。
 // - 再試行可能なエラーは DOWNLOAD_MAX_RETRIES 回まで試行する。
 // Go の `HttpDownload()` と動作をそろえる。
+//
+// 【補足】再試行の間隔は attempt * 1 秒（1 秒、2 秒…）。privateUrl のときは再試行せず、
+// URL を含まない汎用メッセージのエラーにする（非公開 URL をエラー文やログに残さないため）。
+// 呼び出し元: nativeInstallationService.ts の withArtifact()。
 export async function downloadFile(
   url: string,
   destPath: string,
@@ -927,7 +991,7 @@ export async function downloadFile(
         options?.privateUrl,
         options?.assertAllowed,
       );
-      return; // success （成功）
+      return; // success （成功したので終了する）
     } catch (error) {
       if (options?.privateUrl)
         throw new Error('Candidate archive download failed');

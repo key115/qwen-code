@@ -5,6 +5,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: OpenAI Responses API（POST {baseUrl}/responses）のストリーミング呼び出し実装。
+// 構造は chat-completions/chatCompletions.ts と同じで、送信・SSE 解析は ../inferenceSse.ts に委ねる。
+// 呼び出し元: packages/harness/core/src/provider/transport/impl/responsesTransport.ts。
 import type {
   ResponseCreateParamsStreaming,
   ResponseStreamEvent,
@@ -18,6 +21,8 @@ export class CustomInferenceResponsesApiImpl
   implements CustomInferenceResponsesApi
 {
   constructor(protected readonly pipeline: Pipeline) {}
+
+  // 【補足】ResponseStreamEvent（response.output_text.delta 等のイベント）を 1 件ずつ返す非同期列。
 
   stream(
     input: ResponseCreateParamsStreaming,

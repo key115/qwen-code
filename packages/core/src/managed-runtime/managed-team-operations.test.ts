@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: managed-team-operations.ts のレコード本体生成関数（teamPlan*Body / teamOpenBody /
+// teamJoinBody / teamLifecycleBody / teamTask*Body / teamTaskOpenBlockers）が作るレコードが、
+// managed-team-record.ts の遷移判定（isXStart / isXSuccessor）に照らして「合法な初期状態・合法な次の版」に
+// なっていることを検証する。生成側と検証側の整合性テスト（生成したものがジャーナル検証で拒否されないこと）。
+// 本番では packages/cli/src/serve/hosted-team-session.ts がこれらの生成関数を使ってチーム機能を記録する。
 import { describe, expect, it } from 'vitest';
 import {
   isTeamPlanStart,
@@ -27,6 +32,8 @@ import {
 } from './managed-team-operations.js';
 import type { ManagedSessionDurableRef } from './managed-session-records.js';
 
+// 【補足】テスト用ヘルパー: ref はチーム内容リソースへのダミー参照、openTask は番号 N の未着手タスク
+// （taskId = 'team-1#N'）を生成する。
 const ref = (resourceId: string): ManagedSessionDurableRef => ({
   resourceId,
   kind: 'managed-team-content',
@@ -47,6 +54,8 @@ function openTask(number: number): TeamTask {
   });
 }
 
+// 【補足】計画承認: 開設時は開始状態（waiting）、判断（approved）と取り下げはどちらも合法な遷移。
+// ただし判断済み（settled）の計画を後から取り下げることはできない。判断後も requestId（同一性）は変わらない。
 describe('team plan bodies', () => {
   it('opens waiting, settles once or withdraws without changing identity', () => {
     const plan = teamPlanOpenBody({
@@ -67,6 +76,9 @@ describe('team plan bodies', () => {
   });
 });
 
+// 【補足】チーム状態: 開設 → メンバー 1 人ずつ追加（membershipRevision が 1 → 2 と増える）→ closing → deleted
+// の各ステップが合法であること。closing の run は admitted、deleted の run は cancelled（終端）になる。
+// closing を飛ばして active から直接 deleted にする遷移は不正であることも確認する。
 describe('team state bodies', () => {
   it('opens, joins one member per step, closes and deletes lawfully', () => {
     const opened = teamOpenBody({
@@ -101,6 +113,13 @@ describe('team state bodies', () => {
   });
 });
 
+// 【補足】タスク:
+// - 'opens a pending task ...': 初期は pending・担当なし・ブロッカーなし。改訂では指定フィールドだけが変わり、
+//   undefined を渡したフィールド（subject）は据え置き、null は明示的なクリア（owner の解除）になる。
+// - 'appends each new blocker once ...': addBlockedBy は既存を先頭に保ったまま新規分だけを 1 回ずつ追記し、
+//   変化が無ければ結果は前と等価になる（冪等）。
+// - 'ends the run on deletion ...': deleted にすると run が cancelled（終端）になり、以降の改訂は不正な遷移になる。
+// - 'derives the open blockers ...': 完了済み・削除済みのブロッカーは除外し、まだ未完了のものだけを返す。
 describe('team task bodies', () => {
   it('opens a pending task and revises only the given fields', () => {
     const task = openTask(1);

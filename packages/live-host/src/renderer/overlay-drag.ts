@@ -1,5 +1,16 @@
+// 【補足】このファイルの役割: オーバーレイ UI の要素（オーブやパネルのヘッダー）をドラッグでウィンドウごと
+// 移動できるようにする。ウィンドウ移動はレンダラーからはできないため、画面座標（screenX/Y）を
+// api.dragOverlay('start'|'move'|'end', x, y) → IPC 'live:drag-overlay' でメイン（src/main/index.ts）に送り、
+// メインがウィンドウ位置を更新する。src/renderer/live-view.ts と settings-panel.ts から呼ばれる。
 import type { LiveHostApi } from '../shared/host-api.ts';
 
+// 【補足】処理の流れ（Pointer Events を使用）:
+// 1. pointerdown（左ボタンのみ）: ボタン・入力欄など操作要素上なら無視。それ以外は開始位置を記録しポインターをキャプチャ
+// 2. pointermove: 5px 以上動いたら初めてドラッグ開始とみなし 'start' を送り、以後 'move' を送る（クリックとの区別）
+// 3. pointerup / pointercancel / lostpointercapture: ドラッグ中なら 'end' を送る（cancel 系は最後の位置を使う）
+// 4. click（キャプチャフェーズ）: ドラッグ直後のクリックを打ち消し、オーブのクリック動作が誤発火しないようにする
+// data-live-drag 属性は preload の pointer-interactivity 判定でクリック透過を解除する目印にもなる。
+// 引数型 Pick<LiveHostApi, 'dragOverlay'> は API のうち dragOverlay だけを要求する（テストでモックしやすい）。
 export function makeOverlayDraggable(
   element: HTMLElement,
   api: Pick<LiveHostApi, 'dragOverlay'>,

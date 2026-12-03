@@ -11,6 +11,12 @@ import type { DaemonResourceOptions } from '../types.js';
 import { useDaemonResource } from './useDaemonResource.js';
 import { useWorkspaceEventReload } from './useWorkspaceEventReload.js';
 
+// 【補足】このファイルの役割: ワークスペースの設定項目（settings.json 相当の値の一覧）をデーモンから読み込み、
+// 値を書き換える setValue と一緒に返す React フック。daemon-react-sdk.ts では useSettings として公開され、
+// 設定画面が利用する【推測】。settingsVersion（設定変更イベント）で自動再読み込みする。
+// workspaceCwd を指定すると、workspace スコープの読み書きはそのワークスペース専用クライアント経由になる
+// （user スコープの書き込みは常に actions 経由）。
+
 interface DaemonSettingsOptions extends DaemonResourceOptions {
   workspaceCwd?: string;
 }
@@ -33,6 +39,7 @@ export function useDaemonSettings(options: DaemonSettingsOptions = {}) {
     [workspaceActions, workspaceClient],
   );
   const result = useDaemonResource(load, resourceOptions);
+  // 【補足】scope は 'workspace' | 'user'。workspace スコープかつ別ワークスペース指定時のみ専用クライアントで書き込む。
   const setValue = useCallback<typeof workspaceActions.setWorkspaceSetting>(
     (scope, key, value) => {
       if (scope === 'workspace' && workspaceClient) {

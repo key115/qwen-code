@@ -11,6 +11,18 @@ import type { AppTerminalCommandContribution } from '../../app-plugins/types.js'
 import { createManualUpdateProgress } from '../manualUpdateProgress.js';
 import { getQwenPaths } from './paths.js';
 
+// 【補足】このファイルの役割: ネイティブ版 Qwen のサブコマンド
+// `qwen install`（隠し）/ `qwen update` / `qwen rollback` / `qwen configure-path`（隠し）を
+// commander（CLI 引数解析ライブラリ）の Command として定義する。
+// - 呼び出し元: installation/plugin.ts の getTerminalCommands()。
+// - 実処理は qwen/operations.ts の createQwenInstallation() に委ね、ここは出力文言と終了コードを担当する。
+// - startup: 'local' は app-plugins/types.ts の定義どおり「通常のホストのローカル起動処理を使う」指定で、
+//   下の JSDoc にあるとおり実行時プラグインを初期化しない。
+// - `qwen install` は主にインストールスクリプト（curl | bash）から呼ばれる想定のため隠しコマンド【推測】。
+
+// 【補足】各コマンド共通の実行ラッパー。action が返した文字列を標準出力に書き、
+// 例外は "Qwen installation: <メッセージ>" として標準エラーに書いて終了コード 1 にする。
+// 最後に exitCli() でプロセスを終了する。@qwen-code/core は動的 import で必要時にだけ読み込む。
 async function execute(
   action: (writeLine: (message: string) => void) => Promise<string | undefined>,
 ) {
@@ -33,6 +45,7 @@ async function execute(
 /** Only declarations are constructed; local commands never initialize runtime plugins. */
 // ここで用意するのは宣言だけ。ローカルコマンドは実行時プラグインを初期化しない。
 export function qwenInstallationCommands(): readonly AppTerminalCommandContribution[] {
+  // 【補足】operations.js はコマンドが実際に実行されたときだけ動的 import する（起動時の負荷軽減）。
   const instance = async () =>
     (await import('./operations.js')).createQwenInstallation();
   return [
@@ -50,6 +63,12 @@ export function qwenInstallationCommands(): readonly AppTerminalCommandContribut
             const result = await (await instance()).install(options);
             if (options.quiet) return;
 
+            // 【補足】インストール後の案内文を組み立てる。
+            // - onPath: PATH 上で見つかる qwen の実体が、今インストールした起動用エントリーと同じ。
+            // - restart: PATH 上にはまだ無いが、設定ファイルに PATH を追加済み（または追加した）。
+            //   この場合は「新しいターミナルを開いて」と案内する。
+            // どちらでもなければ、インストール先を直接実行するコマンドを、シェルに合わせて
+            // 単一引用符をエスケープして表示する（PowerShell は '' 、POSIX シェルは '"'"'）。
             const { resolveExecutable } = await import('@qwen-code/core');
             const executable = await resolveExecutable('qwen');
             const { linkPath } = getQwenPaths();

@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 親 Session と子 Session の間でやり取りされるメッセージを表す
+// `managed-session_message` レコード（スキーマ v1）の検証ロジックを、共有契約フィクスチャ
+// contracts/managed-session-message-record-v1.fixtures.json に照らしてテストする。
+// - 検証本体: ./managed-session-message-record.ts の parseSessionMessage /
+//   isSessionMessageStart / isSessionMessageSuccessor
+// - ドメイン登録: ./managed-extension-projection.ts の MANAGED_EXTENSION_RECORD_BODIES.session_message
+// - 有効化ゲート: ./managed-session-records.ts の MANAGED_SESSION_ENABLED_DOMAINS など
+// 同じフィクスチャを packages/managed-agent-server の ManagedSessionMessageRecordContractTest（Java）
+// も再生するので、TypeScript 側と Java 側の検証結果がずれないことをこのテストが保証する。
+
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { MANAGED_EXTENSION_RECORD_BODIES } from './managed-extension-projection.js';
@@ -15,6 +25,9 @@ import {
   assertManagedSessionDomainEnabled,
 } from './managed-session-records.js';
 
+// 【補足】フィクスチャ 1 件の形。template（outbound = 送信箱エントリ / inbound = 受領記録 の雛形）に
+// patch を深くマージしたレコードが、valid（受理されるべきか）・start（連鎖の最初のリビジョン
+// として妥当か）の期待値を持つ。
 interface Fixture {
   id: string;
   domain: 'session_message';
@@ -22,9 +35,14 @@ interface Fixture {
   patch: Record<string, unknown>;
   valid: boolean;
   start: boolean;
-  /** The clause substring both validators must report on an invalid case. */
+  /** The clause substring both validators must report on an invalid case. （不正ケースで TS/Java 両方の検証器が報告しなければならないエラー文の部分文字列） */
   error?: string;
 }
+// 【補足】契約フィクスチャ JSON を読み込む。`new URL(相対パス, import.meta.url)` は ESM で
+// 「このテストファイルからの相対パス」を解決する定石（CommonJS の __dirname の代わり）。
+// keys はレコードが持つべき全キー、fixedKeys はリビジョン間で変えてはいけないキー、
+// successors は「before → after のリビジョン遷移が許されるか」のケース集。
+// `Omit<Fixture, 'patch' | 'start'>` は Fixture から 2 つのプロパティを除いた型（TypeScript のユーティリティ型）。
 const fixtures = JSON.parse(
   readFileSync(
     new URL(
@@ -47,6 +65,9 @@ const fixtures = JSON.parse(
   >;
 };
 
+// 【補足】雛形 base に patch を再帰的にマージする（深いマージ）。プレーンオブジェクト同士だけを
+// 再帰し、配列・null・プリミティブは丸ごと置き換える。structuredClone で雛形を複製するので、
+// 共有のフィクスチャ本体はケース間で汚染されない。
 function merge(
   base: Record<string, unknown>,
   patch: Record<string, unknown>,
@@ -66,7 +87,9 @@ function merge(
   return value;
 }
 
-/** Resolves a fixture's template, or fails loudly: a silent miss degenerates. */
+/** Resolves a fixture's template, or fails loudly: a silent miss degenerates. （フィクスチャの雛形を解決する。見つからなければ明示的に失敗させる: 黙って見逃すとテストが無意味に退化するため） */
+// 【補足】雛形名の誤記があると merge(undefined, patch) が patch だけのレコードになり、
+// 「不正として拒否される」ケースが偶然通ってしまう。それを防ぐためのガード。
 function templateOf(fixture: { id: string; template: string }) {
   const template = fixtures.templates[fixture.template];
   if (template === undefined) {
@@ -76,6 +99,10 @@ function templateOf(fixture: { id: string; template: string }) {
 }
 
 describe('managed-session-message-record/1 shared contract', () => {
+  // 【補足】メッセージレコードはタスクビューに何も投影しない（taskKindOf が null）こと、
+  // session_message ドメインが提出可能なドメインとして有効化されていること、
+  // および子 run の継続（continuation）ゲートも開いていることを確認する（H4d-b でメッセージ中継が
+  // 継続を使うため）。有効化されていないと authority へのコミット時に assert 系関数で拒否される。
   it('projects no task and is enabled for submission (H4d-b)', () => {
     const body = MANAGED_EXTENSION_RECORD_BODIES.session_message!;
     for (const template of ['outbound', 'inbound']) {
@@ -92,6 +119,11 @@ describe('managed-session-message-record/1 shared contract', () => {
     expect(fixtures.contract).toBe('managed-session-message-record/1');
   });
 
+  // 【補足】レコードの「閉じた」キー集合（これ以外のキーは拒否）と、リビジョン間で不変な
+  // キー集合をフィクスチャ側に固定する。inputId・run・targetSessionId は不変キーに含まれない
+  // （配送の進行に伴い後から確定・更新されるため）。両雛形が全キーをちょうど持つことも確認する。
+  // キーを追加・削除するとこのテストが落ちるため、契約変更が TS/Java 両実装とフィクスチャへ
+  // 同時に反映されることを促す。
   it('pins the closed keys and the fixed keys', () => {
     expect([...fixtures.keys].sort()).toEqual(
       [
@@ -123,6 +155,11 @@ describe('managed-session-message-record/1 shared contract', () => {
     }
   });
 
+  // 【補足】フィクスチャの各ケースを 1 テストとして実行する（it.each、'$id' はケース名の埋め込み）。
+  // 受理ケース: 解析結果がレコードと等しく、recordId が messageId で、結果とその直下の
+  // オブジェクトが凍結（Object.freeze）されていること（後から改変できない不変値であること）を確認。
+  // 拒否ケース: フィクスチャが指定するエラー文を含む例外が投げられること。
+  // どちらでも isStart（最初のリビジョンとして妥当か）の判定がフィクスチャと一致すること。
   it.each(fixtures.cases)('$id', (fixture) => {
     const body = MANAGED_EXTENSION_RECORD_BODIES[fixture.domain]!;
     const record = merge(templateOf(fixture), fixture.patch);
@@ -148,6 +185,9 @@ describe('managed-session-message-record/1 shared contract', () => {
     expect(body.isStart(record)).toBe(fixture.start);
   });
 
+  // 【補足】リビジョン遷移（before → after）が許されるかを isSuccessor で判定し、フィクスチャの
+  // valid と一致することを確認する（例: 配送状態 planned → accepting → accepted → consumed の前進は可、
+  // 逆行や本文・送信者・messageId の書き換え、outbound から inbound への変化は不可）。
   it.each(fixtures.successors)('$id', (fixture) => {
     const template = templateOf(fixture);
     expect(

@@ -3,6 +3,17 @@ import ReactDOM from 'react-dom/client';
 import '../styles/standalone.css';
 import { WebShellWithProviders } from '../index';
 
+// 【補足】このファイルの役割: サイドバー（ナビゲーションレール）の構成バリエーションを検証する
+// E2E ハーネス。navigation-rail-harness.html から読み込まれ、web-shell.navigation-rail.spec.ts
+// をはじめ footer-overflow / live-navigation / minimal-navigation / tabs-indicator など
+// 多数の spec が使う。クエリパラメータの「有無」（params.has）だけで構成を切り替える:
+//   - disabled → サイドバー無し / default → props 省略（既定構成）
+//   - single / split-only / minimal / plugin-only / rich-footer → primaryNav・footer の項目セット違い
+//   - custom → ホスト独自のブランド・ナビ・フッターを render 関数で差し込む
+//   - narrow / split-only → ホスト側コンテナ幅を 560px / 800px に制限
+//   - hide-workspace-ui / hide-source-switch / hide-branding / hide-compact-branding / live / locked / light
+// テーマは onThemeChange で state を更新し、サイドバーのテーマ切り替え操作が反映されるようにする。
+
 const params = new URLSearchParams(location.search);
 function Harness() {
   const custom = params.has('custom');

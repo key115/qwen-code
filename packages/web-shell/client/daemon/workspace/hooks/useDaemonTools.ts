@@ -11,6 +11,12 @@ import type { DaemonResourceOptions } from '../types.js';
 import { useDaemonResource } from './useDaemonResource.js';
 import { useWorkspaceEventReload } from './useWorkspaceEventReload.js';
 
+// 【補足】このファイルの役割: ワークスペースで使えるツール（Tool Calling 用のツール）一覧と
+// 有効/無効状態をデーモンから読み込む React フック。daemon-react-sdk.ts 経由で外部公開される。
+// toolsVersion（ツール関連イベント）で自動再読み込みする。
+// preheat は ACP（エージェントのランタイムプロセス）を事前起動してツール一覧を取得可能にする操作、
+// setEnabled はツール単位の有効/無効切り替え。
+
 export function useDaemonTools(options: DaemonResourceOptions = {}) {
   const workspaceActions = useDaemonWorkspaceActions();
   const load = useCallback(

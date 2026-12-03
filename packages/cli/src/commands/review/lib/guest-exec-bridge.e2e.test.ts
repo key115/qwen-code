@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: firecracker microVM ブリッジを通した、レビューの build-test / test-delta / test-efficacy の
+// 端から端まで（E2E）のテスト。実際の VM は起動せず、ホストの能力検査（sandbox-backends.ts の hostProbe）を
+// 「KVM・firecracker・jailer あり」と偽装し、microVM 内のゲストエージェントの代わりに本物の UDS で話す子プロセス
+// （SESSION_GUEST_AGENT_SCRIPT）を立てる。これにより Linux CI・macOS のどちらでも、次を確認できる:
+//   - 外部フォークの PR の依存インストール（npm ci）→ ビルド → テストが、ホストの node_modules なしでゲストのセッション内で完結する
+//   - ホストの秘密（HOST_GH_TOKEN）がゲストに渡らず、ホストの作業ツリーも変更されない
+//   - ゲストのセッションの後片付け（C フレーム）が拒否されたとき、その理由が executionBoundary.note に出る
+//   - インストールが「終了コード 0 だが完了の目印（lockfile completeness marker）なし」の場合を、成功ではなく未実行として扱う
+//   - インストールに失敗したセッションでは、プローブ（テスト実行）を再試行・再実行しない
+// 対象の本番コード: packages/cli/src/commands/review/build-test.ts（runBuildTest）、test-delta.ts（runTestDelta）、
+// test-efficacy.ts（runControlMutant / testEfficacyCommand）、lib/guest-exec-bridge.ts（closeGuestSessionSync）。
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import {
@@ -21,10 +32,14 @@ import type { ReviewBackendProbe } from './sandbox-backends.js';
 
 const IS_WINDOWS = process.platform === 'win32';
 
+// 【補足】vi.hoisted() は vi.mock() のファクトリより先に評価される値を作る（vi.mock は import より前に巻き上げられるため、
+// 通常の変数はファクトリ内から参照できない）。テストごとに probeOverride.current に偽のホスト能力を入れて切り替える。
 const probeOverride = vi.hoisted(() => ({
   current: null as ReviewBackendProbe | null,
 }));
 
+// 【補足】sandbox-backends.js を部分モックする: 本物の実装をそのまま使い、selectReviewSandboxBackend の hostProbe だけを
+// probeOverride.current で差し替える。これでバックエンド選択の本物のロジックを通しつつ、firecracker が使える環境を装える。
 vi.mock('./sandbox-backends.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./sandbox-backends.js')>();
   return {
@@ -45,6 +60,12 @@ import { runTestDelta } from '../test-delta.js';
 import { runControlMutant, testEfficacyCommand } from '../test-efficacy.js';
 import { closeGuestSessionSync } from './guest-exec-bridge.js';
 
+// 【補足】ゲストエージェントの代役（ESM スクリプトをテンプレートリテラルで保持し、`node --input-type=module -e` で起動する）。
+// 文字列内の `//` コメントは実行時の値の一部なので訳していない。その意味: close-refuse モードは「exec は受け付けるが後片付けは拒否する」
+// 相手で、セッションが残るため、クライアントは理由を executionBoundary.note に出さなければならない。また fault-injection 用のモードでは、
+// install が終了コード 0 で終わるのに完了の目印を書かない（pnpm の .modules.yaml 検査のテストでは npm の目印だけを偽装して書く）。
+// 受け取った各実行要求（コマンド・種別・ワークスペースモード・セッション ID）を scratch/requests.ndjson に 1 行ずつ記録し、
+// テストはそれを読んで「どのコマンドが何回、どのモードで送られたか」を検証する。
 const SESSION_GUEST_AGENT_SCRIPT = `
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -202,6 +223,7 @@ const server = createServer((sock) => {
 server.listen(socketPath, () => process.stdout.write('READY\\n'));
 `;
 
+// 【補足】上のスクリプトを指定モードで子プロセスとして起動し、READY が出るまで最大 10 秒待つ。
 async function startSessionGuestAgent(
   socketPath: string,
   scratchBase: string,
@@ -247,6 +269,9 @@ async function startSessionGuestAgent(
   return child;
 }
 
+// 【補足】ネットワークなしで `npm ci` できる最小の npm プロジェクトを wt に作る。依存はローカルの file:./dep で、
+// その中に vitest の偽物（引数のテストファイルに QWEN-REVIEW-POSITIVE-CONTROL を含めば失敗と報告する）を bin として持つ。
+// build スクリプトは依存の値を dist/built.txt に書き、test スクリプトはそれを読んで HOST_GH_TOKEN の有無も出力する。
 function createOfflineInstallableFixture(wt: string): void {
   mkdirSync(join(wt, 'dep'), { recursive: true });
   mkdirSync(join(wt, 'src'), { recursive: true });
@@ -265,6 +290,8 @@ function createOfflineInstallableFixture(wt: string): void {
   );
   // Offline local vitest stub installed by `npm ci` into guest node_modules/.bin/vitest
   // so `npx --no-install vitest` runs in milliseconds even under `--network none`.
+  // `npm ci` でゲストの node_modules/.bin/vitest に入る、オフラインのローカル vitest の偽物。
+  // `--network none` の下でも `npx --no-install vitest` がミリ秒で動く。
   writeFileSync(
     join(wt, 'dep', 'vitest.cjs'),
     `#!/usr/bin/env node
@@ -298,6 +325,7 @@ process.exit(results.every((r) => r.assertionResults[0].status === 'passed') ? 0
   );
   writeFileSync(join(wt, 'src', 'index.ts'), 'export const x = 1;\n');
   // Generate a real package-lock.json offline without installing host node_modules.
+  // ホストの node_modules をインストールせずに、オフラインで本物の package-lock.json を生成する。
   execFileSync('npm', ['install', '--package-lock-only', '--offline'], {
     cwd: wt,
     stdio: 'ignore',
@@ -306,6 +334,8 @@ process.exit(results.every((r) => r.assertionResults[0].status === 'passed') ? 0
   rmSync(join(wt, 'node_modules'), { recursive: true, force: true });
 }
 
+// 【補足】Windows 以外で実行する E2E のグループ。afterEach で偽のホスト能力・環境変数の差し替えを戻し、子プロセスと一時ディレクトリを片付ける。
+// 各テストは isolateOperatorReviewSettings() で運用者のレビュー設定の影響を遮断し、finally で dispose() する。
 describe.skipIf(IS_WINDOWS)(
   'firecracker microVM bridge cross-platform E2E (install -> build -> test & test-delta)',
   () => {
@@ -320,6 +350,7 @@ describe.skipIf(IS_WINDOWS)(
           c.kill('SIGKILL');
         } catch {
           // Already exited.
+          // すでに終了している。
         }
       }
       for (const d of tmpDirs.splice(0)) {
@@ -327,6 +358,9 @@ describe.skipIf(IS_WINDOWS)(
       }
     });
 
+    // 【補足】正常系の全体の流れ: 外部フォークの PR（isCrossRepository: true, authorAssociation: NONE）を tiered 設定で runBuildTest し、
+    // ゲストの永続セッション内で install → build → test が成功し、後片付けも clean になることを確認する。続けて runTestDelta でも
+    // 同じブリッジを通り、ベースで成功・PR で失敗するテストが「新たな失敗（netNew）」として報告されることを確認する。
     it('installs dependencies, builds, and tests an external fork PR inside a persistent firecracker guest session with zero host node_modules', async () => {
       const settingsGuard = isolateOperatorReviewSettings();
       const dir = mkdtempSync(join('/tmp', 'qvm-fc-e2e-'));
@@ -396,10 +430,12 @@ describe.skipIf(IS_WINDOWS)(
           backend: 'firecracker',
           // build-test's OWN aggregated close status, not just the backend:
           // dropping the closeStatus aggregation must turn this red.
+          // バックエンドの値だけでなく、build-test 自身が集約した後片付けの状態。closeStatus の集約を落とすとここが赤になる必要がある。
           teardownStatus: 'clean',
         });
 
         // Host worktree remained untouched (no RW mount) and guest session was cleaned up via 'C'.
+        // ホストの作業ツリーは変更されておらず（読み書きマウントなし）、ゲストのセッションは 'C' で片付けられた。
         expect(existsSync(join(wt, 'node_modules'))).toBe(false);
         expect(existsSync(join(wt, 'dist'))).toBe(false);
         expect(
@@ -409,6 +445,8 @@ describe.skipIf(IS_WINDOWS)(
         // Also exercise runTestDelta through the firecracker bridge on Linux CI & macOS.
         // Use build-test's real emitter command (`npm test`), not `node -e`,
         // which is deliberately rejected by test-delta's execution grammar.
+        // Linux CI と macOS で、runTestDelta も firecracker ブリッジ経由で動かす。`node -e` ではなく build-test の本物の出力コマンド（`npm test`）を使う。
+        // `node -e` は test-delta の実行文法が意図的に拒否するからである。
         const failedBt = join(dir, 'failed-bt.json');
         writeFileSync(
           failedBt,
@@ -428,6 +466,7 @@ describe.skipIf(IS_WINDOWS)(
         );
         // A delta baseline is a BUILT base tree (as `base-tree` promises), not
         // merely the PR source: seed the fixture's build artifact too.
+        // 差分のベースラインは（`base-tree` が保証するとおり）ビルド済みのベースツリーであり、PR のソースだけではない。テストデータのビルド成果物も用意する。
         mkdirSync(join(wt, 'dist'), { recursive: true });
         writeFileSync(
           join(wt, 'dist', 'built.txt'),
@@ -466,6 +505,9 @@ describe.skipIf(IS_WINDOWS)(
       }
     }, 60_000);
 
+    // 【補足】ゲストでの依存インストールが失敗（exit 1）したら、同じ VM セッションで runControlMutant を 2 回呼んでも
+    // npm ci は 1 回しか送られず、vitest（プローブ）も一度も実行されないことを確認する。失敗したインストールの上でテストを走らせても
+    // 意味のある結果にならず、時間を浪費するため。vmSession は呼び出しをまたいで状態（割り当て済み・インストール試行済み）を保持する。
     it('never retries or reruns probes after a failed guest dependency install', async () => {
       const settingsGuard = isolateOperatorReviewSettings();
       const dir = mkdtempSync(join('/tmp', 'qvm-eff-fail-install-'));
@@ -482,6 +524,7 @@ describe.skipIf(IS_WINDOWS)(
         );
         // `runControlMutant`'s own tracked-tree guard intentionally precedes
         // the bridge: use a real Git worktree so the install path is reached.
+        // `runControlMutant` 自身の「追跡されたツリー」のガードは意図的にブリッジより先に動く。インストールの経路に到達するよう、本物の Git の作業ツリーを使う。
         execFileSync('git', ['init', '-q'], { cwd: wt });
         execFileSync('git', ['config', 'user.email', 'test@example.com'], {
           cwd: wt,
@@ -544,6 +587,8 @@ describe.skipIf(IS_WINDOWS)(
       }
     }, 30_000);
 
+    // 【補足】ゲストが後片付け（C）を拒否する close-refuse モードで、build-test と test-delta の executionBoundary が
+    // teardownStatus: 'partial' になり、note に「後片付けを検証できなかった」理由が含まれることを確認する。
     it('surfaces the close failure reason in the build-test and test-delta boundary notes', async () => {
       const settingsGuard = isolateOperatorReviewSettings();
       const dir = mkdtempSync(join('/tmp', 'qvm-close-note-'));
@@ -636,6 +681,8 @@ describe.skipIf(IS_WINDOWS)(
       }
     }, 60_000);
 
+    // 【補足】同じく後片付けの拒否を、test-efficacy の CLI ハンドラー（testEfficacyCommand.handler）経由で確認する。
+    // そのためにワークスペース構成のリポジトリを作り、base コミットと PR コミットを積んで、リンクされたワークツリーを用意している。
     it('surfaces the close failure reason in the test-efficacy boundary note', async () => {
       const settingsGuard = isolateOperatorReviewSettings();
       const dir = mkdtempSync(join('/tmp', 'qvm-eff-close-note-'));
@@ -647,6 +694,7 @@ describe.skipIf(IS_WINDOWS)(
         mkdirSync(scratch, { recursive: true });
         createOfflineInstallableFixture(repo);
         // `test-efficacy` probes workspace members (`isWorkspaceMember`).
+        // `test-efficacy` はワークスペースのメンバーをプローブする（`isWorkspaceMember`）。そのため workspaces 設定を加える。
         const pkg = JSON.parse(
           readFileSync(join(repo, 'package.json'), 'utf8'),
         ) as Record<string, unknown>;
@@ -762,6 +810,8 @@ describe.skipIf(IS_WINDOWS)(
       }
     }, 60_000);
 
+    // 【補足】pnpm のプロジェクトでは、インストール完了の目印として npm の node_modules/.package-lock.json ではなく
+    // node_modules/.modules.yaml を確認することを検証する。ゲストが npm の目印だけを偽装しても、未実行として失敗側に倒す。
     it('probes node_modules/.modules.yaml (not .package-lock.json) for pnpm test-efficacy installs', async () => {
       const settingsGuard = isolateOperatorReviewSettings();
       const dir = mkdtempSync(join('/tmp', 'qvm-eff-pnpm-'));
@@ -814,6 +864,7 @@ describe.skipIf(IS_WINDOWS)(
 
         // Even though the guest created a decoy `node_modules/.package-lock.json`,
         // pnpm must check `node_modules/.modules.yaml` and fail closed as not-run.
+        // ゲストが偽の `node_modules/.package-lock.json` を作っていても、pnpm では `node_modules/.modules.yaml` を確認し、未実行として失敗側に倒さなければならない。
         expect(() =>
           runControlMutant(
             wt,
@@ -850,6 +901,7 @@ describe.skipIf(IS_WINDOWS)(
       }
     }, 30_000);
 
+    // 【補足】依存をインストール済みのゲストセッションにプローブ用のツリーを送るとき、ワークスペースモードが overlay ではなく sync であることを確認する。
     it('syncs (not overlays) the probe tree once the guest session holds installed dependencies', async () => {
       const settingsGuard = isolateOperatorReviewSettings();
       const dir = mkdtempSync(join('/tmp', 'qvm-eff-sync-'));
@@ -892,6 +944,8 @@ describe.skipIf(IS_WINDOWS)(
         // The probe verdict is irrelevant here: the WIRE MODE is the oracle.
         // A `sync` -> `overlay` mutation leaves stale PR-added files in the
         // guest, so the recorded mode must stay `sync` after install.
+        // ここではプローブの判定結果は関係なく、通信上のモードが判定基準（oracle）である。
+        // `sync` を `overlay` に変える変異があると、PR が追加した古いファイルがゲストに残るので、インストール後も記録されたモードは `sync` のままでなければならない。
         try {
           runControlMutant(
             wt,
@@ -905,6 +959,7 @@ describe.skipIf(IS_WINDOWS)(
           );
         } catch {
           // An unparseable probe result is fine; the request was still sent.
+          // プローブの結果が解析できなくても構わない。要求自体は送られている。
         }
         const requests = readFileSync(join(scratch, 'requests.ndjson'), 'utf8')
           .trim()
@@ -925,6 +980,7 @@ describe.skipIf(IS_WINDOWS)(
       }
     }, 30_000);
 
+    // 【補足】test-efficacy のインストールが終了コード 0 でも完了の目印がなければ未実行として扱い、2 回呼んでもプローブ（vitest）を実行しないことを確認する。
     it('treats a zero-exit efficacy install without the completeness marker as not-run', async () => {
       const settingsGuard = isolateOperatorReviewSettings();
       const dir = mkdtempSync(join('/tmp', 'qvm-eff-nomarker-'));
@@ -993,6 +1049,8 @@ describe.skipIf(IS_WINDOWS)(
       }
     }, 30_000);
 
+    // 【補足】build-test でも同様に、npm ci が 0 で終わったのに目印がなければ ok: false とし、ビルドとテストを実行せず、
+    // note で「使える node_modules がない」と正直に報告し、セッションも片付けることを確認する。
     it('fails install honestly when guest npm ci exits 0 without writing the lockfile completeness marker', async () => {
       const settingsGuard = isolateOperatorReviewSettings();
       const dir = mkdtempSync(join('/tmp', 'qvm-fc-nomark-'));

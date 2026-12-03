@@ -9,13 +9,24 @@ import type { ManagedExtensionSelection } from './managed-extension-types';
 import { JavaManagedAgentHttpError } from './java-managed-agent-client';
 import { ManagedRuntimeSkillsImporter } from './ManagedRuntimeSkillsImporter';
 
+// 【補足】このファイルの役割: マネージドモードで、実行中のランタイム（セッションのサンドボックス環境）の
+// `.qwen/skills/` にあるスキルを見つけ、拡張パッケージとして公開・セッションに適用する
+// ManagedRuntimeSkillsImporter.tsx のテスト。処理の流れは:
+//   1. 「Scan current Runtime」で候補を探す（自動では探さない＝受動的）
+//   2. 候補を選び「Review package」でランタイムのスナップショット（内容・ダイジェスト）を確定させる
+//   3. 「Install」で importRuntimeSkill（公開）→ apply（セッションへ適用）
+// ランタイムの所有者（owner: bindingId と generation）がスキャン時と一致しない場合は取り込まない。
+// 途中経過は sessionStorage のジャーナルに保存し、冪等キーで再試行の安全性を担保する。
+// 呼び出し元は ManagedExtensionsManagerPage.tsx。
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+// 【補足】ランタイムの所有者識別子。generation はランタイムが作り直されるたびに変わる世代番号。
 const owner = { bindingId: 'binding', generation: '2' };
 const pin = {
   extensionId: 'ext_00000000-0000-4000-8000-000000000001',
   packageRevision: 1,
   packageDigest: 'a'.repeat(64),
 };
+// 【補足】`as const` でリテラル型（'linux' / 'x64'）として扱わせ、string に広がらないようにする。
 const target = { platform: 'linux' as const, arch: 'x64' as const };
 const snapshot = {
   sessionId: 'session',
@@ -34,6 +45,7 @@ const catalog = {
   extensions: [],
   selfService: { supported: true, canPublish: true },
 };
+// 【補足】runtimeSkillSnapshot が返す「公開準備済み」の参照情報（操作 ID・準備 ID・ソースのダイジェスト・検査結果）。
 const prepared = {
   sessionId: 'session',
   owner,
@@ -71,9 +83,11 @@ afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();
 });
+// 【補足】操作の照会で 404（見つからない）を返すモック実装。
 const missing = async () => {
   throw new JavaManagedAgentHttpError(404, 'not_found', 'Missing');
 };
+// 【補足】拡張機能 API のモック一式。runtimeSkillCandidates は .qwen/skills/pdf という互換性のある候補 1 件を返す。
 function api() {
   return {
     storageScope: 'scope',
@@ -119,6 +133,7 @@ function api() {
     ),
   };
 }
+// 【補足】supported=false にするとランタイムからのスキル取り込みに未対応の実行プロファイルを模擬できる。
 async function render(client: ReturnType<typeof api>, supported = true) {
   await act(async () =>
     root.render(
@@ -150,6 +165,7 @@ const button = (name: string) =>
   [...container.querySelectorAll<HTMLButtonElement>('button')].find(
     (entry) => entry.textContent === name,
   )!;
+// 【補足】スキャンを実行し、最初の候補（ラジオボタン）を選ぶヘルパー。
 async function scan() {
   await act(async () => button('Scan current Runtime').click());
   await act(async () =>
@@ -157,6 +173,8 @@ async function scan() {
   );
 }
 
+// 【補足】正常系: 描画だけでは候補探索しない、選択だけでは公開しない、レビューで所有者・パス・ダイジェスト付きの
+// スナップショットを確定させ、インストールでその参照（検査結果を除く）を冪等キー付きで公開し apply することを検証。
 it('keeps discovery passive and confirms an exact owner-bound snapshot before importing and applying', async () => {
   const client = api();
   await render(client);
@@ -185,6 +203,8 @@ it('keeps discovery passive and confirms an exact owner-bound snapshot before im
   expect(container.textContent).toContain('Installed in the selected session');
 });
 
+// 【補足】スナップショットの所有者の世代（generation）がスキャン時と異なれば、取り込まず、自動で再スキャンもせず、
+// 「ランタイムのソースを確認できない」と表示してインストールを無効化することを検証。
 it('rejects a changed Runtime owner without importing or rescanning automatically', async () => {
   const client = api();
   client.runtimeSkillSnapshot.mockResolvedValue({
@@ -202,6 +222,7 @@ it('rejects a changed Runtime owner without importing or rescanning automaticall
   );
 });
 
+// 【補足】取り込みに未対応の実行プロファイルでは、機能の UI 自体を表示せず探索 API も呼ばないことを検証。
 it('does not expose or invoke discovery for an unqualified execution profile', async () => {
   const client = api();
   await render(client, false);
@@ -209,6 +230,9 @@ it('does not expose or invoke discovery for an unqualified execution profile', a
   expect(client.runtimeSkillCandidates).not.toHaveBeenCalled();
 });
 
+// 【補足】apply が失敗（failed）または構成リビジョン競合（409）の場合、「現在の選択をレビュー」で
+// 最新リビジョンと新しい apply キーで作り直し、公開済みの情報（publishKey・pin・スナップショット等）は再利用して
+// 再公開しないことを検証。成功後はジャーナルを削除する。
 it.each(['failed', 'revision conflict'])(
   're-reviews %s with a fresh apply key without republishing the Runtime snapshot',
   async (failure) => {
@@ -267,6 +291,8 @@ it.each(['failed', 'revision conflict'])(
   },
 );
 
+// 【補足】apply の送信後に応答が失われ結果不明なら、照会が 404 でも「失敗」と決めつけず、
+// 元のキーのジャーナルを保持し、再レビュー（新しいキーでの作り直し）を行わないことを検証（二重適用の防止）。
 it('keeps an unknown submitted Runtime apply on its original key when lookup returns 404', async () => {
   const client = api();
   client.apply.mockRejectedValueOnce(new TypeError('Response lost'));

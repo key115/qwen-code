@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 対話モード（TUI）の起動処理。Ink（React で端末 UI を描く
+// ライブラリ）の render() を呼び、AppContainer を多数の Context Provider で包んで描画する。
+// 主な呼び出し元: src/startup/route/interactiveRouteRunner.ts（動的 import して startInteractiveUI() を呼ぶ）。
+// 関連: interactiveProjectRuntime.ts（プロジェクト切り替え時の再構築）、
+// ui/hooks/useInteractiveProject.ts（再構築状態を React に橋渡しするフック）、
+// ui/permissions/permissionQueueStore.ts（ツール実行の承認ダイアログ用キュー）、utils/cleanup.ts（終了時処理の登録）。
+
 import React, { useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { render, Text, useInput } from 'ink';
 import type { AppContainerComponent } from './ui/AppContainerProps.js';
@@ -87,6 +94,18 @@ function createTuiPermissionQueue(config: Config) {
   // Hook 拒绝并要求中断时，桥接层默认读取本次重建所属 Config 的中断槽位：
   // 当前轮次的 abort 由编排器挂载后装进同一个 Config，桥接层建得更早也拿得到，
   // 而项目重建换掉 Config 后，旧树的卸载清理不会误伤新树的桥接。
+  //
+  // 日本語
+  // 権限キューはプロジェクトの再構築ごとに作り直し、描画前に Hook と承認の永続化を接続する。
+  // こうして旧プロジェクトの権限設定を引き継いでしまうのを防ぐ。
+  // Hook が拒否して中断を要求したとき、ブリッジ層は既定で「この再構築に属する Config」の中断スロットを読む。
+  // 現在のターンの abort（中断）はオーケストレーターがマウント後に同じ Config へ設定するので、
+  // ブリッジがそれより早く作られていても取得できる。
+  // また再構築で Config が差し替わった後、旧ツリーのアンマウント時の後片付けが新ツリーのブリッジを壊すことはない。
+  // 【補足】戻り値の permissionQueueStore は AppWrapper 内の useMemo で runtime ごとに 1 回だけ作られ、
+  // PermissionQueueProvider 経由で承認ダイアログ UI に渡される。
+  // config.setPermissionAskHandler() により、core 側のツール実行で「確認が必要」になると
+  // このキューに要求が積まれ、利用者の応答を待つ（Promise が解決されるまでツール実行が保留される）。
   const tuiHookBridge = createPermissionRequestHookBridge(config);
   const permissionQueueStore = createPermissionQueueStore({
     hookBridge: tuiHookBridge,
@@ -95,6 +114,9 @@ function createTuiPermissionQueue(config: Config) {
     askFacts: config.permissionAskChannel.askFacts,
     onRemember: (scope, suggestions) => {
       // 队列早于会话权限对象创建；记住审批时才解析当前模块。
+      // キューはセッションの権限オブジェクトより先に作られるため、承認を記憶する時点で初めて現在のモジュールを取得する。
+      // 【補足】「常に許可」などを選んだときに呼ばれ、rememberApproval() が設定ファイルへの書き込みや
+      // 権限モード変更（例: 自動承認モードへの切り替え）を行う。
       const permission = config.permission;
       if (!permission) return;
       rememberApproval({
@@ -109,11 +131,20 @@ function createTuiPermissionQueue(config: Config) {
   });
   config.setPermissionAskHandler(permissionQueueStore.askHandler);
   // 重复调用保护也使用同一确认队列。
+  // 重複呼び出しの保護（同じツール呼び出しの繰り返し検知時の続行確認）も同じ確認キューを使う。
   config.confirmContinuation =
     createContinuationPresenter(permissionQueueStore);
   return permissionQueueStore;
 }
 
+// 【補足】対話 UI を起動する入口。処理の流れ:
+//   1. 代替画面（alternate screen）やマウスイベントの有効化を判断する
+//   2. キーバインド設定・バージョン・ウィンドウタイトル・console のフック（ConsolePatcher）を準備する
+//   3. i18n（表示言語）を設定に結び付ける
+//   4. AppWrapper（Provider 群 + AppContainer）を Ink の render() で描画する
+//   5. 終了時の後片付け（アンマウント、行折り返しの復元、TTY 監視の解除）を registerCleanup() に登録する
+// render() は描画を開始するだけで、この関数は UI の終了を待たずに戻る（アプリは React のイベントループで動き続ける）。
+// sessionUi があるのは外部 UI とセッションを共有する場合で、そのときは表示言語を 'en' に固定する。
 export async function startInteractiveUI(
   AppContainer: AppContainerComponent,
   i18nService: I18nService,
@@ -142,6 +173,8 @@ export async function startInteractiveUI(
   // 代替画面バッファーを使わない。読み上げでは利点がなく、
   // 代替画面のための行折り返しが読み上げを
   // 妨げるため。
+  // 【補足】代替画面（alternate screen）は vim や less のように、終了すると元の端末表示に戻る全画面モード。
+  // マウス操作（スクロール等）もこのモードのときだけ有効にする。
   const useAlternateBuffer = shouldEnterAlternateScreen(
     config.getUseAlternateBuffer(),
     config.getScreenReader(),
@@ -196,6 +229,11 @@ export async function startInteractiveUI(
 
   // Create wrapper component to use hooks inside render
   // render の中でフックを使えるよう、ラッパーコンポーネントを作る。
+  // 【補足】React のフック（useMemo, useEffect など）は関数コンポーネント内でしか呼べないため、
+  // startInteractiveUI のローカル変数をクロージャで参照するコンポーネントをここで定義している。
+  // useInteractiveProject() は /resume 等で別プロジェクトに切り替えるときに runtime（Config + 設定）を
+  // 作り直し、再構築中は runtime が undefined になる。その間は「復元中…」または失敗メッセージを表示し、
+  // Ctrl+C だけを受け付ける（useInput の isActive: !runtime）。
   const AppWrapper = () => {
     useKittyKeyboardProtocol();
     const project = useInteractiveProject(
@@ -314,6 +352,8 @@ export async function startInteractiveUI(
       );
 
     // 旧项目卸载后仍保留语言设置，恢复中和失败提示不依赖已释放的 Config。
+    // 旧プロジェクトをアンマウントした後も言語設定は保持し、復元中・失敗時の表示が解放済みの Config に依存しないようにする。
+    // 【補足】そのため activeSettings が無い間は lastSettings（最後に有効だった設定を保持する useRef）を使う。
     const localizedContent = (
       <SettingsContext.Provider value={activeSettings ?? lastSettings.current}>
         <I18nServiceProvider service={i18nService}>
@@ -341,6 +381,10 @@ export async function startInteractiveUI(
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
 
+  // 【補足】stopDraining() は、起動中に stdin へ付けていた「データを読み捨てるだけのリスナー」を外す
+  // （terminalCapabilityManager.ts）。以降の入力は Ink の render() が受け取る。
+  // DEBUG 環境変数があるときは React.StrictMode で包み、副作用の二重実行などの問題を検出しやすくする。
+  // onRender では最初の 1 フレームだけ起動計測のマイルストーン（tui_first_frame）を記録する。
   terminalCapabilityManager.stopDraining();
   configureTuiEnvironment({});
   let markedFirstFrame = false;
@@ -401,6 +445,8 @@ export async function startInteractiveUI(
   registerCleanup(setupTtyCheck());
 }
 
+// 【補足】端末のウィンドウタイトルを OSC エスケープシーケンス（ESC ] 0 ; タイトル BEL）で設定する。
+// プロセス終了時には空タイトルを書き込んで元に戻す。設定 ui.hideWindowTitle が true なら何もしない。
 function setWindowTitle(title: string, settings: LoadedSettings) {
   if (!settings.merged.ui.hideWindowTitle) {
     // Initial state before React loop starts

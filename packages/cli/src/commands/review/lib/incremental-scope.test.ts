@@ -9,6 +9,13 @@
 // `selectNarrowing`, so these exercise the pair as the command wires it.
 // 範囲の拡張は外部から渡される 1 つの読み取り関数以外では外部状態に依存せず、実際のリポジトリなしでテストできる。
 // 拡張前の選択には本物の selectNarrowing を使い、コマンドと同じ組み合わせを検証する。
+//
+// 【補足】このファイルの役割: incremental-scope.ts の widenScope() のユニットテスト。
+// 増分レビュー（前回ラウンド以降の差分だけを見るレビュー）では、変更されたファイルだけに範囲を絞ると、
+// 変更されたファイルをインポートしている「未変更の呼び出し側」が再確認されない。widenScope() は
+// インポート関係を 1 段だけたどり、そうしたソースファイルを範囲に戻す。
+// readWorktree はファイル内容を返す関数を外から注入（依存性注入）する口で、テストではオブジェクトから返すスタブにしている。
+// 本番の呼び出し元は packages/cli/src/commands/review/fetch-pr.ts（lib/worktree-reader.ts を reader として渡す）。
 
 import { describe, it, expect } from 'vitest';
 import { widenScope } from './incremental-scope.js';
@@ -28,6 +35,8 @@ function section(path: string): string {
   ].join('\n');
 }
 
+// 【補足】PR 全体の差分（fullPaths）と増分差分（deltaPaths）から、本物の selectNarrowing() で
+// 絞り込み結果を作るヘルパー。null（絞り込み不可）ならテストの前提が崩れているので例外にする。
 function selectionOf(fullPaths: string[], deltaPaths: string[]) {
   const sel = selectNarrowing(
     Buffer.from(fullPaths.map(section).join(''), 'utf8'),
@@ -37,7 +46,9 @@ function selectionOf(fullPaths: string[], deltaPaths: string[]) {
   return sel;
 }
 
+// 【補足】1 段のインポートをたどって範囲を広げる / 何もなければ広げない / テストファイルは追わない、の 3 点を検証する。
 describe('widenScope', () => {
+  // 【補足】imp.ts は changed.ts をインポートしているので範囲に追加され、その理由が scope.interaction に記録されることを確認する。
   it('pulls in a still-clean importer, and publishes its section', () => {
     // `imp.ts` is untouched since the anchor, so no delta capture can show it
     // — but the round before cleared it against `changed.ts`'s OLD shape, and

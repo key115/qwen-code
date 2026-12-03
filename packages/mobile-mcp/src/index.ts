@@ -6,6 +6,24 @@ import { error } from './logger';
 import express from 'express';
 import { program } from 'commander';
 
+// 【補足】このファイルの役割: mobile-mcp（iOS/Android 端末を LLM エージェントから操作する MCP サーバー。
+// upstream の mobile-next/mobile-mcp を qwen-code 向けにフォークしたもの）の CLI エントリーポイント。
+// 起動引数で 2 種類のトランスポート（MCP の通信路）を選ぶ:
+//   - 既定（--stdio）: 標準入出力で MCP クライアント（qwen-code 本体など）と通信する。
+//   - --listen [host:]port: HTTP の SSE（Server-Sent Events）サーバーとして待ち受ける。
+// ツール定義の本体は ./server.ts の createMcpServer()。ログは ./logger.ts（stdout は MCP 通信に
+// 使うため、ログはすべて stderr に出す）。
+// 1 行目の `#!/usr/bin/env node`（shebang）は、ビルド後の lib/index.js を直接実行可能にするためのもの。
+
+// 【補足】SSE サーバーを起動する。セキュリティ対策として:
+//   1. 環境変数 MOBILEMCP_AUTH があれば `Authorization: Bearer <token>` を必須にする（無ければ警告のみ）。
+//   2. Origin ヘッダー付き（＝ブラウザ発）のリクエストと CORS プリフライト（OPTIONS）を 403 で拒否し、
+//      悪意あるウェブページからローカルの端末操作サーバーを叩かれる攻撃（DNS rebinding 等）を防ぐ。
+//   3. 同時接続は 1 クライアントのみ（transport が既にあれば 409）。
+// GET /mcp で SSE ストリームを開き、クライアント→サーバーの送信は POST /mcp で受ける（MCP の旧 SSE 方式）。
+// express の app.use((req, res, next) => ...) はミドルウェアで、next() を呼ぶと次の処理へ進む
+// （Java の Servlet Filter の chain.doFilter に相当）。
+
 const startSseServer = async (host: string, port: number) => {
   const app = express();
   const server = createMcpServer();
@@ -29,6 +47,7 @@ const startSseServer = async (host: string, port: number) => {
   }
 
   // Block cross-origin requests — MCP clients are not browsers
+  // クロスオリジンのリクエストを拒否する — MCP クライアントはブラウザではないため
   app.use((req, res, next) => {
     if (req.headers.origin) {
       res.status(403).json({ error: 'Cross-origin requests are not allowed' });
@@ -43,6 +62,7 @@ const startSseServer = async (host: string, port: number) => {
     next();
   });
 
+  // 【補足】現在接続中のクライアントのトランスポート。切断（onclose）で null に戻し、次の接続を受け付ける。
   let transport: SSEServerTransport | null = null;
 
   app.post('/mcp', (req, res) => {
@@ -76,6 +96,8 @@ const startSseServer = async (host: string, port: number) => {
   });
 };
 
+// 【補足】stdio トランスポートで MCP サーバーを起動する（既定）。親プロセス（MCP クライアント）が
+// このプロセスを子プロセスとして起動し、stdin/stdout で JSON-RPC をやり取りする。
 const startStdioServer = async () => {
   try {
     const transport = new StdioServerTransport();
@@ -87,6 +109,12 @@ const startStdioServer = async () => {
     // (including NODE_V8_COVERAGE output). Node's default SIGINT/SIGTERM
     // handling terminates the process without writing the coverage file,
     // which makes the `test:mcp` report come back all zeros.
+    //
+    // 日本語
+    // 終了シグナルを受けたら正常終了し、Node に保留中の処理
+    // （NODE_V8_COVERAGE の出力を含む）を書き出させる。Node 既定の SIGINT/SIGTERM
+    // 処理はカバレッジファイルを書かずにプロセスを終了させるため、
+    // `test:mcp` のレポートがすべて 0 になってしまう。
     const shutdown = () => {
       process.exit(0);
     };
@@ -102,6 +130,9 @@ const startStdioServer = async () => {
   }
 };
 
+// 【補足】commander で起動引数を解析し、--listen があれば SSE、無ければ stdio で起動する。
+// --listen の値は "host:port" または "port"。lastIndexOf(':') で区切るのは、host 側に
+// コロンを含む値（IPv6 アドレス等）でも最後のコロンをポート区切りとみなすため【推測】。
 const main = async () => {
   program
     .version(getAgentVersion())
@@ -144,4 +175,5 @@ const main = async () => {
   }
 };
 
+// 【補足】トップレベルで非同期関数を起動する（戻り値の Promise は待たない）。
 main().then();

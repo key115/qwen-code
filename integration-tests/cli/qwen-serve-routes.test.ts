@@ -15,6 +15,23 @@
  *
  * Tests that require prompt streaming or real permission flows live in
  * `qwen-serve-streaming.test.ts`, backed by the local fake OpenAI server.
+ *
+ * 日本語
+ * `qwen serve` daemon — HTTP ルートとミドルウェアの統合テスト。
+ *
+ * 動作するモデルの認証情報が無くても daemon をエンドツーエンドで検証する: ダミーの OpenAI 認証環境変数で
+ * 本物の `node packages/cli/dist/index.js serve` を起動し、モデル呼び出しを発生させずに HTTP の表面を調べる。
+ * セッションの作成・一覧・キャンセル・入力検証・SSE の配線・CORS ガード・Bearer 認証ガード・シャットダウンを
+ * すべてここで扱う。
+ *
+ * プロンプトのストリーミングや本物の許可フローが必要なテストは、ローカルの偽 OpenAI サーバーを使う
+ * `qwen-serve-streaming.test.ts` にある。
+ *
+ * 【補足】このファイルの役割: daemon をファイル全体で 1 つだけ起動し（beforeAll）、OPENAI_BASE_URL はポート 9
+ * （discard。接続しても応答が無い）を指すため、モデルへの実リクエストは成功しない前提でルートの契約だけを確かめる。
+ * capabilities（機能タグ一覧）の完全一致チェックは、SDK の SERVE_CAPABILITY_REGISTRY
+ * （packages/sdk-typescript/src/daemon/capabilities.ts）と同期が必要な「変更検知用」のテストでもある。
+ * ルート実装は主に packages/cli/src/serve/ 配下（routes/session.ts、server.ts など）。
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -61,6 +78,12 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // globalSetup. Without this two-tier resolution the suite became
 // sensitive to which build step (`npm run build` vs `npm run bundle`)
 // last ran.
+//
+// 日本語
+// 統合テストの他ファイルに合わせる: `globalSetup.ts` が `TEST_CLI_PATH` で設定するバンドル済み CLI のパス
+// （ルートの `dist/cli.js`）を優先し、globalSetup を経由しない `vitest run integration-tests/...` の直接起動では
+// パッケージ単位のビルド出力にフォールバックする。この 2 段階の解決が無いと、スイートの結果が最後に実行した
+// ビルド手順（`npm run build` か `npm run bundle` か）に左右されていた。
 const CLI_BIN =
   process.env['TEST_CLI_PATH'] ??
   path.resolve(__dirname, '../../packages/cli/dist/index.js');
@@ -73,6 +96,14 @@ const TOKEN = 'integration-test-token';
 // sandbox:docker leg while the same commit's sandbox:none shards passed —
 // the same signature #10605 diagnosed in run 33351032808. Nothing here
 // asserts the handshake budget, so raise it for the spawned daemon only.
+//
+// 日本語
+// ACP 子プロセスの `initialize` ハンドシェイクには既定で 10 秒が与えられるが、これは対話的なデスクトップ向けの予算であり、
+// 128 コアの ECS ホストを他の約 30 ジョブと共有するシャード向けではない。Run 33633418567 では
+// `honors and reserves a normalized caller-supplied session ID` が、約 10 秒の
+// `AcpSessionBridge initialize timed out` 3 回と sandbox:docker レーンでの 504 で失敗した。同じコミットの
+// sandbox:none シャードは通っており、#10605 が run 33351032808 で診断したのと同じ症状である。
+// ここではハンドシェイクの予算そのものは検証しないので、起動する daemon に対してだけ引き上げる。
 const ACP_INITIALIZE_TIMEOUT_MS = 60_000;
 const REPO_ROOT = path.resolve(__dirname, '../..');
 
@@ -87,14 +118,26 @@ let client: DaemonClient;
 // so the expectation matches the daemon's boot-time view; re-probing at
 // assertion time minutes later diverged when the host's GUI session state
 // drifted mid-run (red macOS E2E runs after #9406, tracked in #10453).
+//
+// 日本語
+// daemon は起動時に自プロセス内で isNativeDirectoryPickerAvailable() を評価する。起動時点で 1 回だけ調べておく
+// （同じホスト・同じ uid・同じ関連環境変数）ことで、期待値を daemon の起動時の見え方と一致させる。
+// 数分後の検証時に調べ直すと、実行中にホストの GUI セッション状態が変わった場合に食い違った
+// （#9406 以降の macOS E2E の失敗。#10453 で追跡）。
 let nativeDirectoryPickerAtBoot = false;
 // Same boot-time probe pinning as above, for the workspace_local_open tag.
+// workspace_local_open タグについても、上と同じく起動時の判定結果を固定する。
 let localPathOpenAtBoot = false;
 // Same boot-time probe pinning as above, for the workspace_local_terminal tag.
+// workspace_local_terminal タグについても、上と同じく起動時の判定結果を固定する。
 let localTerminalOpenAtBoot = false;
 // Same boot-time probe pinning as above, for the git_workspace_clone tag.
+// git_workspace_clone タグについても、上と同じく起動時の判定結果を固定する。
 let gitAvailableAtBoot = false;
 
+// 【補足】daemon のプロジェクトディレクトリ配下（chats/ または chats/archive/）に、ChatRecord を 1 行 1 JSON で並べた
+// <sessionId>.jsonl を直接書き、そのパスを返す。実際に会話しなくても「永続化済みのセッション履歴」を用意できる。
+// Storage.runWithRuntimeBaseDir は core の Storage にランタイム基準ディレクトリを一時的に指定して実行する API。
 function writePersistedTranscript(
   sessionId: string,
   records: ChatRecord[],
@@ -119,6 +162,8 @@ function writePersistedTranscript(
   return filePath;
 }
 
+// 【補足】テスト用の ChatRecord を作る。uuid が 'a' で始まればアシスタント（role: model）、それ以外はユーザーの発言。
+// parentUuid で前の発言とつなぎ、会話の木構造（ツリー）を表現する。
 function chatRecord(
   sessionId: string,
   uuid: string,
@@ -143,6 +188,9 @@ function chatRecord(
   };
 }
 
+// 【補足】起動準備: 隔離 HOME の settings.json に、推論（reasoning）設定付きのテスト用 OpenAI 互換プロバイダー
+// 'qwen-startup-test'（コンテキスト窓 200,000）を登録する。ホスト依存の機能（ディレクトリ選択ダイアログ・
+// ローカルでのパス/ターミナルを開く機能・git）の有無を起動時に判定してから、daemon を起動する。
 beforeAll(async () => {
   homeDir = mkdtempSync(path.join(tmpdir(), 'qwen-serve-routes-home-'));
   mkdirSync(path.join(homeDir, '.qwen'));
@@ -192,10 +240,15 @@ beforeAll(async () => {
       // happens to be cwd'd. Without this the daemon would inherit
       // the test runner's cwd, which is brittle across CI / local
       // / IDE-launcher environments.
+      // #3803 §02（1 daemon = 1 ワークスペース）に従い、バインドするワークスペースを固定して、
+      // `workspaceCwd: REPO_ROOT` を POST するテストの検証が、テストランナーの cwd がどこであっても通るようにする。
+      // これが無いと daemon はテストランナーの cwd を引き継ぎ、CI / ローカル / IDE ランチャーの環境ごとに壊れやすくなる。
       '--workspace',
       REPO_ROOT,
       // This fixture creates fresh children to exercise unrelated route
       // contracts, whose setup must remain deterministic on loaded CI hosts.
+      // このフィクスチャは無関係なルート契約を検証するために新しい子プロセスを作るので、
+      // 負荷の高い CI ホスト上でもその準備が決定的でなければならない（負荷による受付制御を無効化する）。
       '--no-load-admission',
       '--initialize-timeout-ms',
       String(ACP_INITIALIZE_TIMEOUT_MS),
@@ -208,6 +261,9 @@ beforeAll(async () => {
       // capabilities baseline below assumes their default state; a
       // dev machine exporting any of these would otherwise fail the
       // exact-equality assertion.
+      // 条件付きの機能タグ（`prompt_absolute_deadline`・`writer_idle_timeout`・`rate_limit`、および無効化スイッチ経由の
+      // プールのタグ）を切り替える環境変数を取り除く。下の capabilities の基準値はそれらが既定の状態であることを
+      // 前提にしており、開発マシンがどれかを export していると完全一致の検証が失敗してしまう。
       env: {
         ...Object.fromEntries(
           Object.entries(process.env).filter(
@@ -237,6 +293,7 @@ beforeAll(async () => {
     daemonStderr += chunk.toString();
   });
   // Read stdout until we see the listening line + parse the port.
+  // 待受行が出るまで stdout を読み、ポート番号を取り出す。
   port = await new Promise<number>((resolve, reject) => {
     let buf = '';
     // Capture the timeout handle so we can clear it on success — an
@@ -245,6 +302,9 @@ beforeAll(async () => {
     // intermittent `Test timed out` retries on slow CI.
     // 25s is strictly below the 30s beforeAll backstop so this
     // descriptive rejection fires first on a genuine boot hang.
+    // 成功時に解除できるようタイムアウトのハンドルを保持する — 解除されないタイマーは spawn の Promise より長生きし、
+    // テスト終了後も vitest のイベントループを生かし続け、遅い CI で断続的な `Test timed out` の再試行として現れる。
+    // 25 秒は beforeAll の 30 秒の安全網より確実に短いので、本当に起動がハングした場合はこの説明的なエラーが先に出る。
     const bootTimer = setTimeout(
       () => reject(new Error('daemon boot timeout')),
       25_000,
@@ -285,6 +345,11 @@ describe('qwen serve — bearer auth (timing-safe compare)', () => {
   // — `/health` is intentionally registered before the bearer middleware
   // so liveness probes work without credentials. `/capabilities` is the
   // cheapest route still gated by the bearer chain.
+  // 拒否ケースの確認には `/health` ではなく `/capabilities` を使う — `/health` は認証情報なしでも
+  // 死活監視（liveness probe）が動くよう、意図的に Bearer ミドルウェアより前に登録されている。
+  // `/capabilities` は Bearer 認証チェーンで守られているルートのうち最も軽いもの。
+  // 【補足】「timing-safe compare」はトークン比較にかかる時間から正解を推測される（タイミング攻撃）のを防ぐ比較方式。
+  // 同じ長さの誤トークン・短い誤トークン・ヘッダー無し・Basic 方式のすべてが 401 になることを確認する。
   it('right token → 200', async () => {
     const res = await fetch(`${base}/capabilities`, {
       headers: { Authorization: `Bearer ${TOKEN}` },
@@ -322,12 +387,17 @@ describe('qwen serve — bearer auth (timing-safe compare)', () => {
     // Locks the auth-bypass exemption documented in
     // docs/developers/qwen-serve-protocol.md so a future middleware
     // ordering change can't silently break liveness probes.
+    // docs/developers/qwen-serve-protocol.md に記載された認証免除を固定し、将来ミドルウェアの順序を変えても
+    // 死活監視が黙って壊れないようにする。
     const res = await fetch(`${base}/health`);
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ status: 'ok' });
   });
 });
 
+// 【補足】--allow-origin 無しで起動しているので、ブラウザ由来（Origin ヘッダー付き）のリクエストは
+// 認証が正しくても 403 で拒否される（悪意あるサイトからローカル daemon を操作されるのを防ぐ）。
+// Origin ヘッダーが無い（CLI やサーバー間の）リクエストは通常どおり処理される。
 describe('qwen serve — CORS browser-origin denial', () => {
   it('GET with Origin header → 403 + JSON', async () => {
     const res = await fetch(`${base}/health`, {
@@ -384,6 +454,28 @@ describe('qwen serve — capabilities envelope', () => {
     // cannot see, so the tag appears only once the runtime app serves the
     // envelope.
     // `channel_reload` also appears once the runtime channel manager mounts.
+    //
+    // 日本語
+    // 順序は `packages/sdk-typescript/src/daemon/capabilities.ts` の `SERVE_CAPABILITY_REGISTRY` と、
+    // `packages/cli/src/serve/server.test.ts` の単体テストの基準機能一覧に一致しなければならない。
+    //
+    // このスイートの起動フラグでは現れない条件付きタグ（`--require-auth` / `--allow-origin` / 期限の環境変数 /
+    // レート制限のオプトインが無く、`--channel` も無く、バッチ ASR モデルも未設定のため）:
+    // `require_auth`・`allow_origin`・`cdp_tunnel_over_ws`・`prompt_absolute_deadline`・`writer_idle_timeout`・
+    // `workspace_voice_transcription`・`rate_limit`。
+    // `native_directory_picker` はホスト依存（起動フラグではなく daemon ホストの GUI 環境で決まる）で、
+    // 下のレジストリ上の位置に差し込む。その際、検証時に改めて調べた値ではなく、daemon 起動時に取得した判定結果を使う。
+    // `git_workspace_clone` もホスト依存（daemon ホストの `git` コマンド）で、同じ方法で差し込む。
+    // プールのタグ（`mcp_workspace_pool`・`mcp_pool_restart`）は、ワークスペースの MCP プールが既定で有効なので存在する。
+    // `workspace_settings`・`workspace_permissions`・`workspace_voice`・`workspace_trust`・`workspace_github_setup`・
+    // `workspace_reload` も同様に存在する。
+    // `scheduled_task_session_reuse` は管理ランタイムがマウントされた後にだけ現れるので、高速起動経路（fast-path）の
+    // 起動直後の応答とランタイムの応答は、正当にこのタグの分だけ異なる。その遷移は serve の起動テストで扱う。
+    // `workspace_runtime_stop` も同じようにずれる（#12490）: 停止の準備状態はマウントされたランタイムのブリッジに依存し、
+    // 起動直後の応答からは見えないため、このタグはランタイムのアプリが応答するようになってから現れる。
+    // `channel_reload` も、ランタイムのチャネルマネージャーがマウントされると現れる。
+    // 【補足】そのため上記 3 タグはフィルターで除外してから完全一致（toEqual）で比較する。
+    // `...(cond ? ['tag'] : [])` は条件付きで配列要素を挿入するスプレッド構文。
     expect(
       caps.features.filter(
         (feature) =>
@@ -583,6 +675,8 @@ describe('qwen serve — capabilities envelope', () => {
   });
 });
 
+// 【補足】daemon と同じマシン上の絶対パスのディレクトリを拡張機能として非同期インストールし（operationId でポーリング）、
+// 元ディレクトリを直接参照するのではなく、管理ストレージ（~/.qwen/extensions/ 配下）へコピーされることを検証する。
 describe('qwen serve — local Extension install', () => {
   it('installs an absolute daemon-local directory into managed storage', async () => {
     const source = path.join(homeDir, 'local-extension-source');
@@ -630,12 +724,16 @@ describe('qwen serve — local Extension install', () => {
   });
 });
 
+// 【補足】GET /session/:id/transcript（永続化済み履歴のページ取得）の検証群。writePersistedTranscript で履歴ファイルを
+// 直接用意し、ページング・ターン索引のスナップショット・入力検証・アーカイブ/競合時の扱い・サイズ上限を確かめる。
 describe('qwen serve — transcript paging route', () => {
   const getTranscript = (sessionId: string, query = '') =>
     fetch(`${base}/session/${sessionId}/transcript${query}`, {
       headers: { Authorization: `Bearer ${TOKEN}` },
     });
 
+  // 【補足】limit: 1 で 1 ページ目を取得すると hasMore: true と nextCursor が返り、カーソルで 2 ページ目を取得すると
+  // 最後のページになる。永続履歴の再生イベントは session_update のみで、SSE 用のイベント id を持たないことも確認する。
   it('serves persisted transcript pages through the SDK helper', async () => {
     const sessionId = '99999999-aaaa-bbbb-cccc-111111111111';
     writePersistedTranscript(sessionId, [
@@ -669,6 +767,13 @@ describe('qwen serve — transcript paging route', () => {
     expect(second.events.some((event) => 'id' in event)).toBe(false);
   });
 
+  // 【補足】ターン索引（turn index）のスナップショットの検証:
+  // 1. 2 ターン分の履歴から索引を取得すると turnId は u1, u2、snapshot（その時点の状態を表す不透明なトークン）が返る。
+  // 2. snapshot と atRecordId: 'u2' で、特定ターンを基準にしたページを開ける（hasOlder: true）。
+  // 3. その後ファイルに 3 ターン目を追記しても、同じ snapshot を使えば 2 ターンのまま（凍結された見え方）、
+  //    snapshot 無しなら 3 ターンが見える。
+  // 4. snapshot の 1 文字目を改ざんすると 400 invalid_transcript_cursor（改ざん検知）。
+  // `satisfies Partial<DaemonHttpError>` は値の型を変えずに型の適合だけを検査する TypeScript の演算子。
   it('indexes and opens frozen turns through the real daemon owner path', async () => {
     const sessionId = '99999999-aaaa-bbbb-cccc-111111111112';
     const filePath = writePersistedTranscript(sessionId, [
@@ -720,6 +825,8 @@ describe('qwen serve — transcript paging route', () => {
     } satisfies Partial<DaemonHttpError>);
   });
 
+  // 【補足】limit=0 → 400 invalid_transcript_limit、不正なカーソル → 400 invalid_transcript_cursor、
+  // 存在しないセッション → 404 になることを検証する。
   it('maps transcript request validation errors through the real daemon', async () => {
     const sessionId = '99999999-aaaa-bbbb-cccc-222222222222';
     writePersistedTranscript(sessionId, [
@@ -745,6 +852,8 @@ describe('qwen serve — transcript paging route', () => {
     expect(missing.status).toBe(404);
   });
 
+  // 【補足】アーカイブ済みのみのセッション → 409 session_archived。同じ ID がアクティブとアーカイブの両方にある競合時は
+  // アクティブ側の内容だけを返す。存在しないセッションへの古いカーソル → 409 transcript_snapshot_unavailable。
   it('reads exact conflicts from active and maps archived/unavailable snapshots to 409', async () => {
     const archivedId = '99999999-aaaa-bbbb-cccc-444444444444';
     const archivedRecord = chatRecord(
@@ -799,6 +908,8 @@ describe('qwen serve — transcript paging route', () => {
     });
   });
 
+  // 【補足】履歴ファイルを索引の上限（SESSION_TRANSCRIPT_MAX_INDEX_BYTES）+1 バイトに伸ばすと、
+  // 413 transcript_too_large と上限値（maxBytes）が返ることを検証する（巨大ファイルでメモリを食い潰さないための上限）。
   it('rejects oversized transcript snapshots with 413', async () => {
     const sessionId = '99999999-aaaa-bbbb-cccc-777777777777';
     const filePath = writePersistedTranscript(sessionId, [
@@ -819,6 +930,9 @@ describe('qwen serve — transcript paging route', () => {
     // `chats/` dir. Remove them so later suites (e.g. PATCH metadata's
     // listWorkspaceSessions readback) start from a clean session list: extra
     // persisted sessions widen a pre-existing listing race and flake them.
+    // 上の永続化済み履歴のフィクスチャは daemon のプロジェクトの `chats/` ディレクトリにある。後続のスイート
+    // （例: PATCH metadata の listWorkspaceSessions による読み戻し）がきれいなセッション一覧から始められるよう削除する:
+    // 余分な永続セッションがあると、既存の一覧取得の競合（race）の窓が広がり、テストが不安定になる。
     const qwenHome = path.join(homeDir, '.qwen');
     const projectDir = Storage.runWithRuntimeBaseDir(qwenHome, REPO_ROOT, () =>
       new Storage(REPO_ROOT).getProjectDir(),
@@ -827,7 +941,9 @@ describe('qwen serve — transcript paging route', () => {
   });
 });
 
+// 【補足】POST /session（セッション作成）の入力検証と、同時作成要求の統合（coalescing）を検証する群。
 describe('qwen serve — POST /session validation + concurrent coalescing', () => {
+  // 【補足】cwd に相対パスを渡すと 400 になる。
   it('rejects relative cwd', async () => {
     const res = await fetch(`${base}/session`, {
       method: 'POST',
@@ -840,6 +956,11 @@ describe('qwen serve — POST /session validation + concurrent coalescing', () =
     expect(res.status).toBe(400);
   });
 
+  // 【補足】呼び出し側が指定したセッション ID の扱いの検証:
+  // 1. 大文字の UUID を指定すると小文字に正規化された ID でセッションが作られる。
+  // 2. 生存中の同じ ID で作ろうとすると 409 session_id_conflict（ID の予約）。
+  // 3. 閉じた後なら、SDK の REST 経由でも ACP-over-WebSocket（AcpWsTransport）経由でも同じ ID で作り直せる。
+  // 4. '../escape' のようなパス操作を含む ID は 400 invalid_session_id（ID がファイル名に使われるための防御）。
   it('honors and reserves a normalized caller-supplied session ID', async () => {
     // Fresh id per attempt: vitest `retry` re-enters this body against the
     // same long-lived daemon, and a fixed id turns one timed-out create into
@@ -847,6 +968,10 @@ describe('qwen serve — POST /session validation + concurrent coalescing', () =
     // session a failed attempt left live (or abandoned-but-later-registered)
     // still owns the reservation the retry's first POST collides with. The
     // ACP_INITIALIZE_TIMEOUT_MS note above names the load class.
+    // 試行ごとに新しい ID を使う: vitest の `retry` は同じ長寿命の daemon に対してこの本体を再実行するので、
+    // ID を固定すると、1 回の作成タイムアウトが、以降のすべての再試行での決定的な 409 session_id_conflict 失敗に変わる —
+    // 失敗した試行が残した生存中の（または放棄されたが後から登録された）セッションが予約を持ち続け、
+    // 再試行の最初の POST がそれと衝突するため。どの種類の負荷かは上の ACP_INITIALIZE_TIMEOUT_MS の注記を参照。
     const requestedId = randomUUID().toUpperCase();
     const normalizedId = requestedId.toLowerCase();
     try {
@@ -934,6 +1059,8 @@ describe('qwen serve — POST /session validation + concurrent coalescing', () =
     }
   });
 
+  // 【補足】同じワークスペースへの 2 つの並列作成要求は 1 つのセッションにまとめられ、片方が作成者（attached: false）、
+  // もう片方は既存セッションへの接続（attached: true）になることを検証する。子プロセスの二重起動を防ぐ仕組み。
   it('two parallel POSTs same workspace coalesce to one session', async () => {
     const cwd = REPO_ROOT;
     const [a, b] = await Promise.all([
@@ -942,9 +1069,13 @@ describe('qwen serve — POST /session validation + concurrent coalescing', () =
     ]);
     expect(a.sessionId).toBe(b.sessionId);
     // Exactly one of the two reports `attached: false` (the spawn owner).
+    // 2 つのうちちょうど 1 つだけが `attached: false`（子プロセスを起動した所有者）を報告する。
     expect([a.attached, b.attached].sort()).toEqual([false, true]);
   });
 
+  // 【補足】startupConfig でモデル（modelServiceId）だけを指定してセッションを作ると、モデルが適用され
+  // （modelApplied: true）、指定していない reasoningEffort は適用結果に含まれないこと、daemon の full ステータスでも
+  // セッションの現在モデルが一致することを検証する。
   it('confirms real model-only startup and the cached model notification', async () => {
     const modelServiceId = 'qwen-startup-test(openai)';
     const session = await client.createOrAttachSession({
@@ -970,6 +1101,8 @@ describe('qwen serve — POST /session validation + concurrent coalescing', () =
     }
   });
 
+  // 【補足】ワークスペースのモデル設定（model preferences）でコンテキスト窓や推論強度を変更すると、
+  // 既に存在するアイドルなセッションと、その後に作るセッションの両方に反映されることを検証する。
   it('applies saved route preferences to idle and newly created tasks', async () => {
     const workspace = client.workspaceByCwd(REPO_ROOT);
     const { models } = await workspace.modelPreferences();
@@ -1041,6 +1174,9 @@ describe('qwen serve — POST /session validation + concurrent coalescing', () =
     }
   });
 
+  // 【補足】共有設定の reasoningEffort: 'none' より、セッション作成時の startupConfig の 'high' が優先されて適用される
+  // （effectiveReasoning も enabled/high）ことを確認する。続いて、プロバイダーが対応していない 'max' を指定すると
+  // 422 startup_config_rejected で拒否され、そのセッションは作られずに後片付けされる（GET が 404）ことを検証する。
   it('applies high over shared none and tears down only rejected startup selections', async () => {
     const modelServiceId = 'qwen-startup-test(openai)';
     const session = await client.createOrAttachSession({
@@ -1092,6 +1228,8 @@ describe('qwen serve — POST /session validation + concurrent coalescing', () =
     expect(missing.status).toBe(404);
   });
 
+  // 【補足】standalone セッションでも、拒否された startupConfig での作成はロールバックされ（GET が 404）、
+  // 呼び出し側が指定した同じセッション ID で、正しい設定のまま作り直せることを検証する。
   it('rolls back rejected standalone startup so its caller id can be reused', async () => {
     const sessionId = randomUUID();
     const modelServiceId = 'qwen-startup-test(openai)';
@@ -1134,6 +1272,15 @@ describe('qwen serve — POST /session validation + concurrent coalescing', () =
     // Use REPO_ROOT (the daemon's bound workspace) — under #3803 §02
     // any other cwd would return 400 workspace_mismatch before the
     // session is even spawned.
+    //
+    // 日本語
+    // #3889 のレビュー A05Ym に従う: セッション作成時に要求されたモデルが拒否されても、セッションは
+    // エージェントの既定モデルで動作し続ける。呼び出し側は sessionId を受け取り、それを使ってモデル切り替えを
+    // 再試行できる（POST /session/:id/model 経由）。モデル切り替え失敗でセッションを破棄すると、呼び出し側は
+    // 回復手段のない 500 を受け取ることになる。目に見える失敗の合図は `model_switch_failed` の SSE イベントである。
+    //
+    // REPO_ROOT（daemon にバインドされたワークスペース）を使う — #3803 §02 の下では、それ以外の cwd は
+    // セッションが起動される前に 400 workspace_mismatch を返す。
     const cwd = REPO_ROOT;
     const session = await client.createOrAttachSession({
       workspaceCwd: cwd,
@@ -1144,11 +1291,16 @@ describe('qwen serve — POST /session validation + concurrent coalescing', () =
     // tests in this file already created a REPO_ROOT session. The
     // shape of the response is what matters here (sessionId present,
     // listWorkspaceSessions sees it).
+    // `attached` は、このファイルの前のテストが既に REPO_ROOT のセッションを作っているかどうかで true にも false にもなる。
+    // ここで重要なのは応答の形（sessionId があり、listWorkspaceSessions から見えること）である。
     expect(typeof session.attached).toBe('boolean');
     const sessions = await client.listWorkspaceSessions(cwd);
     expect(sessions.some((s) => s.sessionId === session.sessionId)).toBe(true);
     // No teardown — Stage 1 has no DELETE /session route, and the
     // session persists in `byId` until daemon shutdown.
+    // 後片付けはしない — Stage 1 には DELETE /session ルートが無く、セッションは daemon の停止まで `byId` に残る。
+    // 【注意: 実装との差異】現在は下の「DELETE /session/:id」の describe があり、DELETE ルートは存在する。
+    // このコメントは当時（Stage 1）の事情のまま残っている。
   });
 
   it('rejects cross-workspace cwd with 400 workspace_mismatch (#3803 §02)', async () => {
@@ -1158,6 +1310,10 @@ describe('qwen serve — POST /session validation + concurrent coalescing', () =
     // `workspace_mismatch`, carrying both paths in the body so an
     // orchestrator-aware client can spawn / route to the right
     // daemon.
+    // daemon は（beforeAll の `--workspace` で）REPO_ROOT にバインドされている。`cwd: '/tmp'`（または REPO_ROOT に
+    // 正規化されない任意の絶対パス）での POST /session は 400 `workspace_mismatch` で拒否されなければならず、
+    // ボディには両方のパスを含める。これによりオーケストレーターを意識したクライアントが、正しい daemon を
+    // 起動したりそちらへ振り分けたりできる。
     const res = await fetch(`${base}/session`, {
       method: 'POST',
       headers: {
@@ -1179,6 +1335,9 @@ describe('qwen serve — POST /session validation + concurrent coalescing', () =
     // we POSTed. On macOS `/tmp` is a symlink to `/private/tmp`, so the
     // hardcoded `/tmp` literal would diverge there. Resolve the same way
     // the bridge does to keep the assertion portable.
+    // ブリッジは要求された cwd を `realpathSync.native` で正規化するので、応答に含まれるのは POST した文字列そのものではなく
+    // ディスク上の正規形である。macOS では `/tmp` は `/private/tmp` へのシンボリックリンクなので、`/tmp` を直書きすると
+    // そこで食い違う。ブリッジと同じ方法で解決し、検証を移植可能（portable）に保つ。
     expect(body.requestedWorkspace).toBe(realpathSync.native('/tmp'));
   });
 
@@ -1187,6 +1346,9 @@ describe('qwen serve — POST /session validation + concurrent coalescing', () =
     // bound workspace. Asserting this end-to-end through a real
     // daemon process verifies the runQwenServe → createServeApp →
     // bridge plumbing for the fallback path.
+    // このルートは空のボディも受け付け、daemon にバインドされたワークスペースにフォールバックする。
+    // 本物の daemon プロセスを通してエンドツーエンドで検証することで、フォールバック経路における
+    // runQwenServe → createServeApp → ブリッジ の配線を確かめる。
     const res = await fetch(`${base}/session`, {
       method: 'POST',
       headers: {
@@ -1203,12 +1365,14 @@ describe('qwen serve — POST /session validation + concurrent coalescing', () =
     expect(session.workspaceCwd).toBe(REPO_ROOT);
   });
 
+  // 【補足】capabilities にバインドされたワークスペースのパスが含まれることを確認する。
   it('GET /capabilities surfaces workspaceCwd (#3803 §02)', async () => {
     const caps = await client.capabilities();
     expect(caps.workspaceCwd).toBe(REPO_ROOT);
   });
 });
 
+// 【補足】許可要求への投票 API の入力検証: optionId が空・欠落なら 400、形式は正しいが存在しない requestId なら 404。
 describe('qwen serve — POST /permission/:requestId validation', () => {
   it('400 on empty optionId', async () => {
     const res = await fetch(`${base}/permission/req-1`, {
@@ -1251,6 +1415,9 @@ describe('qwen serve — POST /permission/:requestId validation', () => {
   });
 });
 
+// 【補足】SDK 側の防御の検証: SSE 購読のつもりが 200 + JSON（text/event-stream 以外）が返ってきた場合、
+// SDK（DaemonClient.subscribeEvents）は黙って空のストリームとして扱わず DaemonHttpError を投げる。
+// daemon は使わず、fetch を差し替えた偽クライアント（ghost）で検証する。
 describe('qwen serve — SSE Content-Type guard (SDK side)', () => {
   it('throws DaemonHttpError when upstream returns 200 + JSON', async () => {
     const ghostFetch = async () =>
@@ -1277,6 +1444,8 @@ describe('qwen serve — SSE Content-Type guard (SDK side)', () => {
 describe('qwen serve — Last-Event-ID strict parsing', () => {
   it('malformed Last-Event-ID accepted but ignored', async () => {
     // Spawn a session so /events has somewhere to attach.
+    // /events の接続先が存在するようにセッションを起動する。
+    // 【補足】数値でない Last-Event-ID（'1abc'）はエラーにせず無視し、通常の SSE ストリームとして 200 を返すことを検証する。
     const session = await client.createOrAttachSession({
       workspaceCwd: REPO_ROOT,
     });
@@ -1294,6 +1463,7 @@ describe('qwen serve — Last-Event-ID strict parsing', () => {
 });
 
 describe('qwen serve — cancel + list', () => {
+  // 【補足】実行中プロンプトが無くても cancel は冪等（何度呼んでもエラーにならない）であることを検証する。
   it('cancel called twice does not throw', async () => {
     const session = await client.createOrAttachSession({
       workspaceCwd: REPO_ROOT,
@@ -1302,6 +1472,8 @@ describe('qwen serve — cancel + list', () => {
     await client.cancel(session.sessionId);
   });
 
+  // 【補足】ワークスペースのセッション一覧に生存中のセッションが含まれ、createdAt・clientCount・hasActivePrompt
+  // などのメタデータが正しい型で返ることを検証する。
   it('listWorkspaceSessions returns the live session with metadata', async () => {
     await client.createOrAttachSession({ workspaceCwd: REPO_ROOT });
     const sessions = await client.listWorkspaceSessions(REPO_ROOT);
@@ -1317,6 +1489,8 @@ describe('qwen serve — cancel + list', () => {
   });
 });
 
+// 【補足】GET /goals（各セッションに設定された目標 /goal の一覧）の検証群。応答はバージョン付き（v: 1）で、
+// droppedCount は問い合わせに失敗して結果から落としたセッション数。
 describe('qwen serve — GET /goals', () => {
   const getGoals = async () => {
     const res = await fetch(`${base}/goals`, {
@@ -1325,6 +1499,7 @@ describe('qwen serve — GET /goals', () => {
     return { status: res.status, body: await res.json() };
   };
 
+  // 【補足】目標を持つセッションが無ければ空の一覧が返る。
   it('returns an empty, versioned list when no session has a goal', async () => {
     const { status, body } = await getGoals();
     expect(status).toBe(200);
@@ -1335,6 +1510,8 @@ describe('qwen serve — GET /goals', () => {
     // The real round trip: serve -> bridge -> `sessionGoalGet` ext method in
     // the `qwen --acp` child -> back. A live session with no `/goal` must come
     // back as "no goal" rather than an error or a phantom entry.
+    // 本物の往復: serve → ブリッジ → `qwen --acp` 子プロセス内の拡張メソッド `sessionGoalGet` → 戻り。
+    // `/goal` を持たない生存中のセッションは、エラーや幻のエントリではなく「目標なし」として返ってこなければならない。
     const session = await client.createOrAttachSession({
       workspaceCwd: REPO_ROOT,
       sessionScope: 'thread',
@@ -1345,18 +1522,23 @@ describe('qwen serve — GET /goals', () => {
       // `droppedCount: 0` is the load-bearing half: it proves the ext-method
       // probe actually reached the child. A dropped probe would also yield an
       // empty `goals`, so that alone cannot tell success from a silent failure.
+      // `droppedCount: 0` が検証の要: 拡張メソッドの問い合わせが実際に子プロセスまで届いたことを証明する。
+      // 問い合わせが落ちた場合も `goals` は空になるので、それだけでは成功と黙った失敗を区別できない。
       expect(body).toEqual({ v: 1, goals: [], droppedCount: 0 });
     } finally {
       await client.closeSession(session.sessionId);
     }
   });
 
+  // 【補足】/goals も Bearer 認証が必須（無ければ 401）。
   it('requires the bearer token', async () => {
     const res = await fetch(`${base}/goals`);
     expect(res.status).toBe(401);
   });
 });
 
+// 【補足】DELETE /session/:id（closeSession）の検証: 閉じたセッションは一覧から消え、二重に閉じてもエラーにならない
+// （SDK 側が 2 回目の 404 を吸収して冪等にしている）。
 describe('qwen serve — DELETE /session/:id', () => {
   it('204 on explicit close', async () => {
     const session = await client.createOrAttachSession({
@@ -1382,6 +1564,13 @@ describe('qwen serve — DELETE /session/:id', () => {
   });
 });
 
+// 【補足】承認モード（approval mode）の永続化と復元の検証。セッションの子プロセスを完全に閉じてから（コールドロード）
+// 再ロードしても、モードが保存された値で復元されることを順に確かめる:
+// 1. yolo（Full Access）に設定 → 切断して閉じる → 再ロードで yolo が復元される（daemon の reload 後も同じ）。
+// 2. loadSession 時に approvalMode: 'default' を明示指定すると上書きされ、その上書き値が次回以降も復元される。
+// 3. planMode: true で auto-edit を指定（Plan モード + 実行時モード）→ 再ロードで currentModeId は 'plan'、
+//    _meta.planExecutionMode は 'auto-edit' として復元される。
+// waitUntilClosed は sessionStatus が 404 になる（＝最後のクライアントの切断でセッションが閉じた）まで待つ。
 describe('qwen serve — session approval-mode recovery', () => {
   it('restores Full Access, explicit overrides, and Plan execution mode after cold load', async () => {
     const session = await client.createOrAttachSession({
@@ -1484,6 +1673,7 @@ describe('qwen serve — session approval-mode recovery', () => {
   }, 45_000);
 });
 
+// 【補足】PATCH /session/:id/metadata の検証: displayName の更新が一覧に反映され、文字列以外の値は 400 になる。
 describe('qwen serve — PATCH /session/:id/metadata', () => {
   it('updates displayName', async () => {
     const session = await client.createOrAttachSession({
@@ -1525,6 +1715,11 @@ describe('qwen serve — POST /session/:id/continue', () => {
   // continueLastTurn). Model-free: a fresh session has no interrupted turn,
   // so the pre-check rejects and no continuation turn is dispatched — the
   // happy/reject path that exercises the full HTTP round-trip.
+  //
+  // 日本語
+  // 継続（continuation）のライフサイクル経路（ルート → bridge.continueSession → 制御メソッド → エージェントの
+  // continueLastTurn）を本物の daemon で配線確認する。モデル不要: 新しいセッションには中断されたターンが無いので、
+  // 事前チェックで拒否され、継続ターンは送出されない — HTTP の往復全体を通す「正常に拒否される」経路である。
   it('returns accepted:false on a session with no interrupted turn', async () => {
     const session = await client.createOrAttachSession({
       workspaceCwd: REPO_ROOT,
@@ -1550,6 +1745,12 @@ describe('qwen serve — prompt clientId admission', () => {
   // Model-free: prompt admission (where invalid_client_id is decided) runs
   // before any model call, so promptNonBlocking returns 202 on acceptance
   // without reaching the (unreachable, fake) model.
+  //
+  // 日本語
+  // DaemonSessionClient の clientId 自己修復（self-heal）が依存する、本物の daemon の 3 つの挙動を検証する
+  // （docs/design/2026-06-24-daemon-clientid-self-heal-design.md を参照）。
+  // モデル不要: プロンプトの受付（invalid_client_id が判定される場所）はモデル呼び出しより前に行われるので、
+  // promptNonBlocking は受付時に（到達不能な偽の）モデルへ届く前に 202 を返す。
   it('rejects an unregistered prompt clientId and re-registers via resume', async () => {
     const session = await client.createOrAttachSession({
       workspaceCwd: REPO_ROOT,
@@ -1560,6 +1761,8 @@ describe('qwen serve — prompt clientId admission', () => {
     // (1) An unregistered clientId (e.g. one held across a daemon restart) is
     //     rejected at admission with 400 invalid_client_id — the exact signal
     //     the SDK self-heals on.
+    // (1) 未登録の clientId（例: daemon の再起動をまたいで保持していたもの）は、受付時に 400 invalid_client_id で
+    //     拒否される — これがまさに SDK が自己修復のきっかけにする合図である。
     const rejected = await client
       .promptNonBlocking(
         session.sessionId,
@@ -1575,6 +1778,7 @@ describe('qwen serve — prompt clientId admission', () => {
     });
 
     // (2) resume re-registers and mints a fresh, valid clientId.
+    // (2) resume で再登録し、新しい有効な clientId を発行する。
     const reattached = await client.resumeSession(session.sessionId, {
       workspaceCwd: REPO_ROOT,
     });
@@ -1583,6 +1787,8 @@ describe('qwen serve — prompt clientId admission', () => {
 
     // (3) Retrying admission with the fresh clientId is accepted (202),
     //     proving reattach + retry recovers the turn end-to-end.
+    // (3) 新しい clientId で受付を再試行すると受け付けられ（202）、再接続 + 再試行でターンが
+    //     エンドツーエンドで回復することを証明する。
     const accepted = await client.promptNonBlocking(
       session.sessionId,
       prompt,
@@ -1593,18 +1799,27 @@ describe('qwen serve — prompt clientId admission', () => {
 
     // The accepted turn dispatches to the unreachable fake model
     // asynchronously; cancel so nothing lingers past the test.
+    // 受け付けられたターンは到達不能な偽モデルへ非同期に送出される。テスト後に何も残らないようキャンセルする。
     await client.cancel(session.sessionId, reattached.clientId).catch(() => {});
     await client.closeSession(session.sessionId);
   });
 });
 
+// 【補足】セッションのアーカイブ/削除（archive coordinator）を本物の HTTP 経由で検証する群。
+// アーカイブは chats/<id>.jsonl を chats/archive/ へ移動する操作。worktree サイドカー（<id>.worktree.json、
+// セッションに紐づく git worktree の情報）の扱いも検証する。
 describe('qwen serve — archive coordinator over real HTTP', () => {
+  // 【補足】2 セッションを一括アーカイブ → 一括アーカイブ解除し、履歴ファイルがバイト単位で変わらずに
+  // 移動して戻ること、処理後も daemon が健全（/health が 200）であることを検証する。
   it('preserves original transcript records through real HTTP archive and unarchive', async () => {
     const sessionIds = [randomUUID(), randomUUID()];
     // Titles unique per attempt keep unarchive off its retitle-on-collision
     // path, which legitimately appends a custom_title record to the restored
     // transcript; a retried attempt would otherwise collide with the previous
     // attempt's restored sessions.
+    // 試行ごとに一意なタイトルにすることで、アーカイブ解除が「タイトル衝突時の改名」経路に入らないようにする。
+    // その経路は復元した履歴に custom_title レコードを正当に追記するためで、そうしないと再試行時に
+    // 前回の試行で復元したセッションと衝突してしまう。
     const titles = sessionIds.map((sessionId) => `archive me ${sessionId}`);
     const activePaths = sessionIds.map((sessionId, index) =>
       writePersistedTranscript(sessionId, [
@@ -1660,6 +1875,8 @@ describe('qwen serve — archive coordinator over real HTTP', () => {
     ).toBe(200);
   });
 
+  // 【補足】サイドカーのパスにリンク先の無いシンボリックリンク（dangling symlink）を置くと、アーカイブは
+  // 「unsafe sidecar file type」として拒否され、履歴はアクティブのまま残ることを検証する（不正なリンク経由の操作を防ぐ）。
   it('refuses a dangling sidecar symlink over real HTTP and leaves the transcript active', async () => {
     const sessionId = randomUUID();
     const activePath = writePersistedTranscript(sessionId, [
@@ -1688,10 +1905,14 @@ describe('qwen serve — archive coordinator over real HTTP', () => {
     expect(existsSync(archivedPath)).toBe(false);
   });
 
+  // 【補足】削除（POST /sessions/delete）の場合は、壊れたサイドカーのシンボリックリンクがあっても削除は成功し、
+  // リンク自体は取り除かれ、checkout（worktree の実体）は保全した旨の警告が daemon の stderr に出ることを検証する。
   it('warns and unlinks a dangling sidecar symlink on real HTTP delete', async () => {
     // Wait for the boot-time retention sweep to finish before planting the
     // dangling symlink so the preserve warning below can only come from
     // POST /sessions/delete, not from the background startup sweep.
+    // 起動時の保持期間スイープ（retention sweep）が終わるのを待ってから壊れたシンボリックリンクを置く。これにより、
+    // 下の保全の警告がバックグラウンドの起動時スイープではなく POST /sessions/delete からのみ来るようにする。
     await expect
       .poll(() => daemonStderr, { timeout: 10_000 })
       .toMatch(
@@ -1722,6 +1943,8 @@ describe('qwen serve — archive coordinator over real HTTP', () => {
       );
   });
 
+  // 【補足】サイドカーのパスにディレクトリを置いて削除（unlink）を失敗させても、セッション削除自体は成功し、
+  // 「worktree sidecar not removed」が daemon の stderr に記録されることを検証する（失敗を黙殺しない）。
   it('logs worktree sidecar unlink failures to daemon stderr on real HTTP delete', async () => {
     await expect
       .poll(() => daemonStderr, { timeout: 10_000 })
@@ -1736,6 +1959,8 @@ describe('qwen serve — archive coordinator over real HTTP', () => {
     const sidecarPath = activePath.replace(/\.jsonl$/, '.worktree.json');
     // A directory at the sidecar path makes unlinkSync fail on every platform
     // (EISDIR / EPERM), even under root or Windows.
+    // サイドカーのパスにディレクトリがあると、root 権限や Windows であっても、どのプラットフォームでも
+    // unlinkSync が失敗する（EISDIR / EPERM）。
     mkdirSync(sidecarPath);
 
     try {

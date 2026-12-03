@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: session-worktree-restore.ts の restoreWorktreeFromSessionSnapshot()
+// （保持数上限などで削除された git worktree を、保存済みスナップショット（tar.gz + メタデータ JSON）から
+// 復元し、セッションの「サイドカー」に再び紐付ける処理）のテスト。本物の git リポジトリを一時ディレクトリに作り、
+// 1. worktree 作成 → 2. スナップショット化して削除 → 3. 復元、という実際の流れを再現する。
+// 主な検証観点:
+// - 失敗時の安全性: 他セッションのマーカーやユーザーの後からの変更を壊さない、新規作成したチェックアウトだけを
+//   巻き戻す、サイドカーの worktreeRemoved（削除済みフラグ）を失わない、再試行できる状態を残す
+// - 内容の正しさ: 未コミット変更・実行ビット・バイナリ・削除済みファイルの再現、ブランチ接続の条件
+// - 入力検証: 改ざんされたメタデータ（不正なコミット ID・ブランチ式）の拒否
+// - 状態の整合性: アーカイブ済み・active/archived 競合・退役（retirement）フェンス・ランタイム世代の終了
+// - シンボリックリンクされた worktrees 親ディレクトリでのロックキー（realpath）の一致
+// 呼び出し元の本番コードは serve/server/session-restore.ts（セッション読み込み前の復元）など。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
@@ -37,11 +49,17 @@ import {
 import { SessionArchiveCoordinator } from './session-archive.js';
 import { runWithWorkspaceRuntimeStorage } from '../workspace-runtime-storage.js';
 
+// 【補足】排他マーカー（worktree 内の `.qwen-session` ファイル）作成時に注入する障害の設定。
+// vi.hoisted() で作った値は、巻き上げられる vi.mock() のファクトリからも参照できる。
+// - postCommit: マーカーは書けたが、その後に WorktreeMarkerCommittedError を投げる（コミット後の失敗）
+// - otherOwner: 自分より先に別セッションのマーカーを作り、競合（EEXIST）を起こす
 const markerFaults = vi.hoisted(() => ({
   postCommit: false,
   otherOwner: undefined as string | undefined,
 }));
 
+// 【補足】gitWorktreeService の本物（importOriginal）を残しつつ、createWorktreeSessionMarkerExclusive だけを
+// 上の markerFaults に従って障害を注入するラッパーに差し替える部分モック。
 vi.mock(
   '@qwen-code/qwen-code-core/services/gitWorktreeService.js',
   async (importOriginal) => {
@@ -75,6 +93,9 @@ vi.mock(
   },
 );
 
+// 【補足】サイドカー書き込み（writeWorktreeSession）を差し替えるためのモック。既定では本物を呼び、
+// 個別テストで mockImplementationOnce により「書き込み失敗」を 1 回だけ注入する。
+// realWrite はモックファクトリ内で取得した本物の関数を保持し、beforeEach で既定実装に戻すのに使う。
 const coreMocks = vi.hoisted(() => ({
   realWrite: undefined as
     | undefined
@@ -97,6 +118,7 @@ vi.mock(
 
 let root: string;
 
+// 【補足】各テストの前に一時ディレクトリを作り、障害注入の設定とサイドカー書き込みモックを初期状態に戻す。
 beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen-worktree-restore-'));
   markerFaults.postCommit = false;
@@ -109,6 +131,8 @@ afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
+// 【補足】テスト用リポジトリで git コマンドを実行するヘルパー。グローバル／システムの git 設定を
+// /dev/null にして、開発者環境の設定（フックや署名など）がテスト結果に影響しないようにしている。
 function git(
   target: RetentionTestRuntime,
   cwd: string,
@@ -126,6 +150,11 @@ function git(
   }).trim();
 }
 
+// 【補足】テストの前提状態「worktree はスナップショット化されて削除済み」を作るヘルパー。
+// 本番の孤児クリーンアップ（preclassify → execute、requireSnapshot: true）でスナップショットを取って削除し、
+// サイドカーに worktreeRemoved: { archiveKey } を書き込む（保持数上限による退避と同じ状態）。
+// 戻り値にはスナップショットのファイル名（archiveKey）を加えて返す。
+// `Awaited<ReturnType<typeof f>>` は「非同期関数 f が最終的に返す値の型」を取り出すユーティリティ型。
 async function snapshotAndRemove(
   target: RetentionTestRuntime,
   output: Awaited<ReturnType<typeof makeRetainedSession>>,
@@ -149,6 +178,10 @@ async function snapshotAndRemove(
   return { ...output, archiveKey };
 }
 
+// 【補足】復元処理を呼ぶヘルパー。ランタイムのストレージ設定を非同期コンテキストに載せて実行し、
+// 毎回新しい SessionArchiveCoordinator（アーカイブ排他ロック）を使う。
+// explicitWorkspaceCwd: 非プライマリのランタイムで復元を許可するための「明示的な所有者指定」フラグ。
+// assertRuntimeGenerationOpen: ランタイム世代が閉じていたら例外を投げるコールバック（テストで障害注入に使う）。
 async function restore(
   target: RetentionTestRuntime,
   sessionId: string,
@@ -167,8 +200,12 @@ async function restore(
 }
 
 describe('session worktree snapshot restore', () => {
+  // 【補足】本物の git 操作と tar の展開を伴い時間がかかるため、タイムアウトを 30 秒に延ばしている。
   vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 });
 
+  // 【補足】マーカー作成が「書き込み後」に失敗した場合（WorktreeMarkerCommittedError）、所有権は確立済み
+  // なのでチェックアウトを巻き戻さず残し、サイドカーの worktreeRemoved も維持すること。
+  // 再試行では既存のチェックアウトを検証して再利用し（reconstructed=false）、紐付けを完了させること。
   it('preserves a committed marker and completes it on retry', async () => {
     const target = makeRetentionRepo(root, 'primary');
     configureRetention(target, 0);
@@ -211,6 +248,11 @@ describe('session worktree snapshot restore', () => {
     }
   });
 
+  // 【補足】サイドカーの worktreeRemoved（＝スナップショットから復元できるという情報）を消す直前に、
+  // マーカーの所有権を再確認すること。2 回目の内容検証の直後にマーカーを移動（別プロセスが奪った状況を模擬）し、
+  // 復元が 'exclusive session marker' エラーで止まり、チェックアウト・スナップショット・サイドカーが
+  // すべてそのまま残ることを確認する。
+  // verifyRestoredWorktreeSnapshot は本物を呼びつつ回数を数えるスパイに差し替えている。
   it('rechecks marker ownership before discarding the recovery binding', async () => {
     const target = makeRetentionRepo(root, 'primary');
     configureRetention(target, 0);
@@ -266,6 +308,9 @@ describe('session worktree snapshot restore', () => {
     }
   });
 
+  // 【補足】復元中に別セッション（foreign）が同じディレクトリにマーカーを先に作った場合、マーカー作成は
+  // EEXIST で失敗するが、他者の所有物となったチェックアウトとそのマーカーを削除しないこと。
+  // 再試行も WorktreeRestoreUnavailableError で拒否され、サイドカーは削除済み状態のまま残る。
   it('preserves a concurrent foreign marker and its checkout', async () => {
     const target = makeRetentionRepo(root, 'primary');
     configureRetention(target, 0);
@@ -301,6 +346,9 @@ describe('session worktree snapshot restore', () => {
     }
   });
 
+  // 【補足】別セッションのサイドカーが同じ worktree パスを所有していると記録している場合は復元を拒否すること。
+  // ただしその記録に supersededBy（このセッションに置き換えられた、という「墓標（tombstone）」。
+  // worktree リセットで所有権を移した際に残る）が付いていれば、競合とみなさず復元できること。
   it('refuses a second owner but accepts a direct reset tombstone', async () => {
     const target = makeRetentionRepo(root, 'primary');
     configureRetention(target, 0);
@@ -344,6 +392,8 @@ describe('session worktree snapshot restore', () => {
     ).toBe(state.id);
   });
 
+  // 【補足】セッションがアーカイブ済み（記録一式が archive ディレクトリにある）なら、先にアーカイブ解除するよう
+  // 求めて復元を拒否し、ファイルを一切動かさないこと。記録を active に戻せば復元できることも確認する。
   it('defers archived restoration until the records are active again', async () => {
     const target = makeRetentionRepo(root, 'primary');
     configureRetention(target, 0);
@@ -404,6 +454,9 @@ describe('session worktree snapshot restore', () => {
     expect(restored.reconstructed).toBe(true);
   });
 
+  // 【補足】正常系（detached HEAD）: 復元後の HEAD、未コミットの変更内容、実行ビット（0o755、Windows 以外）、
+  // 未追跡のバイナリファイル、削除済みファイルが元どおり再現され、マーカーとサイドカー
+  // （worktreeRemoved が消え、ブランチは空）が更新されていること。
   it('reconstructs a detached checkout and verifies content, marker, and binding', async () => {
     const target = makeRetentionRepo(root, 'primary');
     configureRetention(target, 0);
@@ -445,6 +498,8 @@ describe('session worktree snapshot restore', () => {
     }
   });
 
+  // 【補足】スナップショット時にブランチ上にあった場合、そのブランチがまだ同じコミットを指していれば
+  // 復元した worktree をそのブランチに接続（checkout）すること。
   it('attaches a named ref only while it still resolves to the captured head', async () => {
     const target = makeRetentionRepo(root, 'primary');
     configureRetention(target, 0);
@@ -466,6 +521,9 @@ describe('session worktree snapshot restore', () => {
     );
   });
 
+  // 【補足】メタデータの branch が `feature^0` のような「リビジョン式」に改ざんされていた場合、
+  // git check-ref-format で弾き、git checkout には一切渡さずに detached で復元すること
+  // （コマンドへの任意の式の受け渡しを防ぐ入力検証）。
   it('rejects a revision-expression branch from snapshot metadata before any branch checkout attempt', async () => {
     const target = makeRetentionRepo(root, 'primary');
     configureRetention(target, 0);
@@ -479,6 +537,8 @@ describe('session worktree snapshot restore', () => {
     );
     // A tampered metadata "branch" that check-ref-format rejects but
     // rev-parse would still resolve to the captured head commit.
+    // 改ざんされたメタデータの "branch"。check-ref-format は拒否するが、rev-parse なら取得時の
+    // HEAD コミットに解決できてしまう値。
     const metaPath = path.join(
       path.dirname(state.sidecarPath),
       `${state.archiveKey.slice(0, -'.tar.gz'.length)}.json`,
@@ -500,6 +560,8 @@ describe('session worktree snapshot restore', () => {
       expect(result.branch).toBe('');
       // The invalid ref must be refused by the pre-filter, never handed to
       // git checkout even though it would resolve to the captured commit.
+      // 不正な ref は事前フィルターで拒否されなければならず、取得時のコミットに解決できるとしても
+      // git checkout に渡してはならない。
       expect(checkoutSpy).not.toHaveBeenCalled();
       expect(git(target, state.worktreePath, 'branch', '--show-current')).toBe(
         '',
@@ -512,6 +574,8 @@ describe('session worktree snapshot restore', () => {
     }
   });
 
+  // 【補足】スナップショット後にブランチが先へ進んでいた場合は、ブランチに接続せず取得時のコミットで detached
+  // として復元し、進んだブランチ自体は書き換えないこと（ユーザーの新しいコミットを失わせない）。
   it('restores detached when the named ref has moved, leaving that ref untouched', async () => {
     const target = makeRetentionRepo(root, 'primary');
     configureRetention(target, 0);
@@ -543,6 +607,10 @@ describe('session worktree snapshot restore', () => {
     );
   });
 
+  // 【補足】メタデータのコミット ID が完全な 40 桁 16 進数でない（'HEAD'、39 桁、16 進以外）場合は
+  // 'invalid commit ids' で拒否し、チェックアウトを作らずサイドカーも変えないこと。形式は正しいが
+  // リポジトリに存在しないコミット（0 が 40 個）は別のエラーで拒否されること。元に戻せば復元できること。
+  // `rejects.not.toThrow('...')` は「reject はするが、そのメッセージではない」ことの確認。
   it('refuses malformed or unavailable full commits before creating a checkout', async () => {
     const target = makeRetentionRepo(root, 'primary');
     configureRetention(target, 0);
@@ -600,6 +668,9 @@ describe('session worktree snapshot restore', () => {
     ).toBe('dirty-missing-commit\n');
   });
 
+  // 【補足】スナップショットの tar.gz が壊れていて展開に失敗した場合、自分が新規作成したチェックアウトを
+  // 片付けること。2 回目も同じ展開エラーに到達し（前回の残骸に阻まれない）、アーカイブを修復すれば
+  // 復元が成功すること。
   it('cleans its newly created target after an extraction failure and permits a later repair and retry', async () => {
     const target = makeRetentionRepo(root, 'primary');
     configureRetention(target, 0);
@@ -627,6 +698,8 @@ describe('session worktree snapshot restore', () => {
 
     // A second failure must reach the archive again, not be blocked by an
     // abandoned marker-less checkout from the first attempt.
+    // 2 回目の失敗も再びアーカイブの読み込みまで到達しなければならず、1 回目の試行で放置された
+    // マーカー無しのチェックアウトに阻まれてはならない。
     await expect(restore(target, state.id)).rejects.toMatchObject({
       code: 'TAR_BAD_ARCHIVE',
     });
@@ -650,6 +723,8 @@ describe('session worktree snapshot restore', () => {
     }
   });
 
+  // 【補足】内容展開とマーカー作成までは成功したが、最後のサイドカー書き込みだけ失敗した「部分的な復元」を、
+  // 再試行時に作り直さず（createUserWorktree は 1 回だけ、reconstructed=false）検証して完了できること。
   it('could finalise a fully matching partial restore without reconstructing it again', async () => {
     const target = makeRetentionRepo(root, 'primary');
     configureRetention(target, 0);
@@ -680,6 +755,8 @@ describe('session worktree snapshot restore', () => {
     }
   });
 
+  // 【補足】部分的な復元の後、ユーザーがファイルを変更していた場合、再試行は「スナップショットと一致しない」
+  // として拒否し、ユーザーの変更を上書きせず、サイドカーの worktreeRemoved も維持すること。
   it('preserves late changes and the removed flag when binding verification fails', async () => {
     const target = makeRetentionRepo(root, 'primary');
     configureRetention(target, 0);
@@ -709,6 +786,9 @@ describe('session worktree snapshot restore', () => {
     }
   });
 
+  // 【補足】復元中にランタイム世代が閉じた（ワークスペースの再起動・削除など）場合、自分が新規作成した
+  // マーカー無しのチェックアウトだけを破棄し、サイドカーは削除済み状態のまま残すこと。再試行は成功する。
+  // assertion は 1 回目だけ例外を投げ、以降は何もしないモック。
   it('discards only its new markerless checkout after generation closes', async () => {
     const target = makeRetentionRepo(root, 'primary');
     configureRetention(target, 0);
@@ -745,6 +825,10 @@ describe('session worktree snapshot restore', () => {
     expect(retried.reconstructed).toBe(true);
     // The closed attempt calls once. The successful retry checks snapshot
     // creation and both comparisons, then again before binding.
+    // 閉じられた試行で 1 回呼ばれる。成功した再試行では、スナップショット（マーカー）作成時と 2 回の比較、
+    // そして紐付けの前にもう一度確認する。
+    // 【補足】session-worktree-restore.ts では、マーカー作成前・2 回目の検証前・サイドカー書き込み前の
+    // 3 箇所で呼ばれるため、再試行分 3 回＋最初の 1 回＝計 4 回となる。
     expect(assertion).toHaveBeenCalledTimes(4);
     expect(git(target, state.worktreePath, 'rev-parse', 'HEAD')).toBe(
       target.head,
@@ -757,6 +841,8 @@ describe('session worktree snapshot restore', () => {
     ).toBe(state.id);
   });
 
+  // 【補足】非プライマリ（secondary）ランタイムでは、呼び出し元が明示的に所有ワークスペースを指定しない限り
+  // （explicitWorkspaceCwd=false）復元を拒否し、ディレクトリ内容もサイドカーも一切変えないこと。
   it('requires explicit owner evidence for a secondary restore', async () => {
     const target = makeRetentionRepo(root, 'secondary');
     configureRetention(target, 0);
@@ -785,6 +871,10 @@ describe('session worktree snapshot restore', () => {
     );
   });
 
+  // 【補足】`.qwen/worktrees` 親ディレクトリがシンボリックリンクの場合でも復元でき、後続のセッション読み込みへ
+  // 引き渡す（handoff）ロックキーが realpath（実体パス）になっていること。キーがずれると
+  // worktree 所有権ロック（worktree-ownership-op.ts）による排他が効かなくなる。
+  // finally で release() を呼び、引き渡されたロックを必ず解放する。
   it('restores consistently and hands off a matching lock key through a symlinked worktrees parent', async () => {
     const target = makeRetentionRepo(root, 'primary');
     configureRetention(target, 0);
@@ -824,6 +914,9 @@ describe('session worktree snapshot restore', () => {
     }
   });
 
+  // 【補足】本番の POST /session と同様にサイドカーへ realpath を記録した場合でも、シンボリックリンクされた
+  // 親ディレクトリ越しに復元でき、その後のセッション再開（restoreWorktreeContext）が
+  // サイドカーを「改ざん」とみなして消さないこと。
   it('restores a retained checkout through a symlinked worktrees parent when the sidecar recorded the realpath', async () => {
     const target = makeRetentionRepo(root, 'primary');
     configureRetention(target, 0);
@@ -840,6 +933,7 @@ describe('session worktree snapshot restore', () => {
       dirty: true,
     });
     // Mirror production POST /session which stores fs.realpathSync(worktree.path).
+    // fs.realpathSync(worktree.path) を保存する本番の POST /session と同じ形にする。
     const realWorktreePath = fs.realpathSync(created.worktreePath);
     await writeWorktreeSession(created.sidecarPath, {
       ...created.sidecar,
@@ -868,6 +962,8 @@ describe('session worktree snapshot restore', () => {
       ).toBe('dirty-symlink-realpath-sidecar\n');
       // Verify the follow-up loadSession -> restoreWorktreeContext check
       // accepts the realpath sidecar instead of clearing it as tampered.
+      // 後続の loadSession → restoreWorktreeContext の確認が、realpath のサイドカーを改ざんとして
+      // 消去せず受け入れることを検証する。
       const resumeWarnings: unknown[] = [];
       const resumedContext = await restoreWorktreeContext(
         state.sidecarPath,
@@ -884,6 +980,8 @@ describe('session worktree snapshot restore', () => {
     }
   });
 
+  // 【補足】アーカイブ解除の途中でクラッシュし、スナップショットの組（tar.gz と .json）が archived/ と active/ の
+  // 両方にハードリンクされたまま残った状態を、復元の前に修復（archived 側を消し nlink=1 に戻す）すること。
   it('heals an interrupted unarchive snapshot move before restoring', async () => {
     const target = makeRetentionRepo(root, 'primary');
     configureRetention(target, 0);
@@ -905,6 +1003,8 @@ describe('session worktree snapshot restore', () => {
     const metaName = `${state.archiveKey.slice(0, -'.tar.gz'.length)}.json`;
     // Simulate crash during unarchive Phase 1/2: sidecar is already active,
     // snapshot pair is hardlinked across archived/ and active/ (nlink === 2).
+    // アーカイブ解除のフェーズ 1/2 の途中でのクラッシュを模擬する: サイドカーは既に active にあり、
+    // スナップショットの組は archived/ と active/ にまたがってハードリンクされている（nlink === 2）。
     fs.linkSync(
       path.join(activeDir, state.archiveKey),
       path.join(archivedDir, state.archiveKey),
@@ -927,6 +1027,9 @@ describe('session worktree snapshot restore', () => {
     ).toBe(1n);
   });
 
+  // 【補足】シンボリックリンクされた親ディレクトリの下でも、マーカー作成前に失敗した場合は新規作成した
+  // チェックアウトを巻き戻し、アーカイブ修復後の再試行が成功すること（パスの正規化がずれると削除対象を
+  // 特定できず、残骸が再試行を妨げてしまう）。
   it('cleans up a newly created checkout under a symlinked worktrees parent when restore fails before marker creation', async () => {
     const target = makeRetentionRepo(root, 'primary');
     configureRetention(target, 0);
@@ -954,6 +1057,7 @@ describe('session worktree snapshot restore', () => {
 
     await expect(restore(target, state.id, true)).rejects.toThrow();
     // Rollback must remove the half-created checkout so a subsequent retry succeeds.
+    // 後続の再試行が成功するよう、巻き戻しで作りかけのチェックアウトを削除しなければならない。
     expect(fs.existsSync(state.worktreePath)).toBe(false);
 
     fs.writeFileSync(snapshotPath, originalArchive);
@@ -964,6 +1068,8 @@ describe('session worktree snapshot restore', () => {
     ).toBe('dirty-symlink-rollback-retry\n');
   });
 
+  // 【補足】スナップショットの HEAD コミットがリポジトリに存在しない場合は WorktreeRestoreUnavailableError
+  // （error-response.ts の sendBridgeError() が 409 Conflict に変換する）で拒否し、チェックアウトを作らないこと。
   it('returns WorktreeRestoreUnavailableError when the snapshot base commit is missing from the repository', async () => {
     const target = makeRetentionRepo(root, 'primary');
     configureRetention(target, 0);
@@ -991,6 +1097,8 @@ describe('session worktree snapshot restore', () => {
     expect(fs.existsSync(state.worktreePath)).toBe(false);
   });
 
+  // 【補足】同じセッションのトランスクリプトが active と archived の両方に存在する（状態が矛盾している）場合は
+  // 復元を拒否すること。
   it('refuses restoration when the session has an active/archived conflict', async () => {
     const target = makeRetentionRepo(root, 'primary');
     configureRetention(target, 0);
@@ -1017,6 +1125,8 @@ describe('session worktree snapshot restore', () => {
     expect(fs.existsSync(state.worktreePath)).toBe(false);
   });
 
+  // 【補足】トランスクリプトは active なのにサイドカーだけが archived 側に取り残されている場合も拒否し、
+  // 取り残されたサイドカーを書き換えないこと。
   it('refuses restoration when an active transcript only has a stranded archived sidecar', async () => {
     const target = makeRetentionRepo(root, 'primary');
     configureRetention(target, 0);
@@ -1043,6 +1153,8 @@ describe('session worktree snapshot restore', () => {
     expect(fs.readFileSync(archivedSidecar, 'utf8')).toBe(beforeArchived);
   });
 
+  // 【補足】既存のチェックアウトを再利用する場合、コミットが同じでも、スナップショット時（detached）には
+  // 無かったブランチに切り替わっていれば「正しい復元結果」と認定しないこと。サイドカーは変えない。
   it('refuses to certify an existing checkout that switched onto an unrelated branch at the captured commit', async () => {
     const target = makeRetentionRepo(root, 'primary');
     configureRetention(target, 0);
@@ -1051,6 +1163,7 @@ describe('session worktree snapshot restore', () => {
       dirty: true,
     });
     // Detach HEAD so the snapshot is captured with meta.branch === ''.
+    // HEAD を detached にして、スナップショットが meta.branch === '' で取得されるようにする。
     git(target, created.worktreePath, 'checkout', '--detach', 'HEAD');
     await writeWorktreeSession(created.sidecarPath, {
       ...created.sidecar,
@@ -1063,6 +1176,8 @@ describe('session worktree snapshot restore', () => {
 
     // Reconstruct once so the checkout and marker exist, then restore the
     // retained binding and switch the checkout to a branch at the same commit.
+    // 一度再構築してチェックアウトとマーカーを存在させた後、保持用の紐付け（worktreeRemoved）を
+    // 書き戻し、チェックアウトを同じコミット上の別ブランチへ切り替える。
     const first = await restore(target, state.id, true);
     expect(first.branch).toBe('');
     await writeWorktreeSession(state.sidecarPath, {
@@ -1090,6 +1205,8 @@ describe('session worktree snapshot restore', () => {
     }
   });
 
+  // 【補足】マーカー作成前の初回内容検証が不一致だった場合、新規作成したマーカー無しのチェックアウトを
+  // きれいに巻き戻し、再試行が成功すること（mockResolvedValueOnce(false) で 1 回だけ不一致を注入）。
   it('rolls back a newly created checkout when initial verification fails before marker creation so retry succeeds', async () => {
     const target = makeRetentionRepo(root, 'primary');
     configureRetention(target, 0);
@@ -1109,6 +1226,7 @@ describe('session worktree snapshot restore', () => {
     );
     expect(verifySpy).toHaveBeenCalledTimes(1);
     // Must cleanly roll back the newly created markerless checkout.
+    // 新規作成したマーカー無しのチェックアウトを、きれいに巻き戻さなければならない。
     expect(fs.existsSync(state.worktreePath)).toBe(false);
 
     verifySpy.mockRestore();
@@ -1119,6 +1237,10 @@ describe('session worktree snapshot restore', () => {
     ).toBe('dirty-rollback-initial-verify-mismatch\n');
   });
 
+  // 【補足】セッションが退役（retirement）フェンス中なら、ロック取得後の再検証で
+  // code 'session_retirement_fenced' のエラーとして拒否し、ディスクを一切変更しないこと。
+  // ブリッジに getSessionRetirement を後付けし、ID の大文字小文字を無視して一致させている
+  // （本番は生の ID と正規化後の ID の両方で確認するため）。
   it('refuses restoreWorktreeFromSessionSnapshot under lock when the session is retirement-fenced without mutating disk', async () => {
     const target = makeRetentionRepo(root, 'primary');
     configureRetention(target, 0);

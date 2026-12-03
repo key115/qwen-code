@@ -14,10 +14,16 @@
 // ハンドラーのテストは差分取得をモックし、統合テストの入力は両形式とも解析できるため、「冗長」として削除しても他で検出できない。
 // そこで定義の近くで固定値を検証する。
 
+// 【補足】このファイルの役割: lib/diff-flags.ts の PINNED_DIFF_CONFIG（`-c key=value` の組）と
+// PINNED_DIFF_FLAGS（git diff のフラグ一覧）に、必要な固定値がすべて含まれているかを検証する。
+// これらは fetch-pr.ts、lib/local-diff.ts（capture-local.ts 経由）、lib/file-verdicts.ts などの
+// 差分取得で共通に使われ、利用者の ~/.gitconfig に左右されない差分を lib/diff-plan.ts の
+// parseDiff() に渡すための前提である。git を実際には実行せず、定数の中身だけを確かめる単体テスト。
 import { describe, it, expect } from 'vitest';
 import { PINNED_DIFF_CONFIG, PINNED_DIFF_FLAGS } from './diff-flags.js';
 
 describe('the pinned diff config', () => {
+  // 【補足】配列を空白で連結した文字列に対して toContain で部分一致を調べる（順序には依存しない）。
   const config = PINNED_DIFF_CONFIG.join(' ');
 
   it('pins core.quotePath=false — non-ASCII paths must arrive unquoted', () => {
@@ -40,6 +46,8 @@ describe('the pinned diff config', () => {
     expect(config).toContain('diff.suppressBlankEmpty=false');
   });
 
+  // 【補足】`-c` と `key=value` が必ず 2 つ 1 組で並ぶこと（偶数長、偶数番目が '-c'、奇数番目に '='）を検証する。
+  // 組がずれると設定値が git にパス（pathspec）として解釈されるおそれがあるため。
   it('passes every pin as a -c pair, so none can be read as a path', () => {
     expect(PINNED_DIFF_CONFIG.length % 2).toBe(0);
     for (let i = 0; i < PINNED_DIFF_CONFIG.length; i += 2) {

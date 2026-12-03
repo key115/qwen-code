@@ -1,10 +1,30 @@
+// 【補足】このファイルの役割: Live Host（macOS 常駐の Electron アプリ）とデーモン（Qwen Code の
+// Live サーバー。packages/qwen-live/src/host/live-host-coordinator.ts 等）の間で WebSocket 上を流れる
+// メッセージの「プロトコル定義」を一元管理する。
+//   - テキストフレーム: JSON の制御メッセージ。Host→デーモンは HostControlMessage、
+//     デーモン→Host は DaemonControlMessage（type フィールドで種類を判別するユニオン型）。
+//   - バイナリフレーム: マイク入力音声（epoch ヘッダー + PCM16）と TTS 出力音声（epoch + outputId + PCM16）。
+// 受信側は parseDaemonControlMessage() で「信用しない入力」として厳密に検証し、
+// 送信側は encodeHostControlMessage() で送信前に自己検証する。
+// 主な利用者: src/main/daemon-connection.ts（送受信の本体）、src/main/index.ts、
+// src/preload/camera-engine.ts（カメラ画像の検証）、src/renderer/memory-panel.ts（メモリ操作の検証）。
+// テストは src/main/__tests__/protocol.test.ts、memory-protocol.test.ts。
 import { isLiveLanguage, type LiveLanguage } from '@qwen-code/qwen-live/i18n';
 import {
   parseSubagentsSnapshot,
   type SubagentsSnapshot,
 } from '@qwen-code/qwen-live/subagents';
 
+// 【補足】プロトコル版。host.hello で送り、host.welcome の版と一致しなければ daemon-connection.ts が
+// 'incompatible' として再接続しない切断にする。メッセージ形式を変えたら上げる必要がある。
 export const LIVE_PROTOCOL_VERSION = 9;
+// 【補足】以下はフレームサイズ等の上限値（バイト）。悪意ある/壊れたピアによるメモリ枯渇を防ぐ。
+//   - CONTROL: JSON 制御フレーム 512KiB、INPUT_AUDIO: マイク音声 1 フレーム 64KiB、
+//     INPUT_IMAGE: リアルタイム送信する JPEG 1 枚 190KiB、CAPTURE_ASSET: 保存用スナップショット 8MiB。
+//   - *_EPOCH_BYTES / *_ID_BYTES: バイナリフレーム先頭のヘッダー長（64bit 整数 = 8 バイト）。
+//   - *_WIRE_FRAME_BYTES: ヘッダーを含めた実際の送受信サイズの上限。
+//   - MAX_SOCKET_BUFFERED_BYTES: WebSocket の未送信バッファ上限（超えたら音声送信を諦める）。
+//   - VISUAL 系: 画像の幅・高さの下限/上限（REALTIME は Full HD、MAX は 8K まで）。
 export const LIVE_HOST_BUNDLE_ID = 'com.alibaba.qwen-code.live-host';
 export const MAX_CONTROL_FRAME_BYTES = 512 * 1024;
 export const MAX_INPUT_AUDIO_FRAME_BYTES = 64 * 1024;
@@ -28,10 +48,14 @@ export const MAX_VISUAL_WIDTH = 7680;
 export const MIN_VISUAL_HEIGHT = 120;
 export const MAX_VISUAL_HEIGHT = 4320;
 
+// 【補足】映像入力のソース（画面 or カメラ）とモード。'on-demand' はモデルが必要なときだけ
+// host.capture_visual で 1 枚取得、'live-feed' は fps に従って host.visual_frame を連続送信する。
 export type VisualSource = 'screen' | 'camera';
 export type VisualMode = 'on-demand' | 'live-feed';
 export type UiLanguageState = { language: LiveLanguage };
 
+// 【補足】デーモンから来た UI 言語状態を検証する。不正なら undefined（以降の parse 関数も同じ方針:
+// 例外を投げず undefined を返し、呼び出し元がメッセージ全体を破棄する）。
 function parseUiLanguageState(value: unknown): UiLanguageState | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value))
     return undefined;
@@ -39,6 +63,8 @@ function parseUiLanguageState(value: unknown): UiLanguageState | undefined {
   return isLiveLanguage(language) ? { language } : undefined;
 }
 
+// 【補足】Live 用の長期メモリ（会話内容を記憶するライブラリ）の状態。libraryId は選択中のライブラリ、
+// locked は通話中などで変更できない状態、model はメモリ処理に使うモデル名【推測】。
 export type MemoryState = {
   enabled: boolean;
   visualEnabled: boolean;
@@ -49,6 +75,9 @@ export type MemoryState = {
   error?: string;
 };
 
+// 【補足】メモリ設定への操作。action フィールドで種類を判別する判別可能ユニオン（discriminated union）で、
+// switch (x.action) の各 case 内では TypeScript が残りのフィールド型を自動で絞り込む。
+// Java の sealed interface + record の組み合わせに近い。
 export type MemoryAction =
   | { action: 'set_enabled'; enabled: boolean }
   | { action: 'set_visual_enabled'; enabled: boolean }
@@ -57,6 +86,7 @@ export type MemoryAction =
   | { action: 'rename'; libraryId: string; name: string }
   | { action: 'set_model'; model: string };
 
+// 【補足】host.memory_action への応答。requestId で要求と対応付け、ok で成否を判別する。
 export type MemoryResult =
   | {
       type: 'host.memory_result';
@@ -72,6 +102,8 @@ export type MemoryResult =
       memory?: MemoryState;
     };
 
+// 【補足】デーモンが決める映像入力設定。live*: live-feed 時の解像度、snapshot*: 単発取得時の解像度、
+// camera*: カメラの取得解像度。screenDisplayId は 'primary' または UUID（isScreenDisplayId 参照）。
 export type VisualInput = {
   source: VisualSource;
   mode: VisualMode;
@@ -87,6 +119,8 @@ export type VisualInput = {
   snapshotHeight?: number;
 };
 
+// 【補足】ディスプレイ ID の型ガード。'primary'（主画面）または 36 文字の UUID 形式のみ許可する。
+// 正規表現の i フラグで大文字も許すが、parse 側で toLowerCase() して正規化している。
 export function isScreenDisplayId(value: unknown): value is string {
   return (
     typeof value === 'string' &&
@@ -98,19 +132,30 @@ export function isScreenDisplayId(value: unknown): value is string {
   );
 }
 
+// 【補足】TTS 出力音声 1 発話の識別子。epoch（通話の世代）+ outputId（その中の発話番号）。
+// 再生開始/完了通知（host.playback_started / completed）で使う。
 export type PlaybackIdentity = {
   epoch: number;
   outputId: number;
 };
 
+// 【補足】Host とデーモンが合意する追加機能フラグ。outputAudioEndMarkerV1 は
+// 「出力音声の終了を host.output_audio_finished で明示通知する」機能（双方が合意したときだけ
+// daemon-connection.ts がこの通知を処理する）。
 export type HostCapabilities = {
   outputAudioEndMarkerV1: true;
 };
 
+// 【補足】`&` は交差型（intersection type）。PlaybackIdentity のフィールドに audio を足した型になる。
 export type OutputAudioFrame = PlaybackIdentity & {
   audio: Uint8Array;
 };
 
+// 【補足】元画像サイズを、アスペクト比を保ったままリアルタイム送信用の上限（既定 1920x1080、
+// 引数でさらに小さくできる）に収まるよう縮小したサイズを返す。拡大はしない（scale の上限は 1）。
+// 例: 3840x2160 → 1920x1080、1000x500 → そのまま。
+// `??` は null/undefined のときだけ右辺を使う演算子（Java の Objects.requireNonNullElse 相当）。
+// 主な呼び出し元: src/preload/camera-engine.ts、src/main/index.ts（画面キャプチャ縮小）。
 export function fitRealtimeVisualDimensions(
   sourceWidth: number,
   sourceHeight: number,
@@ -136,6 +181,7 @@ export function fitRealtimeVisualDimensions(
   };
 }
 
+// 【補足】macOS の権限（TCC）の状態。not_determined はまだユーザーに尋ねていない状態。
 export type PermissionState = 'granted' | 'denied' | 'not_determined';
 
 export type HostPermissions = {
@@ -145,6 +191,8 @@ export type HostPermissions = {
   screenRecording: PermissionState;
 };
 
+// 【補足】Host 自身の動作確認結果。audioInput/Output: 音声デバイスの初期化、globalShortcut:
+// グローバルショートカット登録、appshot: ネイティブ画面取得モジュールが使えるか。
 export type HostSelfChecks = {
   audioInput: boolean;
   audioOutput: boolean;
@@ -154,10 +202,17 @@ export type HostSelfChecks = {
    * Browser Hosts only: they answer `host.capture_visual` from a screen the
    * user shares with the page. This Host captures through Appshot and never
    * sets it.
+   *
+   * 日本語
+   * ブラウザ版 Host 専用: ユーザーがページに共有した画面から `host.capture_visual` に応答する。
+   * このネイティブ Host は Appshot で画面を取得するため、この値を設定しない。
    */
   screenShare?: boolean;
 };
 
+// 【補足】音声通話の状態遷移。idle → starting → listening（ユーザー発話待ち）→ thinking（モデル処理中）
+// → speaking（TTS 再生中）→ listening … を繰り返し、終了時は stopping → idle。
+// unavailable は前提条件不足（blocker に理由）、error は異常終了。
 export type LiveCallState =
   | 'unavailable'
   | 'idle'
@@ -168,6 +223,11 @@ export type LiveCallState =
   | 'stopping'
   | 'error';
 
+// 【補足】デーモンが管理する Live 通話の状態。v はスキーマ版（現状 1 固定のリテラル型）。
+//   - blocker: 開始できない理由コード（例: 'host_disconnected'）。
+//   - transcript / caption / statusText: ユーザー発話の文字起こし・応答字幕・状態表示文言。
+//   - pendingPermission: ツール実行の承認待ちがあるワークスペース/セッション（Web Shell で承認させる）。
+//   - requirements: 各前提条件の準備状況。Partial<Record<K, V>> は「K の各キーを省略可能に持つオブジェクト」。
 export type LiveStatus = {
   v: 1;
   available: boolean;
@@ -206,14 +266,21 @@ export type LiveStatus = {
     /**
      * `'browser'` when a Web Shell page holds the Host lease over `/live/web`.
      * The daemon omits it for this native Host.
+     *
+     * 日本語
+     * Web Shell のページが `/live/web` 経由で Host のリース（占有権）を持っているときは `'browser'`。
+     * このネイティブ Host の場合、デーモンはこのフィールドを省略する。
      */
     kind?: 'native' | 'browser';
   };
 };
 
+// 【補足】接続直後に Host が最初に送るハンドシェイクメッセージ（daemon-connection.ts で送信）。
+// 版・バンドル ID・instanceNonce（Host インスタンスごとの乱数。多重起動や再起動の区別用）、
+// 対応機能フラグ（*V1: true）、権限と自己診断結果を伝える。デーモンは host.welcome で応答する。
 export type HostHello = {
   type: 'host.hello';
-  /** Fixed by the ingress route on the daemon; this Host never sends it. */
+  /** Fixed by the ingress route on the daemon; this Host never sends it. （デーモン側の受付ルートで固定される値で、この Host は送らない） */
   kind?: 'native';
   displayCaptureV1?: true;
   subagentsV1?: true;
@@ -226,6 +293,9 @@ export type HostHello = {
   selfChecks: HostSelfChecks;
 };
 
+// 【補足】ユーザー操作（ショートカット・ボタン）をデーモンへ伝えるメッセージ。
+// toggle: 通話開始/停止、new: 新しい会話、stop: 停止、mute: マイク/スピーカーのミュート状態。
+// epoch を付けると「その通話に対する操作」として、古い通話への誤操作を防げる。
 export type HostAction =
   | { type: 'host.action'; action: 'toggle' | 'new' | 'stop'; epoch?: number }
   | {
@@ -236,6 +306,14 @@ export type HostAction =
       epoch?: number;
     };
 
+// 【補足】Host → デーモンの全制御メッセージ（type で判別）。主なもの:
+//   - host.pong: host.ping（ハートビート）への応答。
+//   - host.shortcut_result: host.set_shortcut（ショートカット変更要求）の結果。
+//   - host.playback_started / completed: TTS 音声の再生開始/完了通知（割り込み判定などに使われる【推測】）。
+//   - host.visual_frame: live-feed モードで送る JPEG（base64）。
+//   - host.visual_settings: ユーザーが UI で変えた映像設定と権限状態。
+//   - host.visual_capture_result: host.capture_visual への応答（画面なら前面アプリ名・
+//     アクセシビリティテキストも含む）。success で成功/失敗を判別。
 export type HostControlMessage =
   | HostHello
   | HostAction
@@ -312,6 +390,13 @@ export type HostControlMessage =
       error: string;
     };
 
+// 【補足】デーモン → Host の全制御メッセージ。主なもの:
+//   - host.welcome: ハンドシェイク応答。ハートビート間隔・現在の epoch・各種状態の初期値を含む。
+//   - host.state: 通話状態などの更新通知。host.subagents: サブエージェント一覧の更新。
+//   - host.language_result / host.memory_result: Host からの要求への応答。
+//   - host.clear_output: 再生中/キュー中の出力音声を破棄させる（ユーザーの割り込み時など）。
+//   - host.capture_visual: 画面/カメラ画像 1 枚の取得要求。persistAsset なら保存用の高解像度版も。
+//   - host.error: エラー通知（code は機械判定用）。
 export type DaemonControlMessage =
   | {
       type: 'host.welcome';
@@ -370,6 +455,8 @@ export type DaemonControlMessage =
     }
   | { type: 'host.error'; code: string; message?: string };
 
+// 【補足】受信した state 文字列の検証用集合。型（LiveCallState）は実行時に存在しないため、
+// 実行時チェック用に同じ値を Set として持っている（Java の enum.valueOf のような仕組みは無い）。
 const LIVE_STATES = new Set<LiveCallState>([
   'unavailable',
   'idle',
@@ -381,10 +468,12 @@ const LIVE_STATES = new Set<LiveCallState>([
   'error',
 ]);
 
+// 【補足】「配列でも null でもない普通のオブジェクト」かを判定する型ガード。JSON 検証の起点。
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+// 【補足】capabilities は既知のキー 1 つだけを厳密に許可する（未知の機能が混ざっていたら不正扱い）。
 function parseHostCapabilities(value: unknown): HostCapabilities | undefined {
   if (
     !isRecord(value) ||
@@ -396,6 +485,8 @@ function parseHostCapabilities(value: unknown): HostCapabilities | undefined {
   return { outputAudioEndMarkerV1: true };
 }
 
+// 【補足】長さ上限付きの文字列取り出し。文字列でない/長すぎる場合は undefined。
+// 受信データの各文字列フィールドに上限を課して巨大データを弾くための共通ヘルパー。
 function boundedString(
   value: unknown,
   maximumLength: number,
@@ -405,7 +496,11 @@ function boundedString(
     : undefined;
 }
 
+// 【補足】メモリライブラリ ID の形式（英数字始まり、最大 64 文字、英数字・_・- のみ）。
 const MEMORY_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+// 【補足】ライブラリ名/モデル名の検証。空白のみ不可、文字数上限（Array.from で数えるので
+// サロゲートペアの絵文字も 1 文字扱い）、\p{C}（制御文字・不可視文字などの Unicode カテゴリ C）を禁止。
 
 function memoryName(value: unknown, maximumLength: number): value is string {
   return (
@@ -416,6 +511,8 @@ function memoryName(value: unknown, maximumLength: number): value is string {
   );
 }
 
+// 【補足】メモリ操作要求を検証して正規化（名前の前後空白を trim）する。
+// renderer/memory-panel.ts（UI 入力の事前検証）と encodeHostControlMessage（送信前検証）から呼ばれる。
 export function parseMemoryAction(value: unknown): MemoryAction | undefined {
   if (!isRecord(value)) return undefined;
   switch (value.action) {
@@ -452,6 +549,8 @@ export function parseMemoryAction(value: unknown): MemoryAction | undefined {
   }
 }
 
+// 【補足】デーモンから受け取ったメモリ状態を検証する。ライブラリ ID の重複（seen で検出）も不正扱い。
+// 既知のフィールドだけを詰め直した新しいオブジェクトを返すので、未知のフィールドは捨てられる。
 export function parseMemoryState(value: unknown): MemoryState | undefined {
   if (
     !isRecord(value) ||
@@ -493,6 +592,9 @@ export function parseMemoryState(value: unknown): MemoryState | undefined {
   };
 }
 
+// 【補足】以下 2 つは LiveStatus.requirements の検証用。キー一覧を as const で読み取り専用タプルにし、
+// for...of で回したときに key が 'host' | 'microphone' | ... のリテラル型になるようにしている。
+
 const REQUIREMENT_STATES = new Set([
   'ready',
   'missing',
@@ -514,6 +616,9 @@ const REQUIREMENT_KEYS = [
   'provider',
 ] as const;
 
+// 【補足】デーモンから受け取った通話状態を検証する。必須フィールド（v=1、available、shortcut、state）が
+// 不正ならメッセージ全体を拒否し、任意フィールドは不正なものを個別に捨てて（ベストエフォートで）残す。
+// 文字列には用途ごとに長さ上限（transcript/caption は 8192 など）を課す。
 export function parseLiveStatus(value: unknown): LiveStatus | undefined {
   const shortcut = isRecord(value)
     ? boundedString(value.shortcut, 128)
@@ -590,6 +695,9 @@ export function parseLiveStatus(value: unknown): LiveStatus | undefined {
   return status;
 }
 
+// 【補足】映像入力設定の検証。サイズ系は「幅と高さはペアで指定」かつ整数かつ範囲内であること、
+// fps は 0.1〜10 であることを確認する。screenDisplayId は小文字に正規化して返す。
+// `...(cond ? { x } : {})` はスプレッド構文で「条件を満たすときだけプロパティを足す」定石。
 function parseVisualInput(value: unknown): VisualInput | undefined {
   if (!isRecord(value)) return undefined;
   const source = value.source;
@@ -664,6 +772,14 @@ function parseVisualInput(value: unknown): VisualInput | undefined {
   };
 }
 
+// 【補足】デーモンから受信したテキストフレーム（JSON 文字列）を検証して型付きメッセージに変換する。
+// 呼び出し元: src/main/daemon-connection.ts の WebSocket 'message' ハンドラ。
+// 処理の流れ:
+//   1. バイト数が MAX_CONTROL_FRAME_BYTES を超えたら即拒否（JSON.parse する前に弾いて負荷を抑える）。
+//   2. JSON.parse（失敗したら undefined）。type が文字列でなければ拒否。
+//   3. type ごとに必須フィールドを検証し、既知のフィールドだけで新しいオブジェクトを組み立てて返す。
+//   4. 未知の type は undefined（呼び出し元で無視される）。
+// 例外を投げずに undefined を返す設計なので、呼び出し側は「不正メッセージ = 無視」で済む。
 export function parseDaemonControlMessage(
   data: string,
 ): DaemonControlMessage | undefined {
@@ -678,6 +794,8 @@ export function parseDaemonControlMessage(
   }
   if (!isRecord(value) || typeof value.type !== 'string') return undefined;
 
+  // 【補足】welcome: ハンドシェイク応答。任意フィールドも「存在するのに不正」なら全体を拒否する（厳格）。
+  // heartbeatIntervalMs はデーモンの値を 1〜30 秒に丸めて、極端な値で Host が暴走しないようにする。
   if (value.type === 'host.welcome') {
     const uiLanguageV1 = parseUiLanguageState(value.uiLanguageV1);
     const subagentsV1 = parseSubagentsSnapshot(value.subagentsV1);
@@ -906,6 +1024,10 @@ export function parseDaemonControlMessage(
   return undefined;
 }
 
+// 【補足】Host → デーモンの制御メッセージを JSON 文字列にする。型だけでは保証できない値の範囲
+// （epoch が非負の安全な整数か、JPEG が正しいか、displayId の形式など）を送信前に検証し、
+// 不正なら例外を投げる（＝自分側のバグを早期に検出する）。サイズ上限超過も例外。
+// 呼び出し元: src/main/daemon-connection.ts の各送信処理。
 export function encodeHostControlMessage(message: HostControlMessage): string {
   if (
     message.type === 'host.hello' &&
@@ -999,14 +1121,20 @@ export function encodeHostControlMessage(message: HostControlMessage): string {
   return encoded;
 }
 
+// 【補足】リアルタイム送信用 JPEG（base64）の検証（上限 190KiB）。
 export function isValidInputImageFrame(image: string): boolean {
   return isValidJpegImage(image, MAX_INPUT_IMAGE_FRAME_BYTES);
 }
 
+// 【補足】保存用カメラスナップショット JPEG（base64）の検証（上限 8MiB）。preload/camera-engine.ts から呼ばれる。
 export function isValidCameraSnapshotAsset(image: string): boolean {
   return isValidJpegImage(image, MAX_CAPTURE_ASSET_BYTES);
 }
 
+// 【補足】base64 文字列が「正しい JPEG」かを検証する:
+//   1. 文字数がデコード後上限に収まるか（base64 は 3 バイト → 4 文字）、4 の倍数か、base64 文字のみか。
+//   2. デコードして先頭が SOI マーカー 0xFFD8、末尾が EOI マーカー 0xFFD9 か。
+//   3. 再エンコードして元と一致するか（正規形でない base64 を拒否）。
 function isValidJpegImage(image: string, maximumBytes: number): boolean {
   const maxBase64Chars = Math.ceil(maximumBytes / 3) * 4;
   if (
@@ -1029,6 +1157,7 @@ function isValidJpegImage(image: string, maximumBytes: number): boolean {
   );
 }
 
+// 【補足】マイク音声フレームの検証。PCM16（16bit 符号付き整数サンプル）なのでバイト数は偶数である必要がある。
 export function isValidInputAudioFrame(frame: ArrayBufferView): boolean {
   return (
     frame.byteLength > 0 &&
@@ -1037,6 +1166,10 @@ export function isValidInputAudioFrame(frame: ArrayBufferView): boolean {
   );
 }
 
+// 【補足】マイク音声のバイナリフレームを作る。形式: [epoch: 8 バイト big-endian 符号なし][PCM16 本体]。
+// epoch を付けることでデーモンは古い通話の音声を破棄できる。不正な入力なら undefined。
+// 呼び出し元: src/main/daemon-connection.ts の sendAudio()。
+// DataView.setBigUint64(offset, value, false) の false は big-endian（ネットワークバイトオーダー）指定。
 export function encodeInputAudioFrame(
   epoch: number,
   pcm16: ArrayBufferView,
@@ -1057,6 +1190,7 @@ export function encodeInputAudioFrame(
   return frame;
 }
 
+// 【補足】TTS 出力音声（PCM16）本体の検証（上限 256KiB、偶数バイト）。
 export function isValidOutputAudioFrame(frame: ArrayBufferView): boolean {
   return (
     frame.byteLength > 0 &&
@@ -1065,6 +1199,8 @@ export function isValidOutputAudioFrame(frame: ArrayBufferView): boolean {
   );
 }
 
+// 【補足】出力音声フレームの作成。形式: [epoch 8 バイト][outputId 8 バイト][PCM16]（いずれも big-endian）。
+// 本来はデーモン側が送る形式で、この Host パッケージ内ではテスト（__tests__）からのみ使われる。
 export function encodeOutputAudioFrame(
   epoch: number,
   outputId: number,
@@ -1090,6 +1226,10 @@ export function encodeOutputAudioFrame(
   return frame;
 }
 
+// 【補足】デーモンから受信したバイナリフレームを epoch / outputId / 音声本体に分解する。
+// 呼び出し元: src/main/daemon-connection.ts の WebSocket 受信処理。
+// BigInt で読んだ 64bit 値が Number.MAX_SAFE_INTEGER（2^53-1）を超えると number に正確に
+// 変換できないため拒否する。audio はコピーせず元バッファの一部を参照するビュー（Uint8Array）。
 export function decodeOutputAudioFrame(
   frame: ArrayBufferView,
 ): OutputAudioFrame | undefined {

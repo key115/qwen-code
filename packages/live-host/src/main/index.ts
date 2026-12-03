@@ -1,3 +1,21 @@
+// 【補足】このファイルの役割: Qwen Live Host（macOS 専用の Electron アプリ）のメインプロセスの
+// エントリポイント。esbuild で dist/main.cjs にバンドルされ、package.json の "main" として起動される。
+// Live Host は qwen serve（デーモン、packages/cli/src/serve/live/ 配下）と WebSocket で接続し、
+// 音声通話型の「Live Voice」機能のネイティブ側を担う:
+//   - 画面右下に浮かぶ透明なオーバーレイウィンドウ（球体 orb UI、src/renderer）の生成・配置・復旧
+//   - マイク音声の取得とデーモンへの送信、デーモンからの応答音声の再生（実処理はレンダラーの preload 側）
+//   - 画面キャプチャ（appshot / ディスプレイ）・カメラ映像の取得と送信（Live への映像入力）
+//   - macOS の権限（マイク・カメラ・アクセシビリティ・画面収録）の確認と要求
+//   - グローバルショートカット（既定 Command+E）による通話開始／停止、メニューバー（Tray）メニュー
+//   - サブエージェント窓（subagents-windows.ts）、テーマ・言語・ウィンドウ位置の保存
+// デーモンとの通信は daemon-connection.ts の LiveDaemonConnection、レンダラーとの通信は ipcMain
+// （'live:*' チャネル）で行う。デーモン側は packages/cli/src/serve/live/live-host-coordinator.ts が受ける。
+//
+// 重要な概念:
+//   - epoch: デーモンが採番する通話世代番号。新しい通話・状態変化で進み、古い epoch の音声・映像・
+//     受領通知は破棄される（遅延到着したデータが新しい通話に混ざるのを防ぐ）。
+//   - nativeServicesActive: デーモン接続が 'ready' の間だけ true。false の間はマイク等を一切使わない。
+//   - フェイルクローズ: 権限喪失や送信失敗を検知したら、まず通話・キャプチャを止めてから再チェックする。
 import { createHash, randomUUID } from 'node:crypto';
 import { createWriteStream, lstatSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -99,18 +117,33 @@ import {
   shouldStopLiveOnToggle,
 } from './live-state-policy.ts';
 
+// 【補足】macOS 以外では即終了する（ネイティブアドオンや systemPreferences が macOS 前提のため）。
 if (process.platform !== 'darwin') {
   app.exit(1);
 }
 
+// 【補足】多重起動防止。既に別インスタンスが動いていればこのプロセスは終了し、既存側には
+// 'second-instance' イベントが届く（ファイル末尾付近で showOverlay を呼ぶ）。
 if (!app.requestSingleInstanceLock()) {
   app.quit();
   process.exit(0);
 }
 
+// 【補足】Chromium の自動再生制限を解除する。ユーザーのクリック等が無くても、レンダラーが
+// デーモンからの応答音声を再生できるようにするため。
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 app.setName('Qwen Live Host');
 
+// 【補足】以下はメインプロセス全体で共有するモジュールスコープの可変状態（Java でいう static フィールド群）。
+// - overlay / overlayReady / rendererEventsEnabled: オーバーレイウィンドウと、そのレンダラーが
+//   読み込み完了してコマンド送信・イベント受信を受け付けてよいか
+// - daemon / appshotReadiness / shortcut / overlayRecovery / appshotCapture: app.whenReady() で生成される
+//   サービス群（`let x: T;` と初期化なしで宣言し、後で代入している）
+// - quitting / quitApproved / quitOperation / quitState: 終了処理の状態（デーモンの承認を得てから終了する）
+// - nativeServicesActive / nativeServiceGeneration: ネイティブ機能の有効状態と世代番号（非同期の権限要求の
+//   完了時に、その間に無効化→再有効化されていないかを判定する）
+// - audioTransportFailed: 音声送信の失敗フラグ（立っている間は録音を止め、自己診断のやり直しを待つ）
+// - readinessReconnect*: 準備状態が変わったときにデーモンへ再接続（readiness 再送）するためのデバウンス
 let overlay: BrowserWindow | undefined;
 let overlayReady = false;
 let rendererEventsEnabled = false;
@@ -135,9 +168,18 @@ let settingsOpen = false;
 let language: LiveLanguage = 'en';
 let theme: LiveTheme = 'system';
 
+// 【補足】'system' テーマを含めて、実際に適用されている外観（dark / light）を OS から得る。
 function resolvedTheme(): ResolvedTheme {
   return nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
 }
+// 【補足】オーバーレイ配置関連の状態:
+// - overlayLayout: レンダラーが表示中のレイアウト（'setup' / 'orb' / 'orb-preview'）。可視矩形が変わる
+// - desiredOverlayPosition / hasCustomOverlayPosition: ユーザーが希望する位置と、それがドラッグ等で
+//   明示指定されたものか（false なら画面右下の既定位置に追従）
+// - overlayOffset: 要求した座標と OS が実際に置いた座標の差。macOS がウィンドウ位置を補正した分を
+//   レンダラーに伝え、描画位置をずらして見た目の位置を合わせる
+// - pointerInteractive / pointerOverInteractive: 透明ウィンドウのマウス透過を切り替えるための状態
+// - overlayDrag: ドラッグ開始時のポインタ座標とウィンドウ原点（ドラッグ中のみ値を持つ）
 let overlayLayout: OverlayLayout = 'setup';
 let desiredOverlayPosition: OverlayPosition | undefined;
 let hasCustomOverlayPosition = false;
@@ -150,6 +192,15 @@ let overlayDrag:
 const OVERLAY_WIDTH = OVERLAY_GEOMETRY.canvas.width;
 const OVERLAY_HEIGHT = OVERLAY_GEOMETRY.canvas.height;
 const startupInteraction = new StartupInteraction();
+// 【補足】音声・映像まわりの状態:
+// - captureReadyEpoch: レンダラーのマイク録音が準備完了したと報告された epoch（UI の 'listening' 表示条件）
+// - liveStartPending: 開始（toggle / new）要求を送ったが、まだデーモンから idle 以外の状態が返っていない
+// - visualInput: デーモンから受け取った映像入力設定（ソース・モード・解像度・fps 等）
+// - screenDisplays / screenDisplaysError: 設定パネル用のディスプレイ一覧
+// - visualReady / visualError / visualCallId: 映像入力の準備状態と、どの通話向けにキャプチャ中か
+// - screenFeed*: 画面のライブフィード（一定間隔の連続キャプチャ）のタイマー・多重実行防止・世代番号
+// - visualGeneration: 映像設定やディスプレイ構成が変わるたびに進める世代番号（古いキャプチャ結果の破棄用）
+// - pendingVisualSourceChange: 権限付与待ちなどで保留中の映像ソース切替要求
 let captureReadyEpoch: number | undefined;
 let liveStartPending = false;
 let visualInput: VisualInput | undefined;
@@ -173,6 +224,13 @@ let pendingVisualSourceChange:
       sent: boolean;
     }
   | undefined;
+// 【補足】定数:
+// - READINESS_RECONNECT_DEBOUNCE_MS: 権限・自己診断の変化が落ち着くまで待ってから再接続する時間
+// - VISUAL_SNAPSHOT_TIMEOUT_MS: カメラ静止画 1 枚の取得タイムアウト
+// - SCREEN_LIVE_JPEG_ATTEMPTS: ライブフィード用 JPEG エンコードの試行列。サイズ上限
+//   （MAX_INPUT_IMAGE_FRAME_BYTES）に収まるまで、画質→縮小率の順に段階的に落としていく
+// - SCREEN_SNAPSHOT_JPEG_QUALITIES: オンデマンドのスナップショット用。縮小はせず画質だけ落とす
+// `as const` は配列を読み取り専用のリテラル型として固定する（Java の不変リスト＋値の型固定に近い）。
 const READINESS_RECONNECT_DEBOUNCE_MS = 2_500;
 const VISUAL_SNAPSHOT_TIMEOUT_MS = 10_000;
 const SCREEN_LIVE_JPEG_ATTEMPTS = [
@@ -190,6 +248,10 @@ const diagnosticsEnabled = isLiveHostDiagnosticsEnabled(
   process.env,
 );
 
+// 【補足】macOS 権限の状態と、ホスト自己診断（selfChecks）の結果。
+// selfChecks はレンダラーの音声入出力チェック、グローバルショートカット登録、appshot（画面取得）の
+// 可否で、すべて揃うと「ホスト準備完了」になる（hostReadinessBlocker() 参照）。
+// これらは getReadiness コールバック経由でデーモンにも報告される。
 const permissions: HostPublicPermissions = {
   microphone: 'not_determined',
   accessibility: 'not_determined',
@@ -202,6 +264,10 @@ const selfChecks: HostSelfChecks = {
   globalShortcut: false,
   appshot: false,
 };
+// 【補足】カメラ静止画の取得要求キュー（requestId → 待機情報）。カメラはレンダラー側で動いているため、
+// メインプロセスは 'live:camera:capture-once' を送り、'live:camera:snapshot-result' で結果を受け取る。
+// 同時に送信する要求は 1 件だけ（sent=true のものがある間は次を送らない）。resolve/reject は
+// new Promise の解決関数で、IPC 応答が来たときに呼び出して呼び出し元の await を再開させる。
 const pendingCameraSnapshots = new Map<
   string,
   {
@@ -213,6 +279,8 @@ const pendingCameraSnapshots = new Map<
     reject: (error: Error) => void;
   }
 >();
+// 【補足】connection: デーモン接続の最新スナップショット（フェーズ・機能フラグ・映像設定など）。
+// live: デーモンから受け取った Live 通話状態。未接続時の初期値は「利用不可（host_disconnected）」。
 let connection: ConnectionSnapshot = { phase: 'disconnected' };
 let live: LiveStatus = {
   v: 1,
@@ -222,6 +290,8 @@ let live: LiveStatus = {
   blocker: 'host_disconnected',
 };
 
+// 【補足】診断ログを JSON Lines 形式で標準エラー出力に書く。診断モード（起動引数や環境変数で有効化、
+// shared/diagnostics.ts の isLiveHostDiagnosticsEnabled）のときだけ出力する。
 function writeLiveDiagnostic(
   event: string,
   details: Readonly<Record<string, unknown>> = {},
@@ -237,6 +307,9 @@ function writeLiveDiagnostic(
   );
 }
 
+// 【補足】診断用の音声ダンプ。環境変数 QWEN_LIVE_DIAGNOSTICS=1 かつ QWEN_LIVE_DIAGNOSTICS_DIR が
+// 指定されたときだけ、送受信した PCM 音声を .pcm ファイルに書き出し、バイト数と SHA-256 を記録する
+// （音声の欠落・重複などの不具合調査用）。'host-output' はデーモンからの再生音声、'host-input' はマイク入力。
 interface HostAudioCapture {
   source: 'host-output' | 'host-input';
   epoch: number;
@@ -318,6 +391,7 @@ function closeHostAudioCapture(reason: string): void {
   closeAudioCapture(capture, reason);
 }
 
+// 【補足】入力音声は epoch（通話世代）ごとに別ファイルにする。epoch が変わったら前のファイルを閉じて開き直す。
 function appendHostInputAudio(audio: Uint8Array, epoch: number): void {
   if (hostInputCapture?.epoch !== epoch) {
     closeAudioCapture(hostInputCapture, 'epoch_changed');
@@ -332,6 +406,10 @@ function closeHostInputCapture(reason: string): void {
   closeAudioCapture(capture, reason);
 }
 
+// 【補足】ホストが Live 通話を始められない理由（ブロッカー）を 1 つ返す。無ければ undefined。
+// チェック順: マイク権限 → 映像ソース別の権限（カメラならカメラ権限、画面ならアクセシビリティ
+// （live-feed モードでは不要）と画面収録）→ 音声入出力の自己診断 → ショートカット → appshot。
+// 返した文字列は LiveStatus.blocker としてレンダラーのセットアップ画面に表示される。
 function hostReadinessBlocker(): string | undefined {
   if (permissions.microphone !== 'granted') return 'microphone_permission';
   if (visualInput?.source === 'camera') {
@@ -361,6 +439,10 @@ function isHostReady(): boolean {
   return nativeServicesActive && hostReadinessBlocker() === undefined;
 }
 
+// 【補足】UI・トレイに見せる「実効」状態。デーモンが利用可能と言っていてもホスト側にブロッカーが
+// あれば利用不可に上書きし、さらに録音準備前の 'listening' を 'starting' に補正する
+// （live-state-policy.ts の projectLiveStatusForCapture）。`daemon?.getEpoch()` は daemon 生成前の
+// 呼び出しに備えたオプショナルチェーン。
 function effectiveLiveStatus(): LiveStatus {
   const blocker = hostReadinessBlocker();
   if (live.available && blocker) {
@@ -372,6 +454,7 @@ function effectiveLiveStatus(): LiveStatus {
   );
 }
 
+// 【補足】macOS のメディア権限（TCC）の状態を、ホスト共通の 3 値（granted / denied / not_determined）に変換する。
 function microphonePermission(): PermissionState {
   const status = systemPreferences.getMediaAccessStatus('microphone');
   if (status === 'granted') return 'granted';
@@ -386,6 +469,8 @@ function cameraPermission(): PermissionState {
   return 'not_determined';
 }
 
+// 【補足】指定の映像ソースが使える状態か。カメラはカメラ権限のみ。画面は画面収録権限に加えて、
+// on-demand モード（前面アプリのスナップショット）ならアクセシビリティ権限と appshot 自己診断も必要。
 function visualSourceReady(
   source: VisualSource,
   mode = visualInput?.mode,
@@ -397,6 +482,7 @@ function visualSourceReady(
           (permissions.accessibility === 'granted' && selfChecks.appshot));
 }
 
+// 【補足】ネイティブアドオン経由でディスプレイ一覧を取り直す（設定パネル表示時やディスプレイ構成変更時）。
 function refreshScreenDisplays(): void {
   try {
     screenDisplays = appshotCapture.listDisplays();
@@ -407,6 +493,12 @@ function refreshScreenDisplays(): void {
   }
 }
 
+// 【補足】保留中の映像ソース切替を、条件が整っていればデーモンへ送信する。戻り値は「送信済みか」。
+//   1. 保留が古い（世代・通話 ID・epoch が変わった、接続が切れた、変更不可状態）なら破棄して false
+//   2. 対象ソースの権限がまだ揃っていなければ保留のまま false（権限監視から再度呼ばれる）
+//   3. 既に送信済みなら true、未送信なら sendVisualSettings() で送って sent=true にする
+// 送信できたら、映像権限変化による再接続予約（reason 'visual'）は不要になるので取り消す。
+// 呼び出し元: 'live:set-visual-source' IPC、beginMediaPermissionMonitor()、AppshotReadinessMonitor のコールバック。
 function applyPendingVisualSourceChange(): boolean {
   const pending = pendingVisualSourceChange;
   if (!pending) return false;
@@ -435,6 +527,9 @@ function applyPendingVisualSourceChange(): boolean {
   return true;
 }
 
+// 【補足】オーバーレイのレンダラーへ渡す公開状態（shared/host-api.ts の HostPublicState）を組み立てる。
+// 'live:get-state' IPC の応答と、publishState() の 'live:state' 送信で使われる。
+// オブジェクトは都度コピー（{ ...permissions } 等）して、レンダラー送信後に内部状態が変わっても影響しないようにする。
 function publicState(): HostPublicState {
   return {
     theme,
@@ -465,6 +560,8 @@ function publicState(): HostPublicState {
   };
 }
 
+// 【補足】映像入力設定が実質的に同じかを比較する（screenDisplayId 未指定は 'primary' とみなす）。
+// 変わっていればローカルの映像キャプチャを止めて新設定でやり直す（onSnapshot で使用）。
 function sameVisualInput(
   left: VisualInput | undefined,
   right: VisualInput | undefined,
@@ -484,6 +581,9 @@ function sameVisualInput(
   );
 }
 
+// 【補足】状態変化を各所へ反映する中心的な関数。サブエージェント窓の更新、オーバーレイへの
+// 'live:state' 送信（失敗したらレンダラーが壊れたとみなし overlayReady=false）、トレイメニュー再構築、
+// 起動時自動開始の判定を順に行う。状態を変えた処理の最後でほぼ必ず呼ばれる。
 function publishState(): void {
   subagents?.setTheme(theme, resolvedTheme());
   subagents?.update(
@@ -509,6 +609,8 @@ function publishState(): void {
   maybeStartStartupInteraction();
 }
 
+// 【補足】起動直後、すべての準備が整った最初のタイミングで一度だけ自動的に通話を開始する
+// （startup-interaction.ts）。connection.status があればそれを優先して判定に使う。
 function maybeStartStartupInteraction(): void {
   if (
     startupInteraction.shouldStart({
@@ -523,6 +625,8 @@ function maybeStartStartupInteraction(): void {
     toggleLive();
 }
 
+// 【補足】フォーカスを奪わずに（showInactive）オーバーレイを表示する。表示時に macOS が位置を
+// 動かした場合は、元の論理位置（ウィンドウ座標＋overlayOffset）に戻すよう再配置する。
 function showOverlay(): void {
   if (!overlay || overlay.isDestroyed()) return;
   const before = overlay.getBounds();
@@ -550,6 +654,8 @@ function persistOverlayPosition(): void {
   }
 }
 
+// 【補足】Electron の screen イベント（ディスプレイ追加・削除・メトリクス変更）のハンドラ。
+// メトリクス変更のうち、位置・作業領域・倍率・回転などジオメトリに関わるものだけ再配置する。
 function handleDisplayChange(
   reason: 'display-added' | 'display-removed' | 'display-metrics-changed',
   display: Electron.Display,
@@ -574,6 +680,10 @@ function handleDisplayChange(
   if (geometryChanged) clampOverlayToDisplays(reason);
 }
 
+// 【補足】ディスプレイ構成変更後の後始末:
+//   1. ディスプレイ一覧を更新し、画面キャプチャ中なら世代を進めてフィードを作り直す
+//   2. サブエージェント窓にも通知
+//   3. オーバーレイが画面外にはみ出していれば作業領域内へ戻す（ドラッグ中ならドラッグを打ち切る）
 function clampOverlayToDisplays(reason = 'display-change'): void {
   if (appshotCapture) refreshScreenDisplays();
   if (visualInput?.source === 'screen') {
@@ -602,6 +712,8 @@ function clampOverlayToDisplays(reason = 'display-change'): void {
   syncPointerInteractivity();
 }
 
+// 【補足】オーバーレイの orb 中心点に最も近いディスプレイの作業領域を返す
+// （マルチディスプレイ環境で「どの画面に属するか」を orb 基準で決める）。
 function overlayWorkArea(point: OverlayPosition): DisplayWorkArea {
   const orb = OVERLAY_GEOMETRY.orb;
   return screen.getDisplayNearestPoint({
@@ -610,6 +722,8 @@ function overlayWorkArea(point: OverlayPosition): DisplayWorkArea {
   }).workArea;
 }
 
+// 【補足】現在のレイアウト（設定パネル表示中は 'setup'）の可視矩形に基づいてオーバーレイを再配置する。
+// ユーザー指定位置があれば画面内に clamp、無ければ右下の既定位置。
 function applyOverlayPosition(reason: string): void {
   if (!overlay || overlay.isDestroyed() || !desiredOverlayPosition) return;
   const area = overlayWorkArea(desiredOverlayPosition);
@@ -621,6 +735,8 @@ function applyOverlayPosition(reason: string): void {
   positionOverlay(position, reason);
 }
 
+// 【補足】SubagentsWindows に渡す anchor。orb の可視矩形をスクリーン座標で返す。
+// セットアップ画面表示中や終了処理中はサブエージェント窓を出さないので undefined。
 function subagentsAnchor(): DisplayWorkArea | undefined {
   if (
     !overlay ||
@@ -639,6 +755,8 @@ function subagentsAnchor(): DisplayWorkArea | undefined {
   };
 }
 
+// 【補足】SubagentsWindows の hoverRegions。orb の動作範囲・ツールバー・ステータス表示の矩形を
+// スクリーン座標に変換して返す。カーソルがこれらの上にある間はピーク表示を閉じない。
 function subagentsHoverRegions(): DisplayWorkArea[] {
   if (!subagentsAnchor() || !overlay) return [];
   const bounds = overlay.getBounds();
@@ -654,6 +772,9 @@ function subagentsHoverRegions(): DisplayWorkArea[] {
   }));
 }
 
+// 【補足】オーバーレイを指定座標へ移動し、OS が実際に置いた座標との差（offset）を計算する。
+// macOS はウィンドウをメニューバーと重ならないよう補正することがあるため、要求位置に置けない場合がある。
+// その差を 'live:overlay-offset' でレンダラーへ送り、レンダラー側で描画をずらして見た目の位置を合わせる。
 function positionOverlay(
   position: OverlayPosition,
   reason: string,
@@ -682,6 +803,8 @@ function positionOverlay(
   }
 }
 
+// 【補足】レンダラーからのレイアウト変更通知（'live:overlay-layout'）。ドラッグを打ち切って位置を保存し、
+// サブエージェントのピークを閉じ、新レイアウトの可視矩形に合わせて再配置する。
 function setOverlayLayout(layout: OverlayLayout): void {
   if (overlayLayout === layout) return;
   if (overlayDrag) persistOverlayPosition();
@@ -693,6 +816,10 @@ function setOverlayLayout(layout: OverlayLayout): void {
   syncPointerInteractivity();
 }
 
+// 【補足】透明オーバーレイのマウス透過を切り替える。通常は setIgnoreMouseEvents(true) で
+// クリックを背後のアプリへ素通りさせ、ボタン等の上にポインタがある・設定パネル表示中・ドラッグ中だけ
+// マウスを受け付ける。{ forward: true } は透過中もマウス移動イベントだけはレンダラーへ届ける指定で、
+// これによりレンダラーは「インタラクティブ要素の上に来た」ことを検知して 'live:pointer-interactivity' を送れる。
 function syncPointerInteractivity(): void {
   if (!overlay || overlay.isDestroyed()) {
     pointerInteractive = false;
@@ -705,6 +832,9 @@ function syncPointerInteractivity(): void {
   overlay.setIgnoreMouseEvents(!interactive, { forward: true });
 }
 
+// 【補足】レンダラーからのドラッグ操作（'live:drag-overlay'）でオーバーレイを動かす。
+// start でポインタ位置と原点を記録し、move/end では「原点＋ポインタ移動量」を画面内に clamp して配置。
+// end でドラッグ状態を解除し、位置を overlay-position.json に保存する。
 function dragOverlay(
   phase: 'start' | 'move' | 'end',
   x: number,
@@ -749,6 +879,9 @@ function dismissSettings(): void {
   syncPointerInteractivity();
 }
 
+// 【補足】オーバーレイの操作状態（ドラッグ・ホバー・設定パネル）をすべてリセットする。
+// フォーカス喪失（blur）時は preserveSubagents=true で、固定表示のサブエージェント窓を閉じずに
+// orb ホバー状態だけ解除する（サブエージェント窓へフォーカスが移った場合を考慮）。
 function resetOverlayInteraction(preserveSubagents = false): void {
   subagents?.setDragging(false);
   if (!preserveSubagents) subagents?.dismissPeek();
@@ -760,6 +893,11 @@ function resetOverlayInteraction(preserveSubagents = false): void {
   syncPointerInteractivity();
 }
 
+// 【補足】ホストの終了処理。デーモンに終了を要求（requestQuit: 通話停止と承認を待つ）し、成功したら
+// quitApproved=true にして app.quit() する。'before-quit' はこのフラグが無いと終了を止めてここへ回す。
+// 多重呼び出しでは同じ Promise（quitOperation）を返す。即座に IIFE（即時実行される async 関数）で
+// 非同期処理を開始し、その Promise を保持する書き方になっている。
+// 失敗時は状態を 'failed' に戻してオーバーレイを再表示し、失敗理由を既知メッセージキーに照合して診断ログに残す。
 function quitHost(): Promise<void> {
   startupInteraction.cancel();
   if (quitOperation) return quitOperation;
@@ -805,6 +943,10 @@ function quitHost(): Promise<void> {
   return quitOperation;
 }
 
+// 【補足】権限・自己診断の変化後、デバウンスしてからデーモンへ再接続する（再接続時のハンドシェイクで
+// hello で最新の readiness がデーモンに報告される。daemon-connection.ts の reconnectNow() 参照）。理由の優先度は 'readiness' > 'visual' で、
+// 一度 'readiness' で予約されたら 'visual' に格下げしない。'visual' の予約は、映像ソース切替を
+// 設定送信だけで反映できた場合に cancelReadinessReconnect() で取り消せる。
 function scheduleReadinessReconnect(
   reason: 'readiness' | 'visual' = 'readiness',
 ): void {
@@ -827,6 +969,8 @@ function cancelReadinessReconnect(): void {
   readinessReconnectReason = undefined;
 }
 
+// 【補足】オーバーレイのレンダラーへ IPC コマンドを送る共通関数。レンダラーが未準備・破棄済みなら
+// 何もしない。送信で例外が出たらレンダラー不調とみなし overlayReady=false にする。
 function sendRendererCommand(channel: string, value?: unknown): void {
   if (
     !overlayReady ||
@@ -843,6 +987,8 @@ function sendRendererCommand(channel: string, value?: unknown): void {
   }
 }
 
+// 【補足】デーモンが「応答音声の終端マーカー」機能（outputAudioEndMarkerV1）に対応しているかを
+// レンダラーの音声エンジンに伝える。対応時は onOutputAudioFinished で終端が明示される。
 function syncOutputAudioEndMarkerMode(): void {
   sendRendererCommand(
     'live:audio:set-output-end-marker-mode',
@@ -859,6 +1005,9 @@ function rejectCameraSnapshots(error: Error): void {
   }
 }
 
+// 【補足】カメラ静止画要求キューから次の 1 件をレンダラーへ送る。カメラ未準備・送信中の要求がある場合は
+// 何もしない。epoch が古くなった要求は 'stale_visual_capture' で reject して捨てる。
+// Map は挿入順に反復されるので、先に来た要求から処理される（FIFO）。
 function dispatchNextCameraSnapshot(): void {
   if (
     !visualReady ||
@@ -886,6 +1035,7 @@ function dispatchNextCameraSnapshot(): void {
   }
 }
 
+// 【補足】画面ライブフィードを停止する。世代番号を進めるので、実行中のキャプチャが後から完了しても結果は捨てられる。
 function stopScreenFeed(): void {
   screenFeedGeneration += 1;
   if (screenFeedTimer) clearInterval(screenFeedTimer);
@@ -894,6 +1044,8 @@ function stopScreenFeed(): void {
   screenFeedInFlight = false;
 }
 
+// 【補足】進行中の映像キャプチャ（画面フィード・カメラ静止画待ち）を打ち切る。stopLocalVisual() は
+// これに加えて準備状態をクリアし、レンダラーのカメラも止める。
 function resetActiveVisualCapture(): void {
   visualGeneration += 1;
   stopScreenFeed();
@@ -920,6 +1072,11 @@ function shouldOpenCameraPreview(): boolean {
   );
 }
 
+// 【補足】PNG のスクリーンショットを、デーモンへ送れるサイズの JPEG（base64 文字列）に変換する。
+//   1. 最大幅・高さに収まるよう縦横比を保って基準サイズを決める（fitRealtimeVisualDimensions）
+//   2. 試行列（ライブフィード用は縮小あり、スナップショット用は画質のみ）を順に試し、
+//      バイト数上限（MAX_INPUT_IMAGE_FRAME_BYTES）と形式検証を満たした最初の結果を返す
+//   3. どれも収まらなければ 'screen_frame_too_large' を投げる
 function encodeScreenFrame(
   png: Uint8Array,
   maximumWidth: number | undefined,
@@ -957,6 +1114,12 @@ function encodeScreenFrame(
   throw new Error('screen_frame_too_large');
 }
 
+// 【補足】画面ライブフィードの 1 フレームを取得してデーモンへ送る（startScreenFeed の setInterval から呼ばれる）。
+// - 世代が古い・前回のキャプチャが未完了・設定が変わった・通話が変わった場合はスキップ
+//   （screenFeedInFlight で同時実行を 1 本に制限し、遅いキャプチャが積み重ならないようにする）
+// - await の後で世代を再確認し、停止後に完了した結果を送らない
+// - 送信成否で visualReady / visualError を更新し、変化があったときだけ publishState()
+// - 失敗時は appshotReadiness.refresh() で権限状態を確認し直す（画面収録権限の取り消し等に備える）
 async function captureScreenFeed(generation: number): Promise<void> {
   const settings = visualInput;
   if (
@@ -1028,6 +1191,10 @@ async function captureScreenFeed(generation: number): Promise<void> {
   }
 }
 
+// 【補足】画面ライブフィードを開始する。epoch・ディスプレイ・fps・解像度を連結したキーが同じで
+// 既に動作中なら何もしない（設定が変わったときだけ作り直す）。即座に 1 枚取得した後、
+// 1000/fps ミリ秒間隔で captureScreenFeed() を呼ぶ。`() => void promise` は Promise を意図的に
+// 待たない（fire-and-forget）ことを示す書き方。
 function startScreenFeed(settings: VisualInput): void {
   const key = `${daemon.getEpoch()}:${settings.screenDisplayId ?? 'primary'}:${settings.fps}:${settings.liveWidth}x${settings.liveHeight}`;
   if (screenFeedTimer && screenFeedKey === key) return;
@@ -1041,6 +1208,12 @@ function startScreenFeed(settings: VisualInput): void {
   screenFeedTimer.unref();
 }
 
+// 【補足】現在の映像設定と通話状態に合わせて映像キャプチャを同期する（状態変化のたびに呼ばれる）。
+// - 映像設定なし・未接続: すべて停止
+// - 画面ソース: カメラを止め、通話中かつ live-feed なら画面フィード開始、通話中の on-demand なら
+//   appshot が使えるかで準備状態を決める（実際の取得は captureOnDemandVisual() で要求時に行う）
+// - カメラソース: 画面フィードを止め、プレビュー表示条件を満たせばレンダラーのカメラを起動する。
+//   通話中でなければ mode を 'on-demand' として渡し、プレビューのみ（フレームは送らない）にする。
 function syncVisualCapture(): void {
   const settings = visualInput;
   const callActive =
@@ -1094,6 +1267,7 @@ function syncVisualCapture(): void {
   }
 }
 
+// 【補足】ローカル音声を止める: 再生キューをクリアし、マイク録音を無効化（muted）する。
 function stopLocalAudio(): void {
   captureReadyEpoch = undefined;
   sendRendererCommand('live:audio:clear');
@@ -1104,6 +1278,10 @@ function stopLocalAudio(): void {
   });
 }
 
+// 【補足】デーモンへの必須メッセージ（操作要求や再生受領通知）が送れなかったときの処理。
+// 送信できない＝接続が壊れているとみなし、通話状態をエラーにして音声・映像を止め、
+// レンダラーに音声自己診断のやり直しを要求したうえで、デーモンへ強制的に即時再接続する。
+// 既に失敗処理済み・終了処理中なら何もしない（多重実行防止）。
 function failRequiredDaemonMessage(messageType: string): void {
   if (audioTransportFailed || quitState !== undefined) return;
   writeLiveDiagnostic('host_action_failed', {
@@ -1130,6 +1308,9 @@ function failRequiredDaemonMessage(messageType: string): void {
   daemon.forceReconnectNow();
 }
 
+// 【補足】host.action（toggle / new / stop / mute）を送信し、失敗（false または例外）なら
+// failRequiredDaemonMessage() で接続をやり直す。sendRequiredPlaybackReceipt() は再生開始／完了の
+// 受領通知版（デーモンは応答音声の再生進捗を知るためにこれを必要とする）。
 function sendRequiredAction(action: HostAction): boolean {
   let sent = false;
   try {
@@ -1155,6 +1336,7 @@ function sendRequiredPlaybackReceipt(
   if (!sent) failRequiredDaemonMessage(messageType);
 }
 
+// 【補足】通話停止。ローカルの映像・音声を先に止めてから、デーモンへ stop を送る（送信失敗でもマイクは確実に止まる）。
 function stopLive(): void {
   startupInteraction.cancel();
   liveStartPending = false;
@@ -1167,6 +1349,8 @@ function stopLive(): void {
   });
 }
 
+// 【補足】準備状態（権限・自己診断）を失ったときのフェイルクローズ。通話中なら通話ごと停止、
+// そうでなければローカルの映像・音声キャプチャだけ止める。
 function failClosedForReadinessLoss(): void {
   if (isActiveLiveCall(live)) stopLive();
   else {
@@ -1175,6 +1359,8 @@ function failClosedForReadinessLoss(): void {
   }
 }
 
+// 【補足】音声の入出力エラー・送信拒否・レンダラー障害時の処理。音声自己診断を未完了に戻して
+// 通話を止め、レンダラーに 'live:audio:recheck' で再チェックを依頼し、デバウンス付きで再接続を予約する。
 function failAudioAndRecheck(reason: string): void {
   if (!nativeServicesActive) return;
   audioTransportFailed = true;
@@ -1186,6 +1372,13 @@ function failAudioAndRecheck(reason: string): void {
   scheduleReadinessReconnect();
 }
 
+// 【補足】デーモンから届いた Live 通話状態を適用する（onSnapshot から呼ばれる）。処理の流れ:
+//   1. 通話 ID が変わったら映像キャプチャをリセットし、映像対象外になったら打ち切る → syncVisualCapture()
+//   2. idle 以外になったら開始要求の保留（liveStartPending）を解除
+//   3. デーモン指定のショートカットに差し替え、登録に失敗したら自己診断 NG としてフェイルクローズ
+//   4. マイク録音の可否を決め、epoch が変わっていれば録音準備完了（captureReadyEpoch）を取り消す
+//   5. レンダラーへ録音設定・出力ミュートを送り、録音停止時は再生キューもクリア
+//   6. オーバーレイを表示し publishState()
 function applyLiveStatus(status: LiveStatus): void {
   live = status;
   if (shouldCaptureLiveVisual(status, visualInput)) {
@@ -1245,6 +1438,9 @@ function applyLiveStatus(status: LiveStatus): void {
   publishState();
 }
 
+// 【補足】通話の開始／停止トグル。グローバルショートカット、トレイメニュー、'live:toggle' IPC、
+// 起動時自動開始から呼ばれる。通話中または開始要求中なら停止、そうでなければ条件を満たすとき
+// toggle を送信して liveStartPending を立てる。newConversation() は 'new'（会話をリセットして開始）版。
 function toggleLive(): void {
   startupInteraction.cancel();
   writeLiveDiagnostic('shortcut_toggle', {
@@ -1283,6 +1479,11 @@ function newConversation(): void {
   }
 }
 
+// 【補足】マイク・カメラ権限を 2 秒間隔でポーリングする（macOS は権限変更をアプリに通知しないため）。
+// 画面ソース使用中は appshot の準備状態も再確認する。権限が変わったら:
+//   - マイク: 音声入力の自己診断を未完了に戻し、取り消されたらフェイルクローズ、許可されたら音声初期化
+//   - カメラ: カメラ使用中なら同様にフェイルクローズまたはキャプチャ再同期
+// その後、保留中のカメラ切替を再評価し、再接続を予約する。
 function beginMediaPermissionMonitor(): void {
   if (mediaPermissionTimer) return;
   mediaPermissionTimer = setInterval(() => {
@@ -1327,6 +1528,10 @@ function beginMediaPermissionMonitor(): void {
   mediaPermissionTimer.unref();
 }
 
+// 【補足】デーモン接続が 'ready' になったときにネイティブ機能を起動する（native-service-policy.ts）。
+// 世代番号を進め、権限と自己診断をリセットしてから、appshot 監視・権限ポーリングを開始し、
+// レンダラーに音声エンジンの初期化（マイク権限があればマイクも）を指示する。
+// グローバルショートカットはここではなく applyLiveStatus() の shortcut.replace() で登録される。
 function activateNativeServices(): void {
   if (nativeServicesActive || quitState !== undefined) return;
   nativeServiceGeneration += 1;
@@ -1350,6 +1555,9 @@ function activateNativeServices(): void {
   );
 }
 
+// 【補足】切断・非互換・エラー時および終了時にネイティブ機能をすべて停止する。保留中の要求・タイマー・
+// 診断ダンプを破棄し、ショートカット解除、appshot 監視停止、レンダラーのカメラ・音声を停止し、
+// 権限・自己診断を未確定状態へ戻す（次回接続時に改めて確認する）。
 function deactivateNativeServices(): void {
   resetOverlayInteraction();
   nativeServiceGeneration += 1;
@@ -1381,6 +1589,8 @@ function deactivateNativeServices(): void {
   selfChecks.appshot = false;
 }
 
+// 【補足】IPC の送信元が現在のオーバーレイウィンドウか確認する（セキュリティ上の信頼境界）。
+// サブエージェント窓など他の webContents からの要求は、オーバーレイ用ハンドラでは受け付けない。
 function isTrustedSender(
   event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent,
 ): boolean {
@@ -1389,6 +1599,9 @@ function isTrustedSender(
   );
 }
 
+// 【補足】macOS のカメラ権限ダイアログを表示する（askForMediaAccess は非同期でユーザーの応答を待つ）。
+// 待っている間にネイティブ機能が無効化・再有効化された場合（世代番号が変化）は結果を捨てる。
+// 拒否された場合はシステム設定のカメラのプライバシー設定画面を開く（一度拒否するとダイアログは再表示されないため）。
 async function requestCameraPermission(
   reconnectAfterChange = true,
 ): Promise<boolean> {
@@ -1423,6 +1636,9 @@ async function requestCameraPermission(
   return granted;
 }
 
+// 【補足】レンダラーのカメラから静止画を 1 枚取得する Promise を返す。要求をキューに積み、
+// タイムアウト（10 秒）を設定してから dispatchNextCameraSnapshot() で送信を試みる。
+// 結果は 'live:camera:snapshot-result' IPC ハンドラで resolve / reject される。
 function requestCameraSnapshot(
   epoch: number,
   options: CameraSnapshotOptions,
@@ -1457,6 +1673,15 @@ function requestCameraSnapshot(
   });
 }
 
+// 【補足】デーモンからのオンデマンド映像取得要求（LiveDaemonConnection の captureVisual コールバック）の本体。
+// LLM が「画面を見る」等のツールを呼んだときに、デーモン経由でここが呼ばれる【推測】。
+// 要求が現在の設定と合っていること（設定済み on-demand、または設定なしでの組み込み画面取得）を確認後、3 系統に分岐:
+//   1. カメラ: レンダラーから静止画を取得。persistAsset なら JPEG をファイル保存してパスも返す
+//   2. 画面（screenScope 'display'）: 指定ディスプレイ全体をキャプチャ（ファイル保存はしない）
+//   3. 画面（既定）: 前面アプリのウィンドウを appshot で取得し、アプリ名・ウィンドウタイトル・
+//      アクセシビリティテキストも返す。persistAsset なら PNG を保存
+// 各 await の後で epoch と visualGeneration を再確認し、待機中に通話や設定が変わっていれば
+// 'stale_visual_capture' で失敗させる（古い映像を新しい通話へ渡さないため）。
 async function captureOnDemandVisual(request: {
   source: VisualSource;
   screenScope?: 'display';
@@ -1593,7 +1818,17 @@ async function captureOnDemandVisual(request: {
   };
 }
 
+// 【補足】オーバーレイのレンダラー（preload/index.ts が公開する API）からの IPC をすべて登録する。
+// app.whenReady() から 1 回だけ呼ばれる。共通方針:
+//   - 送信元を isTrustedSender() で検証し、レンダラーの読み込み完了後（rendererEventsEnabled）だけ受け付ける
+//   - 引数は unknown として受け、型・範囲・epoch を実行時に検証する（レンダラーは信頼境界の外）
+//   - ipcMain.handle は応答（Promise）を返す要求、ipcMain.on は応答なしの通知
+// 主なチャネル: 設定（テーマ・言語・映像ソース／モード／ディスプレイ・権限要求）、通話操作（toggle /
+// new / stop / ミュート）、オーバーレイ操作（レイアウト・ドラッグ・ポインタ）、音声（入力フレーム・
+// 再生受領・自己診断・エラー）、カメラ（フレーム・準備完了・静止画結果・エラー）、診断ログ。
 function registerIpc(): void {
+  // 【補足】設定ファイル（デーモンが discovery 情報で通知した configPath）を既定アプリで開く。
+  // シンボリックリンクを避けるため lstat で通常ファイルであることを確認してから開く。
   ipcMain.handle('live:open-config', async (event) => {
     if (
       !isTrustedSender(event) ||
@@ -1650,6 +1885,8 @@ function registerIpc(): void {
       return;
     subagents?.setOrbHovered(hovered);
   });
+  // 【補足】言語変更。デーモンが言語設定機能（uiLanguageV1）に対応していればデーモンへ要求し
+  // （結果は onSnapshot で反映・キャッシュされる）、未接続・非対応ならローカルの language.json に保存する。
   ipcMain.handle('live:set-language', async (event, value: unknown) => {
     if (
       !isTrustedSender(event) ||
@@ -1696,6 +1933,8 @@ function registerIpc(): void {
       dragOverlay(phase, x as number, y as number);
     },
   );
+  // 【補足】設定パネルの開閉。開いている間はウィンドウを 'setup' レイアウトの可視矩形で配置し、
+  // マウス操作を受け付け、サブエージェントのピーク表示をブロックする。
   ipcMain.handle('live:settings-open', (event, open: unknown) => {
     if (
       !isTrustedSender(event) ||
@@ -1730,11 +1969,15 @@ function registerIpc(): void {
   ipcMain.handle('live:stop', (event) => {
     if (isTrustedSender(event)) stopLive();
   });
+  // 【補足】通話中にツール実行の許可待ち（pendingPermission）が発生したとき、ブラウザの Web Shell で
+  // 該当セッションを開いてユーザーに許可／拒否させる。
   ipcMain.handle('live:open-web-shell-permission', async (event) => {
     if (!isTrustedSender(event) || !live.pendingPermission) return;
     const url = daemon.getWebShellSessionUrl(live.pendingPermission);
     if (url) await shell.openExternal(url);
   });
+  // 【補足】マイクのミュート切替。ローカル状態とレンダラーの録音設定を即時に更新してから、
+  // 入力・出力の両ミュート状態をまとめてデーモンへ通知する（楽観的更新）。
   ipcMain.handle('live:set-input-muted', (event, muted: unknown) => {
     if (!isTrustedSender(event) || typeof muted !== 'boolean') return;
     const outputMuted = live.outputMuted ?? false;
@@ -1754,6 +1997,8 @@ function registerIpc(): void {
     });
     publishState();
   });
+  // 【補足】レンダラーが応答音声（outputId で識別）の再生を開始／完了したことの通知。現在の epoch の
+  // ものだけをデーモンへ受領通知として転送する。デーモンはこれで発話の進行（話し終わり等）を把握する【推測】。
   ipcMain.on('live:audio:playback-started', (event, value: unknown) => {
     if (
       !isTrustedSender(event) ||
@@ -1816,6 +2061,12 @@ function registerIpc(): void {
     });
     publishState();
   });
+  // 【補足】映像ソース（screen / camera）の切替要求。手順:
+  //   1. 送信元・値・変更可能状態を検証し、送る必要が無ければ終了
+  //   2. 世代番号付きの保留要求（pendingVisualSourceChange）を作る
+  //   3. カメラで権限が無ければ権限ダイアログを出して待つ（拒否なら終了）。
+  //      画面なら必要なアクセシビリティ／画面収録権限を要求する（結果は AppshotReadinessMonitor 経由で届く）
+  //   4. await 中に別の要求・通話変更・epoch 変更が無かったことを確認してから applyPendingVisualSourceChange()
   ipcMain.handle('live:set-visual-source', async (event, value: unknown) => {
     if (
       !isTrustedSender(event) ||
@@ -1878,6 +2129,8 @@ function registerIpc(): void {
     }
     applyPendingVisualSourceChange();
   });
+  // 【補足】映像モード（on-demand: 必要時に 1 枚取得 / live-feed: 一定間隔で連続送信）の切替。
+  // 画面の on-demand にはアクセシビリティ権限が必要なので、無ければ要求してエラーを返す。
   ipcMain.handle('live:set-visual-mode', (event, value: unknown) => {
     if (
       !isTrustedSender(event) ||
@@ -1906,6 +2159,8 @@ function registerIpc(): void {
     }
     writeLiveDiagnostic('visual_mode_requested', { epoch, mode });
   });
+  // 【補足】キャプチャ対象ディスプレイの選択。デーモンがディスプレイ単位キャプチャ（displayCaptureV1）に
+  // 対応している場合のみ。'primary' か、実在するディスプレイ ID（小文字に正規化）だけを受け付ける。
   ipcMain.handle('live:set-screen-display', (event, id: unknown) => {
     if (
       !isTrustedSender(event) ||
@@ -1932,6 +2187,9 @@ function registerIpc(): void {
     )
       throw new Error(liveMessage('host.error.visualSettingsFailed'));
   });
+  // 【補足】セットアップ画面からの権限要求。マイクは askForMediaAccess で OS ダイアログを出し、
+  // 待機中にネイティブ機能が作り直されていないか世代番号で確認してから反映する（拒否ならシステム設定を開く）。
+  // カメラは requestCameraPermission()、アクセシビリティ／画面収録はネイティブアドオン経由で要求する。
   ipcMain.handle(
     'live:request-permission',
     async (event, permission: unknown) => {
@@ -1981,6 +2239,9 @@ function registerIpc(): void {
     return publicState();
   });
 
+  // 【補足】レンダラーで録音したマイク音声フレーム（PCM16）の受信。高頻度で届くので ipcMain.on（応答なし）。
+  // ArrayBuffer.isView で型付き配列であることを確認し、同じメモリを Uint8Array として見直して
+  // （コピーせずに）フレーム検証後にデーモンへ送る。送信が拒否されたら音声障害として再チェックする。
   ipcMain.on('live:audio:input', (event, value: unknown) => {
     if (
       !isTrustedSender(event) ||
@@ -2015,6 +2276,8 @@ function registerIpc(): void {
       }
     }
   });
+  // 【補足】カメラのライブフィード用フレーム（JPEG base64）の受信。カメラかつ live-feed モードで
+  // 映像キャプチャ中、かつ現在の epoch のものだけをデーモンへ送る。
   ipcMain.on('live:camera:frame', (event, value: unknown) => {
     if (
       !isTrustedSender(event) ||
@@ -2077,6 +2340,9 @@ function registerIpc(): void {
     publishState();
     dispatchNextCameraSnapshot();
   });
+  // 【補足】カメラ静止画の取得結果。requestId で待機中の Promise を探し、画像・サイズ・（保存用）
+  // アセット画像・epoch を検証できれば resolve、そうでなければエラーコードで reject する。
+  // どちらの場合もキューの次の要求を送る。
   ipcMain.on('live:camera:snapshot-result', (event, value: unknown) => {
     if (
       !isTrustedSender(event) ||
@@ -2154,6 +2420,7 @@ function registerIpc(): void {
     showOverlay();
     publishState();
   });
+  // 【補足】レンダラー側（カメラ／音声エンジン）の診断イベントを、メインプロセスの診断ログへ中継する。
   ipcMain.on('live:camera:diagnostic', (event, value: unknown) => {
     if (
       !isTrustedSender(event) ||
@@ -2202,6 +2469,8 @@ function registerIpc(): void {
       record.details as Record<string, unknown>,
     );
   });
+  // 【補足】レンダラーのマイク録音が実際に開始されたことの通知。現在の epoch で録音すべき状態なら
+  // captureReadyEpoch を記録し、UI 上の状態を 'starting' から 'listening' に進める。
   ipcMain.on('live:audio:capture-ready', (event, value: unknown) => {
     if (
       !isTrustedSender(event) ||
@@ -2227,6 +2496,8 @@ function registerIpc(): void {
     writeLiveDiagnostic('capture_ready_acknowledged', { epoch });
     publishState();
   });
+  // 【補足】レンダラーの音声入出力デバイスの自己診断結果。両方 OK なら音声送信失敗フラグを解除し、
+  // どちらか NG ならフェイルクローズ。結果が変わったときだけ再接続（readiness 再送）を予約する。
   ipcMain.on('live:audio:self-check', (event, value: unknown) => {
     if (
       !isTrustedSender(event) ||
@@ -2272,6 +2543,14 @@ function registerIpc(): void {
   });
 }
 
+// 【補足】オーバーレイウィンドウを生成する（起動時と、レンダラー障害でウィンドウが壊れたときの復旧時）。
+//   1. 初回は保存済み位置を読み、無ければカーソルのあるディスプレイの右下を既定位置にする
+//   2. 'setup' レイアウトで配置し、各種状態をリセット
+//   3. 枠なし・透明・最前面・タスクバー非表示の BrowserWindow を作る。webPreferences で
+//      contextIsolation / sandbox を有効、nodeIntegration を無効にし、preload.cjs の API だけを公開
+//   4. 全ワークスペース・フルスクリーン上にも表示し、初期状態はマウス透過
+//   5. レンダラー障害イベントを OverlayRecoveryController に接続し、'did-finish-load' で準備完了処理
+//      （位置調整・音声初期化・映像同期・状態送信）を行う
 function createOverlay(): BrowserWindow {
   if (!desiredOverlayPosition) {
     const saved = readOverlayPosition(
@@ -2346,6 +2625,8 @@ function createOverlay(): BrowserWindow {
   });
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.webContents.on('will-navigate', (event) => event.preventDefault());
+  // 【補足】今回のロードで障害が起きていないか。障害が起きたロードでは 'did-finish-load' が来ても
+  // 準備完了扱いにしない（壊れたページに状態を送らないため）。新しいロード開始でリセットされる。
   let rendererLoadHealthy = true;
   window.webContents.on('did-start-loading', () => {
     rendererLoadHealthy = true;
@@ -2404,6 +2685,7 @@ function createOverlay(): BrowserWindow {
   return window;
 }
 
+// 【補足】OverlayRecoveryController の onRecover。ウィンドウが壊れていれば作り直し、生きていれば reload する。
 function recoverOverlay(): void {
   if (quitting) return;
   if (!overlay || overlay.isDestroyed() || overlay.webContents.isDestroyed()) {
@@ -2413,6 +2695,10 @@ function recoverOverlay(): void {
   overlay.webContents.reload();
 }
 
+// 【補足】メニューバー（Tray）アイコンのパス。パッケージ済みなら Resources/live-host-icon.png
+// （electron-builder.yml で dist/icon.png ← resources/icon.png をコピーしたもの）。開発時は
+// app.getAppPath()（packages/live-host）の 1 つ上から electron/resources/brands/qwen-code/icon.png を参照する。
+// 【推測】このチェックアウトには packages/electron が存在しないため、開発時はアイコンが空になる可能性がある。
 function trayIconPath(): string {
   return app.isPackaged
     ? join(process.resourcesPath, 'live-host-icon.png')
@@ -2427,6 +2713,9 @@ function trayIconPath(): string {
       );
 }
 
+// 【補足】トレイメニュー（表示・開始・新しい会話・停止・終了）とツールチップを現在の状態で作り直す。
+// publishState() のたびに呼ばれ、各項目の有効／無効が状態に追従する。stateLabels は
+// Record<状態, メッセージキー> 型で、すべての状態にラベルがあることをコンパイル時に保証している。
 function rebuildTrayMenu(): void {
   if (!tray) return;
   const effectiveLive = effectiveLiveStatus();
@@ -2474,6 +2763,7 @@ function rebuildTrayMenu(): void {
   );
 }
 
+// 【補足】Tray を作る。setTemplateImage(true) で macOS のダーク／ライトに合わせてアイコン色が自動調整される。
 function createTray(): void {
   const icon = nativeImage
     .createFromPath(trayIconPath())
@@ -2484,6 +2774,11 @@ function createTray(): void {
   rebuildTrayMenu();
 }
 
+// 【補足】アプリのライフサイクルイベント:
+// - 'second-instance': 二重起動されたら既存インスタンスのオーバーレイを表示する
+// - 'window-all-closed': 空ハンドラを登録して、ウィンドウが全部閉じてもアプリを終了させない（常駐アプリ）
+// - 'before-quit': デーモンの承認（quitApproved）が無い終了（Cmd+Q 等）はいったん止めて quitHost() に回す。
+//   承認済みならネイティブ機能停止・デーモン切断・キャプチャサービスとサブエージェント窓の破棄を行う
 app.on('second-instance', showOverlay);
 app.on('window-all-closed', () => {});
 app.on('before-quit', (event) => {
@@ -2501,6 +2796,13 @@ app.on('before-quit', (event) => {
   subagents?.dispose();
 });
 
+// 【補足】Electron の初期化完了後の起動処理。順序:
+//   1. テーマ・言語のキャッシュを読み込む
+//   2. Dock に出さない常駐アプリ（'accessory'）にし、IPC を登録
+//   3. オーバーレイ復旧コントローラ → オーバーレイ → サブエージェント窓 → ディスプレイ監視 → Tray を生成
+//   4. グローバルショートカット・appshot 準備状態監視・キャプチャサービスを生成
+//   5. LiveDaemonConnection を生成してコールバックを接続し、daemon.start() でデーモン探索・接続を開始
+// `void promise` は Promise を待たないことを明示する書き方（未処理 Promise の lint 警告を避ける）。
 void app.whenReady().then(() => {
   theme = readHostTheme(join(app.getPath('userData'), 'theme.json'));
   nativeTheme.themeSource = theme;
@@ -2515,6 +2817,8 @@ void app.whenReady().then(() => {
   });
   app.setActivationPolicy('accessory');
   registerIpc();
+  // 【補足】レンダラー障害時: イベント受付を止め、操作状態をリセットし、音声を止めて再チェックを予約する。
+  // 復旧（recoverOverlay）は 500ms 後に OverlayRecoveryController が実行する。
   overlayRecovery = new OverlayRecoveryController((reason) => {
     rendererEventsEnabled = false;
     resetOverlayInteraction();
@@ -2543,6 +2847,8 @@ void app.whenReady().then(() => {
   });
   createTray();
 
+  // 【補足】グローバルショートカット。押されたら toggleLive()。登録状態（healthy）が変わったら
+  // 自己診断に反映し、失われたらフェイルクローズ、変化があれば再接続を予約する。
   shortcut = new LiveGlobalShortcut(globalShortcut, toggleLive, (state) => {
     const changed = selfChecks.globalShortcut !== state.healthy;
     selfChecks.globalShortcut = state.healthy;
@@ -2551,6 +2857,9 @@ void app.whenReady().then(() => {
     if (changed) scheduleReadinessReconnect();
   });
 
+  // 【補足】アクセシビリティ／画面収録権限と appshot 自己診断の監視結果を反映する。
+  // 保留中の画面ソース切替を再評価し、画面ソース使用中に使えなくなったらフェイルクローズ、
+  // 変化があれば 'visual' 理由で再接続を予約する。
   appshotReadiness = new AppshotReadinessMonitor((state) => {
     if (!nativeServicesActive) return;
     const changed =
@@ -2574,6 +2883,13 @@ void app.whenReady().then(() => {
   appshotCapture = new AppshotCaptureService();
   refreshScreenDisplays();
 
+  // 【補足】デーモン接続とそのコールバック群:
+  // - onSubagents: サブエージェント状況の更新をサブエージェント窓へ渡す
+  // - getReadiness: 接続（hello）や映像設定送信時に、ホストの権限・自己診断をデーモンへ報告するため
+  // - onSnapshot: 接続フェーズや状態の変化（下記参照）
+  // - onOutputAudio / onOutputAudioFinished / onClearOutput: 応答音声の再生・終端・中断（割り込み時など）
+  // - setShortcut: デーモン側からのショートカット変更要求
+  // - captureVisual: オンデマンド映像取得（captureOnDemandVisual）
   daemon = new LiveDaemonConnection(app.getVersion(), {
     onSubagents: (snapshot) => {
       connection = { ...connection, subagentsV1: snapshot };
@@ -2589,6 +2905,13 @@ void app.whenReady().then(() => {
       permissions: { ...permissions },
       selfChecks: { ...selfChecks },
     }),
+    // 【補足】接続スナップショット受信時の処理:
+    //   1. デーモンの言語設定が変わっていればローカルキャッシュ（language.json）に保存
+    //   2. 'ready' なら映像設定を取り込み（変わっていればローカル映像を止める）、反映済みの保留切替を解除
+    //   3. 'ready' 以外なら操作状態・保留切替・映像をリセット
+    //   4. フェーズに応じてネイティブ機能を起動／停止。停止時は Live を利用不可（非互換なら
+    //      'host_version'、それ以外は 'host_disconnected'）にする
+    //   5. 通話状態があれば applyLiveStatus()、なければ publishState()
     onSnapshot: (snapshot) => {
       writeLiveDiagnostic('daemon_connection', {
         phase: snapshot.phase,
@@ -2652,6 +2975,8 @@ void app.whenReady().then(() => {
       if (snapshot.status) applyLiveStatus(snapshot.status);
       else publishState();
     },
+    // 【補足】応答音声チャンクの受信。ネイティブ機能有効・出力ミュートでない・現在の epoch の場合のみ
+    // レンダラーへ再生を指示する（古い通話の音声が遅れて届いても鳴らさない）。
     onOutputAudio: ({ audio, epoch, outputId }) => {
       if (
         nativeServicesActive &&
@@ -2708,6 +3033,7 @@ void app.whenReady().then(() => {
   daemon.start();
 });
 
+// 【補足】アプリが再アクティブ化されたとき（Finder から再度開かれた等）に、権限状態を確認し直してオーバーレイを表示する。
 app.on('activate', () => {
   if (!quitting) {
     appshotReadiness?.refresh();

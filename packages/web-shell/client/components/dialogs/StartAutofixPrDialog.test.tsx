@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Web Shell の「Autofix PR を開始」ダイアログ（StartAutofixPrDialog.tsx）の
+// コンポーネントテスト。jsdom 上で実際に React をレンダリングし、DOM 操作（クリック・入力・submit）を通して
+// 次を検証する:
+//   - ワークスペースの open な PR 一覧の取得と選択、`/autofix-pr` スラッシュコマンド文字列の組み立て
+//   - `--every`（監視間隔）/`--no-reply`/`--once`/追加指示などのオプション反映と入力バリデーション
+//   - 既に監視中（watch 中）の PR を選んだ場合は新規開始ではなく既存 watch を開く分岐
+// 本体は AutofixPrWatchesDialog.tsx などから開かれる。`onStart` が受け取る prompt は新規セッションに
+// 送られるスラッシュコマンドになる。
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -12,8 +20,13 @@ import type { DaemonWorkspaceCapability } from '@qwen-code/sdk/daemon';
 import { I18nProvider } from '../../i18n';
 import { indexAutofixPrWatches } from '../../utils/autofixPrWatches';
 
+// 【補足】React 18+ の act() を使うテストであることを React に知らせるフラグ。未設定だと
+// 「act 環境ではない」という警告が出る。
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
+// 【補足】vi.hoisted() は vi.mock() のファクトリより先に評価されるため、モック関数をここで作って
+// ファクトリ内から参照できるようにする（vi.mock は import より前に巻き上げられるので、通常の const は使えない）。
+// workspaceByCwd(cwd).workspaceGitHubPullRequests() が GitHub の open PR 一覧を返す daemon API の代役。
 const { workspaceGitHubPullRequests, workspaceClient } = vi.hoisted(() => {
   const workspaceGitHubPullRequests = vi.fn();
   const workspaceClient = {
@@ -22,15 +35,18 @@ const { workspaceGitHubPullRequests, workspaceClient } = vi.hoisted(() => {
   return { workspaceGitHubPullRequests, workspaceClient };
 });
 
+// 【補足】ダイアログが useWorkspace() から取得する daemon クライアントをモックに差し替える。
 vi.mock('@qwen-code/web-shell/daemon-react-sdk', () => ({
   useWorkspace: () => ({ client: workspaceClient }),
 }));
 
+// 【補足】モック登録後に動的 import（トップレベル await）することで、コンポーネントがモック版の SDK を読み込む。
 const { StartAutofixPrDialog } = await import('./StartAutofixPrDialog');
 
 let container: HTMLDivElement | null = null;
 let root: Root | null = null;
 
+// 【補足】各テスト後に React ルートをアンマウントし DOM とモック呼び出し履歴を片付け、テスト間の干渉を防ぐ。
 afterEach(() => {
   act(() => root?.unmount());
   root = null;
@@ -39,6 +55,7 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
+// 【補足】PR 一覧取得などの非同期処理（Promise のマイクロタスク）を数回分進め、state 更新を反映させるヘルパー。
 async function flush() {
   for (let i = 0; i < 4; i++) {
     await act(async () => {
@@ -47,6 +64,8 @@ async function flush() {
   }
 }
 
+// 【補足】React の制御コンポーネントは input.value への直接代入を検知しないため、
+// HTMLInputElement.prototype のネイティブ setter で値を設定してから input イベントを発火させる定番テクニック。
 function setInputValue(input: HTMLInputElement, value: string) {
   const setter = Object.getOwnPropertyDescriptor(
     HTMLInputElement.prototype,
@@ -56,6 +75,7 @@ function setInputValue(input: HTMLInputElement, value: string) {
   input.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
+// 【補足】テスト用のプライマリワークスペース（daemon が管理する作業ディレクトリ）の定義。
 const primaryWs: DaemonWorkspaceCapability = {
   id: 'main',
   cwd: '/w/main',
@@ -65,6 +85,9 @@ const primaryWs: DaemonWorkspaceCapability = {
 };
 
 describe('StartAutofixPrDialog', () => {
+  // 【補足】正常系: PR 一覧から #42 を選び、間隔 5 分・返信なし・追加指示を設定して submit したとき、
+  // `/autofix-pr <URL> --every 5 --no-reply <指示>` が組み立てられ onStart に渡り、ダイアログが閉じることを検証。
+  // あわせて既に watch 中の #43 には「Watching」表示が付くことも確認する。
   it('loads open PRs, lets the user pick one, and builds the /autofix-pr command with options', async () => {
     workspaceGitHubPullRequests.mockResolvedValue({
       v: 1,
@@ -95,6 +118,7 @@ describe('StartAutofixPrDialog', () => {
         },
       ],
     });
+    // 【補足】PR #43 を監視中とする watch 一覧を索引化したもの。ダイアログはこれで「監視中」バッジを判定する。
     const watchIndex = indexAutofixPrWatches(
       new Map([
         [
@@ -161,11 +185,14 @@ describe('StartAutofixPrDialog', () => {
     expect(options[1]?.textContent).toContain('Watching');
 
     // Click PR #42 to fill the input.
+    // PR #42 をクリックして入力欄に反映させる。
+    // 【補足】options[0] が #42（未監視）、options[1] が #43（監視中）。
     act(() => {
       options[0]!.click();
     });
 
     // Customize interval, uncheck reply, add instructions.
+    // 間隔を変更し、reply のチェックを外し、追加指示を入力する。
     const everyInput = document.querySelector<HTMLInputElement>(
       'input[type="number"]',
     )!;
@@ -198,6 +225,8 @@ describe('StartAutofixPrDialog', () => {
     expect(onClose).toHaveBeenCalledOnce();
   });
 
+  // 【補足】不正な PR 入力（URL でも #番号でもない）ではエラー表示されて onStart が呼ばれないこと、
+  // および `--once`（1 回だけ修正して監視しない）モードで `#99` が番号 99 として扱われることを検証。
   it('supports one-shot mode and validates invalid PR input', async () => {
     workspaceGitHubPullRequests.mockResolvedValue({
       v: 1,
@@ -263,6 +292,9 @@ describe('StartAutofixPrDialog', () => {
     });
   });
 
+  // 【補足】(1) ワークスペース切替で PR 入力がクリアされる、(2) 許可リスト外の間隔 3 は拒否、
+  // (3) 既定値 2 のときは `--every` を省略、(4) onStart 実行中（未解決 Promise）は Escape で閉じられない、
+  // の 4 点を一連の操作で検証する。
   it('rejects unsupported --every intervals such as 3, omits --every on default 2, clears PR input on workspace switch, and blocks dismiss while submitting', async () => {
     const secondaryWs: DaemonWorkspaceCapability = {
       id: 'second',
@@ -277,6 +309,8 @@ describe('StartAutofixPrDialog', () => {
       available: true,
       pullRequests: [],
     });
+    // 【補足】onStart を手動で解決できる Promise にして「送信中」状態を作り出す。`!:` は確定代入アサーション
+    // （後で必ず代入されることを TypeScript に伝える）。
     let resolveStart!: () => void;
     const onStart = vi.fn(
       () =>
@@ -313,6 +347,7 @@ describe('StartAutofixPrDialog', () => {
     const form = document.querySelector('form')!;
 
     // Typing bare #42 then switching workspace clears PR input so it cannot cross repos.
+    // 番号だけの #42 を入力した後にワークスペースを切り替えると PR 入力がクリアされ、別リポジトリの PR を誤って指さないようにする。
     act(() => {
       setInputValue(prInput, '#42');
     });
@@ -325,6 +360,7 @@ describe('StartAutofixPrDialog', () => {
     expect(prInput.value).toBe('');
 
     // Non-member interval `3` is rejected with everyInvalid alert.
+    // 許可リストにない間隔 `3` は everyInvalid のアラートで拒否される。
     act(() => {
       setInputValue(prInput, '#77');
       setInputValue(everyInput, '3');
@@ -340,6 +376,7 @@ describe('StartAutofixPrDialog', () => {
     );
 
     // Default interval 2 omits --every, and Escape cannot dismiss while submitting.
+    // 既定の間隔 2 では --every を省略し、送信中は Escape でダイアログを閉じられない。
     act(() => {
       setInputValue(everyInput, '2');
     });
@@ -368,6 +405,9 @@ describe('StartAutofixPrDialog', () => {
     expect(onClose).toHaveBeenCalledOnce();
   });
 
+  // 【補足】同じディレクトリ名（basename）のワークスペースの区別、アクセシビリティ用ラベル、
+  // `#N` の open PR URL への解決、監視中 PR の「Open watch」分岐、onStart 失敗時のエラー表示を検証する。
+  // "R2-xx" はレビューラウンドでの指摘番号を指すと思われる【推測】。
   it('disambiguates duplicate-basename workspaces, labels listbox/radiogroup, resolves bare #N to open PR URL, opens active watches, and shows onStart errors', async () => {
     const workRepo: DaemonWorkspaceCapability = {
       id: 'w1',
@@ -452,6 +492,7 @@ describe('StartAutofixPrDialog', () => {
     );
     const onStart = vi
       .fn()
+      // 【補足】1 回目の onStart は失敗（daemon busy）させ、エラーがアラート表示されることを確認する。
       .mockRejectedValueOnce(new Error('daemon busy'))
       .mockResolvedValueOnce(undefined);
     const onOpenWatch = vi.fn().mockResolvedValue(undefined);
@@ -477,6 +518,7 @@ describe('StartAutofixPrDialog', () => {
     await flush();
 
     // R2-15: duplicate-basename workspaces carry distinct option labels while keeping raw cwd values.
+    // R2-15: 同じ basename のワークスペースは、value には生の cwd を保ったまま、表示ラベルを区別できるものにする。
     const wsOptions = Array.from(
       document.querySelectorAll<HTMLOptionElement>('select option'),
     );
@@ -487,6 +529,7 @@ describe('StartAutofixPrDialog', () => {
     expect(wsOptions[0]?.textContent).not.toBe(wsOptions[1]?.textContent);
 
     // R2-16: listbox and radiogroup carry accessible names via aria-labelledby.
+    // R2-16: listbox と radiogroup は aria-labelledby 経由でアクセシブルな名前（スクリーンリーダー向けラベル）を持つ。
     const listbox = document.querySelector('[role="listbox"]')!;
     const radiogroup = document.querySelector('[role="radiogroup"]')!;
     const lbLabelId = listbox.getAttribute('aria-labelledby');
@@ -506,6 +549,7 @@ describe('StartAutofixPrDialog', () => {
       document.querySelector<HTMLButtonElement>('button[type="submit"]')!;
 
     // R2-17: selecting actively watched PR #43 switches submit to Open watch and skips onStart.
+    // R2-17: 監視中の PR #43 を選ぶと送信ボタンが「Open watch」に変わり、onStart は呼ばれない（既存 watch を開くだけ）。
     const prOptions = Array.from(
       document.querySelectorAll<HTMLButtonElement>('[role="option"]'),
     );
@@ -527,6 +571,7 @@ describe('StartAutofixPrDialog', () => {
     onClose.mockClear();
 
     // R2-4: bare #42 resolves to the matching open PR URL; onStart rejection shows alert and keeps modal open.
+    // R2-4: 番号だけの #42 は一致する open PR の URL に解決される。onStart が reject されたらアラートを出し、モーダルは開いたまま。
     act(() => {
       setInputValue(prInput, '#42');
     });

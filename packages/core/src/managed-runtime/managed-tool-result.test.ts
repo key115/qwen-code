@@ -4,11 +4,23 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: managed-tool-result.ts（ツール実行結果を「マニフェスト → ページ → セグメント」の
+// 3 層で永続化する managed-tool-result/1 プロトコル）のパーサー・遷移判定・インメモリ参照実装
+// （ToolResultSegmentLedger）を、共有契約フィクスチャ contracts/managed-tool-result-v1.fixtures.json と
+// JSON Schema contracts/managed-tool-result-v1.schema.json で検証する。Java 側では
+// ManagedToolResultConformanceTest.java などが同じ契約を使う。
+// 検証の柱:
+// 1. フィクスチャ自体がスキーマに適合し、スキーマの全レコード定義が「閉じて」いること。
+// 2. TS パーサーの受理/拒否がフィクスチャどおりで、スキーマとの不一致は「スキーマでは表現できない規則」
+//    （BEYOND_SCHEMA）に限られること。
+// 3. リビジョン遷移・ページ位置・セグメント台帳の振る舞い、最大サイズ時の上限内収まり、
+//    TOCTOU（検査後に値が変わる）や非プレーンオブジェクトへの耐性。
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 // Ajv exposes draft 2020-12 through this documented entry point.
+// Ajv は JSON Schema draft 2020-12 をこの（ドキュメントに記載された）エントリポイントから公開している。
 // eslint-disable-next-line import/no-internal-modules
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import { describe, expect, it } from 'vitest';
@@ -34,6 +46,10 @@ import {
   type ToolResultStoreOutcome,
 } from './managed-tool-result.js';
 
+// 【補足】以下はフィクスチャ JSON の型定義。Bytes はバイト列の表現（base64 文字列か、「byte 値を length 個並べる」指定）
+// のユニオン型。Step はセグメント台帳への操作 1 回分（publish / seal / prefix）と期待結果。
+// Checked は全ケース共通の { id, valid }、TextCase はバイト列（JSON テキスト）として与えるケース（padToBytes まで空白で埋める）、
+// RouteCase は Tool v3 の HTTP ルートごとの要求/応答本体のケース。
 type Bytes =
   | { readonly base64: string }
   | { readonly fill: { readonly byte: number; readonly length: number } };
@@ -117,6 +133,14 @@ interface SchemaDefinition {
  * JSON Schema cannot state UTF-8 byte limits, NFC, well-formed UTF-16, the
  * 2^63-1 bound readably, unique stream IDs, sums across a list, a count
  * that depends on another field, or a comparison between two fields.
+ *
+ * 日本語
+ * スキーマは受理するが、契約としては拒否されるフィクスチャのケース。
+ * JSON Schema では、UTF-8 のバイト数上限、NFC 正規化、正しい形式の UTF-16（孤立サロゲートなし）、
+ * 2^63-1 という上限（読みやすい形で）、ストリーム ID の一意性、リストにまたがる合計、
+ * 他のフィールドに依存する件数、2 つのフィールド間の比較を表現できない。
+ * 【補足】下の 'agrees with the schema ...' テストで、スキーマとパーサーの判定差がこの一覧と完全一致することを検証する。
+ * 新しい不一致が生まれたら（どちらかのバグ）テストが失敗する。
  */
 const BEYOND_SCHEMA = {
   manifest: [
@@ -159,6 +183,8 @@ const BEYOND_SCHEMA = {
   envelope: ['manifest-not-nfc-id'],
 };
 
+// 【補足】ESM には __dirname が無いため、import.meta.url（file:// URL）から fileURLToPath でパスに変換して
+// contracts ディレクトリを求める。validateSuite はスキーマのルート（フィクスチャ全体の形）を検証する関数。
 const contractDirectory = path.join(
   path.dirname(fileURLToPath(import.meta.url)),
   'contracts',
@@ -178,6 +204,7 @@ const schema = JSON.parse(
 const ajv = new Ajv2020({ strict: true });
 const validateSuite = ajv.compile(schema);
 
+// 【補足】スキーマ内の $defs/<definition>（サブスキーマ）で value を検証する。定義が無ければテストの誤りとして例外。
 function schemaAccepts(definition: string, value: unknown): boolean {
   const validate = ajv.getSchema(`${schema.$id}#/$defs/${definition}`);
   if (!validate) {
@@ -186,6 +213,12 @@ function schemaAccepts(definition: string, value: unknown): boolean {
   return validate(value) as boolean;
 }
 
+// 【補足】以下はフィクスチャ展開用ヘルパー:
+// - bytesOf: Bytes 指定から Buffer を作る（`'base64' in spec` は in 演算子による型ガードでユニオンを絞り込む）。
+// - textOf: TextCase のテキストを UTF-8 化し、padToBytes まで空白（0x20）で埋める（サイズ上限の境界テスト用）。
+// - pageOf: repeatSegments 指定があれば 1 個のセグメントを指定回数複製したページを作る（大きなページをフィクスチャに直書きしないため）。
+// - throwsContractError: 契約違反（ManagedSessionRecordError）で失敗したら true。それ以外の例外は再送出してテストを失敗させる。
+// - isDeepFrozen: 再帰的に Object.freeze されているか。
 function bytesOf(spec: Bytes): Buffer {
   return 'base64' in spec
     ? Buffer.from(spec.base64, 'base64')
@@ -245,7 +278,9 @@ function isDeepFrozen(value: unknown): boolean {
   );
 }
 
-/** A copy of `value` whose `field` reads `first` once, then `later`. */
+/** A copy of `value` whose `field` reads `first` once, then `later`. （`field` を 1 回目に読むと `first`、2 回目以降は `later` を返す `value` のコピー） */
+// 【補足】Object.defineProperty で getter を定義し、読み取り回数を数える。パーサーが各フィールドを 1 回だけ読む
+// （検査した値と保存する値が同じ = TOCTOU 対策）ことの検証に使う。
 function withChangingField(
   value: Record<string, unknown>,
   field: string,
@@ -264,6 +299,10 @@ function withChangingField(
   return { value: copy, reads: () => reads };
 }
 
+// 【補足】impliedStatus（ストリーム記述子一覧からキャプチャ全体の状態を導く関数）の検証:
+// open が 1 つでもあれば pending、全部 sealed なら complete、全部が 0 バイトの incomplete なら unavailable、
+// 一部でもバイトがある incomplete なら partial。空配列は unavailable（complete ではない）。
+// `Parameters<typeof impliedStatus>[0][number]` は「impliedStatus の第 1 引数（配列）の要素型」を取り出す型演算。
 describe('impliedStatus', () => {
   const descriptor = (
     state: 'open' | 'sealed' | 'incomplete',
@@ -282,6 +321,10 @@ describe('impliedStatus', () => {
   it('declares the empty descriptor list unavailable, never complete', () => {
     // The shared rule the stream and result captures both use; a private
     // re-derivation answered 'complete' here — every([]) vacuously sealed.
+    //
+    // 日本語
+    // ストリームキャプチャと結果キャプチャの両方が使う共通ルール。以前の独自の再実装はここで 'complete' と
+    // 答えていた — every([]) が空配列に対して自明に真（vacuous truth）となり「すべて sealed」と見なされたため。
     expect(impliedStatus([])).toBe('unavailable');
   });
 
@@ -296,12 +339,23 @@ describe('impliedStatus', () => {
   });
 });
 
+// 【補足】契約テスト本体。主なテスト:
+// - スキーマ自体の健全性（フィクスチャがスキーマに適合、全レコード定義が additionalProperties: false で閉じている）。
+// - プロトコル名・kind・上限・ルート定義がフィクスチャと TS 定数で一致、ケース ID の重複なし。
+// - it.each 群: マニフェスト/ページ（オブジェクト・バイト列）のパース、ページ位置、リビジョン遷移、セグメント台帳の再生、
+//   結果エンベロープのパースとマニフェストとの整合性。
+// - スキーマとパーサーの一致度、Tool v3 ルートの要求/応答がスキーマだけで判定できること。
+// - 正準フィクスチャ（マニフェスト・ページ・stdout バイト）の内部整合、エラー表の網羅、最大サイズでの上限内収まり、
+//   各フィールドの単一読み取り、非プレーンオブジェクトの拒否、台帳がバイト列をコピーして保持し台帳間で独立していること。
 describe('Managed tool result contract', () => {
   it('validates the shared fixtures against the shared schema', () => {
     expect(validateSuite(fixtures)).toBe(true);
     expect(validateSuite.errors).toBeNull();
   });
 
+  // 【補足】スキーマの各 $defs 定義について、additionalProperties: false であり、required のキーがすべて properties に
+  // 定義され、任意（optional）キーは決められた少数（afterSequence など）だけであることを確認する。
+  // 「閉じていない」定義があれば未知のキーを黙って受け入れてしまうため。
   it('closes every record definition of the schema', () => {
     const open: string[] = [];
     for (const [name, definition] of Object.entries(schema.$defs)) {
@@ -424,6 +478,9 @@ describe('Managed tool result contract', () => {
     },
   );
 
+  // 【補足】isToolResultManifestChainLink（レコードを前進させてよいかの判定。リビジョンの飛びを許す）と
+  // isToolResultManifestSuccessor（厳密な次リビジョン判定）の違いを確認する。
+  // 同じキャプチャ ID・実行呼び出し ID で、リビジョンが後で、コンテンツが前の内容を延長するときだけ連結できる。
   it('links only the same capture identity on a later, content-extending revision', () => {
     const before = { ...fixtures.manifest, revision: 7 } as ToolResultManifest;
     expect(
@@ -431,6 +488,8 @@ describe('Managed tool result contract', () => {
     ).toBe(true);
     // A gap the funnel missed once is content-intact by construction and
     // lands like any later link.
+    // ファネル（funnel）が一度取りこぼしたリビジョンの飛びは、構造上内容が欠けていないので、
+    // 他の後続リンクと同様に受け入れられる。
     expect(
       isToolResultManifestChainLink(before, { ...before, revision: 9 }),
     ).toBe(true);
@@ -453,6 +512,8 @@ describe('Managed tool result contract', () => {
     ).toBe(false);
     // A later revision whose contents chain does not extend the earlier
     // one loses its place, captured or not.
+    // コンテンツの連鎖が前のリビジョンを延長しない後のリビジョンは、キャプチャ済みかどうかに関係なく
+    // その位置に入れない（連結を拒否される）。
     expect(
       isToolResultManifestChainLink(before, {
         ...before,
@@ -464,6 +525,8 @@ describe('Managed tool result contract', () => {
     ).toBe(false);
     // Unlike the successor rule the earlier revision need not stay pending:
     // the exit leg's next revision carries the settled physical fields.
+    // 後継（successor）ルールと異なり、前のリビジョンが pending のままである必要はない:
+    // 終了段階（exit leg）の次のリビジョンが、確定した物理フィールド（終了コード等）を運ぶ。
     const sealed = {
       ...fixtures.manifest,
       revision: 2,
@@ -477,6 +540,14 @@ describe('Managed tool result contract', () => {
     // followed once, on byte-for-byte identical descriptors only.
     // The complete-unknown preview lets exactly one settled leg through;
     // anything past it stays rejected like before.
+    //
+    // 日本語
+    // 同じ形の確定段階（settle-leg）: 完全に封印されたリビジョンの後には、バイト単位で同一の記述子に
+    // 限り、1 回だけ後続を続けられる。
+    // 「complete だが実行結果 unknown」のプレビューは、ちょうど 1 つの確定段階だけを通す。
+    // それ以降のものは従来どおり拒否される。
+    // 【補足】1 つ目: unknown（exitCode null）→ success（exitCode 0）は可。2 つ目: unknown なのに exitCode が
+    // 既に入っている版からは不可。3 つ目: 封印済みなのに記述子が変わる版は不可。
     expect(
       isToolResultManifestSuccessor(
         { ...sealed, executionStatus: 'unknown', exitCode: null },
@@ -507,6 +578,9 @@ describe('Managed tool result contract', () => {
     },
   );
 
+  // 【補足】セグメント台帳（ToolResultSegmentLedger）に操作列（publish / seal / prefix）を順に適用し、
+  // 各操作の結果（ok / refused とその内容）がフィクスチャの期待値と一致することを確認する。
+  // `ledger[step.op](request)` は操作名でメソッドを動的に呼び分けている。
   it.each(fixtures.segmentSequences)(
     'replays the $id segment sequence',
     ({ steps }) => {
@@ -531,6 +605,7 @@ describe('Managed tool result contract', () => {
 
       expect(result).toStrictEqual(fixture.result);
       // Response parts stay the caller's; everything else is frozen.
+      // レスポンスパーツ（の中身）は呼び出し側のもののまま残し、それ以外はすべて凍結される。
       expect(Object.isFrozen(result)).toBe(true);
       expect(Object.isFrozen(result.responseParts)).toBe(true);
       expect(isDeepFrozen(result.capture)).toBe(true);
@@ -557,6 +632,8 @@ describe('Managed tool result contract', () => {
     };
     // A case the module accepts and the schema refuses would put the
     // schema in the wrong.
+    // モジュール（パーサー）が受理するのにスキーマが拒否するケースがあれば、スキーマの方が誤っていることになる。
+    // 【補足】逆方向（スキーマは受理・パーサーは拒否）は表現力の限界として BEYOND_SCHEMA に列挙して許容する。
     const acceptedButSchemaInvalid: string[] = [];
     const compare = (
       list: keyof typeof disagreements,
@@ -586,6 +663,8 @@ describe('Managed tool result contract', () => {
     }).toEqual(BEYOND_SCHEMA);
   });
 
+  // 【補足】Tool v3 の HTTP ルート（execute/status/cancel/acknowledge）の要求・応答本体は、スキーマだけで受理/拒否が
+  // 決まる（パーサー固有の追加規則が無い）こと、および各ルートの代表要求がスキーマに適合することを確認する。
   it('decides every Tool v3 request and response case by the schema', () => {
     const wrong = [
       ...fixtures.requestCases.filter(
@@ -608,6 +687,9 @@ describe('Managed tool result contract', () => {
     }
   });
 
+  // 【補足】正準フィクスチャの内部整合: stdout バイト列の長さ・SHA-256 がマニフェストの記述子と一致し、ページのセグメントを
+  // 順に切り出した各スライスのダイジェストがセグメントのダイジェストと一致し、各ページが正しい位置にあり、
+  // 'publishes-and-seals-a-stream' シーケンスの seal 結果とも一致すること。
   it('keeps the canonical manifest, pages and bytes consistent', () => {
     const stdout = bytesOf(fixtures.stdout);
     const manifest = parseToolResultManifest(fixtures.manifest);
@@ -641,6 +723,8 @@ describe('Managed tool result contract', () => {
     });
   });
 
+  // 【補足】セグメント操作列で現れる拒否コードの集合が、エラー表（status が null = HTTP でなくストア由来のエラー）と
+  // 過不足なく一致すること（エラー表の記載漏れ・不要な記載を防ぐ）。
   it('lists every store refusal in the error table', () => {
     const table = new Set(
       fixtures.errors
@@ -658,9 +742,14 @@ describe('Managed tool result contract', () => {
     expect([...codes].sort()).toEqual([...table].sort());
   });
 
+  // 【補足】最悪ケースのサイズ検証: 各 ID フィールドを最大長、ページ数・セグメント数を上限いっぱいにした
+  // マニフェストとページが、それぞれ maxManifestBytes / maxPageBytes 以内に収まり、パースも通ること。
+  // 上限値同士の組み合わせが矛盾していない（正当な最大入力が拒否されない）ことの保証になる。
   it('keeps the largest single stream within the manifest limit', () => {
     // JSON doubles every quote, so these identity fields take the most bytes
     // an id can; the store assigns the page IDs.
+    // JSON では引用符 1 つが \" とエスケープされ 2 バイトになるので、これらの識別フィールドは ID が取りうる
+    // 最大バイト数を占める。ページ ID はストアが割り当てる（ので最大長にはならない）。
     const longest = '"'.repeat(MANAGED_TOOL_RESULT_LIMITS.maxIdBytes);
     const segmentBytes = MANAGED_TOOL_RESULT_LIMITS.maxSegmentBytes;
     const pageBytes =
@@ -686,6 +775,7 @@ describe('Managed tool result contract', () => {
       turnId: longest,
       executionCallId: longest,
       // callId has its own 128-character tool-call bound, not maxIdBytes.
+      // callId には maxIdBytes ではなく、ツール呼び出し固有の 128 文字上限がある。
       callId: '"'.repeat(128),
       invocationDigest: longest,
       bindingGeneration: '9223372036854775807',
@@ -746,6 +836,7 @@ describe('Managed tool result contract', () => {
       MANAGED_TOOL_RESULT_LIMITS.maxPageBytes,
     );
     // Page IDs as long as the identity fields do not fit.
+    // 識別フィールドと同じ長さのページ ID だと上限に収まらない。
     expect(
       throwsContractError(() =>
         parseToolResultManifestBytes(
@@ -755,6 +846,8 @@ describe('Managed tool result contract', () => {
     ).toBe(true);
   });
 
+  // 【補足】各フィールドを「1 回目は正しい値、2 回目以降は別の値」を返す getter にしても、パース結果は元の正しい値になり、
+  // 読み取り回数が 1 回であること（検査後に値がすり替わる TOCTOU 攻撃への耐性）。
   it('reads each manifest field once, so the checked value is kept', () => {
     for (const field of sortedKeys(fixtures.manifest)) {
       const changing = withChangingField(
@@ -771,6 +864,8 @@ describe('Managed tool result contract', () => {
     }
   });
 
+  // 【補足】関数オブジェクトや、プロトタイプに余計なプロパティを持つオブジェクトは、キーが同じでも拒否すること
+  // （プロトタイプ汚染などで想定外のプロパティが紛れ込むのを防ぐ）。
   it('refuses objects that are not plain JSON objects', () => {
     const callable = Object.assign(() => undefined, fixtures.manifest);
     const inherited = Object.assign(
@@ -786,6 +881,8 @@ describe('Managed tool result contract', () => {
     );
   });
 
+  // 【補足】publish 後に呼び出し側が Buffer を書き換えても、台帳は元のバイト（'abc'）を保持していること。
+  // 同じ内容の再 publish が ok（冪等）になることで、保存内容が変わっていないと確認できる。
   it('stores a copy of the published bytes', () => {
     const ledger = new ToolResultSegmentLedger();
     const bytes = Buffer.from('abc');
@@ -804,6 +901,8 @@ describe('Managed tool result contract', () => {
     });
   });
 
+  // 【補足】台帳インスタンス間で状態が共有されない（static な共有状態が無い）こと。
+  // 同じ ordinal に別内容を publish しても、別の台帳なら衝突しない。
   it('keeps each ledger its own segments', () => {
     const first = new ToolResultSegmentLedger();
     const second = new ToolResultSegmentLedger();

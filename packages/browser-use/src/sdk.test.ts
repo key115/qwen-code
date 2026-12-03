@@ -7,6 +7,16 @@
 import vm from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+// 【補足】このファイルの役割: Browser Use の SDK（モデルが node_repl カーネル内の JavaScript から使う
+// `agent.browsers / browser.tabs / tab.playwright.locator(...)` 等の API。index.js の
+// setupBrowserRuntime() / closeBrowserRuntime() が入口）の単体テスト。
+// runtime.js の createBrowserBackend() をモックし、SDK が backend.dispatch(method, args) に
+// どんなコマンド名・JSON 引数を送るかを記録して検証する。実ブラウザには触れない。
+// 主な観点: ランタイムの使い回しと再生成時の古いオブジェクト無効化（STALE_BROWSER_SESSION）、
+// Locator 合成（and/or/has/hasNot）のタブ・セッション・フレーム整合性チェック、
+// 引数の検証と JSON シリアライズ境界、スクリーンショット結果の変換など。
+// 【補足】backend は偽バックエンド。dispatch() は呼ばれたメソッドと引数を calls に記録し、
+// メソッド名ごとに固定の応答を返す（想定外のメソッドなら例外）。
 const backend = vi.hoisted(() => ({
   calls: [] as Array<{
     method: string;
@@ -62,6 +72,7 @@ vi.mock('./runtime.js', () => ({
 import { createBrowserBackend } from './runtime.js';
 import { closeBrowserRuntime, setupBrowserRuntime } from './index.js';
 
+// 【補足】ランタイムはモジュール内で共有される（シングルトン）ため、テストごとに閉じて記録を消す。
 afterEach(async () => {
   await closeBrowserRuntime();
   backend.calls.length = 0;
@@ -69,6 +80,7 @@ afterEach(async () => {
 });
 
 describe('Browser SDK in the existing Node REPL', () => {
+  // 【補足】REPL のセルをまたいで setupBrowserRuntime() を再度呼んでも、同じ agent（とバックエンド）が返ること。
   it('reuses one agent and backend across Node REPL cells', async () => {
     const agent = await setupBrowserRuntime();
     const browser = await agent.browsers.get('chrome');
@@ -81,6 +93,8 @@ describe('Browser SDK in the existing Node REPL', () => {
     ]);
   });
 
+  // 【補足】ランタイムを閉じて作り直した後、古い agent/browser/tab/locator を使うと新しいバックエンドに
+  // 黙って繋がるのではなく STALE_BROWSER_SESSION で拒否し、dispatch も発生しないこと。
   it('does not rebind SDK objects after the runtime is replaced', async () => {
     const oldAgent = await setupBrowserRuntime();
     const oldBrowser = await oldAgent.browsers.get('chrome');
@@ -106,6 +120,7 @@ describe('Browser SDK in the existing Node REPL', () => {
     await expect(newAgent.browsers.get('chrome')).resolves.toBeDefined();
   });
 
+  // 【補足】実行中の操作の途中でランタイムが閉じられた場合、後から結果が返ってきても STALE として扱うこと。
   it('invalidates an operation that finishes after its runtime closes', async () => {
     const agent = await setupBrowserRuntime();
     const browser = await agent.browsers.get('chrome');
@@ -124,6 +139,7 @@ describe('Browser SDK in the existing Node REPL', () => {
     });
   });
 
+  // 【補足】別タブの Locator との合成（and/or/filter has/hasNot）は、dispatch 前に同期的に例外となること。
   it.each(['and', 'or', 'has', 'hasNot'] as const)(
     'rejects %s composition across tabs before dispatch',
     async (method) => {
@@ -145,6 +161,7 @@ describe('Browser SDK in the existing Node REPL', () => {
     },
   );
 
+  // 【補足】タブ ID が偶然同じでも、古いセッションの Locator との合成は拒否されること（ID だけで同一性を判断しない）。
   it.each(['and', 'or', 'has', 'hasNot'] as const)(
     'rejects %s composition with an old session even when tab IDs match',
     async (method) => {
@@ -170,6 +187,8 @@ describe('Browser SDK in the existing Node REPL', () => {
     },
   );
 
+  // 【補足】同じタブ・セッション内なら合成でき、バックエンドへは steps 配列（Locator の組み立て手順を
+  // JSON 化したもの）として相手側の steps を入れ子にして送られること。
   it('preserves compound locator steps within the same tab and session', async () => {
     const agent = await setupBrowserRuntime();
     const browser = await agent.browsers.get('chrome');
@@ -199,6 +218,7 @@ describe('Browser SDK in the existing Node REPL', () => {
     }
   });
 
+  // 【補足】異なるフレーム（iframe）に属する Locator 同士の合成は、左右どちらの向きでも拒否されること。
   it.each(['and', 'or', 'has', 'hasNot'] as const)(
     'rejects %s composition across frames before dispatch',
     async (method) => {
@@ -230,6 +250,7 @@ describe('Browser SDK in the existing Node REPL', () => {
     },
   );
 
+  // 【補足】同じ入れ子フレーム内なら合成でき、frame ステップを含む steps が送られること。
   it.each(['and', 'or', 'has', 'hasNot'] as const)(
     'preserves %s composition within the same nested frame',
     async (method) => {
@@ -266,6 +287,9 @@ describe('Browser SDK in the existing Node REPL', () => {
     },
   );
 
+  // 【補足】履歴検索・Locator 操作・DOM スナップショット・dom_cua / cua 操作が、それぞれ期待どおりの
+  // コマンド名と JSON 引数に変換されること。Date は ISO 文字列に、別 realm（vm.runInNewContext）で
+  // 作られた RegExp も { regex, flags } に正しく変換されることを確認している。
   it('serializes History and locator requests without a Host Call bridge', async () => {
     const agent = await setupBrowserRuntime();
     const browser = await agent.browsers.get('extension');
@@ -352,6 +376,7 @@ describe('Browser SDK in the existing Node REPL', () => {
     });
   });
 
+  // 【補足】tab.screenshot() が base64 を Uint8Array の bytes に変換し、サイズ等を metadata にまとめて返すこと。
   it('returns a screenshot with bytes and original image metadata', async () => {
     const agent = await setupBrowserRuntime();
     const browser = await agent.browsers.get('chrome');
@@ -374,6 +399,8 @@ describe('Browser SDK in the existing Node REPL', () => {
     });
   });
 
+  // 【補足】Locator 以外を filter has に渡すと例外になること、モデルが渡した undefined を文字列等に
+  // 勝手に変換（coerce）せず、引数から省くだけであること。
   it('rejects invalid locator composition and never coerces model values', async () => {
     const agent = await setupBrowserRuntime();
     const browser = await agent.browsers.get('chrome');
@@ -400,6 +427,7 @@ describe('Browser SDK in the existing Node REPL', () => {
     });
   });
 
+  // 【補足】nth() の index は -10000〜10000 の整数のみ許可し、範囲外・小数・NaN は dispatch 前に TypeError。
   it('rejects an nth index outside the contract range before dispatch', async () => {
     const agent = await setupBrowserRuntime();
     const browser = await agent.browsers.get('chrome');
@@ -433,6 +461,8 @@ describe('Browser SDK in the existing Node REPL', () => {
     ]);
   });
 
+  // 【補足】all() は一致数ぶんの nth Locator を作るため、nth で表せない件数（10001 超）や、既に 32 ステップ
+  // ある Locator の拡張は、使えない Locator を返すのではなく RangeError で失敗すること（fail closed）。
   it('fails all() closed instead of returning locators that cannot be used', async () => {
     const agent = await setupBrowserRuntime();
     const browser = await agent.browsers.get('chrome');
@@ -459,6 +489,8 @@ describe('Browser SDK in the existing Node REPL', () => {
     expect(backend.dispatch).toHaveBeenCalledTimes(dispatchCount);
   });
 
+  // 【補足】waitForEvent('filechooser') とファイル選択: 単一パスも配列に正規化して送り、未対応イベント名は
+  // dispatch 前に例外となること。
   it('normalizes file chooser uploads', async () => {
     const agent = await setupBrowserRuntime();
     const browser = await agent.browsers.get('chrome');
@@ -494,6 +526,8 @@ describe('Browser SDK in the existing Node REPL', () => {
     expect(backend.dispatch).toHaveBeenCalledTimes(dispatchCount);
   });
 
+  // 【補足】claimTab（ユーザーが開いているタブを SDK の管理下に取り込む）の引数検証と、openTabs() が返した
+  // タブオブジェクトや ID 文字列をそのまま転送すること。
   it('guards claimTab arguments and forwards a discovered tab unchanged', async () => {
     const agent = await setupBrowserRuntime();
     const browser = await agent.browsers.get('chrome');
@@ -527,6 +561,7 @@ describe('Browser SDK in the existing Node REPL', () => {
     });
   });
 
+  // 【補足】バックエンドの null を SDK では undefined に変換して返すこと。
   it('resolves tabs.selected() to undefined when no tab is selected', async () => {
     const agent = await setupBrowserRuntime();
     const browser = await agent.browsers.get('chrome');
@@ -538,6 +573,7 @@ describe('Browser SDK in the existing Node REPL', () => {
     });
   });
 
+  // 【補足】tabs.finalize の keep 指定で、Tab オブジェクトが共通コマンド契約上の tabId に変換されること。
   it('maps tab dispositions to the shared command contract', async () => {
     const agent = await setupBrowserRuntime();
     const browser = await agent.browsers.get('chrome');
@@ -556,6 +592,8 @@ describe('Browser SDK in the existing Node REPL', () => {
     });
   });
 
+  // 【補足】JS ダイアログの型ごとに使える操作だけを公開すること（alert には accept が無い、prompt は
+  // defaultValue を持ち accept にテキスト必須）。type による判別可能なユニオン型（discriminated union）の検証。
   it('exposes only the actions supported by each dialog type', async () => {
     const agent = await setupBrowserRuntime();
     const browser = await agent.browsers.get('chrome');
@@ -597,6 +635,8 @@ describe('Browser SDK in the existing Node REPL', () => {
     });
   });
 
+  // 【補足】引数・結果の両方向で JSON シリアライズできない値（循環参照）を拒否すること。モデル由来の値を
+  // そのまま受け渡さず、必ず JSON を経由させる境界の検証。
   it('keeps model values behind a JSON boundary', async () => {
     const agent = await setupBrowserRuntime();
     const browser = await agent.browsers.get('chrome');
@@ -617,6 +657,7 @@ describe('Browser SDK in the existing Node REPL', () => {
     );
   });
 
+  // 【補足】バックエンド生成が一度失敗しても、失敗を永続的にキャッシュせず次の呼び出しで再試行できること。
   it('can retry after backend setup fails', async () => {
     const createBackend = vi.mocked(createBrowserBackend);
     createBackend.mockRejectedValueOnce(new Error('install failed'));

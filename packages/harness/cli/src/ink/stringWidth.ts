@@ -8,11 +8,19 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: 文字列が端末上で何セル（列）分の幅を占めるかを計算する stringWidth() を提供する。
+// 日本語などの全角文字は 2 セル、ASCII は 1 セル、結合文字や制御文字は 0 セル、絵文字は多くが 2 セル。
+// この値がずれると Ink のレイアウト（折り返し位置・カーソル位置）と実際の端末表示がずれて表示が崩れる。
+// - Bun ランタイムでは高速な組み込みの Bun.stringWidth を使い、Node.js では下の JavaScript 実装を使う。
+// - 主な利用側: line-width-cache.ts（measure-text.ts 経由で Yoga の計測）、wrap-text.ts、output.ts など。
+
 import emojiRegex from 'emoji-regex';
 import { eastAsianWidth } from 'get-east-asian-width';
 import stripAnsi from 'strip-ansi';
 import { getGraphemeSegmenter } from './stubs/intl.js';
 
+// 【補足】絵文字判定用の正規表現をモジュール読み込み時に 1 度だけ作って使い回す。
+// g フラグ付きの正規表現は lastIndex を状態として持つため、使用前に lastIndex = 0 に戻している（下の for ループ内）。
 const EMOJI_REGEX = emojiRegex();
 
 /**
@@ -110,6 +118,8 @@ function stringWidthJavaScript(str: string): number {
   return width;
 }
 
+// 【補足】書記素（grapheme、人が 1 文字と認識する単位）への分割が必要かを判定する。
+// 絵文字・異体字セレクター・ZWJ を含まなければ、コードポイント単位の幅の合計で済むので高価な Intl.Segmenter を省ける。
 function needsSegmentation(str: string): boolean {
   for (const char of str) {
     const cp = char.codePointAt(0)!;
@@ -126,6 +136,8 @@ function needsSegmentation(str: string): boolean {
   return false;
 }
 
+// 【補足】絵文字と判定された書記素の幅を返す。基本は 2 で、国旗の片割れ（地域指示記号 1 つ）や
+// 不完全なキーキャップ列など、端末が 1 セルで描く例外だけ 1 を返す。
 function getEmojiWidth(grapheme: string): number {
   // Regional indicators: single = 1, pair = 2
   // 地域指示記号は単独なら幅 1、対なら幅 2。
@@ -151,6 +163,7 @@ function getEmojiWidth(grapheme: string): number {
   return 2;
 }
 
+// 【補足】コードポイントが幅 0（表示上の幅を持たない）文字かを判定する。よく出る範囲から順に早期 return する。
 function isZeroWidth(codePoint: number): boolean {
   // Fast path for common printable range
   // よく使われる印字可能な文字範囲の高速処理。
@@ -158,7 +171,7 @@ function isZeroWidth(codePoint: number): boolean {
   if (codePoint >= 0xa0 && codePoint < 0x0300) return codePoint === 0x00ad;
 
   // Control characters
-  // 制御文字。
+  // 制御文字（C0 と C1）は幅 0。
   if (codePoint <= 0x1f || (codePoint >= 0x7f && codePoint <= 0x9f))
     return true;
 
@@ -201,8 +214,8 @@ function isZeroWidth(codePoint: number): boolean {
     const offset = codePoint & 0x7f;
     if (offset <= 0x03) return true; // Signs at block start（ブロック先頭の記号。）
     if (offset >= 0x3a && offset <= 0x4f) return true; // Vowel signs, virama（母音記号とヴィラーマ。）
-    if (offset >= 0x51 && offset <= 0x57) return true; // Stress signs（強勢記号。）
-    if (offset >= 0x62 && offset <= 0x63) return true; // Vowel signs（母音記号。）
+    if (offset >= 0x51 && offset <= 0x57) return true; // Stress signs（強勢を示す記号。）
+    if (offset >= 0x62 && offset <= 0x63) return true; // Vowel signs（母音を表す記号。）
   }
 
   // Thai/Lao combining marks
@@ -261,6 +274,9 @@ const bunStringWidth =
 
 const BUN_STRING_WIDTH_OPTS = { ambiguousIsNarrow: true } as const;
 
+// 【補足】公開 API。モジュール読み込み時に実装を 1 度だけ選び、関数そのものを差し替える（呼び出しごとの分岐をなくす）。
+// ambiguousIsNarrow: true は、東アジアの「幅が曖昧な文字」（例: ①、○ など）を 1 セルとして数える指定で、
+// JavaScript 実装の ambiguousAsWide: false と方針をそろえている。
 export const stringWidth: (str: string) => number = bunStringWidth
   ? (str) => bunStringWidth(str, BUN_STRING_WIDTH_OPTS)
   : stringWidthJavaScript;

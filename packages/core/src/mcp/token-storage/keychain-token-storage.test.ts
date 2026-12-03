@@ -4,7 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: keychain-token-storage.ts の KeychainTokenStorage（OS のキーチェーンに
+// OAuth 資格情報を保存する実装）を検証するテスト。ネイティブモジュール keytar をモックに置き換え、
+// 実際の OS キーチェーンには触れない。
+// - KeychainTokenStorage は hybrid-token-storage.ts から（キーチェーンが使えるときに）採用されるほか、
+//   packages/core/src/extension/extension-git-credentials.ts などでも使われる。
+// - 検証内容: 使用可否の判定（プローブ）とそのキャッシュ、利用不可時の例外、各 CRUD 操作、期限切れ・破損データの扱い。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+// 【補足】`import type` は型情報だけを取り込み、実行時にはモジュールを読み込まない。
+// 実体は beforeEach で vi.resetModules() 後に動的 import し、モジュール内部状態をテストごとに初期化している。
 import type { KeychainTokenStorage } from './keychain-token-storage.js';
 import type { OAuthCredentials } from './types.js';
 
@@ -21,6 +29,8 @@ const mockKeytar = vi.hoisted(() => ({
 
 const mockServiceName = 'service-name';
 const mockCryptoRandomBytesString = 'random-string';
+// 【補足】使用可否チェック（プローブ）で書き込むテスト用エントリ（サービス名, `__keychain_test__` + 乱数）。
+// node:crypto の randomBytes をモックしているため、乱数部分は固定文字列になる。
 const probe = [
   mockServiceName,
   `__keychain_test__${mockCryptoRandomBytesString}`,
@@ -36,6 +46,7 @@ function mockProbe(readBack = 'test') {
   mockKeytar.deletePassword.mockResolvedValue(true);
 }
 
+// 【補足】keytar.findCredentials() の戻り値（{ account, password } の配列）を作るヘルパー。
 const accounts = (...names: string[]) =>
   names.map((account) => ({ account, password: '' }));
 
@@ -47,6 +58,7 @@ vi.mock('keytar', () => ({
   default: mockKeytar,
 }));
 
+// 【補足】プローブ用キー名を予測可能にするため、randomBytes().toString() が固定値を返すようにする。
 vi.mock('node:crypto', () => ({
   randomBytes: vi.fn(() => ({
     toString: vi.fn(() => mockCryptoRandomBytesString),
@@ -83,12 +95,15 @@ describe('KeychainTokenStorage', () => {
     },
     updatedAt: Date.now(),
   } as OAuthCredentials;
+  // 【補足】期限切れ（1 秒前に失効）の資格情報を作るヘルパー。`Partial<T>` は全プロパティを省略可能にした型。
   const expired = (extra: Partial<OAuthCredentials> = {}) => ({
     ...validCredentials,
     ...extra,
     token: { ...validCredentials.token, expiresAt: Date.now() - 1000 },
   });
 
+  // 【補足】キーチェーンの使用可否判定。テスト値を書き込み → 読み戻して一致確認 → 削除、がすべて成功すれば true。
+  // 書き込み失敗・読み戻し不一致は false。結果はインスタンス内にキャッシュされ、2 回目以降はプローブしない。
   describe('checkKeychainAvailability', () => {
     it('should return true if keytar is available and functional', async () => {
       mockProbe();
@@ -120,6 +135,8 @@ describe('KeychainTokenStorage', () => {
     });
   });
 
+  // 【補足】キーチェーンが使えない状態では、すべての操作が 'Keychain is not available' で失敗する
+  // （呼び出し側の HybridTokenStorage がファイル保存へフォールバックする前提）。
   describe('with keychain unavailable', () => {
     beforeEach(async () => {
       // Force keychain to be unavailable
@@ -147,6 +164,7 @@ describe('KeychainTokenStorage', () => {
     });
   });
 
+  // 【補足】キーチェーンが使える前提で、資格情報の取得・保存・削除・一覧・全取得・全削除を検証する。
   describe('with keychain available', () => {
     beforeEach(async () => {
       mockProbe();
@@ -177,6 +195,7 @@ describe('KeychainTokenStorage', () => {
         expect(result).toEqual(validCredentials);
       });
 
+      // 【補足】期限切れの資格情報は「無い」ものとして null を返す（呼び出し側で再認証を促す）。
       it('should return null if credentials have expired', async () => {
         mockKeytar.getPassword.mockResolvedValue(JSON.stringify(expired()));
         const result = await storage.getCredentials('test-server');
@@ -192,6 +211,7 @@ describe('KeychainTokenStorage', () => {
     });
 
     describe('setCredentials', () => {
+      // 【補足】保存時に updatedAt が現在時刻で上書きされる。フェイクタイマーで Date.now() を固定して期待値と一致させる。
       it('should save credentials to keychain', async () => {
         vi.useFakeTimers();
         mockKeytar.setPassword.mockResolvedValue(undefined);
@@ -249,6 +269,7 @@ describe('KeychainTokenStorage', () => {
         expect(result).toEqual(['server1', 'server2']);
       });
 
+      // 【補足】プローブ用の `__keychain_test__` エントリが削除されずに残っていても、サーバー一覧には出さない。
       it('should not include internal test keys in the server list', async () => {
         mockKeytar.findCredentials.mockResolvedValue(
           accounts('server1', probe[1], 'server2'),
@@ -265,6 +286,7 @@ describe('KeychainTokenStorage', () => {
     });
 
     describe('getAllCredentials', () => {
+      // 【補足】有効な資格情報だけを返し、期限切れ・JSON 破損・必須項目欠落のエントリは黙って除外することを確認する。
       it('should return a map of all valid credentials', async () => {
         const creds2 = { ...validCredentials, serverName: 'server2' };
         const expiredCreds = expired({ serverName: 'expired-server' });
@@ -317,6 +339,7 @@ describe('KeychainTokenStorage', () => {
         );
       });
 
+      // 【補足】一部の削除が失敗しても残りの削除を試み、最後に失敗内容をまとめた 1 つのエラーを投げる。
       it('should throw an aggregated error if deletions fail', async () => {
         mockKeytar.findCredentials.mockResolvedValue(
           accounts('server1', 'server2'),

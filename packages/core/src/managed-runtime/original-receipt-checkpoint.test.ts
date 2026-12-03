@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: original-receipt-checkpoint.ts の inspectOriginalReceiptCheckpointCoverage() を
+// 実際のマネージドセッション（一時ディレクトリ上の JSONL ジャーナル + リソースストア）で検証するテスト。
+// - fixture() で「シェルツールの実行 → 結果キャプチャ → レシート（tool.receipt）受理」までを本物の部品で進め、
+//   snapshotOf() でジャーナルとリソースを HTTP スナップショット形式（qwen-csi-receipt-checkpoint-snapshot/1）に変換する。
+// - そのスナップショットを検査関数に渡し、matched / unresolved（理由付き）を確認する。
+// - 本番の呼び出し元は packages/cli/src/serve/managed-csi-checkpoint-evidence.ts（CLI スクリプト）。
+// - 検査が読み取り専用であること（スナップショットを変更しない・ライターを取得しない）も重点的に確かめている。
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
@@ -35,10 +42,15 @@ import { readOnlyManagedSessionSnapshot } from './http-managed-session-store.js'
 import { inspectOriginalReceiptCheckpointCoverage } from './original-receipt-checkpoint.js';
 import { parseToolPublicationBinding } from './managed-tool-publication.js';
 
+// 【補足】各テストで作った一時ディレクトリ・リース・セッション等の後始末関数を積む配列。
+// afterEach で逆順（作成の逆）に実行する。Java の try-with-resources を手動で積み上げるイメージ。
 const cleanup: Array<() => Promise<void>> = [];
 const key = { tenantId: 't', workspaceId: 'w', sessionId: 'checkpoint-test' };
 // The turn.settled commit fence reads the result body back and requires a
 // reader-facing record, so a turn-complete fixture publishes a real one.
+// 日本語
+// turn.settled のコミット前チェック（commit fence）は結果本体を読み戻し、読み手向けのレコード
+// （reader-facing record）であることを要求する。そのため turn-complete のフィクスチャでは本物の形式の本体を公開する。
 const turnResultBody = () =>
   Buffer.from(
     JSON.stringify({
@@ -64,6 +76,14 @@ afterEach(async () => {
   for (const close of cleanup.splice(0).reverse()) await close();
 });
 
+// 【補足】テスト用の実セッションを構築し、1 件のシェルツール実行のレシート受理までを進めるフィクスチャ。
+// 手順:
+//  1. 一時ディレクトリにランタイム領域・トランスクリプト（JSONL）を作り、リソースストアとライターリースを取得。
+//  2. openManagedSession() でセッションを作成し、ハーネスを runnable にする。
+//  3. tool.intent イベントを追記し、commitAwaitRuntimeBatch() でランタイム待ちのバッチをコミット
+//     （batch=true なら 2 件のツール呼び出しを含むバッチにし、1 件だけ完了させた状態を作る）。
+//  4. ManagedShellResultSession で出力キャプチャを準備・完了し、公開バインディングを作ってレシートを受理（accept）。
+// 戻り値の snapshot() は、その時点のジャーナルを検査用スナップショットに変換する関数。
 async function fixture(batch = false) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-coverage-'));
   cleanup.push(() => fs.rm(root, { recursive: true, force: true }));
@@ -157,6 +177,8 @@ async function fixture(batch = false) {
     }),
     { class: 'harness', activation: session.activation },
   );
+  // 【補足】intent を記録した時点のコミット済みシーケンス番号。後で公開バインディングに埋め込み、
+  // 「どの intent に対する結果か」を検査側が照合できるようにする。
   const intentSequence = session.authority.committedSequence;
   const call = {
     functionCallId: 'call',
@@ -226,6 +248,8 @@ async function fixture(batch = false) {
     executionMethod: 'child_process',
   });
   const envelope = await capture.sink.finalize('success', []);
+  // 【補足】ディスパッチ時（await_runtime フェーズ）の最新チェックポイント参照。`!` は TypeScript の
+  // 非 null アサーション（null でないとコンパイラに伝えるだけで、実行時チェックはしない）。
   const dispatchRef = session.authority.latestCheckpoint!.stateRef;
   const binding = parseToolPublicationBinding({
     publication: 'managed-tool-publication/1',
@@ -255,6 +279,7 @@ async function fixture(batch = false) {
     intentSequence,
     checkpointRef: dispatchRef,
   });
+  // 【補足】キャプチャした結果をレシートとして受理する。ここで tool.receipt がジャーナルに記録される。
   const receipt = await shell.accept(capture.identity, envelope);
   async function snapshot() {
     return snapshotOf(session, resources, transcriptPath, {
@@ -268,6 +293,8 @@ async function fixture(batch = false) {
   return { session, harness, resources, receipt, snapshot };
 }
 
+// 【補足】スナップショットの original 欄に入れる「元の公開」の情報（公開 ID・バインディング・レシートのシーケンス番号・
+// 結果 outcome とマニフェストのリソース参照）。
 interface Original {
   publicationId: string;
   binding: ReturnType<typeof parseToolPublicationBinding>;
@@ -276,6 +303,14 @@ interface Original {
   manifestRef: ManagedSessionDurableRef;
 }
 
+// 【補足】ローカル JSONL ジャーナルとリソースストアの内容を、HTTP 経由のスナップショット形式へ変換するヘルパー。
+// 1. トランスクリプトの各行を JSON として読み、先頭 2 行（セッション作成）を最初のバッチ、
+//    以降は managed_session_commit_v1 のコミットマーカーごとにバッチ（= トランザクション）へ区切る。
+// 2. 各バッチについてアクティベーション epoch・最新チェックポイント・コミットマーカーの情報から
+//    トランザクション行（journalRevision・ダイジェスト等）を作る。
+// 3. レコード内を幅優先ではなくスタック（pending）で走査し、resourceId と digest を持つ値をリソース参照とみなして
+//    実バイトを読み込む。チェックポイントは中身をパースしてさらに参照をたどる。
+// 4. scanManagedSessionJournal() でコミット済みシーケンス等を求め、head 情報と合わせて返す。
 async function snapshotOf(
   session: ManagedSession,
   resources: LocalManagedSessionResourceStore,
@@ -286,6 +321,7 @@ async function snapshotOf(
     .trimEnd()
     .split('\n')
     .map((line) => JSON.parse(line));
+  // 【補足】最初の 2 レコードはセッション作成時のもの（コミットマーカーを持たない）として 1 バッチにまとめる。
   const batches = [records.slice(0, 2)];
   let pending = [];
   for (const record of records.slice(2)) {
@@ -310,6 +346,8 @@ async function snapshotOf(
     const bytes = Buffer.from(
       batch.map((record) => JSON.stringify(record)).join('\n') + '\n',
     );
+    // 【補足】バッチ末尾のレコードがコミットマーカー。最初のバッチにはマーカーが無いため null とし、
+    // 以下で `??`（null/undefined のときだけ右辺を使う演算子）により session.create 用の既定値を入れる。
     const marker = index === 0 ? null : batch.at(-1)!.managedSession;
     for (const record of batch) {
       if (record.managedSession?.kind === 'activation.changed')
@@ -340,6 +378,8 @@ async function snapshotOf(
         ? latest
         : null,
     });
+    // 【補足】レコード（入れ子のオブジェクト・配列）を明示的なスタックで走査し、リソース参照を集める。
+    // seen で同一バッチ内の重複参照を除外し、referencedRevisions に「そのリソースを参照したリビジョン」を記録する。
     const pending: unknown[] = [...batch];
     const seen = new Set<string>();
     while (pending.length) {
@@ -370,6 +410,7 @@ async function snapshotOf(
       } else pending.push(...Object.values(row));
     }
   }
+  // 【補足】全バッチを連結したジャーナルを本番のスキャナで解析し、コミット済みシーケンスと最終マーカーのダイジェストを得る。
   const scan = scanManagedSessionJournal(
     Buffer.concat(
       batches.map((batch) =>
@@ -407,7 +448,10 @@ async function snapshotOf(
   };
 }
 
+// 【補足】元のレシートがチェックポイントでカバーされているかの観測ロジックを、実セッションの各状態で検証する。
 describe('original receipt checkpoint observation', () => {
+  // 【補足】outcome リソースの referencedRevisions をレシートのリビジョンだけにしても（後続リビジョンで再参照しなくても）、
+  // 既にコミット済みの依存として許容され matched になることを確認する。
   it('permits already committed dependencies without repeating their reference revision', async () => {
     const f = await fixture();
     await f.harness.resolveAwaitRuntime(
@@ -424,6 +468,12 @@ describe('original receipt checkpoint observation', () => {
     ).toMatchObject({ status: 'matched' });
   });
 
+  // 【補足】turn-complete（ターン完了）が実際にコミットされても、その前段に次の状態があれば unresolved になることを確認する。
+  // - unconsumed: 結果を消費（consume）しないままターン完了した。
+  // - pending-batch: 同じバッチに未開始の別ツール呼び出しを含むチェックポイントを差し込んだ。
+  // - later-intent / later-consume: レシートより後に別の tool.intent が記録された（チェックポイントに表現されない作業）。
+  // いずれもハーネス自体は runnable のままだが、検査側は「カバー済み」と認めてはいけない。
+  // it.each は配列の各要素でテストを繰り返す（JUnit の @ParameterizedTest に相当）。
   it.each(['unconsumed', 'pending-batch', 'later-intent', 'later-consume'])(
     'refuses a real turn-complete with %s predecessor',
     async (state) => {
@@ -432,6 +482,7 @@ describe('original receipt checkpoint observation', () => {
         f.receipt.executionCallId,
         f.receipt.outcomeRef,
       );
+      // 【補足】結果を消費・決着させた後、2 件目（未開始）のツールを含む状態でチェックポイントを上書きコミットする。
       if (state === 'pending-batch') {
         await f.harness.consumeRuntimeResults();
         await f.harness.settleConsumedRuntimeContinuation();
@@ -469,6 +520,8 @@ describe('original receipt checkpoint observation', () => {
           { class: 'harness', activation: f.session.activation },
         );
       }
+      // 【補足】レシート後に別の tool.intent を追記する。later-consume ではその後の consume / settle の各段階でも
+      // unresolved（checkpoint_unrepresented_tool_work）であることを途中で確かめる。
       if (state === 'later-intent' || state === 'later-consume') {
         if (state === 'later-intent') {
           await f.harness.consumeRuntimeResults();
@@ -529,6 +582,7 @@ describe('original receipt checkpoint observation', () => {
           });
         }
       }
+      // 【補足】ここから全ケース共通: ターン結果本体を公開し、turn_complete 境界のチェックポイントをコミットする。
       const resultRef = await f.resources.publish(
         'managed-turn-result',
         turnResultBody(),
@@ -563,6 +617,7 @@ describe('original receipt checkpoint observation', () => {
         },
         { class: 'harness', activation: f.session.activation },
       );
+      // 【補足】ハーネスとしては次ターンを実行可能（runnable）だが、それでもカバレッジ検査は unresolved であるべき、という対比。
       expect(await f.session.authority.harnessRunAuthorization()).toMatchObject(
         { status: 'runnable' },
       );
@@ -576,8 +631,13 @@ describe('original receipt checkpoint observation', () => {
       });
     },
   );
+  // 【補足】レシートだけ記録されチェックポイントがまだ反映していない期間（receipt-only window）は receipt_not_covered で拒否し、
+  // resolveAwaitRuntime() 後（results_ready フェーズ）は matched になることを確認する。
+  // あわせて、検査がスナップショットを変更せず、ライター（acquireWriter）も取得せず、
+  // 読み取り専用スナップショットへの書き込み（seal / publish）が 'cannot write' で失敗することを検証する。
   it('rejects the real receipt-only window and matches original results_ready without writer acquisition', async () => {
     const f = await fixture();
+    // 【補足】vi.spyOn で静的メソッドを監視し、検査中に書き込みリースを取りに行かないことを後で確認する。
     const acquire = vi.spyOn(LocalManagedSessionAuthority, 'acquireWriter');
     const stale = await f.snapshot();
     expect(await inspectOriginalReceiptCheckpointCoverage(stale)).toEqual({
@@ -611,6 +671,7 @@ describe('original receipt checkpoint observation', () => {
     ).rejects.toThrow('cannot write');
   });
 
+  // 【補足】2 件のツール呼び出しを含むバッチで 1 件だけ結果が揃った状態では、バッチ未完了として unresolved になる。
   it('rejects an unfinished real batch after one receipt is covered', async () => {
     const f = await fixture(true);
     await f.harness.resolveAwaitRuntime(
@@ -622,6 +683,9 @@ describe('original receipt checkpoint observation', () => {
     ).toMatchObject({ status: 'unresolved' });
   });
 
+  // 【補足】結果を consume・settle した後なら turn_settled フェーズで matched になり、
+  // さらにターン完了をアトミックにコミットした後も before_model フェーズで matched になることを確認する。
+  // coveredSequence はカバー済みのシーケンス、committedSequence はターン完了の 2 イベント分進んだ値になる。
   it('requires consumption evidence before accepting atomic turn-complete companions', async () => {
     const f = await fixture();
     await f.harness.resolveAwaitRuntime(
@@ -678,6 +742,11 @@ describe('original receipt checkpoint observation', () => {
     });
   });
 
+  // 【補足】スナップショットを 1 箇所だけ改ざんする関数の一覧。どれか 1 つでも不整合があれば
+  // 検査は unresolved を返すべき（スナップショットの完全性チェック）。
+  // 例: トランザクションの欠落（truncated）、リビジョン番号のずれ、リソースの欠落・バイト改変、
+  // チェックポイントポインタの差し替え、復旧状態 BLOCKED、圧縮済み、バインディングやアクティベーションの不一致など。
+  // `Awaited<ReturnType<typeof snapshotOf>>` は「snapshotOf の戻り値（Promise を外した型）」を表す型演算。
   const mutations = {
     truncated: (s: Awaited<ReturnType<typeof snapshotOf>>) =>
       s.transactions.pop(),
@@ -713,6 +782,7 @@ describe('original receipt checkpoint observation', () => {
         reference: { ...s.original.binding.reference, callId: 'java-binding' },
       }),
   };
+  // 【補足】各改ざんについて unresolved になること、および検査がスナップショットを書き換えないこと（JSON 比較）を確認する。
   it.each(Object.entries(mutations))(
     'refuses %s without modifying the snapshot',
     async (_name, mutate) => {

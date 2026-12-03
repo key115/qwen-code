@@ -26,6 +26,18 @@ import {
 import { downloadFile, verifySHA256 } from './update/manifest.js';
 import type { ManifestFile } from './update/updateTypes.js';
 
+// 【補足】このファイルの役割: ネイティブ版（単体実行ファイル）の install / update / rollback /
+// cleanup を実行する、製品に依存しない共通サービス。
+// - 「どのバージョンを入れるか」は ReleasePolicy（Qwen 版は qwen/releasePolicy.ts）が決め、
+//   このサービスは「ダウンロード → SHA256 検証 → 展開 → 配置 → 起動用エントリーの切り替え」を行う。
+// - ファイル操作の実体は nativeVersionStore.ts（createNativeVersionStore）に委ねる。
+// - 主な呼び出し元: qwen/operations.ts の service()（createNativeInstallation を呼ぶ）。
+//   packages/harness/cli/installation.ts からパッケージ外にも公開されている。
+// - 進捗は deps.events に NativeEvent（stage と start/success/failure）として通知する。
+//   手動更新の表示は manualUpdateProgress.ts がこのイベントを使う。
+// - 排他制御（ロック）は呼び出し元が担当する（qwen/operations.ts の withLock()）。
+
+// 【補足】NativeOperation / NativeStage などは文字列リテラルのユニオン型（Java の enum 相当）。
 export type NativeOperation = 'install' | 'update' | 'rollback';
 export type NativeStage =
   | 'manifest'
@@ -41,6 +53,15 @@ export type NativeStage =
   | 'temp';
 export type NativeBinarySource = 'installed' | 'bootstrap' | 'download';
 
+// 【補足】ReleasePolicy.resolve() が返す「選んだリリース」。
+// - version: 導入するバージョン。
+// - getArtifact(): マニフェスト上の実行ファイル情報（URL・SHA256）を返す。必要になるまで
+//   呼ばれないので、ローカルに既にある版へのロールバックではネットワークに触れずに済む。
+// - reuseLocal: ローカルに同じ版があれば再ダウンロードせず再利用してよいか（--force で false）。
+// - privateUrl / guard: 非公開 URL の候補成果物を扱う場合の追加の安全策（リダイレクト禁止、
+//   ダウンロード中の権限確認など）。Qwen 版のポリシーは設定しない。
+// - record.beforeActivate(): 起動用エントリーを切り替える直前のフック。
+// readonly は Java の final フィールドに近い（再代入を型で禁止する）。
 export interface NativeReleaseSelection {
   readonly version: string;
   getArtifact(): Promise<ManifestFile>;
@@ -56,6 +77,10 @@ export interface NativeReleaseSelection {
 
 /** Product selection may return a lazy artifact so rollback can remain offline. */
 // ロールバックをオフラインで行えるよう、製品側の選択処理は必要時に取得する成果物を返せる。
+//
+// 【補足】resolve(): 操作の種類（と直前の更新履歴）から導入するリリースを決める。
+// allows(): 対象バージョンがこの製品の許可範囲か。サービスは配置や切り替えの直前に
+// 何度も呼び直し（assertAllowed）、範囲外なら例外で中止する。
 export interface ReleasePolicy {
   resolve(
     operation: NativeOperation,
@@ -64,11 +89,15 @@ export interface ReleasePolicy {
   allows(version: string, operation: NativeOperation): boolean;
 }
 
+// 【補足】直前の更新（fromVersion → toVersion）の記録。binDir/previous-update.json に保存し、
+// `qwen rollback`（--to なし）で「1 つ前の版」に戻すために使う。
 interface PreviousUpdate {
   readonly fromVersion: string;
   readonly toVersion: string;
 }
 
+// 【補足】進捗イベント。stage（段階）と phase（開始・成功・失敗）は必須で、それ以外の
+// 所要時間やバイト数などは段階に応じて任意に付く。
 export interface NativeEvent {
   readonly stage: NativeStage;
   readonly phase: 'start' | 'success' | 'failure';
@@ -90,6 +119,10 @@ export interface NativeInstallationResult {
   readonly reused: boolean;
 }
 
+// 【補足】sourceMarker はインストール元を示す文字列（Qwen 版は 'curl-bash'）で、
+// binDir/.<binaryName>-install-resource に書き込まれる。
+// bootstrap は「今動いている実行ファイル自身」をそのまま配置に使うための仕組みで、
+// バージョンが一致すればダウンロードを省ける（qwen/operations.ts の install() を参照）。
 export interface NativeInstallOptions {
   readonly sourceMarker: string;
   /** Installer-verified bootstrap; evaluated only when installed-version reuse did not apply. */
@@ -99,6 +132,8 @@ export interface NativeInstallOptions {
   >;
 }
 
+// 【補足】サービスに注入する依存（DI）。paths は配置先、keepVersions は残す旧版の数、
+// policy はリリース選択、events は進捗通知の受け口（任意）。
 export interface NativeInstallationDependencies {
   readonly paths: NativePaths;
   readonly keepVersions: number;
@@ -120,6 +155,10 @@ export interface NativeInstallationService {
 export function createNativeInstallation(
   deps: NativeInstallationDependencies,
 ): NativeInstallationService {
+  // 【補足】Java のクラスの代わりに、クロージャ（関数内関数が外側の変数 store / deps を
+  // 捕捉する）で状態を持つファクトリー関数。最後に公開メソッドだけを持つオブジェクトを返す。
+  // emit は deps.events が未指定なら何もしない（?. のオプショナル呼び出し）。
+  // targetPath は版ごとの配置先（例: ~/.qwen/bin/qwen/qwen-1.2.3、Windows は .exe 付き）。
   const store = createNativeVersionStore(deps.paths);
   const historyPath = join(deps.paths.binDir, 'previous-update.json');
   const emit = (
@@ -133,6 +172,8 @@ export function createNativeInstallation(
       `${deps.paths.binaryName}-${version}${process.platform === 'win32' ? '.exe' : ''}`,
     );
 
+  // 【補足】ポリシーの許可範囲と guard の権限を確認し、外れていれば例外で処理を止める。
+  // 選択直後だけでなく、ダウンロード前・切り替え直前など副作用の手前で繰り返し呼ばれる。
   function assertAllowed(
     selection: NativeReleaseSelection,
     operation: NativeOperation,
@@ -159,6 +200,8 @@ export function createNativeInstallation(
     await rm(historyPath, { force: true }).catch(() => {});
   }
 
+  // 【補足】previous-update.json を読み、記録の toVersion が現在有効な版と一致する場合だけ返す。
+  // 一致しなければ（その後に別の更新やロールバックがあった等）古い記録とみなし undefined。
   async function readPreviousUpdate(
     activeVersion?: string,
   ): Promise<PreviousUpdate | undefined> {
@@ -180,6 +223,12 @@ export function createNativeInstallation(
     return undefined;
   }
 
+  // 【補足】更新時の切り替え処理。
+  // 1. 切り替え前の有効版（previous）を控え、起動用エントリーを新しい実行ファイルへ向ける。
+  // 2. 同じ版への切り替えなら既存の履歴を保ち、その fromVersion を返す。
+  // 3. 別の版なら履歴を消し、previous がローカルに残っていれば {from, to} を一時ファイル経由で
+  //    原子的に書き込む（rename による置き換え）。
+  // 戻り値の版は cleanupOldVersions() で削除対象から外す（ロールバック先を残すため）。
   async function activateUpdate(
     selection: NativeReleaseSelection,
     binaryPath: string,
@@ -211,6 +260,10 @@ export function createNativeInstallation(
       await rm(temporary, { force: true }).catch(() => {});
     }
   }
+  // 【補足】1 つの段階を実行し、前後に start / success / failure のイベントを出す共通ラッパー。
+  // ジェネリクス <T> で run() の戻り値の型をそのまま返す（Java の <T> T stage(...) と同様）。
+  // resultFacts は成功時の結果からバイト数などの追加情報を作る任意の関数。
+  // 失敗時はイベントを出したうえで例外をそのまま投げ直す。
   async function stage<T>(
     name: NativeStage,
     run: () => Promise<T>,
@@ -251,6 +304,14 @@ export function createNativeInstallation(
 
   /** Own temporary resources even when checksum, extraction or activation fails. */
   // チェックサム検証、展開、有効化のいずれに失敗した場合も、一時リソースの後片付けを担う。
+  //
+  // 【補足】成果物の取得から展開までを行い、展開した実行ファイルのパスを consume に渡す。
+  // 手順: getArtifact() → 権限確認 → ダウンロード（OS の一時ディレクトリへ）→ SHA256 検証 →
+  // 展開 → consume(binary)。finally で一時ファイルを必ず削除する（install が成功した場合だけ
+  // 'temp' 段階のイベント付きで削除する）。
+  // ダウンロードの呼び分け: privateUrl なら識別確認付きで呼ぶ。それ以外の 2 通り
+  // （options に undefined を渡す / 省略する）は JavaScript では同じ意味になる。
+  // 成功時のバイト数は、update では stat()（ファイルが無ければ例外）、他は size()（無ければ 0）で測る。
   async function withArtifact<T>(
     selection: NativeReleaseSelection,
     operation: NativeOperation,
@@ -301,6 +362,14 @@ export function createNativeInstallation(
     }
   }
 
+  // 【補足】install の流れ:
+  // A) reuseLocal かつ対象版の実行ファイルが既にある → リンクを張り直し、マーカーと
+  //    version.txt を書いて終了（reused: true。ダウンロードもクリーンアップもしない）。
+  // B) それ以外 → bootstrap（実行中の自分自身）の版が一致すればそれを、一致しなければ
+  //    ダウンロードした成果物を place() で配置する。place() は
+  //    配置（install）→ マーカー書き込み（marker）→ version.txt → 切り替え（link）の順。
+  //    store.updateLink() は内部でもシンボリックリンク失敗時にコピーへ切り替えるが、それも
+  //    失敗して例外になった場合は、ここで改めてコピーを試し method を 'copy' として報告する。
   async function install(
     options: NativeInstallOptions,
   ): Promise<NativeInstallationResult> {
@@ -372,6 +441,10 @@ export function createNativeInstallation(
       : withArtifact(selection, 'install', place);
   }
 
+  // 【補足】update の流れ: 対象版がローカルにあれば切り替えだけ行う。なければ
+  // withArtifact でダウンロード・検証・展開し、配置 → activateUpdate で切り替え →
+  // 実行中バイナリのディレクトリからインストール元マーカーを引き継ぎ → 古い版を削除する。
+  // 古い版の削除では、新しい版と直前の版（ロールバック先）を残す。
   async function update(): Promise<NativeInstallationResult> {
     await store.ensureDirectories();
     const selection = await select('update');
@@ -410,6 +483,11 @@ export function createNativeInstallation(
     });
   }
 
+  // 【補足】rollback の 2 つのモード:
+  // - previous: true（`qwen rollback` で --to なし）: previous-update.json の fromVersion に戻す。
+  //   履歴がない・ポリシー外・ローカルにその版がない場合は、ネットワークを使わずにエラーにする。
+  // - バージョン指定（--to）: ローカルにあれば切り替え、なければダウンロードして配置する。
+  // どちらも成功したら履歴を消す（同じ履歴で二重に戻らないように）。
   async function rollback(options?: {
     previous?: boolean;
   }): Promise<NativeInstallationResult> {
@@ -449,6 +527,12 @@ export function createNativeInstallation(
     });
   }
 
+  // 【補足】install 後の後片付け（qwen/operations.ts の install() が再利用でなかった場合に呼ぶ）。
+  // 1. 'cleanup' 段階: keepVersions を超える古い版を削除し、削除数・残存数をイベントで報告する。
+  // 2. 'stale' 段階: 途中で残った一時ファイル（名前に .tmp. を含む）や、名前が .old. で始まる
+  //    ファイルを可能な範囲で削除する（失敗は無視）。
+  //    なお nativeVersionStore.ts の removeOrRename() が Windows で作る `<名前>.old.<時刻>` は
+  //    「.old. で始まる」条件には一致しない。
   async function cleanup(version: string): Promise<void> {
     if (!deps.policy.allows(version, 'install'))
       throw new Error(

@@ -1,3 +1,14 @@
+// 【補足】このファイルの役割: Live Host（Electron のメインプロセス）とデーモン（qwen-live / qwen serve）との
+// WebSocket 接続（/live/host）を管理する LiveDaemonConnection を定義する。
+// - src/main/index.ts で new LiveDaemonConnection(app.getVersion(), callbacks) として 1 つだけ作られる。
+// - discovery.ts の DiscoveryMonitor でディスカバリーファイルを監視し、デーモンの URL・トークンが変わるたびに接続し直す。
+// - 接続後は host.hello → host.welcome のハンドシェイクを行い、以降はテキストフレーム（JSON の制御メッセージ）と
+//   バイナリフレーム（音声 PCM）をやり取りする。メッセージ形式と上限値は src/shared/protocol.ts に定義されている。
+// - デーモン側の相手は packages/cli/src/serve/live/live-host-coordinator.ts（または packages/qwen-live の同名ファイル）。
+// 重要な概念:
+// - epoch: デーモンが採番する通話の世代番号。古い epoch の音声・映像・要求は破棄する
+// - welcomed: welcome を受け取りハンドシェイクが完了したか。完了前は hello 以外を送らない
+// - 状態は ConnectionSnapshot として onSnapshot コールバックで index.ts へ通知される
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   isLiveLanguage,
@@ -54,11 +65,16 @@ import {
 } from './discovery.ts';
 import { BoundedReconnectPolicy } from './reconnect-policy.ts';
 
+// 【補足】HANDSHAKE_TIMEOUT_MS: 接続から welcome 受信までの上限。DEFAULT_HEARTBEAT_INTERVAL_MS: welcome で間隔を受け取るまでの既定値。
+// EXHAUSTED_RETRY_DELAY_MS: 再接続ポリシーの試行回数を使い切った後、改めて接続を試みるまでの待ち時間。
+// QUIT_TIMEOUT_MS: 終了要求（/live/quit や stop アクション）の応答待ちの上限。
 const HANDSHAKE_TIMEOUT_MS = 5_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 5_000;
 const EXHAUSTED_RETRY_DELAY_MS = 30_000;
 const QUIT_TIMEOUT_MS = 75_000;
 
+// 【補足】接続の段階。disconnected（未接続）→ connecting（接続中）→ ready（welcome 受信済み）。
+// incompatible はプロトコルバージョン不一致、error はディスカバリー不正・認証失敗・再接続断念など。
 export type ConnectionPhase =
   | 'disconnected'
   | 'connecting'
@@ -66,6 +82,8 @@ export type ConnectionPhase =
   | 'incompatible'
   | 'error';
 
+// 【補足】index.ts（UI・トレイ・権限処理）へ通知する接続状態のスナップショット。
+// *V1 の項目はデーモンが対応している拡張機能（welcome で通知される）とその状態。instanceId はデーモンのインスタンスノンス。
 export type ConnectionSnapshot = {
   phase: ConnectionPhase;
   error?: string;
@@ -81,11 +99,15 @@ export type ConnectionSnapshot = {
   status?: LiveStatus;
 };
 
+// 【補足】Host 側の準備状態（macOS の権限と自己診断結果）。hello や visual_settings でデーモンへ送る。
 export type HostReadiness = {
   permissions: HostPermissions;
   selfChecks: HostSelfChecks;
 };
 
+// 【補足】制御メッセージを送ってよいかの判定。ソケットが開いていて、hello 以外はハンドシェイク完了後であり、
+// 送信バッファ（bufferedAmount）が上限以下であること。バッファ超過時は送らずに捨てて、メモリが溜まり続けるのを防ぐ。
+// `Parameters<typeof f>[0]` は関数 f の第 1 引数の型を取り出す型演算。
 export function canSendHostControlMessage(
   message: Parameters<typeof encodeHostControlMessage>[0],
   socketOpen: boolean,
@@ -99,6 +121,9 @@ export function canSendHostControlMessage(
   );
 }
 
+// 【補足】index.ts が渡すコールバック群。デーモンからの受信内容（スナップショット、音声、再生終了、出力クリア、
+// サブエージェント）の通知と、デーモンから依頼される処理（ショートカット変更、映像キャプチャ）の実行を担う。
+// `?:` 付きは任意（未指定なら対応する要求に失敗を返す）。
 type ConnectionCallbacks = {
   getReadiness: () => HostReadiness;
   onSnapshot: (snapshot: ConnectionSnapshot) => void;
@@ -128,12 +153,19 @@ type ConnectionCallbacks = {
   }>;
 };
 
+// 【補足】キャプチャ失敗時にデーモンへ返すエラーメッセージの最大文字数。
 const MAX_VISUAL_CAPTURE_ERROR_CHARS = 1_024;
 
+// 【補足】captureVisual コールバックが返す Promise の中身の型を取り出したもの
+// （NonNullable で undefined を除き、ReturnType で戻り値型、Awaited で Promise を剥がす）。
 type VisualCapture = Awaited<
   ReturnType<NonNullable<ConnectionCallbacks['captureVisual']>>
 >;
 
+// 【補足】キャプチャ結果をデーモンへ返す host.visual_capture_result メッセージを作る。
+// 画面（screen）ならアプリ名・ウィンドウタイトル・アクセシビリティテキストを含め、カメラなら画像のみ。
+// JSON にしたときに MAX_CONTROL_FRAME_BYTES を超える場合は、アクセシビリティテキストを二分探索で
+// 収まる最大の長さまで切り詰める。テキストを空にしても収まらなければ（画像が大きすぎる）エラーにする。
 function visualCaptureResultMessage(
   requestId: string,
   result: VisualCapture,
@@ -189,6 +221,7 @@ function visualCaptureResultMessage(
   return bounded;
 }
 
+// 【補足】ws ライブラリの受信データ（Buffer / ArrayBuffer / 分割フレームの Buffer 配列）を 1 つの Buffer にまとめる。
 function rawDataToBuffer(data: RawData): Buffer {
   if (Buffer.isBuffer(data)) return data;
   if (data instanceof ArrayBuffer) return Buffer.from(data);
@@ -196,6 +229,15 @@ function rawDataToBuffer(data: RawData): Buffer {
   throw new Error('Unsupported WebSocket frame representation');
 }
 
+// 【補足】デーモンとの接続を 1 本だけ保持し、接続・再接続・ハンドシェイク・ハートビート・各種要求応答を管理するクラス。
+// 主なフィールド:
+// - hostInstanceNonce: この Host プロセス固有の乱数。hello で送り、デーモンが Host のインスタンスを識別する
+// - currentRecord / currentSignature: 現在の接続先（ディスカバリー情報）とその要約
+// - socket: 現在の WebSocket。各イベントハンドラーは `socket !== this.socket` で古いソケットのイベントを無視する
+// - intentionalClose: 自分から閉じた（再接続不要な）切断かどうか
+// - pendingLanguageRequest / pendingMemoryRequest: 応答待ちの要求（同時に 1 件まで。requestId で応答と対応付ける）
+// - pendingVisualSelection: デーモンへ送ったが、まだ host.state で反映が確認できていない映像入力の設定
+// - shutdownTarget / quitTarget: デーモンが停止 API（daemonShutdownV1）に対応している場合の、終了要求の送り先
 export class LiveDaemonConnection {
   private readonly hostInstanceNonce = randomBytes(24).toString('base64url');
   private readonly reconnectPolicy: BoundedReconnectPolicy;
@@ -262,11 +304,13 @@ export class LiveDaemonConnection {
     });
   }
 
+  // 【補足】ディスカバリーファイルの監視を開始する（見つかれば handleDiscovery 経由で接続する）。終了要求後は何もしない。
   start(): void {
     if (this.quitRequested) return;
     this.discovery.start();
   }
 
+  // 【補足】監視・再接続を止めてソケットを閉じる。終了要求の処理中でなければ disconnected を通知する。
   stop(): void {
     this.discovery.stop();
     this.cancelReconnect();
@@ -277,6 +321,11 @@ export class LiveDaemonConnection {
     }
   }
 
+  // 【補足】Host の終了時にデーモン側の Live も止めるよう依頼する（index.ts のアプリ終了処理から呼ばれる）。
+  // 1. 二重呼び出しなら同じ Promise を返す
+  // 2. 監視・再接続・ハートビートを止め、以降の自動再接続を禁止する（quitRequested）
+  // 3. quitConnection で停止を依頼し、成功したらソケットを閉じる
+  // 4. 失敗したら quitPromise を消して再試行できるようにし、エラー状態を通知して例外を投げ直す
   requestQuit(): Promise<void> {
     if (this.quitPromise) return this.quitPromise;
     const socket =
@@ -308,6 +357,7 @@ export class LiveDaemonConnection {
     return this.quitPromise;
   }
 
+  // 【補足】process.kill(pid, 0) はシグナルを送らずにプロセスの存在だけを確かめる。ESRCH（該当プロセスなし）なら終了済み。
   private isShutdownProcessGone(target: LiveDiscoveryRecord): boolean {
     try {
       process.kill(target.pid, 0);
@@ -317,6 +367,12 @@ export class LiveDaemonConnection {
     }
   }
 
+  // 【補足】デーモンへ停止を依頼する。
+  // - 停止 API に対応したデーモン（target あり）: HTTP POST /live/quit にトークンとノンスを付けて送り、
+  //   応答の { stopped: true, instanceNonce } が自分の接続先と一致することを確認する。
+  //   接続拒否（ECONNREFUSED）でプロセスも既に存在しなければ、停止済みとして成功扱いにする
+  // - 非対応のデーモン: WebSocket で host.action（stop）を送り、送信完了を待つ
+  // redirect: 'error' はリダイレクトで別ホストへトークンを送らないため、AbortSignal.timeout は応答待ちの上限。
   private async quitConnection(
     socket: WebSocket | undefined,
     target: LiveDiscoveryRecord | undefined,
@@ -394,6 +450,7 @@ export class LiveDaemonConnection {
     });
   }
 
+  // 【補足】権限などの準備状態が変わったときに index.ts から呼ばれ、新しい状態を hello で伝えるため正常に閉じて接続し直す。
   reconnectNow(): void {
     if (this.quitRequested) return;
     this.reconnectPolicy.reset();
@@ -403,6 +460,7 @@ export class LiveDaemonConnection {
     this.connect(this.currentRecord);
   }
 
+  // 【補足】送信失敗などで接続が壊れている疑いがあるとき用。close ハンドシェイクを待たず terminate() で即座に切断して再接続する。
   forceReconnectNow(): void {
     if (this.quitRequested) return;
     this.reconnectPolicy.reset();
@@ -416,6 +474,13 @@ export class LiveDaemonConnection {
     return this.sendControl(action);
   }
 
+  // 【補足】サブエージェント（バックグラウンドのエージェントタスク）の一覧取得・停止・権限承認などを
+  // HTTP POST /live/subagents でデーモンへ依頼する（サブエージェント窓から呼ばれる）。
+  // - expectedInstance: 要求を出した時点のデーモンのインスタンス。異なれば stale_instance（古い画面からの要求）
+  // - current(): 要求中に接続先やソケットが変わっていないかの確認。応答受信前後で何度もチェックする
+  // - 応答本文はストリームで読み、MAX_SUBAGENTS_CONTROL_BYTES を超えたら打ち切る（巨大な応答でメモリを使い切らないため）
+  // - 応答の内容が要求と対応しているか（list なら page、stop なら同じ taskId、承認なら同じ requestHandle と結果）を検証する
+  // 失敗は例外ではなく { type: 'error', code } で返す。
   async requestSubagents(
     request: SubagentsControlRequest,
     expectedInstance: string,
@@ -510,6 +575,10 @@ export class LiveDaemonConnection {
     }
   }
 
+  // 【補足】Live のメモリ（会話の記憶・モデル設定など）の操作を WebSocket の host.memory_action で依頼し、
+  // 対応する host.memory_result を Promise で待つ（30 秒でタイムアウト）。
+  // 同時に 1 件だけ受け付け、通話中（memory.locked）は select / create / set_model を拒否する。
+  // Promise の resolve/reject を pendingMemoryRequest に保存しておき、メッセージ受信時に呼ぶ（Java の CompletableFuture に近い）。
   requestMemoryAction(action: MemoryAction): Promise<MemoryState> {
     const parsed = parseMemoryAction(action);
     if (!parsed)
@@ -564,6 +633,7 @@ export class LiveDaemonConnection {
     });
   }
 
+  // 【補足】UI 言語の変更を host.language_action で依頼し、host.language_result を待つ。構造は requestMemoryAction と同じ。
   requestLanguage(language: LiveLanguage): Promise<LiveLanguage> {
     if (!isLiveLanguage(language))
       return Promise.reject(new Error(liveMessage('host.language.invalid')));
@@ -611,6 +681,8 @@ export class LiveDaemonConnection {
     });
   }
 
+  // 【補足】マイクの PCM16 フレームを epoch 付きのバイナリフレームにしてデーモンへ送る（index.ts の 'live:audio:input' 処理から）。
+  // 現在の epoch と一致しない（古い通話の）音声や、送信バッファが溢れそうなときは送らず false を返す。
   sendAudio(frame: Uint8Array, epoch: number): boolean {
     const socket = this.socket;
     const encoded = encodeInputAudioFrame(epoch, frame);
@@ -630,6 +702,8 @@ export class LiveDaemonConnection {
     return true;
   }
 
+  // 【補足】画面/カメラの静止画（base64）を host.visual_frame で送る。画面の場合は displayCaptureV1 対応のデーモンにだけ、
+  // 具体的なディスプレイ ID（'primary' ではない UUID）付きで送る。カメラの場合は displayId を付けない。
   sendVisualFrame(
     source: VisualSource,
     image: string,
@@ -666,6 +740,9 @@ export class LiveDaemonConnection {
     }
   }
 
+  // 【補足】映像入力の設定（ソース・モード・ディスプレイ）の変更を host.visual_settings でデーモンへ送る。
+  // 未確定の変更（pendingVisualSelection）があればそれを基準に差分を重ね、現在の権限・Appshot 可否も一緒に送る。
+  // 送れたら pendingVisualSelection に記録し、以前の設定エラー表示を消す。`Partial<Pick<...>>` は一部の項目だけを持つ型。
   sendVisualSettings(
     update: Partial<Pick<VisualInput, 'source' | 'mode' | 'screenDisplayId'>>,
     epoch: number,
@@ -728,6 +805,7 @@ export class LiveDaemonConnection {
     return this.epoch;
   }
 
+  // 【補足】権限承認待ちのセッションを WebShell で開くための URL（トークン付き）を作る。
   getWebShellSessionUrl(
     target: NonNullable<LiveStatus['pendingPermission']>,
   ): string | undefined {
@@ -736,6 +814,7 @@ export class LiveDaemonConnection {
       : undefined;
   }
 
+  // 【補足】接続が ready のときだけ、デーモンが通知した設定ファイル（config.json）のパスを返す。
   getConfigFilePath(): string | undefined {
     if (
       this.quitRequested ||
@@ -747,6 +826,10 @@ export class LiveDaemonConnection {
     return this.currentRecord?.configPath;
   }
 
+  // 【補足】DiscoveryMonitor から結果が届いたときの処理。
+  // - ready 以外: 接続先を忘れてソケットを閉じ、missing なら disconnected、invalid なら error（理由付き）を通知する
+  // - ready で内容が同じかつ接続中: 何もしない
+  // - ready で内容が変わった: 停止先が別インスタンスになったら shutdownTarget を捨て、再接続ポリシーをリセットして接続し直す
   private handleDiscovery(result: DiscoveryResult): void {
     if (this.quitRequested) return;
     if (result.kind !== 'ready') {
@@ -778,6 +861,10 @@ export class LiveDaemonConnection {
     this.connect(result.record);
   }
 
+  // 【補足】WebSocket 接続を張り、各イベントハンドラーを登録する。
+  // - 接続ヘッダーにデーモンのインスタンスノンスとトークン（Bearer）を付ける
+  // - maxPayload で受信フレームの上限を制御メッセージ・音声フレームの大きい方に制限し、圧縮（perMessageDeflate）は使わない
+  // 各ハンドラーは先頭で `socket !== this.socket` を確認し、置き換え済みの古いソケットのイベントを無視する。
   private connect(record: LiveDiscoveryRecord): void {
     if (this.socket || this.quitRequested) return;
     this.capabilities = undefined;
@@ -803,6 +890,8 @@ export class LiveDaemonConnection {
     this.intentionalClose = false;
     this.welcomed = false;
 
+    // 【補足】接続できたら host.hello で Host の情報（プロトコルバージョン、バージョン、バンドル ID、インスタンスノンス、
+    // 対応機能、権限、自己診断）を送り、HANDSHAKE_TIMEOUT_MS 以内に welcome が来なければ 4008 で閉じる。
     socket.on('open', () => {
       if (socket !== this.socket) return;
       const readiness = this.callbacks.getReadiness();
@@ -824,6 +913,9 @@ export class LiveDaemonConnection {
       this.handshakeTimer.unref();
     });
 
+    // 【補足】受信処理。バイナリは応答音声（welcome 前なら不正）、テキストは JSON の制御メッセージ。
+    // サイズ超過・解析失敗・welcome 前の welcome 以外のメッセージはプロトコル違反として切断する
+    // （1002 = protocol error、1009 = message too big。WebSocket の標準クローズコード）。
     socket.on('message', (data, isBinary) => {
       if (socket !== this.socket || this.quitRequested) return;
       if (isBinary) {
@@ -857,6 +949,8 @@ export class LiveDaemonConnection {
       }
 
       switch (message.type) {
+        // 【補足】ハンドシェイク完了。プロトコルバージョンとデーモンのノンス（ディスカバリーファイルの値と一致するか）を検証し、
+        // 不一致なら再接続しない切断（intentionalClose）にする。一致すれば epoch・対応機能・各種状態を保存して ready を通知する。
         case 'host.welcome':
           if (message.protocolVersion !== LIVE_PROTOCOL_VERSION) {
             this.intentionalClose = true;
@@ -909,6 +1003,9 @@ export class LiveDaemonConnection {
             status: message.status,
           });
           break;
+        // 【補足】通話状態の更新。古い epoch は無視し、epoch が変わったら応答待ちの言語・メモリ要求を失敗させ、
+        // 新しい通話なら再生中の音声を消す（onClearOutput）。サブエージェント情報は revision が新しいときだけ採用し、
+        // 送った映像設定が反映された（または epoch が変わった）ら pendingVisualSelection を消す。
         case 'host.state':
           if (message.epoch < this.epoch) break;
           if (
@@ -971,6 +1068,7 @@ export class LiveDaemonConnection {
             status: message.status,
           });
           break;
+        // 【補足】サブエージェント情報の差分更新。revision が今より新しいときだけ反映してサブエージェント窓へ通知する。
         case 'host.subagents': {
           if (
             !this.subagentsV1 ||
@@ -982,6 +1080,7 @@ export class LiveDaemonConnection {
           this.callbacks.onSubagents?.(this.subagentsV1);
           break;
         }
+        // 【補足】言語変更の応答。requestId が応答待ちの要求と一致するときだけ処理し、要求と異なる言語が返ったら失敗にする。
         case 'host.language_result': {
           const pending = this.pendingLanguageRequest;
           if (!pending || pending.requestId !== message.requestId) break;
@@ -1004,6 +1103,7 @@ export class LiveDaemonConnection {
           else pending.reject(new Error(message.error));
           break;
         }
+        // 【補足】メモリ操作の応答。requestId が一致すれば最新のメモリ状態を反映して Promise を解決する。
         case 'host.memory_result': {
           const pending = this.pendingMemoryRequest;
           if (!pending || pending.requestId !== message.requestId) break;
@@ -1017,6 +1117,7 @@ export class LiveDaemonConnection {
           else pending.reject(new Error(message.error));
           break;
         }
+        // 【補足】ハートビート。ping を受けるたびにタイムアウトを延長し、pong を返す。
         case 'host.ping':
           this.armHeartbeat(this.heartbeatIntervalMs);
           this.sendControl({ type: 'host.pong', pingId: message.pingId });
@@ -1037,6 +1138,8 @@ export class LiveDaemonConnection {
             });
           }
           break;
+        // 【補足】デーモン（WebShell の設定）からのショートカット変更依頼。index.ts の setShortcut で登録し、結果を返す。
+        // デーモンへ返すエラー文言は英語（'en'）に固定する。
         case 'host.set_shortcut': {
           const result = this.callbacks.setShortcut?.(message.shortcut) ?? {
             success: false,
@@ -1053,6 +1156,7 @@ export class LiveDaemonConnection {
           });
           break;
         }
+        // 【補足】デーモンからのオンデマンドキャプチャ要求。epoch が古ければ即座に失敗を返し、そうでなければ非同期で撮影する。
         case 'host.capture_visual':
           if (message.epoch !== this.epoch) {
             this.sendControl({
@@ -1065,6 +1169,7 @@ export class LiveDaemonConnection {
           }
           void this.captureVisual(message);
           break;
+        // 【補足】デーモンからのエラー通知。映像設定の変更待ちだった場合は、その設定エラーとして UI に表示させる。
         case 'host.error': {
           const visualSettingsError = this.pendingVisualSelection
             ? (message.message ?? message.code)
@@ -1081,11 +1186,16 @@ export class LiveDaemonConnection {
       }
     });
 
+    // 【補足】通信エラー。意図的な切断でなければ error を通知する（再接続は続く close イベント側で行う）。
     socket.on('error', () => {
       if (socket !== this.socket || this.intentionalClose) return;
       this.publish({ phase: 'error', error: 'daemon_connection' });
     });
 
+    // 【補足】切断時の後始末と再接続判断。
+    // - 意図的な切断: 再接続しない（ready だった場合のみ disconnected を通知）
+    // - 4006（プロトコル不一致）/ 4003（ノンス不一致）: デーモン側から拒否されたので再接続しない
+    // - それ以外: disconnected を通知して scheduleReconnect で再接続を予約する
     socket.on('close', (code) => {
       if (socket !== this.socket) return;
       this.socket = undefined;
@@ -1111,6 +1221,9 @@ export class LiveDaemonConnection {
     });
   }
 
+  // 【補足】BoundedReconnectPolicy（reconnect-policy.ts）から次の待ち時間を得て再接続を予約する。
+  // 試行回数を使い切った（undefined）ら daemon_reconnect_exhausted を通知し、長めの待ち時間（既定 30 秒）後にポリシーを
+  // リセットして再挑戦する。タイマーは unref() してアプリ終了を妨げない。
   private scheduleReconnect(): void {
     if (!this.currentRecord || this.reconnectTimer || this.quitRequested)
       return;
@@ -1139,6 +1252,7 @@ export class LiveDaemonConnection {
     this.reconnectTimer.unref();
   }
 
+  // 【補足】制御メッセージを JSON にして送る共通処理。送れなかった場合は false（呼び出し側で失敗扱い）。
   private sendControl(message: HostControlMessage): boolean {
     const socket = this.socket;
     if (
@@ -1157,6 +1271,7 @@ export class LiveDaemonConnection {
     return true;
   }
 
+  // 【補足】応答音声の再生開始・完了をデーモンへ知らせる（デーモンが発話のタイミングを把握するため【推測】）。
   sendPlaybackStarted(epoch: number, outputId: number): boolean {
     return this.sendControl({ type: 'host.playback_started', epoch, outputId });
   }
@@ -1169,6 +1284,12 @@ export class LiveDaemonConnection {
     });
   }
 
+  // 【補足】host.capture_visual 要求を処理する。
+  // 1. コールバック未設定、または display 指定なのにデーモンが displayCaptureV1 非対応なら失敗を返す
+  // 2. index.ts の captureOnDemandVisual に撮影を依頼する
+  // 3. 結果のソースやディスプレイが要求と一致するか確認する
+  // 4. 撮影中に epoch やソケットが変わっていたら結果を捨てる（古い通話へ画像を送らない）
+  // 5. 成功なら visualCaptureResultMessage、失敗なら英語のエラーメッセージ（最大 1024 文字）を返す
   private async captureVisual(
     request: Extract<DaemonControlMessage, { type: 'host.capture_visual' }>,
   ): Promise<void> {
@@ -1249,6 +1370,8 @@ export class LiveDaemonConnection {
     }
   }
 
+  // 【補足】ソケットを正常に閉じる（close ハンドシェイクを行う）。拡張機能の状態をリセットし、
+  // 応答待ちの言語・メモリ要求を「切断」エラーで失敗させる。intentionalClose を立てて再接続させない。
   private closeSocket(code: number, reason: string): void {
     this.displayCaptureV1 = undefined;
     this.subagentsV1 = undefined;
@@ -1273,6 +1396,7 @@ export class LiveDaemonConnection {
     socket.close(code, reason);
   }
 
+  // 【補足】closeSocket と同じ後始末をした上で、close ハンドシェイクを待たずに terminate() で強制切断する。
   private terminateSocket(): void {
     this.displayCaptureV1 = undefined;
     this.subagentsV1 = undefined;
@@ -1306,6 +1430,8 @@ export class LiveDaemonConnection {
     this.handshakeTimer = undefined;
   }
 
+  // 【補足】ハートビート監視のタイマーを（再）設定する。間隔の 3 倍（最低 3 秒）ping が来なければ 4008 で切断し、
+  // close ハンドラー経由で再接続させる。
   private armHeartbeat(intervalMs: number): void {
     this.clearHeartbeatTimer();
     this.heartbeatTimer = setTimeout(
@@ -1322,12 +1448,15 @@ export class LiveDaemonConnection {
     this.heartbeatTimer = undefined;
   }
 
+  // 【補足】ノンスを定数時間比較（timingSafeEqual）する。比較時間から値を推測されるタイミング攻撃を防ぐ。
+  // timingSafeEqual は長さが違うと例外になるので先に長さを比べる。
   private nonceMatches(received: string, expected: string): boolean {
     const left = Buffer.from(received);
     const right = Buffer.from(expected);
     return left.byteLength === right.byteLength && timingSafeEqual(left, right);
   }
 
+  // 【補足】スナップショットを保存して onSnapshot で index.ts へ通知する。ready 以外になったら応答待ちの要求を失敗させる。
   private publish(snapshot: ConnectionSnapshot): void {
     if (snapshot.phase !== 'ready') {
       this.rejectLanguageRequest(
@@ -1342,6 +1471,7 @@ export class LiveDaemonConnection {
     this.callbacks.onSnapshot(snapshot);
   }
 
+  // 【補足】応答待ちの要求があれば、タイマーを止めて Promise を reject する（rejectLanguageRequest も同じ）。
   private rejectMemoryRequest(error: Error): void {
     const pending = this.pendingMemoryRequest;
     if (!pending) return;

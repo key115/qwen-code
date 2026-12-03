@@ -15,11 +15,19 @@
 // ここではオンデマンドで再現できない「パスはあったが解放できなかった」場合を扱う。
 // rmSync の EPERM や EBUSY を環境に依存せず発生させる方法がなく、root と CI の一般ユーザーでは権限の挙動が違い、このスイートの設定では node:fs のモックも対象モジュールまで届かない。
 // そのため結果の判定を純粋関数にして直接テストする。
+//
+// 【補足】このファイルの役割: git.ts の worktreeReleaseResult()（worktree 削除の試行結果を
+// { existed, freed, reason } にまとめる純粋関数）のユニットテスト。
+// releaseWorktree()（同 git.ts）がこの関数で結果を組み立て、cleanup.ts と fetch-pr.ts が
+// その結果を見て「削除した / 何もなかった / 残ってしまった（理由付き）」を利用者に表示する。
+// 引数は (existed: 削除前にパスがあったか, stillThere: 削除後もパスが残っているか, removeError?: rmSync の例外)。
 
 import { describe, it, expect } from 'vitest';
 import { worktreeReleaseResult } from './git.js';
 
+// 【補足】existed/stillThere の 4 通りのうち意味のある組み合わせと、例外の有無・型による reason の作り方を検証する。
 describe('worktreeReleaseResult', () => {
+  // 【補足】あったパスが消えた正常系: freed=true で reason は付かない。
   it('reports a path that was there and is gone now', () => {
     expect(worktreeReleaseResult(true, false)).toEqual({
       existed: true,
@@ -70,6 +78,7 @@ describe('worktreeReleaseResult', () => {
     expect(got.reason).toMatch(/still there/);
   });
 
+  // 【補足】JavaScript では Error 以外の値（文字列など）も throw できるため、String() で文字列化して reason に残すことを検証する。
   it('stringifies a non-Error throw rather than dropping it', () => {
     expect(worktreeReleaseResult(true, true, 'boom').reason).toBe('boom');
   });

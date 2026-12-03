@@ -19,6 +19,21 @@ import { SourceList } from '../components/sources/SourceList';
 import { getSourceEntries } from '../components/sources/sourceEntries';
 import { I18nProvider } from '../i18n';
 
+// 【補足】このファイルの役割: 脚注（footnote）による出典表示のデモ兼 E2E ハーネス。
+// footnote-citation-demo.html から読み込まれ、web-shell.footnotes.spec.ts と
+// web-shell.turn-sources.spec.ts が開く。Web Shell 全体ではなく、トランスクリプト描画部品
+// WebShellTranscript を単体で描画し、次を確認できるようにしている:
+//   1. 脚注ごとのアイコン差し替え（getInlineFootnoteIcon）と出典一覧アイコン（getAssistantSourcesIcon）
+//   2. 独自スキーム風の「番兵 URL」を持つリンクを、ホスト側（埋め込み先アプリ）が横取りして処理する例
+//   3. ?preview=custom のときホスト独自の脚注プレビュー（footnote-preview-host.ts）を差し込む例
+//   4. セッション出典（SessionSource）一覧パネル（SourceList）との連携
+// 画面上の文言は中国語（zh-CN）固定のデモデータ。
+// `?url&no-inline` は Vite のクエリで、SVG をインライン化せず URL 文字列として import する指定。
+
+// 【補足】脚注のリンク先がすべて番兵プレフィックスならナレッジ（知識ベース）アイコン、
+// それ以外はファイルアイコンを返すリゾルバー。sentinelPrefix は下で const 定義されているが、
+// 関数が呼ばれるのは描画時なので参照時点では初期化済みになる（TDZ に掛からない）。
+
 const getInlineFootnoteIcon: WebShellFootnoteIconResolver = (footnotes) =>
   footnotes.every((note) => note.href?.startsWith(sentinelPrefix))
     ? knowledgeIconUrl
@@ -26,8 +41,13 @@ const getInlineFootnoteIcon: WebShellFootnoteIconResolver = (footnotes) =>
 const getAssistantSourcesIcon: WebShellSourceIconResolver = () =>
   referencesIconUrl;
 
+// 【補足】番兵（sentinel）URL のプレフィックス。.invalid は RFC で予約された実在しない TLD で、
+// 実際に遷移させずホスト側で「ナレッジ参照」と見分けるための目印として使う。
+// ハッシュ部分（#v=1&kind=...）にロケーター情報をクエリ形式で詰めている。
 const sentinelPrefix = 'https://citation.invalid/dataworks-knowledge#';
 
+// 【補足】アシスタント応答として描画する Markdown。[^a] 形式の脚注参照と、末尾の脚注定義
+// （番兵 URL 2 件と通常 URL 1 件）を含む。
 const report = `## 订单主题分析
 
 订单表需要遵循统一的业务定义和状态口径。[^a][^b]
@@ -39,6 +59,8 @@ const report = `## 订单主题分析
 [^c]: [资源组规格说明](https://example.com/resource-groups) — 不同规格对应不同并发上限。
 `;
 
+// 【補足】デーモンのトランスクリプトブロックを作るヘルパー。Omit<T, K> は T から K のプロパティを
+// 除いた型（ユーティリティ型）で、時刻系フィールドだけはここで一括設定する。
 function block(
   value: Omit<
     DaemonTranscriptBlock,
@@ -66,6 +88,8 @@ const blocks: DaemonTranscriptBlock[] = [
   ),
 ];
 
+// 【補足】セッションに登録済みの出典（SessionSource）のデモデータ。先頭 4 件を今回のターン
+// （demo-user）に関連付け（sourceReferences）、5 件目は以前のターンだけの出典として扱う。
 const sourceSessionId = 'demo-session';
 const sources: SessionSource[] = [
   {
@@ -119,12 +143,15 @@ const sourceReferences = sources.slice(0, 4).map((source) => ({
 }));
 const sourceEntries = getSourceEntries(sources, []);
 
+// 【補足】ホスト側パネルに表示する「解決済みロケーター」。source=true は出典パネル経由、
+// 未指定は番兵リンクのクリック経由を表す。fields は表示用のキーと値の組。
 interface ResolvedLocator {
   source?: boolean;
   title: string;
   fields: Array<[string, string]>;
 }
 
+// 【補足】デモ画面本体。左にトランスクリプト、右（開いているとき）に出典/プレビューパネルを置く。
 function App() {
   const [resolved, setResolved] = useState<ResolvedLocator>();
   const [showSources, setShowSources] = useState(false);
@@ -140,9 +167,15 @@ function App() {
       ]),
     });
   };
+  // 【補足】useState に関数を渡すと初回描画時だけ評価される（遅延初期化）。
   const [customPreview, setCustomPreview] = useState(
     () => new URLSearchParams(location.search).get('preview') === 'custom',
   );
+  // 【補足】Markdown 描画のカスタマイズ設定。useMemo で customPreview が変わったときだけ
+  // オブジェクトを作り直し、不要な再描画を避ける。
+  // components.a で <a> 要素の描画を差し替え、番兵 URL のリンクは遷移させずに
+  // ハッシュ部分をパースして右パネルへ表示する（左クリックと中クリック＝button 1 の両方を横取り）。
+  // それ以外のリンクは新しいタブで開く通常リンクとして描画する。
   const markdown = useMemo(
     () => ({
       getInlineFootnoteIcon,
@@ -194,6 +227,8 @@ function App() {
     [customPreview],
   );
 
+  // 【補足】右パネルは resolved（ロケーター表示）か showSources（出典一覧）があるときだけ表示し、
+  // グリッドの列数もそれに合わせて切り替える。
   return (
     <main
       style={{

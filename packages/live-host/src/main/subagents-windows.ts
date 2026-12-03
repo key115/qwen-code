@@ -359,12 +359,20 @@ export class SubagentsWindows {
     return result;
   }
 
+  // 【補足】進行中の一覧取得を論理的にキャンセルする。Promise 自体は止められないので、
+  // 世代番号を進めて、戻ってきた応答を refreshPage() 側で無視させる方式。
   private invalidatePageRequest(): void {
     this.pageGeneration++;
     this.refreshTask = undefined;
     this.refreshAgain = false;
   }
 
+  // 【補足】デーモンから一覧ページを取得して page / pageError を更新する。
+  // - 固定表示中・接続中・操作可能・instanceId ありの場合だけ実行
+  // - 実行中に呼ばれたら refreshAgain を立てて同じ Promise を返す（多重リクエストの抑止＝合流）
+  // - 応答時に世代番号・instanceId が変わっていれば結果を破棄（古い応答で上書きしない）
+  // - finally で loading 状態を解除して publish し、refreshAgain なら 1 回だけ再取得する
+  // 開始時にも publish() するのは、レンダラーに loading 表示をさせるため。
   private refreshPage(): Promise<void> {
     if (
       this.disposed ||
@@ -415,6 +423,13 @@ export class SubagentsWindows {
     this.publish();
     return task;
   }
+  // 【補足】サブエージェント窓を生成する。セキュリティ設定:
+  //   contextIsolation: true / nodeIntegration: false / sandbox: true で、レンダラーから Node.js API を
+  //   直接触れないようにし、preload（subagents-preload.cjs）経由の限定 API だけを公開する。
+  //   新規ウィンドウ（window.open）とページ遷移（will-navigate）は禁止。
+  // 全ワークスペース・フルスクリーン上でも最前面に浮かぶ 'floating' レベル。Escape キーで閉じる。
+  // フォーカスを失ったら（blur）窓側のホバー／キー保持状態を解除する。
+  // 'did-finish-load' 時点で表示条件を満たしていれば、フォーカスを奪わずに（showInactive）表示する。
   private createWindow(): BrowserWindow {
     const window = new BrowserWindow({
       width: 132,
@@ -479,6 +494,9 @@ export class SubagentsWindows {
       });
     return window;
   }
+  // 【補足】ピーク（または固定）表示を出す。スナップショットが無い、orb が見えていない、
+  // ピーク表示で未接続・ブロック中・ドラッグ中なら何もしない。窓が無ければ遅延生成し、
+  // ロード中なら 'did-finish-load' ハンドラ側で表示されるので待つ。表示後はカーソル監視を開始する。
   private show(): void {
     if (
       this.disposed ||
@@ -498,6 +516,8 @@ export class SubagentsWindows {
     }
     this.watchCursor();
   }
+  // 【補足】窓の位置とサイズを決める。preservePosition=true なら現在位置を維持して作業領域内に収め、
+  // false なら subagentsSidecarBounds() で orb の隣に配置し、選んだ方向を side に記憶する。
   private place(preservePosition = false): void {
     const anchor = this.options.anchor();
     if (!anchor || !this.window || this.window.isDestroyed()) return;
@@ -526,6 +546,9 @@ export class SubagentsWindows {
     this.side = result.side;
     this.window.setBounds(result.bounds, false);
   }
+  // 【補足】パネルを閉じて summary モードの初期状態に戻す（ページ・選択・方向・ホバー状態をリセット）。
+  // ウィンドウは破棄せず hide するだけなので、次回は再ロードなしで素早く表示できる。
+  // `a = b = c = false` は右結合の連鎖代入で、4 つのフラグをまとめて false にしている。
   private closePanel(): void {
     this.invalidatePageRequest();
     this.pageOffset = 0;
@@ -543,6 +566,7 @@ export class SubagentsWindows {
     this.outsideSince = undefined;
     if (this.window && !this.window.isDestroyed()) this.window.hide();
   }
+  // 【補足】現在の状態を 'live:subagents:state' でレンダラーへ push する（preload の onState が受信）。
   private publish(): void {
     if (
       this.window &&
@@ -563,6 +587,11 @@ export class SubagentsWindows {
     if (this.cursorTimer) clearTimeout(this.cursorTimer);
     this.cursorTimer = undefined;
   }
+  // 【補足】summary（ピーク）表示中のみ、100ms ごとにカーソル位置をポーリングする。
+  // Electron は「ウィンドウ外へのマウス移動」を確実には通知しないため、ポーリングで判定している【推測】。
+  // カーソルが hoverRegions（orb 周辺）・この窓の内側にある、またはキーボード操作中なら継続。
+  // それ以外の状態が 1 秒（1000ms）続いたらパネルを閉じる。setTimeout を再帰的に張り直す方式で、
+  // unref?.() によりこのタイマーがプロセス終了を妨げないようにしている。
   private watchCursor(): void {
     if (
       this.cursorTimer ||

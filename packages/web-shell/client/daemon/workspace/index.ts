@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 「ワークスペース軸」（ワークスペースごとに存在し、個々のセッションより長く生きる状態）
+// の公開 API をまとめるバレル（barrel）ファイル。DaemonWorkspaceProvider（コンテキスト Provider）と
+// そのアクセサフック、types.ts の公開型、hooks/ 配下の useDaemonXxx フックを再エクスポートする。
+// 主な利用元: ../index.ts（daemon/index.ts）がさらに再エクスポートし、client/daemon-react-sdk.ts から外部公開される。
+// `export type { ... }` は型だけの再エクスポートで、ビルド後の JavaScript には残らない。
 export {
   DaemonWorkspaceProvider,
   useDaemonWorkspace,

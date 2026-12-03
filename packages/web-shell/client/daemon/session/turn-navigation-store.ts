@@ -318,16 +318,30 @@ const EMPTY_SNAPSHOT: DaemonTurnNavigationSnapshot = Object.freeze({
   locations: EMPTY_MAP,
 });
 
+// 【補足】内部用のインデックスページ。accessedAt は LRU（最も長く使われていないものから追い出す）
+// 方式の追い出しに使う論理時刻。公開時は publicIndexPage() で取り除く。
 interface InternalIndexPage extends DaemonTurnIndexPage {
   accessedAt: number;
 }
 
+// 【補足】ストア本体のファクトリ関数。クラスではなくクロージャで状態（let 変数群）を閉じ込め、
+// 最後に公開メソッドをまとめたオブジェクトを返す（Java ならフィールドを private にしたクラスに相当）。
 export function createDaemonTurnNavigationStore(
   options: CreateDaemonTurnNavigationStoreOptions = {},
 ): DaemonHistoryNavigationStore {
   const indexPageSize = options.indexPageSize ?? WEB_SHELL_TURN_INDEX_PAGE_SIZE;
   const maxIndexPages = options.maxIndexPages ?? WEB_SHELL_TURN_INDEX_MAX_PAGES;
   const maxIndexBytes = options.maxIndexBytes ?? WEB_SHELL_TURN_INDEX_MAX_BYTES;
+  // 【補足】内部状態の主なもの:
+  // - sessionEpoch: セッション切替・クライアント切断/交代で増える世代番号
+  // - chainEpoch: インデックスの連続性（チェーン）が壊れた（rewind 等）ときに増える世代番号
+  // - selectionGeneration: ターン選択のたびに増え、古い選択要求の結果を捨てるのに使う
+  // - pages: 序数の開始位置 → インデックスページ
+  // - liveLocations: ライブブロックの sourceRecordIds から作った turnId → 位置
+  // - livePromptAliases: promptId 経由で対応付けた turnId → ライブ位置（記録 ID がまだ無いブロック用）
+  // - headRequest / headDirty: 最新インデックス取得の多重実行防止と「実行中に再取得要求が来た」印
+  // - tooLarge: 巨大セッションと判定され legacy へ退避したか
+  // - pageTable: 過去トランスクリプトページのキャッシュ（transcript-page-table.ts）
   const listeners = new Set<() => void>();
   let snapshot = EMPTY_SNAPSHOT;
   let sessionId: string | undefined;
@@ -361,6 +375,8 @@ export function createDaemonTurnNavigationStore(
     ranges: Object.freeze([]),
   });
 
+  // 【補足】過去ページのキャッシュを生成する。materialize は「その時点の」client を使うクロージャで、
+  // クライアントが無い（切断中）ときに呼ばれたら例外にする。
   function createPageTable(): HistoricalTranscriptPageTable {
     return new HistoricalTranscriptPageTable({
       maxPages: options.maxHistoricalPages ?? WEB_SHELL_HISTORICAL_MAX_PAGES,
@@ -382,10 +398,20 @@ export function createDaemonTurnNavigationStore(
     return client?.owner === candidate.owner;
   }
 
+  // 【補足】状態を確定して新しいスナップショットを作り、購読者へ通知する（唯一の通知経路）。
+  // `Partial<T>` は T の全プロパティを省略可能にした型で、変更したい項目だけを渡せる。手順:
+  // 1. 選択が historical でなければページテーブルの選択を解除する。
+  // 2. アンカー型レンジ（'anchorTurnId' を持つもの）とそのページだけを旧来の historicalPages として抽出し、
+  //    内容が同じなら前回の Map を再利用する（参照を保って不要な再描画を避ける）。
+  // 3. 前後読み込みエラーのうち、該当レンジの境界がもう error でないものは消す。
+  // 4. インデックスに載っている turnId について、ライブ位置 → プロンプト別名 → 過去ページの順で位置表を作る。
+  // 5. snapshot と viewportSnapshot を凍結（freeze）して差し替え、リスナーを呼ぶ。
   function publish(update: Partial<DaemonTurnNavigationSnapshot> = {}): void {
     const selected = 'selected' in update ? update.selected : snapshot.selected;
     if (selected?.location?.view !== 'historical') pageTable.clearSelection();
     const table = pageTable.getSnapshot();
+    // 【補足】`(range): range is X => ...` はユーザー定義型ガード（type guard）。filter の結果の型を
+    // HistoricalTranscriptRange[] に絞り込める（Java の instanceof＋キャストを型レベルで表す感覚）。
     const legacyRanges = table.ranges.filter(
       (range): range is HistoricalTranscriptRange => 'anchorTurnId' in range,
     );
@@ -471,6 +497,8 @@ export function createDaemonTurnNavigationStore(
     for (const listener of listeners) listener();
   }
 
+  // 【補足】別セッションへ切り替わったときの全リセット。全世代番号を進め、キャッシュを捨てる
+  // （ここでは publish せず、呼び出し側の configure が必要に応じて publish する）。
   function resetForSession(nextSessionId?: string): void {
     sessionId = nextSessionId;
     sessionEpoch += 1;
@@ -498,6 +526,8 @@ export function createDaemonTurnNavigationStore(
     });
   }
 
+  // 【補足】同じセッションのまま、インデックスの連続性が失われたとき（rewind・メッセージ削除・
+  // 互換性の無い先頭ページ）に、インデックスと過去ページのキャッシュだけを捨てる。
   function resetChain(): void {
     chainEpoch += 1;
     selectionGeneration += 1;
@@ -521,6 +551,11 @@ export function createDaemonTurnNavigationStore(
     });
   }
 
+  // 【補足】DaemonSessionProvider から接続状態が変わるたびに呼ばれる。分岐は次の 4 通り:
+  // 1. セッション無し / daemon がターンナビ非対応 → 'legacy'（unsupported）にして終了。
+  // 2. 巨大セッションとして退避済み（tooLarge）→ クライアントだけ更新し 'legacy'（too_large）のまま。
+  // 3. クライアント無し（切断中）→ 進行中の要求を無効化（世代を進める）し、選択とエラーを消す。
+  // 4. クライアントあり → 所有者が変わった、または再接続した場合に最新インデックスを取り直す（refreshHead）。
   function configure(next: DaemonTurnNavigationSession): void {
     const sessionChanged = next.sessionId !== sessionId;
     if (sessionChanged) resetForSession(next.sessionId);
@@ -633,6 +668,11 @@ export function createDaemonTurnNavigationStore(
     void refreshHead();
   }
 
+  // 【補足】ライブウィンドウのブロック列が変わるたびに呼ばれ、ターン → ライブ上の位置の対応を作り直す。
+  // 1. 各ブロックの sourceRecordIds（永続化レコード ID）を集め、ユーザーブロックは turnId → blockId に登録。
+  // 2. promptId → blockId の表から、インデックス済みターンのプロンプト別名（livePromptAliases）を更新。
+  // 3. provisional ターンの blockId を、存在するブロックに付け替える。
+  // 4. 何も変わっていなければ publish せずに終わる（同一配列参照なら最初に即 return）。
   function observeLiveBlocks(blocks: readonly DaemonTranscriptBlock[]): void {
     if (blocks === lastLiveBlocks) return;
     lastLiveBlocks = blocks;
@@ -677,6 +717,7 @@ export function createDaemonTurnNavigationStore(
         ? provisional.blockId
         : exactBlockId;
       if (blockId === provisional.blockId) return provisional;
+      // 【補足】分割代入（destructuring）と残余（rest）構文で、blockId だけを除いたコピーを作っている。
       const { blockId: _blockId, ...withoutBlockId } = provisional;
       return Object.freeze({
         ...withoutBlockId,
@@ -702,6 +743,11 @@ export function createDaemonTurnNavigationStore(
     publish();
   }
 
+  // 【補足】プロンプトが daemon に受理されたことを記録する。
+  // - すでにインデックスに同じ promptId のターンがあれば、ライブ上のブロックへの別名だけ張る。
+  // - legacy モード、既に provisional がある、同じブロックに対応するターンがある場合は何もしない。
+  // - それ以外は provisional ターンとして追加する。provisional がインデックス 1 ページ分を超えたら
+  //   異常に多いとみなして too_large フォールバックへ切り替える。
   function recordPromptAdmitted(admission: DaemonPromptAdmission): void {
     if (removedPromptIds.has(admission.promptId)) return;
     const blockId =
@@ -753,6 +799,8 @@ export function createDaemonTurnNavigationStore(
     publish();
   }
 
+  // 【補足】キューから取り消されたプロンプトを provisional から外す。removedPromptIds は、取り消し後に
+  // 遅れて届いた受理通知で復活させないための記録で、件数上限を超えたら古いものから捨てる。
   function recordPromptRemoved(promptId: string): void {
     if (snapshot.mode === 'legacy') return;
     removedPromptIds.add(promptId);
@@ -765,6 +813,9 @@ export function createDaemonTurnNavigationStore(
     publish();
   }
 
+  // 【補足】セッションイベントへの反応。巻き戻し（rewind）やメッセージ削除では履歴が変わるので
+  // ライブ対応表とチェーンを全部捨てて取り直す。ターン完了/エラー/再生完了では新しいターンが
+  // 増えている可能性があるので最新インデックスだけ取り直す。
   function handleSessionEvent(type: string): void {
     if (
       type === 'session_rewound' ||
@@ -795,6 +846,11 @@ export function createDaemonTurnNavigationStore(
     }
   }
 
+  // 【補足】最新（末尾）のインデックスページを取得して取り込む。
+  // - 実行中の要求があれば新たに投げず headDirty を立てて同じ Promise を返す（多重実行の合流）。
+  // - do-while で、実行中に再要求（headDirty）が来ていればもう一度取得する。
+  // - await の前後で世代番号・読み取り世代・クライアントを比べ、変わっていれば結果を捨てる。
+  // - finally で headRequest を外し、なお dirty なら次の取得を起動する。
   async function refreshHead(): Promise<void> {
     if (!client || !sessionId || snapshot.mode === 'legacy' || tooLarge) return;
     if (headRequest) {
@@ -845,6 +901,10 @@ export function createDaemonTurnNavigationStore(
     return headRequest;
   }
 
+  // 【補足】指定序数のターンを含むインデックスページを読み込む（既にあれば何もしない）。
+  // ページ開始位置は ordinal をページサイズで切り捨てた値。取得は先頭ページと同じ snapshot を指定し、
+  // 一貫した時点のインデックスを読む。失敗時は too_large ならフォールバック、それ以外はエラーを公開し、
+  // 409（スナップショットが古い等）なら最新インデックスを取り直す。例外は呼び出し元へ再 throw する。
   async function loadOrdinal(
     ordinal: number,
     generation = selectionGeneration,
@@ -920,6 +980,17 @@ export function createDaemonTurnNavigationStore(
     }
   }
 
+  // 【補足】会話全体を先頭から走査して検索する（components/ConversationSearch.tsx から呼ばれる）。
+  // targetRecordId を渡すと「そのレコードを含むメッセージ」を探すモードになり、resolveMessageRecord が使う。
+  // 手順:
+  // 1. ライブウィンドウのユーザー/アシスタントブロックを集め、レコード ID 別・promptId 別の索引を作る
+  //    （ライブ側にしか無いメッセージや、記録 ID がまだ付いていないブロックを後で数え・対応付けるため）。
+  // 2. 最新インデックスを読み、検索中はその snapshot に固定して序数 0 から読み直す。
+  // 3. 最初のターンからトランスクリプトページをカーソルで順に取得し、ブロックに変換（materialize）する。
+  // 4. レコード ID がインデックスの次のターン ID に達するたびに「現在のターン」を進める。
+  // 5. 各メッセージで一致を調べ、ヒットを最大 200 件まで記録（超えたら truncated）。ページごとに onProgress。
+  // 6. 最後のページまで読んだら、履歴に現れなかったライブ側メッセージ数を足して complete=true で返す。
+  // 各 await の後に check() で要求が有効かを確認し、無効なら例外で中断する。
   async function scanConversation(
     query: string,
     request: ConversationSearchOptions,
@@ -1046,6 +1117,11 @@ export function createDaemonTurnNavigationStore(
         )
           continue;
         // 同一持久化消息可能投影为相邻块；只计一次，避免跨页重复结果。
+        // 日本語
+        // 同じ永続化メッセージが隣接する複数ブロックとして表示されることがあるので、1 回だけ数え、
+        // ページをまたいだ重複ヒットを避ける。
+        // 【補足】`ids[0]!` の `!` は非 null アサーション（non-null assertion）。直前で ids.length を
+        // 確認済みなので undefined ではないとコンパイラに伝えている。
         const recordId = ids[0]!;
         const sameMessage = recordId === lastRecordId;
         const text = sameMessage ? previousText + block.text : block.text;
@@ -1058,6 +1134,9 @@ export function createDaemonTurnNavigationStore(
           for (const live of liveByRecord.get(id) ?? [])
             matchedLive = remainingLive.delete(live) || matchedLive;
         }
+        // 【補足】echo は「履歴上のこのメッセージに対応するライブ側ブロック」。レコード ID で一致しない
+        // 場合でも、プロンプト別名・provisional の blockId、または promptId と本文の完全一致で対応付ける。
+        // 見つかればヒットに liveBlockId として付け、ライブ側で表示位置を特定できるようにする。
         let echo: DaemonTranscriptBlock | undefined;
         if (
           !sameMessage &&
@@ -1148,6 +1227,10 @@ export function createDaemonTurnNavigationStore(
     }
   }
 
+  // 【補足】検索ヒットの表示位置を解決する。まず walkViewportSearchHit()（ターンへジャンプしてから
+  // 新しい側へ順にページを読み進める方式）を試し、ページテーブルの窓が満杯
+  // （HistoricalTranscriptWindowFullError）になった場合だけ、ターン位置から直接ページを読み進めて
+  // 目的レコードを含むページを 1 枚アンカーとして登録する方式に切り替える。
   async function locateViewportSearchHit(
     hit: ConversationSearchHit,
     request: HistoryViewportRequest,
@@ -1216,6 +1299,10 @@ export function createDaemonTurnNavigationStore(
       ) {
         // Keep the reading pin through every await. Only the final, exact page
         // replaces it; failed admission rolls back before the caller re-pins.
+        // 日本語
+        // すべての await の間、読書中の位置のピン留め（reading pin）は保持したままにする。それを置き換える
+        // のは最後に見つかった正確なページだけで、登録（admission）に失敗した場合は、呼び出し側が
+        // ピンを付け直す前にロールバックされる。
         releaseAnchor();
         if (!valid()) throw new Error('Conversation search result expired');
         const target = pageTable.admitAnchor(
@@ -1269,6 +1356,12 @@ export function createDaemonTurnNavigationStore(
     throw new Error('Conversation search result expired');
   }
 
+  // 【補足】検索ヒットの通常の位置解決。
+  // 1. ヒットのターンへ locateOrdinal() でジャンプする（ライブ or 過去ページのアンカー）。
+  // 2. ループ: ライブブロック → ページテーブル内の全ページの順にヒットのレコードを探す。
+  // 3. 見つからなければ、レンジの新しい側の境界をたどる（cached なら隣のレンジへ、loading なら完了を待つ、
+  //    loadable/live/再試行可能な error なら loadViewportBoundary で追加読み込み）。
+  // 4. 進めなくなったら「メッセージが見つからない」として例外。
   async function walkViewportSearchHit(
     hit: ConversationSearchHit,
     request: HistoryViewportRequest,
@@ -1386,6 +1479,13 @@ export function createDaemonTurnNavigationStore(
     throw new Error('Conversation search message is unavailable');
   }
 
+  // 【補足】序数で指定したターンの表示位置を解決する（GlobalTurnNavigation のジャンプ等から呼ばれる）。
+  // 1. 選択世代を進めて selected を loading で公開し、インデックスを loadOrdinal で用意する。
+  // 2. 既知の位置（locations）があれば、それを選択して返す（過去ページならページテーブル側も選択）。
+  // 3. 無ければ、そのターンを起点（atRecordId）にトランスクリプトページを取得し、部分的な応答は失敗扱い。
+  // 4. ライブ側に対応があれば live を返し、無ければ pageTable.admitAnchor() でアンカーレンジを作り historical を返す。
+  // 失敗時: 要求が無効になっていれば選択を消し、有効なら unavailable とエラーを公開する。409 や
+  // invalid_turn_anchor（インデックスが古い）の場合は最新インデックスを取り直す。
   async function locateOrdinal(
     ordinal: number,
     request?: HistoryViewportRequest,
@@ -1528,6 +1628,8 @@ export function createDaemonTurnNavigationStore(
     }
   }
 
+  // 【補足】レンジの前後境界の読み込み。同じ（世代・レンジ・方向）の要求が実行中ならその Promise を
+  // 共有して重複リクエストを避け、完了したら Map から外す（single-flight パターン）。
   function loadBoundary(
     rangeId: string,
     direction: 'older' | 'newer',
@@ -1549,6 +1651,15 @@ export function createDaemonTurnNavigationStore(
     return load;
   }
 
+  // 【補足】境界読み込みの本体。pageTable.beginBoundaryLoad() が返す要求の種類で分岐する:
+  // - 'older': beforeRecordId より前のページを取得。
+  // - 'cursor'（newer）: 前回のカーソルから続きのページを取得。
+  // - 'gap': 追い出し等で途切れた区間の復旧。アンカーから取得し、既に保持している最後のレコード
+  //   （afterRecordId）が見つかるまで、さらに古い側へページを遡る。見つかったら重複部分を
+  //   excludedRecordIds として除外する情報（recovery）を作る。
+  // 取得後、境界がまだ同じ読み込み要求のままか（isCurrentBoundary）を確認してから admitBoundary で登録する。
+  // 失敗時は too_large なら退避、それ以外は境界を error（再試行可否つき）にする。ビューポート要求で窓が
+  // 満杯になった場合は読み込みを取り消して例外を呼び出し側へ返す。
   async function performBoundaryLoad(
     rangeId: string,
     direction: 'older' | 'newer',
@@ -1708,6 +1819,7 @@ export function createDaemonTurnNavigationStore(
       }
       throw error;
     } finally {
+      // 【補足】途中でビューポート要求が無効になった場合は、境界を loading のまま残さないよう取り消す。
       if (
         viewportRequest &&
         !viewportRequest.isCurrent() &&
@@ -1720,6 +1832,9 @@ export function createDaemonTurnNavigationStore(
     }
   }
 
+  // 【補足】ライブウィンドウの最古レコード（beforeRecordId）より前の履歴を開き、新しく作られた
+  // 逐次型レンジの ID を返す（ライブ端から上へスクロールしたときに使う）。最新インデックスの snapshot を
+  // 取り直してから、pageTable.admitBefore() が受け入れるまでカーソルでページを読み進める。
   async function openBeforeLive(
     beforeRecordId: string,
     request: HistoryViewportRequest,
@@ -1769,6 +1884,9 @@ export function createDaemonTurnNavigationStore(
     throw new Error('History view changed');
   }
 
+  // 【補足】実行中の refreshHead() の完了を待ってから、改めて最新インデックスを取得・取り込み、
+  // その応答（snapshot を含む）を返す。読み取り世代（headReadGeneration）で、後発の取得に追い越された
+  // 古い応答を捨てる。
   async function readFreshHead(
     activeClient: DaemonTurnNavigationClient,
     current: () => boolean,
@@ -1792,6 +1910,9 @@ export function createDaemonTurnNavigationStore(
     }
   }
 
+  // 【補足】ビューポートからの境界読み込み。通常は loadBoundary に委ねるが、新しい側の境界が 'live'
+  // （ライブウィンドウに接続済み）の場合は特別扱い: ライブウィンドウの最古位置が変わっていて、まだ重なって
+  // いなければ、最新 snapshot で境界を開き直し（reopenLiveBoundary）、その隙間を読み込む。
   async function loadViewportBoundary(
     rangeId: string,
     direction: 'older' | 'newer',
@@ -1837,6 +1958,8 @@ export function createDaemonTurnNavigationStore(
     );
   }
 
+  // 【補足】レンジの最新側の最後のレコードが、既にライブウィンドウに含まれているか（＝過去ページと
+  // ライブ表示がつながったか）を判定する。
   function hasLiveOverlap(rangeId: string): boolean {
     const table = pageTable.getSnapshot();
     const range = table.ranges.find((range) => range.id === rangeId);
@@ -1846,6 +1969,9 @@ export function createDaemonTurnNavigationStore(
     return edge !== undefined && liveRecordIds.has(edge);
   }
 
+  // 【補足】UI の「再試行」から呼ばれる。保留中の先頭インデックス再取得を先に行い、その後エラーの
+  // operation に応じて、インデックス取得・位置解決・前後読み込みのいずれかをやり直す。operation が
+  // 無い場合は、再試行可能なエラー状態の境界を 1 つ探して読み込み直す。
   async function retry(): Promise<void> {
     const retriedHead = headRetryPending;
     if (retriedHead) await refreshHead();
@@ -1885,6 +2011,10 @@ export function createDaemonTurnNavigationStore(
     }
   }
 
+  // 【補足】最新インデックスページを取り込む。応答は末尾ページ（start + 件数 = totalTurns）でなければならない。
+  // 既存キャッシュとの互換性を検査し（総数が減っていない、重なる序数の turnId が一致する、同じ turnId の
+  // 序数が変わっていない）、互換でなければ履歴が書き換わったとみなして resetChain() する。
+  // その後、新しい先頭ページより前のページだけ残して差し替え、provisional を突き合わせ、予算超過分を追い出す。
   function admitHead(response: DaemonSessionTurnIndexPage): void {
     validateIndexResponse(response, sessionId, undefined, indexPageSize);
     if (response.start + response.turns.length !== response.totalTurns) {
@@ -1928,6 +2058,8 @@ export function createDaemonTurnNavigationStore(
     });
   }
 
+  // 【補足】loadOrdinal で取得した途中のインデックスページを取り込む。同じ snapshot で取得しているので、
+  // 開始位置・総数・既知のターンとの対応が一致しなければ「固定したはずのページが変わった」として例外にする。
   function admitIndexPage(
     response: DaemonSessionTurnIndexPage,
     expectedSnapshot: string,
@@ -1961,6 +2093,7 @@ export function createDaemonTurnNavigationStore(
     evictIndexPages(newestPage()?.start);
   }
 
+  // 【補足】応答から凍結済みの内部ページを作る。1 ページだけで予算を超える場合は TurnIndexPageTooLargeError。
   function makeIndexPage(
     response: DaemonSessionTurnIndexPage,
   ): InternalIndexPage {
@@ -1980,6 +2113,10 @@ export function createDaemonTurnNavigationStore(
     return page;
   }
 
+  // 【補足】インデックスのターンと provisional / ライブブロックを突き合わせる。
+  // - promptId でライブブロックに対応するターンにはプロンプト別名を張る。
+  // - インデックスに同じ promptId が現れた provisional は（blockId を別名へ引き継いで）取り除く。
+  // - インデックス済みターンのライブブロックと同じ blockId を持つ provisional も重複なので取り除く。
   function reconcileProvisionals(
     newEntries: readonly DaemonSessionTurnIndexEntry[] = [],
   ): void {
@@ -2016,10 +2153,14 @@ export function createDaemonTurnNavigationStore(
     syncLiveRecordIds();
   }
 
+  // 【補足】ライブウィンドウにあるレコード ID（とプロンプト別名のターン ID）をページテーブルへ伝える。
+  // ページテーブル側はこれを使い、過去ページとライブ表示の重複や接続を判定する。
   function syncLiveRecordIds(): void {
     pageTable.setLiveRecordIds([...liveRecordIds, ...livePromptAliases.keys()]);
   }
 
+  // 【補足】インデックスページの追い出し（LRU）。先頭ページ（pinnedHeadStart）と、選択中のターンを含む
+  // ページは追い出さない。それでも予算に収まらなければ TurnIndexPageTooLargeError を投げる。
   function evictIndexPages(pinnedHeadStart?: number): void {
     const selectedOrdinal = snapshot.selected?.ordinal;
     const retainedBytes = () =>
@@ -2045,6 +2186,8 @@ export function createDaemonTurnNavigationStore(
     }
   }
 
+  // 【補足】先頭インデックス取得の失敗処理。巨大セッションなら退避。それ以外は再試行可否を覚え、
+  // キャッシュが残っていれば ready のまま、何も無ければ degraded（initial_error）としてエラーを公開する。
   function handleIndexError(error: unknown): void {
     if (
       isTranscriptTooLarge(error) ||
@@ -2063,6 +2206,8 @@ export function createDaemonTurnNavigationStore(
     });
   }
 
+  // 【補足】巨大セッション用の退避。以後このセッションではターンナビを使わず（tooLarge は
+  // resetForSession まで解除されない）、キャッシュを全部捨てて legacy（too_large）を公開する。
   function enterTooLargeFallback(): void {
     tooLarge = true;
     headRetryPending = false;
@@ -2086,6 +2231,7 @@ export function createDaemonTurnNavigationStore(
     return [...pages.values()].sort((left, right) => right.end - left.end)[0];
   }
 
+  // 【補足】序数からインデックスエントリとそのページを探す。見つかったページは LRU 用に accessedAt を更新する。
   function findIndexEntry(
     ordinal: number,
   ):
@@ -2105,6 +2251,8 @@ export function createDaemonTurnNavigationStore(
     return liveLocations.get(turnId) ?? livePromptAliases.get(turnId);
   }
 
+  // 【補足】公開 API。locateViewportOrdinal は locateOrdinal の別名、resolveMessageRecord は
+  // scanConversation をレコード指定モードで呼ぶ薄いラッパー。
   return {
     getSnapshot: () => snapshot,
     getViewportSnapshot: () => viewportSnapshot,
@@ -2158,6 +2306,9 @@ function indexedEntries(
   return entries;
 }
 
+// 【補足】daemon から来たインデックス応答の妥当性検査（信頼しすぎない防御的チェック）。
+// セッション ID・snapshot の一致、start/totalTurns が非負整数、範囲内、ページサイズ以下、turnId の重複無し、
+// 序数が start から連番、を満たさなければ例外にする。
 function validateIndexResponse(
   response: DaemonSessionTurnIndexPage,
   sessionId: string | undefined,
@@ -2200,6 +2351,8 @@ function validateTranscriptResponse(
   }
 }
 
+// 【補足】インデックスページのメモリ使用量のおおまかな見積もり。JS の文字列は UTF-16 なので
+// 1 文字 2 バイトで数え、オブジェクトの固定オーバーヘッドを定数（128 / 96）で加算している。
 function estimateIndexPageBytes(response: DaemonSessionTurnIndexPage): number {
   let bytes = 128 + response.snapshot.length * 2;
   for (const turn of response.turns) {
@@ -2232,6 +2385,8 @@ function assertOrdinal(ordinal: number): void {
   }
 }
 
+// 【補足】provisional ターンのラベルを 1 行に詰め、160 文字（コードポイント単位）を超えたら「…」で切る。
+// Array.from で分割するのは、絵文字などのサロゲートペアを途中で切らないため。
 function compactLabel(label: string): string {
   const compacted = label.replace(/\s+/gu, ' ').trim();
   const codePoints = Array.from(compacted);
@@ -2256,6 +2411,8 @@ function navigationError(
   });
 }
 
+// 【補足】再試行してよいエラーか。サイズ超過エラーは不可。HTTP ステータスが無い（通信エラー等）、
+// 408（タイムアウト）、409（競合）、429（レート制限）、5xx（サーバーエラー）は再試行可能とする。
 function isRetryable(error: unknown): boolean {
   if (
     error instanceof HistoricalTranscriptPageTooLargeError ||
@@ -2285,6 +2442,8 @@ function validateHistoricalResponse(
   }
 }
 
+// 【補足】daemon が「トランスクリプトが大きすぎる」（HTTP 413 + code 'transcript_too_large'）と返したか。
+// true なら too_large フォールバックの対象。
 function isTranscriptTooLarge(error: unknown): boolean {
   return (
     extractHttpStatus(error) === 413 &&
@@ -2292,6 +2451,8 @@ function isTranscriptTooLarge(error: unknown): boolean {
   );
 }
 
+// 【補足】エラーオブジェクトの body.code を安全に取り出す。`'body' in error` などの in 演算子による
+// 絞り込みで、unknown 型から段階的に型を確かめている（Java の instanceof チェックの連鎖に近い）。
 function getErrorCode(error: unknown): string | undefined {
   if (typeof error !== 'object' || error === null) return undefined;
   const body = 'body' in error ? error.body : undefined;

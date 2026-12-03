@@ -22,6 +22,17 @@ import { ThemeProvider, type WebShellTheme } from '../themeContext';
 import '../styles/globals.css';
 import '../styles/standalone.css';
 
+// 【補足】このファイルの役割: モデル選択ピッカーに「ホスト独自コンテンツ」を差し込む機能
+// （WebShellModelPickerOptions の mountHeader / displayContentByModelId）のデモ兼 E2E ハーネス。
+// model-picker-content-demo.html から読み込まれ、web-shell.model-picker-content.spec.ts が使う。
+// 左右 2 つの ChatEditor（別セッション扱い）を並べ、次を検証できるようにしている:
+//   - マウント/更新/破棄の回数（#demo-stats に JSON で出力）が釣り合っているか（リーク検出）
+//   - 各行に追加したバッジ・説明カード（オーバーレイ）のホバー/フォーカス/タッチ/Escape 挙動
+//   - Shadow DOM 内のポータル（shadow=1）、テーマ切替、reasoning（推論強度）表示の切替
+//   - ホストのマウント関数が辞退（undefined を返す）/例外を投げた場合に既定表示へ戻るか（failure=decline|throw）
+// 主なクエリ: manyModels / tallHeader / touch=1 / failure / reasoning=1 / theme=light / shadow=1。
+
+// 【補足】デモ用の架空モデル ID。gamma は「利用不可モデル」として別枠で渡す。
 const params = new URLSearchParams(location.search);
 const alpha = 'model-alpha(openai)';
 const beta = 'model-beta(anthropic)';
@@ -43,6 +54,7 @@ const unavailableModels = [
     tooltip: 'This model is unavailable in the current demo plan.',
   },
 ];
+// 【補足】ホスト側マウント関数の呼び出し回数などを数える集計。spec が #demo-stats を読んで検証する。
 const stats = {
   mounts: 0,
   updates: 0,
@@ -57,10 +69,13 @@ function count(key: keyof typeof stats) {
   document.getElementById('demo-stats')!.textContent = JSON.stringify(stats);
 }
 
+// 【補足】コンテキストのセッション ID から、左右どちらのコンポーザーかを判定する。
 function pane(context: WebShellModelPickerContext) {
   return context.sessionId === 'demo-left' ? 'left' : 'right';
 }
 
+// 【補足】ピッカー上部のヘッダー領域に差し込むマウント関数。現在モデル・セッション等の
+// コンテキストを data-* 属性に書き出し、update が正しい値で呼ばれるかを spec で確認できるようにする。
 const mountHeader: WebShellModelPickerMount<WebShellModelPickerContext> = (
   container,
   initial,
@@ -92,6 +107,10 @@ const mountHeader: WebShellModelPickerMount<WebShellModelPickerContext> = (
   };
 };
 
+// 【補足】モデル 1 行ごとに差し込むマウント関数。行内にラベル・バッジ・料金倍率を描画し、
+// 行要素（rowElement）にスクリーンリーダー用の説明（aria-describedby）を関連付ける。
+// さらに overlayContainer に詳細カード（role=dialog）を置き、ホバー/フォーカスで表示する。
+// context は update ごとに差し替わるため let で保持し、イベントハンドラーは常に最新を参照する。
 const mountRow: WebShellModelPickerMount<WebShellModelPickerItemContext> = (
   container,
   initial,
@@ -137,6 +156,12 @@ const mountRow: WebShellModelPickerMount<WebShellModelPickerItemContext> = (
   card.append(explanation, action);
   initial.overlayContainer.append(card);
 
+  // 【補足】カード表示・非表示の制御:
+  //   show  : 行の位置（getBoundingClientRect）を基準に、画面内に収まるよう座標を決めて表示
+  //   focus : 行にフォーカスが来たら表示（Escape 後のフォーカス戻し中は表示しない）
+  //   leave : ポインター/フォーカスが行とカードの外へ出たら非表示（タッチ操作は除外）
+  //   touch : touch=1 のときタッチのクリックで選択させずにカードを開く
+  //   escape: Escape でカードを閉じて行へフォーカスを戻す
   let restoringFocus = false;
   const show = () => {
     const rect = context.rowElement.getBoundingClientRect();
@@ -200,6 +225,8 @@ const mountRow: WebShellModelPickerMount<WebShellModelPickerItemContext> = (
       count('updates');
       update(next);
     },
+    // 【補足】dispose では登録したリスナー・属性・追加要素をすべて元に戻す。
+    // 行要素自体は Web Shell 側の所有物なので、ホストが残したものは確実に掃除する必要がある。
     dispose() {
       count('disposes');
       initial.rowElement.removeEventListener('pointerenter', enter);
@@ -214,6 +241,8 @@ const mountRow: WebShellModelPickerMount<WebShellModelPickerItemContext> = (
   };
 };
 
+// 【補足】失敗するマウント関数。failure=throw なら例外を投げ、それ以外は undefined を返して
+// 「このモデルは独自表示しない」と辞退する。どちらでも既定の行表示に戻ることを spec が検証する。
 const failRow: WebShellModelPickerMount<
   WebShellModelPickerItemContext
 > = () => {
@@ -231,6 +260,8 @@ const modelPicker: WebShellModelPickerOptions = {
   },
 };
 
+// 【補足】デモ画面本体。customization は useMemo で参照を固定する（マウント関数の参照は
+// 安定させる必要があるため。model-picker.ts の型コメント参照）。
 function Demo() {
   const [current, setCurrent] = useState({ left: alpha, right: beta });
   const [reasoning, setReasoning] = useState(params.get('reasoning') === '1');
@@ -244,6 +275,10 @@ function Demo() {
     () => ({ modelPicker, fileUploadEnabled: false }),
     [],
   );
+  // 【補足】ポータルルート（ポップオーバー等の描画先）を用意する。shadow=true なら
+  // ホスト要素に Shadow DOM を作り、その中にスタイルを注入してからマウント先 div を置く。
+  // useLayoutEffect は描画直後・画面反映前に同期実行されるため、ちらつきなく差し替えられる。
+  // return のクリーンアップで shadow 切替時に前のマウント先とスタイルを撤去する。
   useLayoutEffect(() => {
     const host = portalHost.current!;
     const parent = shadow
@@ -268,6 +303,9 @@ function Demo() {
     document.documentElement.className = className;
     if (portalRoot) portalRoot.className = className;
   }, [portalRoot, theme]);
+  // 【補足】テストが 'model-picker-current-model' カスタムイベントで外部から現在モデルを
+  // 変更できるようにする（ピッカーを開いたまま update が呼ばれるかの検証用）。
+  // `[change.pane]: ...` は計算されたプロパティ名（computed property）。
   useEffect(() => {
     const update = (event: Event) => {
       const change = (
@@ -283,6 +321,8 @@ function Demo() {
       window.removeEventListener('model-picker-current-model', update);
   }, []);
 
+  // 【補足】portalHost の div に key={String(shadow)} を付け、shadow 切替時に要素ごと作り直す
+  // （一度 attachShadow した要素は Shadow DOM を外せないため【推測】）。
   return (
     <I18nProvider language="en">
       <ThemeProvider value={theme}>

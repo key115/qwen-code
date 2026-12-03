@@ -8,6 +8,14 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: 端末の能力判定（同期出力 DEC 2026、拡張キー報告、xterm.js かどうか）と、
+// フレーム差分（Diff = Patch の配列）を ANSI エスケープシーケンスに直列化して stdout に書く writeDiffToTerminal() を提供する。
+// 主な利用箇所:
+// - packages/harness/cli/src/ink/ink.tsx（描画ループの最後で writeDiffToTerminal() を呼ぶ。SYNC_OUTPUT_SUPPORTED, supportsExtendedKeys も参照）
+// - packages/harness/cli/src/ink/components/App.tsx（XTVERSION 応答で setXtversionName()、拡張キー有効化の判定）
+// - packages/harness/cli/src/ink/render-node-to-output.ts（isXtermJs() でホイールスクロール量を補正）
+// 【補足】判定の多くは環境変数（TERM / TERM_PROGRAM / TMUX / SSH_* 等）に基づく。SSH 越しでは環境変数が届かないことがあるため、
+// 起動後に端末へ直接問い合わせる XTVERSION の結果で後から補正する二段構えになっている。
 import type { Writable } from 'stream';
 import { env } from './stubs/env.js';
 import {
@@ -24,6 +32,7 @@ import {
 import { BSU, ESU, HIDE_CURSOR, SHOW_CURSOR } from './termio/dec.js';
 import { LINK_END, link } from './termio/osc.js';
 
+// 【補足】SGR 0（すべての文字属性をリセット）。各フレームの先頭と末尾に付けて、属性の持ち越しを防ぐ。
 const SGR_RESET = '\x1b[0m';
 
 /**
@@ -32,6 +41,8 @@ const SGR_RESET = '\x1b[0m';
  */
 // 端末が同期出力の DEC モード 2026 に対応するかを調べる。
 // 対応端末では BSU と ESU を使い、描き直し時のちらつきを防げる。
+// 【補足】BSU（Begin Synchronized Update）と ESU（End ...）で囲んだ出力は、端末が ESU を受け取るまで画面に反映せず一括で描画する。
+// 判定は上から順に評価し、最初に結論が出た時点で返す（tmux → SSH → 既知の TERM_PROGRAM → TERM 等の個別判定）。
 export function isSynchronizedOutputSupported(): boolean {
   // tmux parses and proxies every byte but doesn't implement DEC 2026.
   // BSU/ESU pass through to the outer terminal but tmux has already
@@ -89,12 +100,14 @@ export function isSynchronizedOutputSupported(): boolean {
   if (process.env['ZED_TERM']) return true;
 
   // Windows Terminal
+  // Windows Terminal（環境変数 WT_SESSION が設定される）。
   if (process.env['WT_SESSION']) return true;
 
   // VTE-based terminals (GNOME Terminal, Tilix, etc.) since VTE 0.68
   // GNOME Terminal や Tilix など、VTE 0.68 以降を使う端末。
   const vteVersion = process.env['VTE_VERSION'];
   if (vteVersion) {
+    // 【補足】VTE_VERSION は '6800' のように「メジャー×10000 ＋ マイナー×100 ＋ パッチ」の整数で表されるため、0.68 は 6800 になる。
     const version = parseInt(vteVersion, 10);
     if (version >= 6800) return true;
   }
@@ -134,6 +147,8 @@ export function setXtversionName(name: string): void {
   }
 }
 
+// 【補足】XTVERSION の応答（例: 'xterm.js(5.5.0)'、'WezTerm 20240203'）の先頭部分で、DEC 2026 対応端末かを判定する。
+// 大文字小文字の違いを吸収するため小文字化してから前方一致で比べる。
 function xtversionSupportsSyncOutput(name: string): boolean {
   const lower = name.toLowerCase();
   if (lower.startsWith('microsoft.windowsterminal')) return true;
@@ -184,6 +199,8 @@ const EXTENDED_KEYS_TERMINALS = [
 /** True if this terminal correctly handles extended key reporting
  *  (Kitty keyboard protocol + xterm modifyOtherKeys). */
 // この端末が Kitty キーボードプロトコルと xterm の modifyOtherKeys による拡張キー報告を正しく扱えるなら true。
+// 【補足】env.terminal は TERM_PROGRAM の値（stubs/env.ts）。一覧に完全一致する場合だけ true。
+// ink.tsx や App.tsx は true のときだけ Kitty キーボードプロトコル等を有効化するシーケンスを送る。
 export function supportsExtendedKeys(): boolean {
   return EXTENDED_KEYS_TERMINALS.includes(env.terminal ?? '');
 }
@@ -194,6 +211,8 @@ export function supportsExtendedKeys(): boolean {
 // モジュール読み込み時に判定する。
 // SSH などで環境から検出できなくても、後で XTVERSION が対応端末を識別したら setSyncOutputSupported() で有効にする。
 // ESM のライブバインディングにより、すべてのインポート元に更新が見える。
+// 【補足】`export let` は値が後から変わりうるエクスポート。import 側は値のコピーではなく「束縛（binding）」を参照するので、
+// setSyncOutputSupported() で書き換えると他モジュールからも新しい値が見える（Java の public static フィールドに近いが、import 側からは代入できない）。
 export let SYNC_OUTPUT_SUPPORTED = isSynchronizedOutputSupported();
 
 /** Upgrade sync-output flag to true. Called when XTVERSION identifies a
@@ -204,11 +223,18 @@ export function setSyncOutputSupported(): void {
   SYNC_OUTPUT_SUPPORTED = true;
 }
 
+// 【補足】書き込み先のストリームの組。テストでは Writable のモックを渡せるよう、process.stdout 等に直接依存しない。
 export type Terminal = {
   stdout: Writable;
   stderr: Writable;
 };
 
+// 【補足】引数:
+// - diff: frame.ts で定義される Patch の配列（log-update.ts が前フレームとの差分から生成し、optimizer.ts で圧縮したもの）。
+// - skipSyncMarkers: true なら BSU/ESU を付けない（ink.tsx は「代替画面かつ同期出力非対応」のとき true を渡す）。
+// - terminalRows: 端末の行数。指定時はカーソルの縦移動量を画面の高さ未満に制限する（clampCursorMoveY）。
+// 【補足】全パッチを 1 つの文字列 buffer に連結し、最後に stdout.write() を 1 回だけ呼ぶ。
+// 書き込みを分割すると端末側で途中状態が描画されてちらつくため、まとめて書く設計。
 export function writeDiffToTerminal(
   terminal: Terminal,
   diff: Diff,
@@ -247,6 +273,8 @@ export function writeDiffToTerminal(
   // リセットは BSU と ESU の間に置き、同期出力対応端末が描画前の中間状態を見せないようにする。
   let buffer = useSync ? BSU + SGR_RESET : SGR_RESET;
 
+  // 【補足】patch.type で分岐する判別可能ユニオン（discriminated union）。各 case 内では patch が該当する型に絞り込まれるので、
+  // patch.count や patch.rows などの固有フィールドに型安全にアクセスできる。
   for (const patch of diff) {
     switch (patch.type) {
       case 'stdout':
@@ -261,6 +289,7 @@ export function writeDiffToTerminal(
         buffer += getEraseViewportSequence(patch.rows);
         break;
       case 'clearTerminal':
+        // 【補足】画面全体を消去する前に、開いたままのハイパーリンク（OSC 8）と文字属性を閉じておく。
         buffer += LINK_END + '\x1b[0m' + getClearTerminalSequence();
         break;
       case 'cursorHide':

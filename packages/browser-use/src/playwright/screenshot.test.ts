@@ -691,6 +691,9 @@ describe('Chrome screenshot acquisition', () => {
     },
   );
 
+  // 【補足】runtime-helpers.ts の jpegDimensions(): APP0 などのメタデータセグメントを読み飛ばし、
+  // ベースライン（SOF0=0xC0）とプログレッシブ（SOF2=0xC2）の両方からサイズを取り出し、
+  // 途中で切れたデータは 'invalid JPEG' で例外にすること。
   it('parses baseline and progressive JPEG dimensions past metadata segments', () => {
     const image = jpeg(1280, 720);
     const withMetadata = Buffer.concat([
@@ -705,6 +708,7 @@ describe('Chrome screenshot acquisition', () => {
   });
 });
 
+// 【補足】これまでに送られた Page.captureScreenshot の clip.scale を呼び出し順に取り出す。
 function captureScales(bridge: ScreenshotBridge): number[] {
   return bridge.request.mock.calls
     .filter(([, args]) => args?.method === 'Page.captureScreenshot')

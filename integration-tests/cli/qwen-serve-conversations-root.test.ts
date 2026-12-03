@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen serve` daemon の「Conversations ルート」機能の結合テスト。
+// ワークスペースを持たない単独（standalone / projectless）セッションは、
+// `<ルート>/conversation-<sessionId の SHA-256>` という専用の作業ディレクトリで動く。
+// このルートは環境変数 QWEN_CONVERSATIONS_DIR または CLI 引数 `--conversations-dir` で指定でき、
+// 省略時は `~/Documents/Qwen Code/Conversations` が既定値になる。
+// 検証する主な性質:
+// - 既定ルートは必要になるまで作られない（遅延作成）
+// - 指定ルートで shell 実行・会話保存・daemon 再起動後の復元ができる
+// - CLI 引数が環境変数より優先され、不正な値は listen 前に起動失敗になる
+// - プロジェクト側の .env や settings.json からルートを注入できない（セキュリティ）
+// - `qwen daemon start/restart` でルートが記録ファイルに保持される
+// daemon 起動は ./_daemon-harness.ts の spawnDaemon、保存先の算出は core の Storage を使う。
+
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
@@ -18,6 +31,9 @@ import {
   type SpawnedDaemon,
 } from './_daemon-harness.js';
 
+// 【補足】promisify はコールバック形式の関数を Promise を返す関数に変換する Node.js の標準関数。
+// cleanup は後始末処理のスタックで、afterEach で登録と逆順（LIFO）に実行される
+// （daemon 停止 → 一時ディレクトリ削除の順になるように）。
 const execFileAsync = promisify(execFile);
 const cleanup: Array<() => Promise<void>> = [];
 const token = 'conversations-root-e2e-token';
@@ -31,6 +47,15 @@ afterEach(async () => {
   vi.unstubAllEnvs();
 });
 
+// 【補足】各テスト用の隔離環境を作るフィクスチャ。
+// - テストランナー自身の QWEN_CONVERSATIONS_DIR / QWEN_CODE_CLI を vi.stubEnv で一時的に消す
+//   （afterEach の vi.unstubAllEnvs で元に戻る）
+// - 一時ディレクトリ配下に home / config(QWEN_HOME) / runtime / workspace を作り、
+//   chosen-root（selected）は「まだ存在しない」状態にしておく（遅延作成の検証のため）
+// - モデル接続先は到達不能な 127.0.0.1:9 の偽 OpenAI 設定
+// - start(): daemon を起動（--enable-session-shell でセッション内 shell ルートを有効化）
+// - command(): `qwen <args>` を子プロセスとして実行（daemon start/restart や起動失敗の検証用）
+// 戻り値の env はテスト内で書き換えると、その後の start()/command() に反映される。
 async function fixture() {
   vi.stubEnv('QWEN_CONVERSATIONS_DIR', undefined);
   vi.stubEnv('QWEN_CODE_CLI', undefined);
@@ -106,6 +131,9 @@ async function fixture() {
   };
 }
 
+// 【補足】daemon に認証付き JSON POST を送るヘルパー。clientId を渡すと
+// X-Qwen-Client-Id ヘッダーを付ける（条件付きスプレッド `...(cond ? {...} : {})` の書き方）。
+// `Pick<SpawnedDaemon, 'base' | 'token'>` は型から 2 つのプロパティだけを抜き出したユーティリティ型。
 function post(
   daemon: Pick<SpawnedDaemon, 'base' | 'token'>,
   route: string,
@@ -124,6 +152,8 @@ function post(
   });
 }
 
+// 【補足】セッションの `POST /session/:id/shell` でコマンドを実行し、終了コード 0 を確認して
+// 出力（前後の空白除去済み）を返す。セッションの実際の作業ディレクトリを確かめるのに使う。
 async function shell(
   daemon: SpawnedDaemon,
   session: { sessionId: string; clientId?: string },
@@ -144,6 +174,8 @@ async function shell(
 describe.skipIf(process.platform === 'win32' || sandboxed)(
   'Conversations working-directory root',
   () => {
+    // 【補足】ルート未指定で daemon を起動しても、既定ルートのディレクトリは作られない
+    // （セッションが必要とするまで遅延される）ことを検証する。
     it('keeps the omitted default lazy', async () => {
       const f = await fixture();
       const daemon = await f.start();
@@ -154,6 +186,15 @@ describe.skipIf(process.platform === 'win32' || sandboxed)(
       });
     });
 
+    // 【補足】環境変数で指定したルートの検証。流れ:
+    // 1. 起動時点ではルートは未作成
+    // 2. 単独セッションを作ると、作業ディレクトリが `<ルート>/conversation-<sha256>` になり、
+    //    shell の cwd も同じであること。そこにファイルを書く
+    // 3. ルート自体と会話ディレクトリはワークスペースとして登録できない（409
+    //    conversation_workspace_reserved）。通常ディレクトリは登録できる（201）
+    // 4. daemon 停止後、会話履歴 `<projectDir>/chats/<sessionId>.jsonl` がルート基準の
+    //    保存先に存在し、既定ルートは作られていないこと
+    // 5. 再起動後に一覧・復元でき、復元セッションの cwd と書いたファイルが残っていること
     it('uses the environment root for real shell files and same-root restore', async () => {
       const f = await fixture();
       f.env['QWEN_CONVERSATIONS_DIR'] = f.selected;
@@ -183,6 +224,8 @@ describe.skipIf(process.platform === 'win32' || sandboxed)(
       expect(registered.status, await registered.text()).toBe(201);
       await daemon.dispose();
 
+      // 【補足】core の Storage にルートと runtime ディレクトリを渡し、daemon が会話履歴を
+      // 保存したはずのプロジェクトディレクトリを同じ規則で算出して存在を確かめる。
       const storage = new Storage(f.selected, f.runtime);
       await expect(
         fs.stat(
@@ -213,6 +256,8 @@ describe.skipIf(process.platform === 'win32' || sandboxed)(
       );
     }, 180_000);
 
+    // 【補足】環境変数に不正な相対パスがあっても、`--conversations-dir` が優先されて
+    // 起動に成功し、セッションが CLI 指定のルート配下に作られることを検証する。
     it('lets the CLI override an invalid environment root', async () => {
       const f = await fixture();
       f.env['QWEN_CONVERSATIONS_DIR'] = 'relative-env-root';
@@ -224,6 +269,10 @@ describe.skipIf(process.platform === 'win32' || sandboxed)(
       });
     }, 120_000);
 
+    // 【補足】ユーザー設定ディレクトリ（QWEN_HOME）の .env に書いたルートは採用されるが、
+    // ワークスペース（プロジェクト）側の .env や .qwen/settings.json の env からの注入は
+    // 無視されることを検証する。信頼できないリポジトリが会話の保存先を勝手に変えられないようにする
+    // セキュリティ上の制約。
     it('accepts user env configuration while rejecting project env and settings injection', async () => {
       const f = await fixture();
       const injected = path.join(f.root, 'project-injected');
@@ -251,6 +300,10 @@ describe.skipIf(process.platform === 'win32' || sandboxed)(
       });
     }, 120_000);
 
+    // 【補足】不正なルート（環境変数の相対パス、CLI の空文字、展開されない `~`）を与えると、
+    // `qwen serve` が listen する前にエラー終了することを it.each でパラメーター化して検証する。
+    // execFile は非 0 終了で reject されるので catch 側で検証し、try 内で成功した場合は
+    // 明示的に例外を投げてテストを失敗させる。killed が true でない＝タイムアウトによる強制終了ではない。
     it.each([
       { source: 'environment', value: 'relative-root' },
       { source: 'CLI', value: '' },
@@ -292,6 +345,12 @@ describe.skipIf(process.platform === 'win32' || sandboxed)(
       },
     );
 
+    // 【補足】`qwen daemon start --conversations-dir` で起動したバックグラウンド daemon について:
+    // - runtime/daemon/daemon-<port>.json の記録にルートが保存されること
+    // - 環境変数を別の値に変えて `qwen daemon restart` しても、PID は変わるがルートは
+    //   記録された値のまま保持されること
+    // - 再起動後に作ったセッションも選択済みルート配下に作られ、変更後の環境変数のパスは作られないこと
+    // 永続登録を有効にするため QWEN_SERVE_NO_PERSISTENT_REGISTRATION を削除している。
     it('retains the selected root through daemon start and restart with a changed environment', async () => {
       const f = await fixture();
       delete f.env['QWEN_SERVE_NO_PERSISTENT_REGISTRATION'];

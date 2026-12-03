@@ -1,3 +1,10 @@
+// 【補足】このファイルの役割: メインオーバーレイの UI 全体を描画する LiveView クラス（フレームワーク不使用、素の DOM 操作）。
+// src/renderer/main.ts が生成し、メインプロセスから届く HostPublicState を update() で反映する。主な構成:
+// - セットアップパネル（setup）: 接続待ち・権限未許可などで通話できないときに表示（映像ソース選択と権限許可ボタン）
+// - 音声サーフェス（surface）: 通話用のオーブ（ドラッグ可・ホバーでツールバー表示）、ステータス、字幕、カメラプレビュー
+// - 設定パネル（src/renderer/settings-panel.ts の SettingsPanel）
+// ボタン操作は window.qwenLiveHost（LiveHostApi、src/preload/index.ts）経由で IPC としてメインへ送られる。
+// 状態の判定ロジック（通話中か、セットアップ表示が必要か等）は src/main/live-state-policy.ts を共用している。
 import type {
   HostPublicPermissions,
   HostPublicState,
@@ -23,6 +30,8 @@ import {
   type OverlayLayout,
 } from '../shared/overlay-geometry.ts';
 
+// 【補足】アイコン名のユニオン型（文字列リテラル型の列挙。Java の enum に近い役割）と、
+// 各アイコンの SVG パス（viewBox 24x24 の d 属性）の対応表。Record<Icon, string[]> により全アイコンの定義漏れが型エラーになる。
 type Icon =
   | 'microphone'
   | 'microphoneOff'
@@ -72,6 +81,10 @@ const ICONS: Record<Icon, string[]> = {
   quit: ['M12 2v10', 'M6 5a9 9 0 1 0 12 0'],
 };
 
+// 【補足】以下は DOM 操作の小さなヘルパー。text/label/icon は値が変わったときだけ DOM を書き換える
+// （update() は状態更新のたびに全体を再適用するため、無駄な再描画や MutationObserver の発火を抑える）。
+// button(): data-live-interactive 付きのボタンを作る（この属性がある要素上ではオーバーレイのクリック透過が解除される）。
+// place(): OVERLAY_GEOMETRY の矩形どおりに絶対配置する。
 function text(element: HTMLElement, value: string): void {
   if (element.textContent !== value) element.textContent = value;
 }
@@ -123,6 +136,16 @@ function place(
   element.style.height = `${rect.height}px`;
 }
 
+// 【補足】フィールドの多くは「DOM 要素をフィールド初期化子で生成」している。button() のコールバック内の this は
+// アロー関数なのでインスタンスを指す（呼ばれるのはクリック時＝コンストラクタ完了後なので安全）。
+// 主な状態フィールド:
+// - controlsVisible / hovering / keyboardMode / hideTimer: オーブのツールバー表示制御（ホバー離脱 1 秒後に隠す）
+// - busy: API 呼び出し中（多重操作防止）。quitting / quitFailed: アプリ終了処理の状態
+// - hasShownOrb: 一度オーブを表示したら、終了処理中にセットアップ画面へ戻らないようにするためのフラグ
+// - previewExpanded / previewAttached: カメラプレビューの開閉と <video> 差し込み済みか
+// - overlayLayout / receivedOverlayOffset: ウィンドウレイアウト種別と、ドラッグによる表示オフセット
+// - inputScale / inputReleaseTimer: マイク入力レベルに応じたオーブの拡大率アニメーション
+// - removers: dispose 時に呼ぶ購読解除関数の一覧
 export class LiveView {
   private readonly setup = document.createElement('section');
   private readonly setupMessage = document.createElement('p');
@@ -198,6 +221,8 @@ export class LiveView {
   private inputReleaseTimer?: ReturnType<typeof setTimeout>;
   private renderedLanguage?: LiveLanguage;
   private readonly removers: Array<() => void> = [];
+  // 【補足】Tab キーでキーボード操作モードに入り、ポインター操作やウィンドウのフォーカス喪失で解除する。
+  // キーボードモード中はフォーカスがドック内にある限りツールバーとサブエージェント表示を保持する。
   private readonly keydown = (event: KeyboardEvent) => {
     if (event.key === 'Tab') this.keyboardMode = true;
   };
@@ -211,6 +236,8 @@ export class LiveView {
     this.syncSubagentsHover();
   };
 
+  // 【補足】コンストラクタで DOM ツリーを一度だけ組み立て、イベントリスナーを登録する。以後の表示更新は
+  // update() が要素の hidden / disabled / 文言 / クラスを切り替えるだけで、要素の作り直しはしない。
   constructor(
     private readonly app: HTMLElement,
     private readonly api: LiveHostApi,
@@ -237,6 +264,9 @@ export class LiveView {
     const hint = document.createElement('p');
     hint.className = 'settings-hint';
     uiText(hint, 'ui.setupHint');
+    // 【補足】OS 権限（マイク・カメラ・アクセシビリティ・画面収録）ごとの行を作る。`as const` で
+    // タプル配列の各要素をリテラル型に固定し、permission が HostPublicPermissions のキー型として扱えるようにしている。
+    // 「許可」ボタンは api.requestPermission() → メインで OS の権限ダイアログ/設定画面を開く。
     const permissions = document.createElement('div');
     permissions.className = 'permissions';
     for (const [permission, name, allow] of [
@@ -273,6 +303,8 @@ export class LiveView {
       permissions,
       this.setupQuit,
     );
+    // 【補足】音声サーフェス: オーブ（orbMotion は拡大アニメーション分の余白を含む外枠、core が実体の円）と
+    // ツールバー（マイク・スピーカー・通話・設定・終了）を dock にまとめ、ステータス・字幕・プレビューを配置する。
     this.surface.className = 'voice-surface';
     this.dock.className = 'orb-dock';
     this.orb.className = 'voice-orb idle';
@@ -344,6 +376,8 @@ export class LiveView {
     icon(this.previewToggle, 'eye');
     this.dock.append(this.previewToggle);
     this.surface.append(this.preview, this.caption, this.status, this.dock);
+    // 【補足】設定パネルの開閉コールバック: 開いている間は背面の UI を inert（操作・フォーカス不可）にし、
+    // ツールバーを表示し続ける。エラーコールバックは設定操作の失敗をステータス欄に表示するため。
     this.settings = new SettingsPanel(
       api,
       (open) => {
@@ -359,6 +393,8 @@ export class LiveView {
       },
     );
     this.app.append(this.setup, this.surface, this.settings.element);
+    // 【補足】ホバー/フォーカスでツールバーを表示し、同時にサブエージェント一覧ウィンドウの表示要求
+    // （syncSubagentsHover → 'live:subagents:orb-hover'）をメインへ送る。
     this.orb.addEventListener('pointerenter', () => {
       this.hovering = true;
       this.showControls();
@@ -388,6 +424,7 @@ export class LiveView {
       'blur',
       this.windowBlur,
     );
+    // 【補足】メインからの「設定を閉じて」通知（例: ウィンドウ外クリック等）と、ドラッグ後の表示オフセット通知を購読。
     this.removers.push(this.api.onSettingsDismiss(() => this.settings.hide()));
     this.removers.push(
       this.api.onOverlayOffset((offset) => {
@@ -401,6 +438,15 @@ export class LiveView {
     this.setupMessage.textContent = liveText('en', 'ui.connecting');
   }
 
+  // 【補足】メインから届いた状態を画面全体に反映する（状態 push のたびに毎回全項目を再計算する宣言的な作り）。
+  // 主な処理順:
+  // 1. テーマ・言語の反映（言語が変わったときだけ localizeUi で一括翻訳）
+  // 2. セットアップ画面と音声サーフェスのどちらを出すか決定
+  // 3. オーブの状態クラス、各ボタンのラベル・アイコン・押下状態・無効化
+  // 4. ステータス文言（終了中 > 終了失敗 > エラー/メッセージ > 通話状態に応じた既定文言 の優先順）
+  // 5. 字幕（スピーカーミュート時のみ応答テキストを表示）、カメラプレビューとバッジ
+  // 6. ウィンドウレイアウト（setup / orb-preview / orb）が変わったらメインに通知してウィンドウサイズを変えてもらう
+  // 7. セットアップ画面の映像ソースボタンと権限行の表示
   update(state: HostPublicState): void {
     if (this.disposed) return;
     applyTheme(this.app.ownerDocument, state.resolvedTheme);
@@ -410,11 +456,13 @@ export class LiveView {
       this.renderedLanguage = language;
       this.app.ownerDocument.documentElement.lang = language;
       this.orb.title = liveText(language, 'ui.dragHint');
+      // 【補足】CSS の content で使うため、JSON.stringify で引用符付きの CSS 文字列にしてカスタムプロパティへ渡す。
       this.preview.style.setProperty(
         '--camera-connecting-text',
         JSON.stringify(liveText(language, 'ui.previewConnecting')),
       );
     }
+    // 【補足】映像ソースがカメラに切り替わった瞬間はプレビューを開いた状態に戻す。
     if (
       state.visualInput?.source === 'camera' &&
       this.state?.visualInput?.source !== 'camera'
@@ -431,6 +479,8 @@ export class LiveView {
       state.live,
       state.connection === 'ready',
     );
+    // 【補足】終了処理中は接続が切れてセットアップ条件になりがちだが、一度オーブを出していれば
+    // セットアップ画面へ切り替えず、オーブ上で「終了中」「終了失敗」を見せる。
     if (!needsSetup) this.hasShownOrb = true;
     const setup = needsSetup && !(this.hasShownOrb && (quitting || quitFailed));
     this.setup.hidden = !setup;
@@ -485,6 +535,7 @@ export class LiveView {
       state.live.inputMuted ? 'microphoneOff' : 'microphone',
     );
     icon(this.speaker, state.live.outputMuted ? 'speakerOff' : 'speaker');
+    // 【補足】pending: 操作中・終了中・終了失敗のいずれかなら、ほぼすべての操作ボタンを無効化する。
     const pending = this.busy || quitting || quitFailed;
     this.call.disabled =
       pending ||
@@ -547,11 +598,14 @@ export class LiveView {
           state.visualError,
       ),
     );
+    // 【補足】エージェントのツール実行に承認待ち（pendingPermission）があるときは、ステータスの代わりに
+    // 「Web Shell で承認を開く」リンクを表示する（承認 UI は Web Shell 側にある）。
     const showPermission =
       Boolean(state.live.pendingPermission) && !quitting && !quitFailed;
     this.statusPrimary.hidden = showPermission;
     this.permissionLink.hidden = !showPermission;
     this.permissionLink.disabled = pending;
+    // 【補足】スピーカーをミュートしているときだけ、応答内容を字幕として表示する（音の代わりに読めるように）。
     const caption = state.live.outputMuted ? (state.live.caption ?? '') : '';
     text(this.caption, caption);
     this.caption.hidden = !caption;
@@ -597,10 +651,13 @@ export class LiveView {
           })
         : liveText(language, 'ui.cameraConnecting'),
     );
+    // 【補足】プレビュー枠が初めて表示可能になったら、preload のカメラエンジンに <video> を差し込ませる。
     if (cameraAvailable && !this.previewAttached) {
       this.api.attachCameraPreview();
       this.previewAttached = true;
     }
+    // 【補足】ウィンドウのレイアウト種別を決め、変化したときだけ api.setOverlayLayout()（'live:overlay-layout'）で
+    // メインに通知する。メインはレイアウトに応じてオーバーレイウィンドウの大きさ（OVERLAY_GEOMETRY.bounds）を変える。
     const reservePreview =
       this.previewExpanded &&
       state.visualInput?.source === 'camera' &&

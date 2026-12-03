@@ -16,8 +16,22 @@ import { systemReminder } from '../message-helpers.js';
 import { userMessage } from '../message-helpers.js';
 import type { ReadResourceResult } from '@modelcontextprotocol/client';
 
+// 【補足】このファイルの役割:
+// - MCP（Model Context Protocol: 外部ツール・リソースを提供するサーバーとの接続規約）に
+//   関する添付クラスを定義する。
+//   - McpInstructionsDeltaAttachment: MCP サーバーが提供する利用手順（instructions）の差分
+//   - McpLazyToolsDeltaAttachment: 遅延読み込みモードでのツールカタログ（差分）
+//   - McpResourceAttachment: @server:uri で参照された MCP リソースの内容
+// - 生成元: generators/mcp-generators.ts、generators/mcp-lazy-generator.ts、
+//   generators/mcp-resource-generators.ts（いずれも get-attachments.ts から）。
+
 /**
  * Delta update to MCP server instructions.
+ *
+ * 日本語
+ * MCP サーバーの instructions（利用手順）の差分更新。
+ * 【補足】新たに接続したサーバーの instructions を追加し、切断されたサーバーについては
+ * 「上の instructions はもう適用されない」と伝える。
  */
 export class McpInstructionsDeltaAttachment extends BaseAttachment {
   readonly type = 'mcp_instructions_delta' as const;
@@ -61,6 +75,11 @@ export class McpInstructionsDeltaAttachment extends BaseAttachment {
  * Lazy MCP tool catalog: the full catalog when `isInitial`, otherwise only
  * the tools added or removed since the previous one. The name lists restore
  * the announced set on resume; `content` is the rendered reminder.
+ *
+ * 日本語
+ * MCP ツールの遅延カタログ: `isInitial` のときは全カタログ、それ以外は前回以降に
+ * 追加・削除されたツールだけ。名前の一覧は再開時に告知済み集合を復元するためのもので、
+ * `content` は描画済みのリマインダー本文。
  */
 export class McpLazyToolsDeltaAttachment extends BaseAttachment {
   readonly type = 'mcp_lazy_tools_delta' as const;
@@ -89,6 +108,10 @@ export class McpLazyToolsDeltaAttachment extends BaseAttachment {
 
 /**
  * Content from an MCP resource (via @server:uri mention).
+ *
+ * 日本語
+ * MCP リソースの内容（@server:uri メンション経由）。
+ * 【補足】テキストはそのまま、バイナリ（blob）は MIME タイプだけを示す代替文字列にする。
  */
 export class McpResourceAttachment extends BaseAttachment {
   readonly type = 'mcp_resource' as const;

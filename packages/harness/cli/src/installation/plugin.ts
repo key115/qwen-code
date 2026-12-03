@@ -9,6 +9,15 @@ import type { AppPlugin } from '../app-plugins/types.js';
 import { qwenInstallationCommands } from './qwen/commands.js';
 import { AUTO_UPDATE_DELAY_MS } from './update/updateTypes.js';
 
+// 【補足】このファイルの役割: Qwen のインストール管理をアプリプラグインとして CLI に組み込む。
+// - 登録元: src/framework/*AppFramework.ts（tuiAppFramework.ts、headlessAppFramework.ts など）が
+//   new QwenInstallationPlugin() をプラグイン一覧に加える。
+// - getTerminalCommands(): `qwen install / update / rollback / configure-path` の
+//   サブコマンド定義（qwen/commands.ts）を返す。
+// - initialize(): 対話モード（TUI）のときだけ、起動の 8 秒後（AUTO_UPDATE_DELAY_MS）に
+//   バックグラウンドで更新を確認し、設定に応じて通知または自動更新する。
+// - 更新処理の実体は qwen/operations.ts。重いモジュールは必要になるまで動的 import で遅延読み込みする。
+
 /** Qwen product composition; native execution remains in the common service. */
 // Qwen 製品の構成を組み立てる。ネイティブ処理の実行は共通のサービスが担当する。
 export class QwenInstallationPlugin implements AppPlugin {
@@ -25,6 +34,10 @@ export class QwenInstallationPlugin implements AppPlugin {
     return qwenInstallationCommands();
   }
 
+  // 【補足】二重初期化や破棄後の初期化を防ぐ。context.signal（AbortSignal）が中断されたら
+  // タイマーを止めて破棄状態にする。DEV=true（ソースから実行する開発モード）や
+  // 非対話モードでは自動更新を開始しない。start() は待たずに投げっぱなし（void）にし、
+  // 失敗はデバッグログに残すだけでアプリの起動を妨げない。
   async initialize(context: BuiltinPluginContext): Promise<void> {
     if (this.initialized || this.disposed) return;
     this.initialized = true;
@@ -54,6 +67,7 @@ export class QwenInstallationPlugin implements AppPlugin {
     } catch {
       return;
     }
+    // 【補足】unref() により、このタイマーだけが残っていてもプロセスの終了を妨げない。
     this.timer = setTimeout(() => {
       this.timer = undefined;
       void this.checkForUpdate(context).catch((error) =>
@@ -63,6 +77,15 @@ export class QwenInstallationPlugin implements AppPlugin {
     this.timer.unref?.();
   }
 
+  // 【補足】バックグラウンドの更新確認の流れ:
+  // 1. 設定（ワークスペース設定に起動時設定を上書きでマージ）を読む。自動更新と通知が
+  //    両方 false なら何もしない。
+  // 2. ロールバック後の一時停止中（isPaused）なら何もしない。
+  // 3. installation.check() で最新版を確認し、新しい版がなければ終了。
+  // 4. 時間が経っているので設定と一時停止を読み直す。
+  // 5. enableAutoUpdate === false なら通知だけ出す。そうでなければ update({ automatic: true })
+  //    を実行し、結果を updateEventEmitter（UI 側が購読）に送る。
+  // 各 await の後で active() を確認し、途中で破棄・中断されたら以降の処理をやめる。
   private async checkForUpdate(context: BuiltinPluginContext): Promise<void> {
     const active = () => !this.disposed && !context.signal?.aborted;
     if (!active()) return;

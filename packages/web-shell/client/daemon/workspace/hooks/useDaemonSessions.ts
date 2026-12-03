@@ -14,10 +14,18 @@ import { useDaemonWorkspace } from '../DaemonWorkspaceProvider.js';
 import type { DaemonResourceOptions } from '../types.js';
 import { useDaemonResource } from './useDaemonResource.js';
 
+// 【補足】このファイルの役割: ワークスペースのセッション（会話履歴）一覧をページ単位で読み込み、
+// 削除・一括削除・エクスポート・アーカイブ/アーカイブ解除、およびセッションの読み込み/再開/新規作成/解放
+// の操作関数をまとめて返す React フック。daemon-react-sdk.ts では useSessions として公開される。
+// 一覧系の操作は DaemonWorkspaceProvider の actions、セッションの接続系（loadSession 等）は
+// DaemonSessionProvider の actions（useOptionalDaemonActions。Provider 外では undefined）から取る。
+
+// 【補足】一覧取得のオプション。pageSize/cursor はページング（cursor は前ページの nextCursor）、
+// view/group/sourceType は整理済みビュー・グループ・作成元種別による絞り込み【推測】。
 export interface DaemonSessionsOptions extends DaemonResourceOptions {
   pageSize?: number;
   cursor?: string;
-  /** Which session directory to list. Defaults to the daemon's `active`. */
+  /** Which session directory to list. Defaults to the daemon's `active`. （一覧するセッションディレクトリ。省略時はデーモン既定の `active`） */
   archiveState?: DaemonSessionArchiveState;
   view?: 'organized';
   group?: string;
@@ -55,11 +63,13 @@ export function useDaemonSessions(options: DaemonSessionsOptions = {}) {
     view,
     workspace.actions,
   ]);
+  // 【補足】`!!x` は値を真偽値に変換する慣用句。ワークスペースが決まるまでは取得しない。
   const workspaceReady = !!workspace.workspaceCwd;
   const result = useDaemonResource(load, {
     ...resourceOptions,
     enabled: (resourceOptions.enabled ?? true) && workspaceReady,
   });
+  // 【補足】外部向けの reload はページ全体ではなくセッション配列だけを返す（data もセッション配列に揃えている）。
   const reloadPage = result.reload;
   const reload = useCallback(async () => {
     const reloaded = await reloadPage();
@@ -67,6 +77,8 @@ export function useDaemonSessions(options: DaemonSessionsOptions = {}) {
   }, [reloadPage]);
   const page = result.data;
   const sessions = page?.sessions ?? [];
+  // 【補足】変更系操作は成功（または一括削除で何らかの変化があった）ときだけ一覧を再読み込みする。
+  // reload() の Promise は待たずに結果を返す（一覧の更新はバックグラウンドで反映される）。
   const deleteSession = useCallback(
     async (sessionId: string) => {
       const removed = await workspace.actions.deleteSession(sessionId);
@@ -104,6 +116,8 @@ export function useDaemonSessions(options: DaemonSessionsOptions = {}) {
     },
     [workspace.actions, reload],
   );
+  // 【補足】liveMergeFailed: 実行中（ライブ）セッションの情報を一覧に合成できなかったか【推測】。
+  // truncated: 一覧が上限で打ち切られたか。
   return {
     ...result,
     data: page !== undefined ? sessions : undefined,

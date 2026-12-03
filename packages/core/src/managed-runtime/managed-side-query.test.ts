@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: managed-side-query.ts の prepareManagedSideQuery（サイドクエリ用 LLM リクエストの
+// 組み立て）を検証する。サイドクエリには 'btw'（横道の質問への回答）と 'recap'（会話の要約）の 2 種類がある。
+// 本番の呼び出し元は packages/cli/src/serve/hosted-side-query.ts。
+// 重点はセキュリティと文脈の正しさ: 失敗/中断/未完了ターン、汚染された圧縮要約、フックによる注入テキスト、
+// 思考過程（thought）、ツール結果、自動化由来の入力、リモート添付ファイルなどが
+// サイドクエリのプロンプトに漏れないこと（または fail closed で拒否されること）を確認する。
 import { createHash } from 'node:crypto';
 import type { Content } from '@google/genai';
 import { describe, expect, it } from 'vitest';
@@ -15,6 +21,17 @@ import type {
 import type { ManagedSessionResourceStore } from './managed-session-storage.js';
 import { prepareManagedSideQuery } from './managed-side-query.js';
 
+// 【補足】テスト用のインメモリ環境を作るファクトリ。
+// - events: ジャーナルのイベント列（ManagedSessionEvent[]）。sequence は 1 から連番で振られる。
+// - bodies / resources: メッセージ本文を resourceId で引ける読み取り専用の resource ストア
+//   （publish は呼ばれない想定なので例外を投げる）。
+// - event(): 任意のイベントを追記する。
+// - message(): ChatRecord を JSON 化して resource に置き、'message.committed' イベント（SHA-256 付きの
+//   contentRef）を追記する。`Partial<ChatRecord> & Pick<ChatRecord, 'type' | 'message'>` は
+//   「type と message は必須、他は任意」という交差型（intersection type）。
+// - turn(): 1 ターン分（input.accepted → ユーザー発話 → アシスタント応答 → outcome があれば turn.settled）を追記する。
+//   outcome を undefined にすると未決着（実行中）のターンになる。
+// - prepare(): 現在のイベント列全体（throughSequence = events.length）でサイドクエリを準備する。
 function fixture() {
   const events: ManagedSessionEvent[] = [];
   const bodies = new Map<string, Buffer>();
@@ -82,6 +99,9 @@ function fixture() {
       message: { role: 'user', parts: [{ text: question }] },
     });
     // Assistant/tool records do not have promptId in the real recorder.
+    // 実際のレコーダーでは、アシスタント/ツールのレコードは promptId を持たない。
+    // 【補足】そのため prepareManagedSideQuery は、promptId の無いレコードを turn.settled の境界で
+    // ターンに割り当てる必要がある（下の 'native settlement boundaries' テストで検証）。
     message({
       type: 'assistant',
       provenance: 'assistant_output',
@@ -105,6 +125,20 @@ function fixture() {
   return { events, event, message, turn, prepare, resources };
 }
 
+// 【補足】各テストの検証内容:
+// - 'uses original successful turns ...': completed のターンだけを文脈に使い、error/cancelled/未決着のターンと
+//   context.compacted の要約（読めない resource を指す "毒" 参照）は使わないこと。ツール定義も付けない。
+// - 'recaps only visible original dialogue ...': recap ではフック注入前の表示テキスト（displayText）を使い、
+//   メモリ注入・思考過程・関数呼び出し・ツール結果・自動化（automation）由来のターンを除外すること。
+//   出力上限 300 トークンと「会話の言語で」答える指示が付くこと。
+// - 'does not call a model ...': recap に使える対話が無ければ undefined（モデルを呼ばない）。
+// - 'drops oldest complete recap turns ...': コンテキストウィンドウ（4096）に収まらないとき、古いターンを
+//   丸ごと落として最新の対話を残すこと。
+// - 'uses native settlement boundaries ...': promptId の無い失敗ターンのアシスタント出力が、
+//   turn.settled の境界により失敗ターンに属すると判定されて除外されること。
+// - 'keeps only the latest twenty ...': btw の非公開履歴は直近 20 組だけを使い、最後の Content が今回の質問であること。
+// - 'fails closed for remote attachment reads' / 'rejects remote media nested ...': 履歴中の fileData
+//   （ローカル/リモートのファイル参照）は読まずに unsupported_attachment エラーで拒否すること（情報漏えい防止）。
 describe('frozen Managed side-query input', () => {
   it('uses original successful turns and never a contaminated compaction', async () => {
     const f = fixture();
@@ -263,6 +297,7 @@ describe('frozen Managed side-query input', () => {
     const contents = JSON.stringify(request?.contents);
     expect(contents).not.toContain('private-question-0!');
     expect(contents).toContain('private-question-20!');
+    // 【補足】`.at(-1)` は配列の末尾要素を返す（Java の list.get(list.size() - 1) 相当）。
     expect((request?.contents as Content[]).at(-1)?.parts?.[0]?.text).toBe(
       '侧问题',
     );
@@ -280,6 +315,7 @@ describe('frozen Managed side-query input', () => {
       },
     });
     f.event('turn.settled', { turnId: 'a', outcome: 'completed' });
+    // 【補足】`expect(promise).rejects` は Promise が reject されることを検証する（await が必要）。
     await expect(f.prepare('btw')).rejects.toMatchObject({
       code: 'unsupported_attachment',
     });

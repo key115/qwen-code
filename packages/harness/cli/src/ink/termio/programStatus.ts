@@ -20,13 +20,26 @@
 // キーと値の組をコロンで区切る。
 // title と msg の自由記述は UTF-8 を Base64 化し、コロンやセミコロンで組が崩れないようにする。
 // 消去シーケンスも含め、すべての報告を共通の ST で終端する。
+//
+// 【補足】このファイルの役割: OSC 7501（端末に「このプログラムは作業中/入力待ち/完了」などの状態を知らせる独自プロトコル）の
+// 送信シーケンスを組み立てる純粋関数群。端末側はタブのバッジや通知などに使う【推測】。
+// 主な利用箇所:
+// - packages/harness/cli/src/ui/utils/programStatus.ts（セッション状態から ProgramStatus を作り formatProgramStatus() で文字列化）
+// - packages/harness/cli/src/ui/hooks/useProgramStatus.ts（差分だけを stdout に書く、終了時に CLEAR_PROGRAM_STATUS）
+// - packages/harness/cli/src/ink/terminal-querier.ts（PROGRAM_STATUS_QUERY で端末の対応を確認）
+// 【補足】出力例: formatProgramStatus({ state: 'working', progress: 40 })
+//   → ESC ] 7501 ; state=working:progress=40:app=<CLI 名> ESC \ （末尾が ST）
 
 import { BRAND_CLI_BIN } from '@qwen-code/core';
 import { OSC, OSC_PREFIX, ST } from './osc.js';
 
+// 【補足】ProgramState: idle=待機、working=処理中、blocked=利用者の操作待ち、done=完了、error=失敗。
+// BlockedKind: blocked の理由（permission=ツール実行の許可待ち、question=質問への回答待ち、auth=認証待ち）。
 export type ProgramState = 'idle' | 'working' | 'blocked' | 'done' | 'error';
 export type BlockedKind = 'permission' | 'question' | 'auth';
 
+// 【補足】1 件のレコード。id が無いものがルート（メインセッション）、id 付きはバックグラウンドのエージェントや
+// ワークフロー等の子レコード（ui/utils/programStatus.ts の toSubagentProgramStatuses() が生成）。
 export interface ProgramStatus {
   state: ProgramState;
   /** Child record id. Omitted for the root record. */
@@ -44,6 +57,7 @@ export interface ProgramStatus {
   msg?: string;
 }
 
+// 【補足】app= に入れるプログラム名。製品ごとのブランド設定（@qwen-code/core の BRAND_CLI_BIN）から取る。
 export const PROGRAM_STATUS_APP = BRAND_CLI_BIN;
 
 /** Decoded byte limits from the spec (encoded: 256 / 2732). */
@@ -53,6 +67,7 @@ export const PROGRAM_STATUS_TITLE_MAX_BYTES = 192;
 export const PROGRAM_STATUS_MSG_MAX_BYTES = 2048;
 const ID_MAX_LENGTH = 32;
 
+// 【補足】本体を ESC ] 7501 ; と ST（ESC \）で囲む内部ヘルパー。
 function sequence(body: string): string {
   return `${OSC_PREFIX}${OSC.PROGRAM_STATUS};${body}${ST}`;
 }
@@ -73,6 +88,7 @@ export const CLEAR_PROGRAM_STATUS = sequence('state=clear');
 // ID の一区間を、英数字、アンダースコア、ピリオド、プラス、ハイフンの 1～32 文字に正規化する。
 // 使用できる文字が残らなければ undefined。
 export function sanitizeProgramStatusId(id: string): string | undefined {
+  // 【補足】許可されない文字はハイフンに置換して 32 文字に切り詰め、英数字が 1 文字も無ければ使えない ID とみなす。
   const cleaned = id.replace(/[^A-Za-z0-9_.+-]/g, '-').slice(0, ID_MAX_LENGTH);
   return /[A-Za-z0-9]/.test(cleaned) ? cleaned : undefined;
 }
@@ -92,6 +108,9 @@ export function truncateUtf8(text: string, maxBytes: number): string {
   let end = maxBytes;
   // Step back over continuation bytes (10xxxxxx) to a code point boundary.
   // 継続バイト（10xxxxxx）を後方にたどり、コードポイントの境界まで戻る。
+  // 【補足】UTF-8 では多バイト文字の 2 バイト目以降が必ず 10xxxxxx になる。bytes[end] が継続バイトなら
+  // その位置は文字の途中なので、先頭バイトの位置まで戻ってから切ることで文字化けを防ぐ。
+  // `!` は非 null アサーション（配列要素が undefined でないことをコンパイラーに伝える）。
   while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end--;
   return bytes.subarray(0, end).toString('utf8');
 }
@@ -108,6 +127,7 @@ export function encodeProgramStatusText(
   text: string,
   maxBytes: number,
 ): string | undefined {
+  // 【補足】ESLint の no-control-regex（正規表現中の制御文字を禁止するルール）を、意図的に制御文字を除去するこの行でだけ無効化している。
   const oneLine = text
     // eslint-disable-next-line no-control-regex
     .replace(/[\u0000-\u001F\u007F-\u009F]/g, ' ')
@@ -122,6 +142,11 @@ export function encodeProgramStatusText(
 /** Encodes a full report. Every report replaces its record entirely. */
 // 完全な報告をエンコードする。
 // 各報告は対象のレコード全体を置き換える。
+// 【補足】組み立て規則:
+// 1. state は必須、id は子レコードの場合のみ。
+// 2. kind は blocked のときだけ、progress は working/blocked のときだけ（0〜100 に丸めて範囲を制限）。
+// 3. app は常に付ける。title/msg は Base64 化し、空になったら省略する。
+// 4. 各組を ':' で連結し、OSC 7501 のシーケンスで包む。
 export function formatProgramStatus(status: ProgramStatus): string {
   const pairs = [`state=${status.state}`];
   if (status.id !== undefined) pairs.push(`id=${status.id}`);

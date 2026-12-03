@@ -20,6 +20,15 @@
  * they all work unchanged.
  */
 // GMN の render() アダプター。
+// GMN 固有の拡張（alternateBuffer、terminalBuffer、renderProcess など）を含む描画オプションを、
+// stdout / stdin / stderr / exitOnCtrlC / patchConsole / onFrame だけを持つコアエンジン本来の RenderOptions に変換する。
+// GMN の 200 以上のファイルが 'ink' の render() を呼ぶが、このアダプターでそれらを変更なしで動かせる。
+
+// 【補足】このファイルの役割: npm 版 Ink 互換の render() API を提供する薄い変換層。
+// - 主な呼び出し元: src/interactiveCli.tsx（対話モード起動時に `render(<AppWrapper/>, {...})`）。
+// - 実処理は root.ts の renderSync()（→ ink.tsx の Ink クラス）に委譲する。
+// - index.ts から `render` / `RenderOptions`（= GMNRenderOptions の別名）として公開される。
+
 import type { ReactNode } from 'react';
 import {
   renderSync as coreRenderSync,
@@ -27,6 +36,8 @@ import {
   type Instance as CoreInstance,
 } from './root.js';
 
+// 【補足】すべて省略可能（`?:`）なオプション。`NodeJS.WriteStream` は Node.js の型定義にある
+// TTY 対応の書き込みストリーム型（process.stdout の型）。
 export interface GMNRenderOptions {
   stdout?: NodeJS.WriteStream;
   stderr?: NodeJS.WriteStream;
@@ -81,6 +92,8 @@ export function render(node: ReactNode, options?: GMNRenderOptions): Instance {
   return instance;
 }
 
+// 【補足】GMN 形式のオプションからコアが理解する項目だけを抜き出してコピーする。
+// 値が指定されたもの（undefined でないもの）だけを設定し、コア側の既定値を壊さない。
 function mapOptions(options?: GMNRenderOptions): CoreRenderOptions {
   if (!options) return {};
 
@@ -118,6 +131,9 @@ function mapOptions(options?: GMNRenderOptions): CoreRenderOptions {
   // standardReactLayoutTiming については既定でマイクロタスクに描画を遅らせる。
   // isScreenReaderEnabled は必要になれば AppContext に接続する。
   // debug はエンジンが独自のデバッグ機構を持つため通知せず無視する。
+  // 【注意: 実装との差異】上のコメントは alternateBuffer を「setAltScreenActive() で渡す」とするが、
+  // 実際にはここでも render() でも転送しておらず、render() 内の NOTE のとおり
+  // <AlternateScreen> コンポーネント（components/AlternateScreen.tsx）が setAltScreenActive() を呼ぶ。
 
   return coreOptions;
 }

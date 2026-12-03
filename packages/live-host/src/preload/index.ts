@@ -1,3 +1,13 @@
+// 【補足】このファイルの役割: Qwen Live ホストのメインオーバーレイウィンドウ用 preload スクリプト。
+// src/main/index.ts の BrowserWindow 作成時に webPreferences.preload（ビルド後 preload.cjs）として読み込まれる。
+// 役割は 3 つ:
+// 1. contextBridge で window.qwenLiveHost（LiveHostApi、src/shared/host-api.ts）をレンダラーへ公開する。
+//    レンダラー（src/renderer/main.ts / live-view.ts）は Node/Electron API に直接触れず、この API だけを使う。
+// 2. HostAudioEngine / HostCameraEngine を生成し、メインからの 'live:audio:*' / 'live:camera:*' 命令を中継する。
+// 3. マウス位置の要素がインタラクティブかを監視し、'live:pointer-interactivity' でメインに通知する
+//    （透明オーバーレイのクリック透過の切り替えに使われる）。
+// 【補足】preload はレンダラープロセス内で、ページのスクリプトとは隔離されたコンテキスト（contextIsolation）で動く。
+// Java で言えば、UI 層に公開する Facade とネイティブ連携を兼ねる層。
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
   HostPublicPermissions,
@@ -10,6 +20,8 @@ import type { MemoryState } from '../shared/protocol.ts';
 import { HostAudioEngine } from './audio-engine.ts';
 import { HostCameraEngine } from './camera-engine.ts';
 
+// 【補足】inputLevelListeners: マイク入力レベル（メーター表示用）の購読者。音声エンジンから同期的に配信する。
+// diagnosticsEnabled: 起動引数/環境変数で診断ログが有効なときだけ、音声・カメラの診断イベントをメインへ送る。
 const inputLevelListeners = new Set<(level: number) => void>();
 const diagnosticsEnabled = isLiveHostDiagnosticsEnabled(
   process.argv,
@@ -42,9 +54,14 @@ const camera = new HostCameraEngine(
   },
 );
 
+// 【補足】ipcRenderer.invoke（メインの ipcMain.handle と対になる、応答を Promise で待つ IPC）の薄いラッパー。
+// 対して ipcRenderer.send は応答を待たない一方向通知（ipcMain.on で受ける）。
 const invoke = (channel: string, ...args: unknown[]): Promise<void> =>
   ipcRenderer.invoke(channel, ...args) as Promise<void>;
 
+// 【補足】レンダラーに公開する API の実体。各メソッドは IPC チャネルへの対応付けで、実処理はメイン側
+// （src/main/index.ts の ipcMain.handle/on）にある。音声デバイス一覧・選択とカメラプレビューだけは
+// preload 内のエンジンで直接処理する。on* 系は購読解除関数を返す（removeListener を呼ぶクロージャ）。
 const api: LiveHostApi = {
   setSubagentsHover: (hovered) =>
     ipcRenderer.send('live:subagents:orb-hover', hovered),
@@ -107,6 +124,9 @@ const api: LiveHostApi = {
 
 contextBridge.exposeInMainWorld('qwenLiveHost', api);
 
+// 【補足】ここからはメインプロセス → preload の命令受信。src/main/index.ts の sendRendererCommand() が送る。
+// エンジンの非同期処理の結果は、必要に応じて別チャネル（capture-ready / capture-error / output-error /
+// snapshot-result など）でメインへ返す。エラーは DOMException なら name、それ以外は固定コードに正規化する。
 ipcRenderer.on(
   'live:audio:initialize',
   (_event, microphoneAllowed: boolean) => {
@@ -190,6 +210,8 @@ ipcRenderer.on(
       });
   },
 );
+// 【補足】on-demand カメラ撮影要求。requestId で要求と結果を対応付け、成功時はフレーム内容を、
+// 失敗時はエラーコード（Error メッセージは最大 128 文字に切り詰め）を 'live:camera:snapshot-result' で返す。
 ipcRenderer.on(
   'live:camera:capture-once',
   async (
@@ -221,6 +243,11 @@ ipcRenderer.on(
 );
 ipcRenderer.on('live:camera:deactivate', () => camera.dispose());
 
+// 【補足】クリック透過の制御。オーバーレイは透明な全面ウィンドウのため、普段はマウスイベントを下のアプリへ
+// 透過させ、カーソルがボタン等（[data-live-interactive] / [data-live-drag]）の上にあるときだけ受け付けたい。
+// そのため、マウス位置の要素を調べて状態が変わったときだけ 'live:pointer-interactivity' を送る
+// （メインは setIgnoreMouseEvents を切り替える）。
+// requestAnimationFrame で 1 フレームに 1 回へ間引き、DOM 変化（MutationObserver）でも再判定する。
 let lastPointerInteractive: boolean | undefined;
 let pointerRafPending = false;
 let pointerX = 0;
@@ -257,6 +284,8 @@ window.addEventListener('blur', () => {
   lastPointerInteractive = undefined;
   refreshPointerInteractivity();
 });
+// 【補足】要素の追加削除や表示状態（class/style/hidden/disabled 等）の変化で、カーソル下の要素の
+// インタラクティブ性が変わりうるため監視する。
 const pointerObserver = new MutationObserver(refreshPointerInteractivity);
 pointerObserver.observe(document, {
   childList: true,
@@ -272,6 +301,7 @@ pointerObserver.observe(document, {
     'data-live-drag',
   ],
 });
+// 【補足】ページのアンロード（リロード・ウィンドウ破棄）時にカメラとマイクを確実に解放する。
 window.addEventListener('beforeunload', () => {
   pointerObserver.disconnect();
   camera.dispose();

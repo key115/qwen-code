@@ -25,10 +25,22 @@ import {
   type FakeOpenAIServer,
 } from '../fake-openai-server.js';
 
+// 【補足】このファイルの役割: `qwen serve` daemon が「実行中のターンを抱えたまま」停止した後、
+// 再起動した daemon が中断されたセッションを検出して続きを実行できること（再起動リカバリー）の結合テスト。
+// - 検証する API: `POST /sessions/recovery`（中断セッションの一覧。interruption は強制終了なら
+//   'in_flight'、正常停止なら 'daemon_shutdown'）と `POST /sessions/recovery/continue`（続行）。
+// - フェイクモデルは最初の要求だけ応答を途中で保留し（ターンを実行中のままにする）、その状態で
+//   daemon を SIGKILL または SIGTERM で止める。再起動後の続行では 'recovered answer after restart' を返す。
+// - 続行の成功は、会話履歴（<sessionId>.jsonl）と台帳（<sessionId>.ledger.jsonl）のファイルを
+//   直接読んで確認する。QWEN_RUNTIME_DIR をワークスペースに向けているので、それらは
+//   `<workspace>/projects/...` 配下に作られる。
+// - このファイルはハーネスを使わず、dist の CLI を独自に spawn する（プロセスグループ単位で kill するため）。
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLI_BIN =
   process.env['TEST_CLI_PATH'] ??
   path.resolve(__dirname, '../../packages/cli/dist/index.js');
+// 【補足】Windows、コンテナサンドボックス、または CLI がビルドされていない場合はスキップする。
 const SKIP =
   process.platform === 'win32' ||
   Boolean(
@@ -58,6 +70,8 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// 【補足】check() が true を返すまで 250ms 間隔で繰り返し、期限を過ぎたら label 付きで例外を投げる
+// 汎用のポーリング待機。
 async function waitFor(
   label: string,
   check: () => Promise<boolean>,
@@ -71,6 +85,9 @@ async function waitFor(
   throw new Error(`timed out waiting for ${label}`);
 }
 
+// 【補足】JSON の Content-Type を付けて fetch し、本文を JSON として解析して返す。
+// 解析できなければ生のテキストを body に入れる（エラー原因の調査用）。
+// このテストの daemon はトークン無しで起動しているので Authorization ヘッダーは付けない。
 async function jsonFetch(
   baseUrl: string,
   route: string,
@@ -89,6 +106,7 @@ async function jsonFetch(
     body = JSON.parse(text);
   } catch {
     // Keep the raw text for diagnostics.
+    // 診断用に生のテキストのまま残す。
   }
   return { status: response.status, body };
 }
@@ -99,6 +117,10 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+// 【補足】`/sessions/recovery` の応答 `{ workspaces: [{ items: [...] }] }` から、最初の
+// ワークスペースの項目のうち sessionId と interruption が文字列のものだけを取り出す。
+// 形が想定と違えば undefined。flatMap で「条件に合えば 1 要素、合わなければ 0 要素」を返し、
+// filter と map を同時に行っている。
 function recoveryItems(body: unknown): RecoveryItem[] | undefined {
   const record = asRecord(body);
   const workspaces = record?.['workspaces'];
@@ -120,6 +142,9 @@ function recoveryItems(body: unknown): RecoveryItem[] | undefined {
   });
 }
 
+// 【補足】`<workspace>/projects` 配下を再帰的に探索し、`<sessionId><suffix>` という名前のファイルの
+// パスを返す（無ければ undefined）。プロジェクトディレクトリ名はハッシュで決まるため、
+// 名前を計算せずに探索で見つけている。
 function findSessionFile(
   workspace: string,
   sessionId: string,
@@ -152,6 +177,9 @@ function findSessionFile(
   return visit(path.join(workspace, 'projects'));
 }
 
+// 【補足】続行が本当に完了した証拠を待つ:
+// 1. 会話履歴 JSONL に続行後の応答テキストと続行ターンの promptId が書かれていること
+// 2. ターン台帳（ledger）にその promptId の terminal: 'completed' 記録があること
 async function waitForContinuationEvidence(
   workspace: string,
   sessionId: string,
@@ -196,6 +224,8 @@ async function waitForContinuationEvidence(
   );
 }
 
+// 【補足】daemon 用の環境変数。再起動（relaunch）抑止、YOLO 警告抑止、設定/実行時ディレクトリの
+// 隔離、レート制限の無効化、ローカルホストへのプロキシ回避を設定する。
 function daemonEnv(workspace: string, qwenHome: string): NodeJS.ProcessEnv {
   return {
     ...process.env,
@@ -209,6 +239,10 @@ function daemonEnv(workspace: string, qwenHome: string): NodeJS.ProcessEnv {
   };
 }
 
+// 【補足】daemon をプロセスグループごとシグナル送信する。daemon は detached（新しいプロセス
+// グループのリーダー）で起動しているので、`process.kill(-pid)` と負の PID を渡すと ACP 子プロセス
+// なども含むグループ全体に届く（強制終了で子プロセスが孤児として残らないように）。
+// Windows ではグループ指定ができないので子プロセス単体に送り、失敗したら SIGKILL する。
 function signalDaemonGroup(child: ChildProcess, signal: NodeJS.Signals): void {
   try {
     if (process.platform !== 'win32' && child.pid !== undefined) {
@@ -221,6 +255,11 @@ function signalDaemonGroup(child: ChildProcess, signal: NodeJS.Signals): void {
   }
 }
 
+// 【補足】daemon を起動し、stdout の "listening on ..." からベース URL を得て返す。
+// 会話記録を有効化（--chat-recording）し、アイドルセッションの自動回収を止め、プロンプトの
+// レート制限も無効にしている。30 秒以内に listen しない、または先に終了した場合は、
+// プロセスグループを SIGKILL で片付けてから stdout/stderr 付きで reject する（settled フラグで二重処理を防ぐ）。
+// cliPath を差し替えられるのは「listen 前に終了する daemon の後始末」テスト用。
 async function startDaemon(
   workspace: string,
   qwenHome: string,
@@ -242,6 +281,8 @@ async function startDaemon(
       '--no-open',
       // Restart recovery, not host-load admission, is under test here;
       // keep a shared runner's load out of session creation.
+      // ここで検証するのは再起動リカバリーであり、ホスト負荷による受付制御ではない。
+      // 共有 CI ランナーの負荷がセッション作成に影響しないようにする。
       '--no-load-admission',
       '--chat-recording',
       '--session-reap-interval-ms',
@@ -315,6 +356,9 @@ async function startDaemon(
   return running;
 }
 
+// 【補足】daemon を停止する。既定は SIGKILL をプロセスグループへ送る（＝クラッシュの再現）。
+// options で SIGTERM・単体送信（group: false）を選ぶと正常停止の再現になる。waitMs 待っても
+// 終了しなければ最後に SIGKILL で確実に止める。
 async function stopDaemon(
   daemon: RunningDaemon,
   options: { signal?: NodeJS.Signals; group?: boolean; waitMs?: number } = {},
@@ -347,6 +391,9 @@ describeDaemon('qwen serve — restart recovery', () => {
   let qwenHome = '';
   let fake: FakeOpenAIServer | undefined;
   let daemon: RunningDaemon | undefined;
+  // 【補足】holdNext が true の間の最初のモデル要求だけ、応答を 1 断片返したところで保留し
+  // （holdState.release が呼ばれるまで）、ターンを「実行中」のまま daemon を止められるようにする。
+  // 2 回目以降の要求（再起動後の続行）には完全な応答を返す。
   const holdState: { release?: () => void } = {};
   const releaseHeld = () => {
     holdState.release?.();
@@ -399,6 +446,16 @@ describeDaemon('qwen serve — restart recovery', () => {
     if (root) rmSync(root, { recursive: true, force: true });
   });
 
+  // 【補足】クラッシュ（SIGKILL）からのリカバリー。流れ:
+  // 1. daemon の起動完了を待つ（/health と、/sessions/recovery が 503 daemon_runtime_starting で
+  //    なくなるまで）
+  // 2. セッションを作りプロンプトを送る（202）。モデル要求が届き、ユーザー発言が JSONL に
+  //    永続化されるまで待つ
+  // 3. ターン実行中に daemon をプロセスグループごと SIGKILL し、保留を解放してから再起動
+  // 4. リカバリー一覧にそのセッションが interruption: 'in_flight' で現れること
+  // 5. 続行 API を呼ぶ。ツール実行中だった場合は 'tool_turn' が返るので、confirmToolTurn: true で
+  //    確認付きで再要求する（ツールの二重実行を防ぐための確認）
+  // 6. 'accepted' となり、続行ターンが会話履歴と台帳に完了として記録されること
   it('lists and continues a session after the daemon is SIGKILLed', async () => {
     if (!daemon || !fake) return;
     const fakeServer = fake;
@@ -542,6 +599,9 @@ describeDaemon('qwen serve — restart recovery', () => {
     );
   }, 120_000);
 
+  // 【補足】正常停止（SIGTERM を daemon 本体だけに送る）からのリカバリー。前のテストと同じ流れだが、
+  // リカバリー一覧での interruption が 'daemon_shutdown' になること、そして続行が
+  // 確認なしで 'accepted' になることを検証する。前のテストで再起動した daemon を引き続き使う。
   it('lists and continues a session after a graceful shutdown', async () => {
     if (!daemon || !fake) return;
     const fakeServer = fake;
@@ -653,6 +713,9 @@ describeDaemon('qwen serve — restart recovery', () => {
     );
   }, 120_000);
 
+  // 【補足】存在しない CLI パスで起動すると、daemon は listen 前に終了し、startDaemon が
+  // 'daemon exited before listening' と stderr（Cannot find module）を含むエラーで reject する
+  // ことを検証する（テストヘルパー自身の後始末経路の確認）。
   it('cleans up a daemon that exits before listening', async () => {
     if (!fake) return;
     await expect(

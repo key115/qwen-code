@@ -17,8 +17,8 @@ class QwenPcm16InputProcessor extends AudioWorkletProcessor {
   }
 
   // 【補足】音声レンダリングの 1 量子（通常 128 サンプル）ごとに呼ばれる。true を返すとノードを生かし続ける。
-  // 入力をそのまま出力にもコピーする（パススルー）のは、audio-engine.ts が出力側を MediaStreamDestination へ
-  // つないで別用途のストリームとして使うため。
+  // 入力を出力にもコピーする（パススルー）。audio-engine.ts は出力を MediaStreamDestination につないでいるが、
+  // そのストリームは停止時に止めるだけなので、ノードを処理グラフにつないで動かし続けるためと思われる【推測】。
   process(inputs, outputs) {
     const channel = inputs[0]?.[0];
     if (!channel || channel.length === 0) return true;

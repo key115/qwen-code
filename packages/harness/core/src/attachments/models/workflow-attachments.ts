@@ -10,7 +10,16 @@ import type { AttachmentData } from '../types.js';
 import type { ModelStreamUserMessage } from '../../provider/modelStreamRequest.js';
 import { systemReminder } from '../message-helpers.js';
 
-/** A local-TUI `ultracode` keyword opted the current turn into Workflow. */
+// 【補足】このファイルの役割:
+// - Workflow ツール（複数エージェントを協調させる仕組み）と UltraCode モード（品質最優先で
+//   Workflow を積極的に使うモード）に関する添付クラスを定義する。
+//   - WorkflowKeywordRequestAttachment: プロンプト中の "ultracode" キーワードによるそのターンだけのオプトイン
+//   - UltraEffortEnterAttachment: UltraCode 有効中の継続リマインダー（full / sparse）
+//   - UltraEffortExitAttachment: UltraCode を抜けたときの一回限りの通知
+// - 生成元: generators/workflow-generators.ts、generators/auto-mode-generators.ts の
+//   getUltraEffortAttachments()（いずれも get-attachments.ts から）。
+
+/** A local-TUI `ultracode` keyword opted the current turn into Workflow. （ローカル TUI での `ultracode` キーワードにより、現在のターンが Workflow にオプトインした） */
 export class WorkflowKeywordRequestAttachment extends BaseAttachment {
   readonly type = 'workflow_keyword_request' as const;
 
@@ -27,7 +36,7 @@ export class WorkflowKeywordRequestAttachment extends BaseAttachment {
   }
 }
 
-/** Persistent UltraCode session reminder derived from transcript state. */
+/** Persistent UltraCode session reminder derived from transcript state. （トランスクリプトの状態から導出される、UltraCode セッションの継続リマインダー） */
 export class UltraEffortEnterAttachment extends BaseAttachment {
   readonly type = 'ultra_effort_enter' as const;
   declare reminderType: 'full' | 'sparse';
@@ -47,7 +56,7 @@ export class UltraEffortEnterAttachment extends BaseAttachment {
   }
 }
 
-/** One-shot reminder after the session leaves UltraCode. */
+/** One-shot reminder after the session leaves UltraCode. （セッションが UltraCode を抜けた後の一回限りのリマインダー） */
 export class UltraEffortExitAttachment extends BaseAttachment {
   readonly type = 'ultra_effort_exit' as const;
 

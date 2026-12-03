@@ -12,6 +12,15 @@ import type { BrowserSdkContext } from './context.js';
 import { TabProxy } from './tab.js';
 import type { BrowserTab, JsonSerializable } from './types.js';
 
+// 【補足】このファイルの役割: SDK の evaluate 系 API（tab.playwright.evaluate /
+// locator.evaluate / locator.evaluateAll。モデルがページ内で任意の JS を実行する入口）の単体テスト。
+// TabProxy（sdk/tab.ts）に偽の BrowserSdkContext を渡し、送られてきたスクリプトを node:vm の
+// 別コンテキスト（ページの代わり）で実際に実行して、引数の JSON 境界・完了値の扱い・
+// 関数ソースの文字列化・型定義（expectTypeOf による型レベルテスト）を検証する。
+
+// 【補足】テスト用の環境を作る。realm はページを模した VM コンテキストで、document / element /
+// elements を持つ。context.call は本番と同じく「スクリプト実行 → 完了値を ?? null →
+// serializeJson → JSON.parse」の流れを再現する。
 function fixture() {
   const document = { title: 'Fixture', calls: 0 };
   const realm = vm.createContext({
@@ -22,6 +31,8 @@ function fixture() {
   const context = {
     // Mirror the production pipeline: the completion value is ??-ed to null,
     // serialized in the page, and parsed back here.
+    // 本番のパイプラインを再現する: 完了値は ?? で null に置き換えられ、ページ内でシリアライズされ、
+    // ここで再びパースされる。
     call: vi.fn(async (_method: string, args: { script: string }) => {
       const value = await (vm.runInContext(
         `(async () => {\n${args.script}\n})()`,
@@ -42,6 +53,8 @@ function fixture() {
   };
 }
 
+// 【補足】page.evaluate / locator.evaluate（1 要素）/ locator.evaluateAll（全要素）の 3 モードに
+// 同じテスト群を適用する。describe.each はパラメータ化されたテストスイート。
 describe.each(['page', 'one', 'all'] as const)(
   '%s evaluation scripts',
   (mode) => {
@@ -54,6 +67,8 @@ describe.each(['page', 'one', 'all'] as const)(
           : f.locator.evaluateAll(source, arg as never);
     };
 
+    // 【補足】NaN・Infinity・undefined・Date・RegExp・Map・関数など JSON で表せない引数は、
+    // dispatch 前に拒否すること（暗黙の変換で値が変わるのを防ぐ）。
     it.each([
       NaN,
       Infinity,
@@ -68,6 +83,8 @@ describe.each(['page', 'one', 'all'] as const)(
       expect(() => evaluate('arg', arg)).toThrow('must be JSON-serializable');
     });
 
+    // 【補足】"__proto__" キーを含む JSON でもプロトタイプ汚染（prototype pollution）を起こさず、
+    // 普通のキーとして保持すること。
     it('preserves JSON object keys without creating an argument prototype', async () => {
       const arg = JSON.parse('{"__proto__":{"polluted":true},"answer":42}');
       await expect(evaluate('Object.keys(arg).sort()', arg)).resolves.toEqual([
@@ -79,6 +96,8 @@ describe.each(['page', 'one', 'all'] as const)(
       );
     });
 
+    // 【補足】文字列ソースは式・文・末尾コメント・複数文・空白・Promise・オブジェクトリテラル・
+    // 文字列リテラルのいずれでも、最後の文の「完了値」（eval と同様）を結果として返すこと。
     it.each<[string, unknown]>([
       ['document.title', 'Fixture'],
       ['document.title;', 'Fixture'],
@@ -95,6 +114,7 @@ describe.each(['page', 'one', 'all'] as const)(
       await expect(evaluate(source)).resolves.toEqual(expected);
     });
 
+    // 【補足】文字列ソースの中から arg（引数）や element / elements（対象要素）を直接参照できること。
     it('preserves lexical argument and element access', async () => {
       const source =
         mode === 'page'
@@ -119,6 +139,9 @@ describe.each(['page', 'one', 'all'] as const)(
             : f.locator.evaluateAll(pageFunction, 'x');
       // None of these stringify with a `function` keyword, so their source
       // is not an expression on its own.
+      // これらはどれも `function` キーワード付きで文字列化されないため、そのソース単体では式にならない。
+      // 【補足】`arity(...) {...}` のようなメソッド短縮記法を、SDK が正しく関数式に直して送れることを検証する。
+      // bind() した関数は "[native code]" になりソースを取れないので、シリアライズ不可として拒否される。
       const helpers = {
         arity(...args: unknown[]) {
           return args.length;
@@ -142,6 +165,8 @@ describe.each(['page', 'one', 'all'] as const)(
       );
     });
 
+    // 【補足】文字列として渡された '() => {...}' はアロー関数の「値」として評価されるだけで呼び出されず、
+    // 関数は JSON にできないので失敗すること（document.calls が増えないことで未実行を確認）。
     it('does not invoke a function-valued string', async () => {
       const f = fixture();
       const source = '() => { document.calls++; return 7; }';
@@ -157,6 +182,10 @@ describe.each(['page', 'one', 'all'] as const)(
   },
 );
 
+// 【補足】型レベルのテスト。下の ts-expect-error 指示コメントの行は「型エラーになるべき」ことを示し、エラーが出なければ
+// 型チェック（tsc）が失敗する。Date の結果・引数が拒否されること、undefined を返す関数は
+// Promise<null>、戻り値が void の関数は Promise<JsonSerializable>、それ以外は推論された型になることを検証する。
+// check 関数は実行されず、型チェックのためだけに定義されている。
 it('publishes JSON types and distinguishes undefined from void results', () => {
   const check = (tab: BrowserTab) => {
     const locator = tab.playwright.locator('button');
@@ -185,6 +214,7 @@ it('publishes JSON types and distinguishes undefined from void results', () => {
   expectTypeOf(check).toBeFunction();
 });
 
+// 【補足】関数ソースで渡した場合も、同期・非同期の両方で引数と要素が正しく渡ること。
 it('preserves synchronous and asynchronous function arguments', async () => {
   const f = fixture();
   await expect(

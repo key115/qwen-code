@@ -1,3 +1,13 @@
+// 【補足】このファイルの役割: DaemonChannelBridge.ts（`qwen serve` デーモンのセッション API を使う
+// ChannelAgentBridge 実装）の単体テスト。実デーモンには接続せず、以下のフェイクで挙動を検証する。
+// - EventQueue: デーモンの SSE イベントストリーム（session.events() が返す AsyncGenerator）の代用。
+//   テストから push() でイベントを流し込み、close()/fail() で終了・失敗を再現する。
+// - createFakeSession(): DaemonChannelSessionClient の各メソッドを vi.fn() で置き換えたフェイク。
+// - DaemonChannelLoopMcpHost のモック: チャネル用 MCP ツール（channel_loop_* やアダプター固有ツール）の
+//   登録/解除（register/unregister）を記録する。
+// 検証対象は主に、セッションの作成/読み込み/破棄、BTW（脇道の質問）、worktree、MCP ツール登録、
+// プロンプト送信とテキスト集約、権限要求の中継、イベントの変換、停止・再接続時の後始末。
+// 本番での生成元は packages/cli/src/commands/channel/daemon-worker.ts。
 import { describe, expect, it, vi } from 'vitest';
 import type {
   RequestPermissionRequest,
@@ -19,6 +29,12 @@ import {
   type ChannelPromptImage,
 } from './ChannelAgentBridge.js';
 
+// 【補足】デーモンのイベントストリームを模したテスト用キュー。AsyncGenerator を手書きで実装している。
+// - next(): 溜まっているイベントがあれば即返し、無ければ Promise を作って waiters に積み、push() を待つ。
+//   （Java の BlockingQueue.take() を非同期にしたイメージ）
+// - close(): 待機者全員に done: true を返し、ストリーム終了（デーモン切断）を再現する。
+// - fail(): 待機者を reject し、以降の next() も例外にする（ストリームのエラーを再現）。
+// - [Symbol.asyncIterator] が自分を返すので `for await (const e of queue)` で回せる。
 class EventQueue implements AsyncGenerator<DaemonChannelEvent> {
   private events: DaemonChannelEvent[] = [];
   private waiters: Array<{
@@ -82,6 +98,8 @@ class EventQueue implements AsyncGenerator<DaemonChannelEvent> {
   }
 }
 
+// 【補足】フェイクセッションの型。各メソッドを vi.fn() の型（モック関数）に差し替え、
+// テストから mockResolvedValue や toHaveBeenCalledWith を使えるようにしている。
 interface FakeSession extends DaemonChannelSessionClient {
   prompt: ReturnType<typeof vi.fn>;
   btw: ReturnType<typeof vi.fn>;
@@ -94,6 +112,9 @@ interface FakeSession extends DaemonChannelSessionClient {
   respondToSessionPermission: ReturnType<typeof vi.fn>;
 }
 
+// 【補足】フェイクセッションを作るヘルパー。既定では prompt は空オブジェクトで即完了し、
+// btw は固定の回答を返す。events() はブリッジが渡す AbortSignal が中断されたらキューを閉じるので、
+// ブリッジがイベント購読を止めたこと（stop() や discardSession()）をそのまま再現できる。
 function createFakeSession(
   events: EventQueue,
   sessionId = 'session-1',
@@ -119,6 +140,8 @@ function createFakeSession(
   };
 }
 
+// 【補足】非同期に起きる副作用を待つヘルパー。assertion が通るまで最大 20 回、setTimeout(0) で
+// イベントループを 1 周させながら再試行し、それでも失敗すれば最後のエラーを投げる。
 async function waitFor(assertion: () => void): Promise<void> {
   let lastError: unknown;
   for (let i = 0; i < 20; i += 1) {
@@ -133,12 +156,16 @@ async function waitFor(assertion: () => void): Promise<void> {
   throw lastError;
 }
 
+// 【補足】マイクロタスク（Promise の then 連鎖）だけを 20 段進めるヘルパー。setTimeout を挟まないので、
+// 「タイマーより前に起きるはずの処理」がまだ起きていないことの確認などに使う。
 async function drainMicrotasks(): Promise<void> {
   for (let index = 0; index < 20; index++) {
     await Promise.resolve();
   }
 }
 
+// 【補足】1 ターンの終了を表す turn_complete イベントを作るヘルパー。ブリッジは prompt() の応答と
+// このイベントの両方を待ってからプロンプト完了とみなす（turnBarriers）ため、多くのテストで流し込む。
 function turnCompleteEvent(sessionId = 'session-1'): DaemonChannelEvent {
   return {
     v: 1,
@@ -148,6 +175,8 @@ function turnCompleteEvent(sessionId = 'session-1'): DaemonChannelEvent {
 }
 
 describe('DaemonChannelBridge', () => {
+  // 【補足】BTW（by the way: 実行中のターンを邪魔せずに脇道の質問をする機能）が、指定したセッションの
+  // btw() に質問文と AbortSignal をそのまま渡し、その結果を返すことを検証する。
   it('forwards BTW to the exact daemon session with its abort signal', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -169,6 +198,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】古いデーモン/SDK でセッションに btw() が無い場合、黙って何かを代用せず
+  // 「not supported」で失敗する（fail closed）ことを検証する。
   it('fails closed when the daemon session has no BTW method', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -187,6 +218,9 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】デーモンが永続 worktree セッションを広告していない（sessionWorktreePersistence: false）とき、
+  // worktree 付きの newSession() はファクトリーを呼ぶ前に拒否されることを検証する。
+  // 先に弾かないと、worktree の無い普通のセッションが作られて利用者の意図と食い違うため。
   it('rejects worktree creation before calling an unsupported daemon factory', async () => {
     const factory = vi.fn();
     const bridge = new DaemonChannelBridge({
@@ -201,6 +235,8 @@ describe('DaemonChannelBridge', () => {
     expect(factory).not.toHaveBeenCalled();
   });
 
+  // 【補足】worktree 対応時は worktree 要求がファクトリーへ渡り、デーモンが証明（attest）した
+  // worktree 情報（slug/path/branch と worktreeState）が listSessions() に載ることを検証する。
   it('forwards and lists an attested worktree session', async () => {
     const events = new EventQueue();
     const session = {
@@ -230,6 +266,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】worktree 引き継ぎ（session_worktree_reset_v1）非対応のデーモンでは、
+  // resetWorktreeSession() がファクトリーを呼ぶ前に拒否されることを検証する。
   it('rejects worktree reset before calling an unsupported daemon factory', async () => {
     const factory = vi.fn();
     const bridge = new DaemonChannelBridge({
@@ -244,6 +282,9 @@ describe('DaemonChannelBridge', () => {
     expect(factory).not.toHaveBeenCalled();
   });
 
+  // 【補足】resetWorktreeSession() が worktreeReset 付きの要求でファクトリーを呼び、置き換え後の
+  // セッション ID を返して一覧に載せること、さらに置き換え後のセッションにもループ用 MCP ツールが
+  // 登録されることを検証する。
   it('transfers a worktree session through the factory and registers loop tools for the replacement', async () => {
     const events = new EventQueue();
     const session = {
@@ -290,6 +331,10 @@ describe('DaemonChannelBridge', () => {
     });
     // The replacement must get the same loop-tool registration a loaded
     // session gets, or channel loops silently stop working after a reset.
+    //
+    // 日本語
+    // 置き換え後のセッションにも、読み込んだセッションと同じループツール登録が必要。
+    // さもないと、リセット後にチャネルのループ（定期実行）が黙って動かなくなる。
     await waitFor(() =>
       expect(host.register).toHaveBeenCalledWith(
         'session-2',
@@ -300,6 +345,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】deleteSessionData() がオプションで渡された削除関数を呼び、成功後にブリッジ内の
+  // セッションの結び付けも外す（listSessions() が空になる）ことを検証する。
   it('deletes an internal session through its owning workspace', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -320,6 +367,7 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】session_died で結び付けが既に消えていても、永続データの削除自体は実行されることを検証する。
   it('deletes session data after the live binding has already died', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);

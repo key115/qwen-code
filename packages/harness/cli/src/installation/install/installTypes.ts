@@ -10,6 +10,14 @@
  */
 // `qwen install` が自身をインストールする仕組みの型定義。
 
+// 【補足】このファイルの役割: ネイティブ版（単体実行ファイル）のインストール処理で共有する
+// 型とエラー分類ユーティリティを置く。
+// - PathConfigResult は install/pathConfig.ts（Unix）と install/pathConfigWindows.ts（Windows）の
+//   戻り値で、qwen/operations.ts の install()/configurePath() と qwen/commands.ts の表示処理が読む。
+// - classifyError()/extractErrorInfo()/InstallStep 等は packages/harness/cli/installation.ts から
+//   パッケージ外（製品のインストーラー側）へ公開され、テレメトリーなどの集計に使われる【推測】。
+// - 実行時の処理はほぼなく、型（interface / 文字列リテラルのユニオン型）が中心。
+
 // ---------------------------------------------------------------------------
 // Command options
 // ---------------------------------------------------------------------------
@@ -52,6 +60,9 @@ export interface PathConfigResult {
   modified: boolean;
   /** Reason PATH modification was skipped (if not modified) */
   // PATH を変更しなかった場合の理由。
+  // 【補足】TypeScript の文字列リテラルのユニオン型。Java の enum に近いが、実体はただの文字列で、
+  // これ以外の値を代入するとコンパイルエラーになる。'rc_file_configured' の場合は
+  // qwen/commands.ts が「新しいターミナルを開いて」と案内する判断に使う。
   skipReason?:
     | 'runtime_path_exists'
     | 'rc_file_configured'
@@ -146,6 +157,14 @@ export type InstallErrorCategory =
  */
 // エラーを外部に示せる安全なカテゴリーに分類する。
 // エラーコードとメッセージのパターンを調べる。生の文字列は公開しない。
+//
+// 【補足】判定は上から順に行い、最初に当たったカテゴリーを返す（順序に意味がある）。
+// 例: "download failed: timeout" は network の判定が先に当たるため 'network' になり、
+// 'timeout' にはならない。どれにも当たらなければ 'unknown'。
+// 'tar' や 'lock' のような短い語は部分一致なので、無関係な語（例: "start" は 'tar' を含む）にも
+// 当たり得る。分類はあくまで集計用の目安。
+// 引数が unknown 型なのは、JavaScript では Error 以外の値も throw できるため
+// （Java の catch (Exception e) と違い、catch 句の変数の型は保証されない）。
 export function classifyError(err: unknown): InstallErrorCategory {
   if (!(err instanceof Error)) return 'unknown';
 
@@ -282,6 +301,9 @@ export interface InstallErrorInfo {
 // 例外として投げられた任意の値から、安全に扱えるエラー詳細を取り出す。
 // `code` は列挙値のような識別子で、ユーザーのデータを含まない。送信するデータの
 // 大きさを制限するため、メッセージは途中で切り詰める。
+//
+// 【補足】Error 以外が渡されたら空オブジェクトを返すので、呼び出し側は
+// `{ ...extractErrorInfo(err) }` のように展開しても余計なキーが増えない。
 export function extractErrorInfo(err: unknown): InstallErrorInfo {
   if (!(err instanceof Error)) {
     return {};

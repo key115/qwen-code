@@ -27,6 +27,18 @@ import {
 import { spawnDaemon, type SpawnedDaemon } from './_daemon-harness.js';
 import { quotePosix } from '../helpers/hosted-shell-quote.js';
 
+// 【補足】このファイルの役割: `qwen serve` daemon の「ターン単位で固定される管理リソース（turn-stable managed resources）」を
+// 検証する統合テスト。プロンプト送信時に pinSkills / pinExtensions を指定すると、そのターン（turn）の間は
+// 受付時点のスキル（SKILL.md と付随スクリプト）と拡張機能（extension、MCP サーバープロセスやフック）の版が固定され、
+// ファイル更新や拡張の入れ替えが実行中ターンに割り込まないことを確かめる。
+// - 偽 OpenAI サーバーは、ユーザーメッセージ中の RESOURCE_PROBE_<skill|extension>_<名前> タグを見て
+//   スキル呼び出し → 付随スクリプト実行（あるいは拡張 MCP ツール呼び出し）を順に指示し、
+//   各ツール結果を results（タグ → ツール出力の配列）に記録する。テストは results の中身で版（v1/v2）を判定する。
+// - 受付処理は packages/cli/src/serve/routes/session.ts の POST /session/:id/prompt、
+//   ピン留めスキルの副作用チェックは packages/core/src/tools/skill-utils.ts。
+
+// 【補足】poll は expect.poll 用の共通オプション（最大 30 秒待つ）。createRequire は ESM 内で
+// CommonJS の require.resolve を使うためのもの（MCP SDK のファイルパス解決に使う）。
 const poll = { timeout: 30_000 };
 const require = createRequire(import.meta.url);
 
@@ -43,6 +55,9 @@ describe.skipIf(
   let daemon: SpawnedDaemon | undefined;
   let results: Map<string, string[]>;
 
+  // 【補足】各テストごとに隔離した QWEN_HOME を作る。settings.json では OpenAI 認証・フォルダー信頼（folderTrust）を有効化し、
+  // ユーザーレベルのスキルを無効化（ホストの環境に影響されないため）、toolSearch を無効化（全ツールを常にモデルへ渡すため）する。
+  // trustedFolders.json でワークスペースを信頼済みにしておく（プロジェクトスキルの hooks / allowedTools はフォルダー信頼が前提）。
   beforeEach(() => {
     root = realpathSync(
       mkdtempSync(path.join(tmpdir(), 'qwen-turn-resources-')),
@@ -80,6 +95,12 @@ describe.skipIf(
     }
   });
 
+  // 【補足】偽モデルと daemon を起動する。偽モデルの応答ロジック:
+  // 1. 最後の RESOURCE_PROBE_* タグを含むユーザーメッセージを探し、それ以降の tool ロールのメッセージ（ツール結果）を集める。
+  // 2. extension タグ: まだ結果が無ければ名前が suite_marker で終わる MCP ツールを呼ばせる（無ければエラー）。
+  // 3. skill タグ: (_question タグなら最初に ask_user_question で質問) → skill ツールで 'review' スキルを読み込み →
+  //    ツール結果の「Base directory for this skill: ...」から companion.cjs のパスを得て run_shell_command で実行させる。
+  // 4. 必要な呼び出しが終われば 'done' を返してターンを終える。
   async function start() {
     model = await startFakeOpenAIServer(({ body }) => {
       const messages = body['messages'] as Array<{
@@ -161,6 +182,7 @@ describe.skipIf(
       }
       return { content: 'done' };
     });
+    // 【補足】envDrop で親プロセスの QWEN_* / OPENAI_* / プロキシ系環境変数を除去し、ホスト設定が漏れないようにする。
     daemon = await spawnDaemon({
       workspaceCwd: workspace,
       bootTimeoutMs: 60_000,
@@ -181,6 +203,8 @@ describe.skipIf(
     });
   }
 
+  // 【補足】新規セッションを作り承認モードを設定する。'default' はツール実行ごとに許可を求め、'yolo' は自動許可。
+  // 'default' を使うテストでは、許可待ちの間にターンを止めておけるのが重要。
   async function session(mode: 'default' | 'yolo') {
     const { sessionId } = await daemon!.client.createOrAttachSession({
       workspaceCwd: workspace,
@@ -190,6 +214,11 @@ describe.skipIf(
     return sessionId;
   }
 
+  // 【補足】ターン完了を待たずにプロンプトを受け付けさせ（promptNonBlocking）、受付票（receipt）の promptId を返す。
+  // - pinSkills: true → スキルを固定し、skillDigest（SHA-256 の 16 進 64 桁）が返ることを確認。
+  // - generation 指定時 → pinExtensions と expectedExtensionGeneration で拡張の世代も固定し、受付世代が一致することを確認。
+  // - idempotencyKey にタグを使うので、同じタグの再送は重複排除される。
+  // isNonBlockingAccepted は応答が「ネイティブの受付票」形式かを判定する型ガード（TypeScript で型を絞り込む関数）。
   async function prompt(id: string, tag: string, generation?: number) {
     const accepted = await daemon!.client.promptNonBlocking(id, {
       prompt: [{ type: 'text', text: tag }],
@@ -207,6 +236,7 @@ describe.skipIf(
     return accepted.promptId;
   }
 
+  // 【補足】GET /session/:id/turns/:promptId をポーリングし、ターン状態が 'completed' になるまで待つ。
   async function complete(id: string, turn: string) {
     await expect
       .poll(async () => {
@@ -223,6 +253,8 @@ describe.skipIf(
       .toBe('completed');
   }
 
+  // 【補足】セッションに許可待ち（pendingInteractions の kind: 'permission'）が出るまで待ち、
+  // 「1 回だけ許可（allow_once）」で応答する関数を返す。応答を遅らせられるよう、許可は呼び出し側のタイミングで行う。
   async function approval(id: string) {
     const pending = async () =>
       (await daemon!.client.sessionStatus(id)).pendingInteractions?.find(
@@ -240,6 +272,8 @@ describe.skipIf(
       ).toBe(true);
   }
 
+  // 【補足】プロジェクトスキル review（.qwen/skills/review/）を書く。SKILL.md の本文 BODY_v<n> と、
+  // 付随スクリプト companion.cjs の出力 SCRIPT_v<n> の両方で版を判別できるようにする。
   function writeSkill(version: number) {
     const dir = path.join(workspace, '.qwen', 'skills', 'review');
     mkdirSync(dir, { recursive: true });
@@ -253,6 +287,8 @@ describe.skipIf(
     );
   }
 
+  // 【補足】プロンプトからは呼ばれないが、allowedTools と hooks（セッションスコープの副作用）を宣言したスキル unused を書く。
+  // 固定（pinned）ターンではこの種の副作用を適用できないため、requireSessionSkillEffects の検査対象になる。
   function writeSessionSkill() {
     const unused = path.join(workspace, '.qwen', 'skills', 'unused');
     mkdirSync(unused, { recursive: true });
@@ -274,6 +310,12 @@ Unrelated skill.
     );
   }
 
+  // 【補足】requireSessionSkillEffects: true の検証:
+  // 1. セッション副作用を持つスキル（unused）がある間は 409 turn_skill_session_effects_unavailable で、
+  //    definitivelyNotStarted: true（確実に未開始）として拒否され、モデルにも届かない。
+  // 2. unused を消すと受け付けられ、sessionSkillEffectsChecked: true の受付票が返ってターンが v1 で完了する。
+  // 3. unused を戻しても同じ idempotencyKey の再送は重複排除（deduplicated）され、同じ promptId が返る。
+  // 4. 同じキーで requireSessionSkillEffects だけ変えると 409 turn_skill_receipt_conflict（受付内容の不一致）になる。
   it('checks session effects on the reserved material before returning a native receipt', async () => {
     writeSkill(1);
     writeSessionSkill();
@@ -333,6 +375,9 @@ Unrelated skill.
     });
   }, 120_000);
 
+  // 【補足】セッション a（承認必須）で v1 のスキルを使うターンを開始し、許可待ちで止めている間にスキルを v2 へ書き換える。
+  // 並行するセッション b と、a の次のターンは v2 を使う一方、許可待ちだった a の最初のターンは
+  // スキル本文・付随スクリプトとも v1 のまま完了することを検証する（ターン受付時点の版に固定される）。
   it('holds the first skill and companion through approval while another session and the next prompt use the new files', async () => {
     writeSkill(1);
     writeSessionSkill();
@@ -362,6 +407,9 @@ Unrelated skill.
     }
   }, 120_000);
 
+  // 【補足】ask_user_question（ユーザーへの質問）で止まっている v1 のターンがある間に、スキルを v2 にして別セッションを完了させる。
+  // その後に質問へ回答しても、元のターンは v1 のまま（回答 → BODY_v1 → SCRIPT_v1 の順）で完了し、
+  // 同じセッションの次のターンは v2 を使うことを検証する。質問の requestId が途中で変わらないことも確認する。
   it('answers an outstanding question on v1 after a second session has completed on v2', async () => {
     writeSkill(1);
     await start();
@@ -415,6 +463,11 @@ Unrelated skill.
     ]);
   }, 120_000);
 
+  // 【補足】版番号付きの拡張機能 turn-suite を作り、tar.gz アーカイブのパスを返す。中身:
+  // - qwen-extension.json: MCP サーバー probe（server.cjs を起動）と、suite_marker ツール実行後（PostToolUse）に
+  //   hook-observed ファイルへ HOOK_v<n> を追記するフック。'${extensionPath}' は拡張側で展開されるプレースホルダー
+  //   （ここは通常の文字列リテラルなので JS のテンプレート展開はされない）。
+  // - server.cjs: 起動中プロセスの版と pid を返す suite_marker ツールを持つ最小の MCP サーバー（@modelcontextprotocol/sdk）。
   function writeExtension(version: number) {
     const dir = path.join(workspace, 'package-' + version);
     mkdirSync(dir);
@@ -467,6 +520,14 @@ server.connect(new StdioServerTransport());`,
     return archive;
   }
 
+  // 【補足】拡張機能の入れ替え中もターンが保護されることの検証:
+  // 1. v1 をインストールし、ウォームアップ用セッションで MCP ツールが PROCESS_v1 を返すことを確認（対照）。
+  // 2. セッション a（承認必須）で拡張世代を固定したターンを開始し、MCP ツール実行の許可待ちで止める。
+  // 3. その間に DELETE /extensions/:id?waitForTurnDrainMs=30000 で削除を要求（202）。削除操作は 'committing' 段階で
+  //    実行中ターンの終了（drain）を待ち、カタログの世代（generation）はまだ変わらない。
+  // 4. 許可すると a のターンは v1 のプロセスで完了し、その後に削除が成功する。
+  // 5. v2 をインストールすると世代が上がり、a の次のターンと新規セッションのターンはどちらも PROCESS_v2 を使う。
+  // 6. フックの記録が HOOK_v1 ×2（対照 + a の最初）→ HOOK_v2 ×2 の順になることも確認する。
   it('protects a pending extension tool and lets the same session invoke the upgraded MCP process after settlement', async () => {
     const v1 = writeExtension(1),
       v2 = writeExtension(2);
@@ -478,6 +539,7 @@ server.connect(new StdioServerTransport());`,
         consent: true,
         activation: { scope: 'user' },
       });
+    // 【補足】拡張操作（インストール/削除）が succeeded か failed に落ち着くまで待ち、最終状態を返す。
     const settled = async (id: string) => {
       const read = () => client.extensionOperationStatus(id);
       await expect

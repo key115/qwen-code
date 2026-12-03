@@ -13,9 +13,24 @@ import { TASK_UPDATE_TOOL_NAME } from '../../tools/tool-names.js';
 import { WRITE_TODOS_TOOL_NAME } from '../../tools/tool-names.js';
 import { systemReminder } from '../message-helpers.js';
 
+// 【補足】このファイルの役割:
+// - タスク管理ツールの利用をモデルに促す定期リマインダーの添付クラスを定義する。
+//   - TaskReminderAttachment: 永続タスク（TaskCreate / TaskUpdate ツール）用
+//   - TodoReminderAttachment: write_todos ツールの Todo リスト用
+// - 生成元: generators/task-generators.ts、generators/todo-generators.ts
+//   （get-attachments.ts から、人間のターンと inter-turn の両方）。
+// - content の型を `import('...').TaskListItem` のようなインポート型で書いているのは、
+//   ファイル先頭に import 文を追加せずに型だけを参照するため。
+
 /**
  * Periodic reminder of current task list (TodoV2 mode).
  * Throttle: every 10 turns after 10 consecutive turns without TaskCreate or TaskUpdate.
+ *
+ * 日本語
+ * 現在のタスク一覧の定期リマインダー（TodoV2 モード）。
+ * 間引き: TaskCreate も TaskUpdate も使われないターンが 10 回続いた後、10 ターンごと。
+ * 【補足】設定値は generators/task-generators.ts の TASK_REMINDER_CONFIG
+ * （TURNS_SINCE_UPDATE = 10、TURNS_BETWEEN_REMINDERS = 10）。
  */
 export class TaskReminderAttachment extends BaseAttachment {
   readonly type = 'task_reminder' as const;
@@ -45,6 +60,11 @@ export class TaskReminderAttachment extends BaseAttachment {
 /**
  * Periodic reminder of current todo list.
  * Throttle: same as task_reminder.
+ *
+ * 日本語
+ * 現在の Todo リストの定期リマインダー。
+ * 間引き: task_reminder と同じ。
+ * 【補足】文面の最後で「このリマインダーをユーザーに言及するな」とモデルに指示している。
  */
 export class TodoReminderAttachment extends BaseAttachment {
   readonly type = 'todo_reminder' as const;

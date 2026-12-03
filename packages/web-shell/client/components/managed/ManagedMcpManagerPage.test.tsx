@@ -8,16 +8,26 @@ import type { ManagedAgentProvider } from './managed-agent-provider';
 import type { ManagedMcpManagementSnapshot } from './managed-mcp-management-types';
 import { ManagedMcpManagerPage } from './ManagedMcpManagerPage';
 
+// 【補足】このファイルの役割: マネージドモードでセッションに接続する MCP サーバー（Model Context Protocol:
+// 外部ツール・リソース・プロンプトを提供するサーバー）を管理する ManagedMcpManagerPage.tsx のテスト。
+// サーバーは公開済みの定義（pin: serverId・serverRevision・definitionDigest）で指定し、
+// add / disable / enable / reload / restart / edit / remove の 7 操作を、構成リビジョン（expectedRevision）と
+// 冪等キー付きで mcpManagement.submit() に送る。結果が不確定な操作は recovery_required となり、
+// 明示的な再試行・照会まで新しい変更をブロックする。その状態遷移と表示を検証する。
+// 呼び出し元は plugins/PluginManagerPage.tsx。
 let root: Root;
 let container: HTMLDivElement;
 let provider: ManagedAgentProvider;
 let snapshot: ManagedMcpManagementSnapshot;
+// 【補足】MCP サーバー定義のピン（v1）と、定義を変更した次のリビジョン（nextPin, v2）。
 const pin = {
   serverId: 'docs',
   serverRevision: 1,
   definitionDigest: 'a'.repeat(64),
 };
 const nextPin = { ...pin, serverRevision: 2, definitionDigest: 'b'.repeat(64) };
+// 【補足】言語とセッション ID を指定して描画する。ポップアップ類（ダイアログ・選択肢）を container 内に
+// 描画させるため WebShellPortalRootContext でポータルの描画先を container に指定する。
 const render = (
   language: WebShellLanguage = 'en',
   sessionId: string | null = 'session-a',
@@ -35,6 +45,7 @@ const render = (
       </I18nProvider>,
     ),
   );
+// 【補足】表示テキストでボタンを探してクリックするヘルパー。
 async function click(label: string) {
   const button = [
     ...container.querySelectorAll<HTMLButtonElement>('button'),
@@ -42,6 +53,9 @@ async function click(label: string) {
   expect(button).toBeDefined();
   await act(async () => button!.click());
 }
+// 【補足】各テスト前に、利用可能なサーバー定義 2 つ（v1, v2）を持つスナップショットと、
+// submit の操作内容に応じてスナップショット（リビジョン +1、サーバー状態、操作レシート）を更新する
+// 疑似サーバーのモックを用意する。mcp.list は接続済みサーバーのツール/リソース/プロンプト一覧（メタ情報）を返す。
 beforeEach(() => {
   container = document.createElement('div');
   document.body.appendChild(container);
@@ -133,6 +147,9 @@ afterEach(async () => {
   container.remove();
 });
 
+// 【補足】1 セッションで 7 操作を順に実行し、各操作が直前のリビジョンを expectedRevision として送ること、
+// add/edit が公開済みピンを使うこと、冪等キーが操作ごとに異なること、詳細にツール等のメタ情報を表示すること、
+// 実際の接続状態を確認していないので「Connected」とは表示しないことを検証。
 it('manages all seven actions in one Session using published pins, with shared metadata details', async () => {
   await render();
   await click('Add server');
@@ -195,6 +212,8 @@ it('manages all seven actions in one Session using published pins, with shared m
   expect(container.textContent).toContain('Drained');
 });
 
+// 【補足】回復が必要な操作が残っている場合はそれを正直に表示し（「排空済み」などと偽らない）、新規追加を無効化、
+// 「元の命令を照会」で operation() を呼び、submit はしないことを zh-CN 表示で検証。
 it('shows recovery honestly, blocks new changes, and queries the original operation', async () => {
   snapshot = {
     ...snapshot,
@@ -225,6 +244,8 @@ it('shows recovery honestly, blocks new changes, and queries the original operat
   expect(provider.mcpManagement!.submit).not.toHaveBeenCalled();
 });
 
+// 【補足】restart が recovery_required になった後、明示的な「元の命令を再試行」でのみ再送し、
+// その際に同じ内容・同じ冪等キー・同じ requestId を使うことを検証。
 it('resumes a saved command only from an explicit retry using its original identity', async () => {
   snapshot = { ...snapshot, servers: [{ ...pin, state: 'enabled' }] };
   const recovery: ManagedMcpManagementSnapshot = {
@@ -267,6 +288,7 @@ it('resumes a saved command only from an explicit retry using its original ident
   expect(container.textContent).not.toContain('Retry original command');
 });
 
+// 【補足】無効化中のサーバーの定義を変更（edit）しても勝手に有効化（enable）を送らないことを検証。
 it('keeps an edited disabled server disabled without sending an enable command', async () => {
   snapshot = { ...snapshot, servers: [{ ...pin, state: 'disabled' }] };
   await render();
@@ -290,6 +312,7 @@ it('keeps an edited disabled server disabled without sending an enable command',
   ).toEqual(['edit']);
 });
 
+// 【補足】過去のリビジョンで完了した disable 操作をもとに、現在の有効なサーバーを「Drained（排出済み）」と誤表示しないことを検証。
 it('does not label current settings drained using an older completed command', async () => {
   snapshot = {
     ...snapshot,
@@ -311,6 +334,8 @@ it('does not label current settings drained using an older completed command', a
   expect(card.textContent).not.toContain('Drained');
 });
 
+// 【補足】拡張パッケージに属するサーバー（serverId が `<拡張ID>:docs`）で、セルフサービス適用ができずインストーラーを開けない場合でも、
+// Remove などの個別操作は使えることを検証。
 it('keeps independent controls when a package-owned server cannot open the installer', async () => {
   const extensionId = 'ext_00000000-0000-4000-8000-000000000001';
   const serverId = `${extensionId}:docs`;
@@ -359,6 +384,8 @@ it('keeps independent controls when a package-owned server cannot open the insta
   expect(inspect).not.toHaveBeenCalled();
 });
 
+// 【補足】スキルと MCP を併せ持つ複合パッケージは 1 つの MCP 接続として編集できないため、
+// 編集を試みた後も個別操作（Remove）が使える状態に戻ることを検証。
 it('restores independent controls when a composite package cannot open as one MCP connection', async () => {
   const extensionId = 'ext_00000000-0000-4000-8000-000000000001';
   const serverId = `${extensionId}:docs`;
@@ -426,6 +453,7 @@ it('restores independent controls when a composite package cannot open as one MC
   expect(remove?.disabled).toBe(false);
 });
 
+// 【補足】セッション未選択時は選択を促すメッセージだけを表示し、管理 API を呼ばないことを検証。
 it('shows a selection prompt without calling a daemon or management endpoint', async () => {
   await render('en', null);
   expect(container.textContent).toContain('Select a Managed Session');

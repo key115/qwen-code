@@ -11,8 +11,24 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { createScheduledTaskCancellation } from '../../utils/scheduledTaskManualRun';
 
+// 【補足】このファイルの役割: ScheduledTasksDialog.tsx（Web Shell の「スケジュールタスク（定期実行タスク）」ページ本体。
+// App.tsx からフルページ表示される）の大規模な統合テスト。デーモン API（useWorkspaceActions の各メソッド）と
+// チャネル取得フック（useChannels）をモックに置き換え、実物のダイアログを jsdom 上に描画して操作する。
+// describe ごとの検証対象:
+//   - editing: 作成/編集フォーム（ゲート gate、セッション紐付けモード、モデル/グループ指定、プロンプト参照タグ、cron 復元）
+//   - run history / view-history: 実行履歴の表示と、紐付いたセッションを開く操作
+//   - run now: 手動実行（記録と実行の順序、無効タスク・一回限りタスク・過負荷時の拒否、二重実行防止）
+//   - far-future / next-run countdown: 次回実行までのカウントダウンとタイマーの上限処理
+//   - multi-workspace: 複数ワークスペースのタスク集約、作成先ワークスペースの選択と固定、信頼（trust）による除外
+//   - autofix-pr watches: autofix-pr の監視状態のカード表示と停止
+//   - Channel delivery: 外部チャネルへの結果配信設定（ScheduledTaskDeliveryFields.tsx と連携）
+// 共通ヘルパー mount()/flush()/click()/input() などはファイル前半で定義している。
+
+// 【補足】act() 前提の環境であることを React に伝える。
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
+// 【補足】jsdom に無い scrollIntoView と document.execCommand を空実装で補う
+// （プロンプト編集欄 PromptReferenceEditor が contentEditable 操作で execCommand を使うため）。
 if (!Element.prototype.scrollIntoView) {
   Element.prototype.scrollIntoView = () => {};
 }
@@ -21,6 +37,10 @@ if (!document.execCommand) {
   document.execCommand = () => true;
 }
 
+// 【補足】デーモンが返すスケジュールタスクの模擬型。cron = スケジュール式、recurring = 繰り返しか一回限り（one-shot）か、
+// sessionId/sessionMode = 実行先セッション（'persistent' は同じ会話に送る、'per_run' は実行ごとに新規セッション）、
+// modelServiceId/groupId = per_run 時のモデルとセッショングループ、delivery = 外部チャネルへの結果配信先、
+// gate = 実行前に評価する前提条件コマンド、gateStatus = ゲートの直近結果、runs = 実行履歴（kind 'catch-up' は遅延実行）。
 interface MockTask {
   id: string;
   name: string | null;
@@ -54,6 +74,9 @@ interface MockTask {
   }>;
 }
 
+// 【補足】vi.hoisted() は vi.mock() と同じくファイル先頭へ巻き上げられて実行されるため、モックのファクトリから参照する
+// 値はここで作る。actions はデーモン API 群（タスク一覧/作成/更新/実行/削除、セッショングループ、プロバイダー、
+// 拡張・スキル・MCP の状態、autofix-pr 監視一覧、観測済み連絡先）のモック。各テストで戻り値を差し替えて使う。
 const { actions, useDaemonChannels, mockWorkspace } = vi.hoisted(() => ({
   useDaemonChannels: vi.fn(),
   mockWorkspace: { client: { id: 'runtime-a' } },
@@ -75,12 +98,15 @@ const { actions, useDaemonChannels, mockWorkspace } = vi.hoisted(() => ({
   },
 }));
 
+// 【補足】デーモン用 React SDK をモックに差し替える。useWorkspace はランタイム識別子付きのワークスペース、
+// useWorkspaceActions は上の actions、useChannels はチャネル一覧（Channel delivery のテストで設定）を返す。
 vi.mock('@qwen-code/web-shell/daemon-react-sdk', () => ({
   useWorkspace: () => mockWorkspace,
   useWorkspaceActions: () => actions,
   useChannels: useDaemonChannels,
 }));
 
+// 【補足】モック適用後に、テスト対象と関連モジュールを動的 import する（トップレベル await）。
 const { ScheduledTasksDialog } = await import('./ScheduledTasksDialog');
 const { I18nProvider } = await import('../../i18n');
 const { WebShellPortalRootContext } = await import('../../portalRoot');
@@ -91,6 +117,14 @@ let container: HTMLDivElement | null = null;
 let portalRoot: HTMLDivElement | null = null;
 let root: Root | null = null;
 
+// 【補足】タスク一覧 tasks を返すようモックを設定してダイアログを描画するヘルパー。opts で ScheduledTasksDialog の
+// props（現在セッション、各種デーモン機能の有無、ワークスペース一覧、手動実行の拒否判定、コールバック等）を指定する。
+// 処理の流れ:
+// 1. 一覧取得・更新・実行 API の既定の戻り値を設定。セッショングループとプロバイダーの取得は
+//    決して解決しない Promise にして「読み込み中」のままにする（必要なテストで上書きする）
+// 2. ダイアログ本体のコンテナと、ポップオーバー等を描画するポータルルート（data-web-shell-portal-root）を用意
+// 3. WebShellPortalRootContext と I18nProvider（英語）で包んで描画し、flush() で初回の一覧読み込みを流し切る
+// 戻り値の rerender(nextOpts) は、props を変えて再描画する（親の状態変化を模擬する）ために使う。
 async function mount(
   tasks: MockTask[],
   opts: {
@@ -217,6 +251,8 @@ async function mount(
 }
 
 // Flush the async list load (and any post-action reload) so state settles.
+// 非同期の一覧読み込み（および操作後の再読み込み）を流し切り、状態を落ち着かせる。
+// 【補足】Promise.resolve() を 2 回 await することで、マイクロタスクキューに積まれた解決処理を 2 段分進める。
 async function flush() {
   await act(async () => {
     await Promise.resolve();
@@ -224,6 +260,7 @@ async function flush() {
   });
 }
 
+// 【補足】要素にクリックイベントを送る。要素が見つからなければ例外にしてテストを明確に失敗させる。
 function click(el: Element | null | undefined) {
   if (!el) throw new Error('click target not found');
   act(() => {
@@ -233,6 +270,8 @@ function click(el: Element | null | undefined) {
   });
 }
 
+// 【補足】input/textarea に値を入力する。React は要素に値の追跡機構を仕込むため、プロトタイプのネイティブな
+// value セッター経由で設定してから input イベントを送り、React の onChange に変更を検知させる。
 function input(el: HTMLInputElement | HTMLTextAreaElement, value: string) {
   const setter = Object.getOwnPropertyDescriptor(
     Object.getPrototypeOf(el) as object,
@@ -244,6 +283,8 @@ function input(el: HTMLInputElement | HTMLTextAreaElement, value: string) {
   });
 }
 
+// 【補足】ボタン検索ヘルパー。findButton は文言の完全一致、findButtonContaining は部分一致。
+// ポータル内のボタンも探せるよう、container ではなく document 全体を検索する。
 function findButton(label: string): HTMLButtonElement | undefined {
   return Array.from(document.querySelectorAll('button')).find(
     (b) => b.textContent?.trim() === label,
@@ -257,18 +298,23 @@ function findButtonContaining(label: string): HTMLButtonElement | undefined {
 }
 
 // The frequency picker is the (only) <select> with a weekdays option.
+// 頻度ピッカーは「平日（weekdays）」の選択肢を持つ（唯一の）<select>。
 function findFrequencySelect(): HTMLSelectElement | undefined {
   return Array.from(document.querySelectorAll('select')).find(
     (s) => !!s.querySelector('option[value="weekdays"]'),
   );
 }
 
+// 【補足】セッションモード（persistent / per_run）の <select> を、'per_run' の選択肢を持つことで見分ける。
 function findSessionModeSelect(): HTMLSelectElement | undefined {
   return Array.from(document.querySelectorAll('select')).find(
     (select) => !!select.querySelector('option[value="per_run"]'),
   );
 }
 
+// 【補足】外から resolve できる Promise を作るヘルパー（Java の CompletableFuture に近い）。API 応答の到着タイミングを
+// テスト側で制御し、「応答待ちの間」や「応答の順序が入れ替わった場合」の挙動を検証するのに使う。
+// `let resolve!:` の ! は「代入前に使われない」と TypeScript に伝える明確な代入アサーション。
 function deferred<T = unknown>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((res) => {
@@ -277,6 +323,8 @@ function deferred<T = unknown>() {
   return { promise, resolve };
 }
 
+// 【補足】copy/cut イベントを送るヘルパー。jsdom の Event には clipboardData が無いので、defineProperty で
+// setData モックを持つオブジェクトを差し込み、プロンプト編集欄がクリップボードに書き込む内容を検査できるようにする。
 function dispatchClipboardEvent(
   target: Element,
   type: 'copy' | 'cut',
@@ -289,6 +337,7 @@ function dispatchClipboardEvent(
   });
 }
 
+// 【補足】テストごとに React ルート・コンテナ・ポータルルートを片付け、モックの呼び出し履歴を消す。
 afterEach(() => {
   act(() => root?.unmount());
   container?.remove();
@@ -299,6 +348,8 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
+// 【補足】既定値（平日 12:30 実行・有効・未実行・セッション未紐付け）のタスクを作り、over で一部だけ上書きするファクトリ。
+// スプレッド構文 `...over` を最後に置くことで、指定したプロパティが既定値より優先される。
 const baseTask = (over: Partial<MockTask>): MockTask => ({
   id: 't1',
   name: 'Digest',
@@ -316,6 +367,8 @@ const baseTask = (over: Partial<MockTask>): MockTask => ({
   ...over,
 });
 
+// 【補足】タスクの作成/編集フォームのテスト群。ゲート（実行前の前提条件コマンド）、実行先セッションのモード、
+// per_run 時のモデル/グループ、プロンプト参照タグ（@ext: / @mcp: / /skill）、cron 式の構造化ピッカーへの復元を扱う。
 describe('ScheduledTasksDialog editing', () => {
   const currentSession = {
     sessionId: '10000000-0000-4000-8000-000000000001',
@@ -323,6 +376,7 @@ describe('ScheduledTasksDialog editing', () => {
     sourceType: 'default',
   };
 
+  // 【補足】プロンプト編集欄（contentEditable の role="textbox"）に文字列を入れて「Create」を押すヘルパー。
   async function enterPromptAndCreate(value: string) {
     const prompt = document.querySelector<HTMLElement>('[role="textbox"]');
     if (!prompt) throw new Error('prompt editor not found');
@@ -334,6 +388,7 @@ describe('ScheduledTasksDialog editing', () => {
     await flush();
   }
 
+  // 【補足】デーモンが「現在の会話への紐付け」機能を提供しない場合、作成フォームに「Current conversation」の選択肢を出さないことを検証する。
   it('hides session binding without the daemon capability', async () => {
     await mount([], { currentSession });
 
@@ -342,6 +397,8 @@ describe('ScheduledTasksDialog editing', () => {
     expect(document.body.textContent).not.toContain('Current conversation');
   });
 
+  // 【補足】デーモンがゲート（実行前の前提条件コマンド）機能を提供しない場合、ゲート入力欄を出さず、作成リクエストにも
+  // gate キーを含めないことを検証する（未対応のデーモンに未知のキーを送らないため）。
   it('offers no gate field without the daemon capability', async () => {
     actions.createScheduledTask.mockResolvedValue(baseTask({}));
     await mount([], { currentSession });
@@ -355,6 +412,8 @@ describe('ScheduledTasksDialog editing', () => {
     );
   });
 
+  // 【補足】ゲート機能がある場合、入力欄と説明文を表示し、前後の空白を除いたゲートコマンドを作成リクエストに含めることを検証する。
+  // createScheduledTask の第 2 引数 undefined はワークスペース ID（プライマリ）。
   it('sends the gate on create when the daemon advertises it', async () => {
     actions.createScheduledTask.mockResolvedValue(baseTask({}));
     await mount([], { currentSession, gateAvailable: true });
@@ -377,6 +436,8 @@ describe('ScheduledTasksDialog editing', () => {
     );
   });
 
+  // 【補足】編集時に保存済みのゲートが入力欄に入り、空にして保存すると gate: null（削除の明示）が送られることを検証する。
+  // updateScheduledTask の引数は（タスク ID, 変更内容, ワークスペース ID, 所有セッション ID）。
   it('prefills the gate on edit and clears it with null', async () => {
     await mount([baseTask({ gate: './probe.sh' })], { gateAvailable: true });
     click(document.querySelector('[aria-label="Edit"]'));
@@ -396,9 +457,14 @@ describe('ScheduledTasksDialog editing', () => {
     );
   });
 
+  // 【補足】ゲート欄を変更せずに保存した場合（ゲート無し/有りの両タスク）、更新リクエストに gate キーを含めないことを検証する。
   it('sends no gate when an edit leaves the field untouched', async () => {
     // The route reads any `gate` key as a gate edit, which a legacy guarded
     // task refuses: a save that did not touch the field must not send one.
+    //
+    // 日本語
+    // ルートは `gate` キーがあればすべてゲートの編集とみなし、旧形式の保護付きタスクはそれを拒否する。
+    // そのため、欄に触れなかった保存では gate を送ってはならない。
     await mount(
       [baseTask({ gate: null }), baseTask({ id: 't2', gate: './probe.sh' })],
       {
@@ -418,6 +484,8 @@ describe('ScheduledTasksDialog editing', () => {
     }
   });
 
+  // 【補足】一回限り（recurring: false）のタスクにはゲートを設定できない（デーモンが拒否する）ため、編集フォームにゲート欄を出さず、
+  // 保存時も gate を送らないことを検証する。
   it('offers no gate on a one-shot edit, which the daemon would refuse', async () => {
     await mount([baseTask({ recurring: false, gate: null })], {
       gateAvailable: true,
@@ -433,9 +501,13 @@ describe('ScheduledTasksDialog editing', () => {
     );
   });
 
+  // 【補足】例外的にゲートを持つ一回限りタスクでは、ゲート欄を表示し、空にして gate: null を送れる（削除だけは可能）ことを検証する。
   it('lets a one-shot gated task clear its gate', async () => {
     // Such a task comes from an older daemon or a hand edit; the daemon
     // still accepts clearing its gate.
+    //
+    // 日本語
+    // そのようなタスクは古いデーモンや手作業での編集から生じる。デーモンはそのゲートの削除なら受け付ける。
     await mount([baseTask({ recurring: false, gate: './probe.sh' })], {
       gateAvailable: true,
     });
@@ -455,8 +527,11 @@ describe('ScheduledTasksDialog editing', () => {
     );
   });
 
+  // 【補足】ゲートを入力した後にデーモンがゲート機能を提供しなくなった（rerender で gateAvailable: false）場合、ゲートを
+  // 黙って捨てて作成せず、エラー文を表示して作成を拒否することを検証する。
   it('refuses to drop a typed gate when the daemon stops advertising gates', async () => {
     // Created without its gate, the task would run at every slot.
+    // ゲート抜きで作成されると、そのタスクは毎回のスケジュール時刻に無条件で実行されてしまう。
     actions.createScheduledTask.mockResolvedValue(baseTask({}));
     const { rerender } = await mount([], {
       currentSession,
@@ -477,8 +552,11 @@ describe('ScheduledTasksDialog editing', () => {
     );
   });
 
+  // 【補足】編集でゲートを消した後にデーモンがゲート機能を失った場合、保存を拒否してエラー文を出すこと、ゲート欄は画面に残り、
+  // 元の値に戻せば（ゲート変更なしとして）他の編集を保存できることを検証する。
   it('refuses to drop a cleared gate when the daemon stops advertising gates', async () => {
     // Saved without the `gate` key, the old command would keep running.
+    // `gate` キー抜きで保存されると、古いゲートコマンドが動き続けてしまう。
     const { rerender } = await mount([baseTask({ gate: './probe.sh' })], {
       gateAvailable: true,
     });
@@ -498,6 +576,9 @@ describe('ScheduledTasksDialog editing', () => {
     );
     // The changed field stays on screen, so the change can be undone and
     // the rest of the edit saved.
+    //
+    // 日本語
+    // 変更した欄は画面に残るので、変更を元に戻して残りの編集を保存できる。
     const field = document.querySelector<HTMLTextAreaElement>(
       'textarea[aria-label="Gate command (optional)"]',
     );
@@ -511,6 +592,7 @@ describe('ScheduledTasksDialog editing', () => {
     );
   });
 
+  // 【補足】改行を含む複数行のゲート（シェルの for ループ等）が編集欄にそのまま入り、追記した内容も改行を保ったまま送られることを検証する。
   it('keeps a multi-line gate intact through an edit', async () => {
     const gate = 'for f in a b\ndo check "$f"\ndone';
     await mount([baseTask({ gate })], { gateAvailable: true });
@@ -530,6 +612,8 @@ describe('ScheduledTasksDialog editing', () => {
     );
   });
 
+  // 【補足】ゲート付きタスクのカードに、ゲートコマンド、直近の状態（失敗理由・連続で静かだった回数・最終配信時刻・
+  // 連続失敗数）と、展開した実行履歴での各実行のゲート結果（新しい順）が表示されることを検証する。
   it('shows a gated task’s gate, its status and its gate runs on the card', async () => {
     const delivered = 1_700_000_000_000;
     await mount([
@@ -552,6 +636,7 @@ describe('ScheduledTasksDialog editing', () => {
     const text = document.body.textContent ?? '';
     expect(text).toContain('Gate: ./probe.sh --gate');
     // A failing gate leads with its outcome and reason.
+    // 失敗したゲートは、結果と理由を先頭に表示する。
     expect(text).toContain(
       `last run failed: exited with code 1 · quiet ×41 · last delivered ${new Date(delivered).toLocaleString()} · 2 failures`,
     );
@@ -565,6 +650,9 @@ describe('ScheduledTasksDialog editing', () => {
     ]);
   });
 
+  // 【補足】ゲートが「失敗（failed）」ではなく「ブロック（blocked。例: セッションがシェルコマンドを実行できない）」の場合はその旨を、
+  // 一度も配信していない場合は 'last delivered never' と表示し、失敗数 1 は単数形 'failure' になることを検証する。
+  // 正規表現の (?!s) は否定先読みで、直後に s が続かないこと（'failures' でないこと）を確かめる。
   it('tells a blocked gate apart from a failing one, and a gate that never delivered', async () => {
     await mount([
       baseTask({
@@ -583,11 +671,14 @@ describe('ScheduledTasksDialog editing', () => {
     );
   });
 
+  // 【補足】ゲート状態が無い（未実行）場合に 'gate not run yet' と表示することを検証する。
   it('says when a gate has not run yet', async () => {
     await mount([baseTask({ gate: './probe.sh', gateStatus: null })]);
     expect(document.body.textContent).toContain('gate not run yet');
   });
 
+  // 【補足】新規タスクの既定のセッションモードは per_run（実行ごとに新しい会話）であり、作成リクエストに sessionId を
+  // 含めないことを検証する。現在の会話に勝手に紐付けて、その会話にプロンプトが割り込むのを防ぐため。
   it('defaults to a fresh conversation per run and omits sessionId', async () => {
     actions.createScheduledTask.mockResolvedValue(baseTask({}));
     await mount([], {
@@ -611,6 +702,7 @@ describe('ScheduledTasksDialog editing', () => {
     );
   });
 
+  // 【補足】ユーザーが明示的に「現在の会話（current）」を選んだときだけ、現在のセッション ID と persistent モードを送ることを検証する。
   it('sends the outer current session only after an explicit selection', async () => {
     actions.createScheduledTask.mockResolvedValue(baseTask({}));
     await mount([], {
@@ -637,6 +729,8 @@ describe('ScheduledTasksDialog editing', () => {
     );
   });
 
+  // 【補足】「現在の会話」を選んだ後でその機能が使えなくなった場合（rerender で currentSessionSchedulingAvailable なし）、
+  // 選択肢が消え、per_run・sessionId なしで作成されることを検証する。
   it('returns to a fresh session per run when the capability disappears', async () => {
     actions.createScheduledTask.mockResolvedValue(baseTask({}));
     const { rerender } = await mount([], {
@@ -665,6 +759,8 @@ describe('ScheduledTasksDialog editing', () => {
     );
   });
 
+  // 【補足】現在の会話に未解決の対話（権限確認など pendingInteractionCount > 0）がある間は「現在の会話」の選択肢が無効で、
+  // それが解消されると再び有効になることを検証する。
   it('reenables the current conversation when its interaction resolves', async () => {
     const { rerender } = await mount([], {
       currentSession: { ...currentSession, pendingInteractionCount: 1 },
@@ -686,6 +782,10 @@ describe('ScheduledTasksDialog editing', () => {
     ).toBe(false);
   });
 
+  // 【補足】この it.each は表形式のパラメータ（[名前, 現在セッション, 既存タスク, 固定ワークスペース]）で、次の各条件で
+  // 「現在の会話」の選択肢が無効になることを検証する: セッションが無い / 実行中のプロンプトがある / 未解決の対話がある /
+  // 子セッション（サブエージェント等）/ チャネル由来のセッション / 作成先ワークスペースと会話のワークスペースが異なる /
+  // 既に別タスクがその会話に紐付いている。
   it.each([
     ['missing', undefined, [], undefined],
     ['busy', { ...currentSession, hasActivePrompt: true }, [], undefined],
@@ -742,6 +842,8 @@ describe('ScheduledTasksDialog editing', () => {
     },
   );
 
+  // 【補足】タスクカードの操作（Run now / Edit / Delete）がテキスト無しの SVG アイコンボタン（aria-label で識別）で、
+  // セッションモード（per_run）の状態表示もアイコンで示されることを検証する。
   it('uses flat icons for task actions and session mode status', async () => {
     await mount([baseTask({ sessionMode: 'per_run' })]);
 
@@ -758,6 +860,8 @@ describe('ScheduledTasksDialog editing', () => {
         ?.querySelector('svg'),
     ).not.toBeNull();
   });
+  // 【補足】プロンプト入力欄（contentEditable）のプレースホルダーは編集可能領域の中身に含めず、aria-placeholder と
+  // 欄外の表示で示すことを検証する（中身に入れると、送信されるプロンプトに混入したり編集の邪魔になるため）。
   it('keeps the prompt placeholder outside the editable textbox', async () => {
     await mount([]);
 
@@ -771,6 +875,7 @@ describe('ScheduledTasksDialog editing', () => {
     expect(document.body.textContent).toContain('What should this task do?');
   });
 
+  // 【補足】現在セッションの情報が無い状態でも、新規タスクのセッションモード既定値が per_run で作成されることを検証する。
   it('defaults new tasks to a fresh session for every run', async () => {
     actions.createScheduledTask.mockResolvedValue(
       baseTask({ sessionMode: 'per_run' }),
@@ -796,6 +901,8 @@ describe('ScheduledTasksDialog editing', () => {
     );
   });
 
+  // 【補足】per_run タスクで選んだモデル（modelServiceId）と既存のセッショングループ（groupId）が作成リクエストに
+  // 含まれることを検証する。グループ一覧とプロバイダー（モデル）一覧はフォームを開いた時点で読み込まれる。
   it('persists the selected model and existing group for per-run sessions', async () => {
     actions.createScheduledTask.mockResolvedValue(baseTask({}));
     await mount([]);
@@ -851,6 +958,8 @@ describe('ScheduledTasksDialog editing', () => {
     );
   });
 
+  // 【補足】グループ選択で「新しいグループを作成（__create_group__）」を選び名前を入れた場合、先にグループを作成し
+  // （色は colorOptions の先頭）、その ID を使ってタスクを作成することを、invocationCallOrder（呼び出し順の通し番号）で検証する。
   it('creates a group before saving the per-run task', async () => {
     actions.createScheduledTask.mockResolvedValue(baseTask({}));
     actions.createSessionGroup.mockResolvedValue({
@@ -894,6 +1003,8 @@ describe('ScheduledTasksDialog editing', () => {
     );
   });
 
+  // 【補足】グループ作成後にタスク作成が一時的に失敗し、再度 Create を押した場合、グループを二重に作らず、
+  // 先に作ったグループの ID を再利用することを検証する（mockRejectedValueOnce で 1 回目だけ失敗させる）。
   it('reuses a newly created group when task creation is retried', async () => {
     actions.createScheduledTask
       .mockRejectedValueOnce(new Error('temporary failure'))
@@ -933,14 +1044,21 @@ describe('ScheduledTasksDialog editing', () => {
     );
   });
 
+  // 【補足】編集フォームに既存タスクの名前・プロンプト・スケジュール（cron '30 12 * * 1-5' → 平日 12:30）が復元され、
+  // 保存は作成 API ではなく更新 API を、編集可能なフィールドだけを指定して呼ぶことを検証する。
   it('prefills the form from the task and saves via updateScheduledTask', async () => {
     await mount([baseTask({})]);
 
     // Open the edit form for the (only) task.
+    // （唯一の）タスクの編集フォームを開く。
     click(document.querySelector('[aria-label="Edit"]'));
 
     // The cron reverses onto the structured pickers (weekdays @ 12:30) and the
     // name/prompt are prefilled — not left blank as they would be for create.
+    //
+    // 日本語
+    // cron 式は構造化されたピッカー（平日・12:30）へ逆変換され、名前とプロンプトも事前入力される
+    // （新規作成時のように空欄にはならない）。
     const name = document.querySelector<HTMLInputElement>('input[type="text"]');
     const prompt = document.querySelector<HTMLElement>('[role="textbox"]');
     const frequency = findFrequencySelect();
@@ -952,6 +1070,9 @@ describe('ScheduledTasksDialog editing', () => {
 
     // Saving routes through update (not create), sending only the editable
     // fields so recurring/enabled are left untouched.
+    //
+    // 日本語
+    // 保存は（作成ではなく）更新を経由し、編集可能なフィールドだけを送るので、recurring/enabled は変更されない。
     click(findButton('Save'));
     await flush();
 
@@ -971,6 +1092,7 @@ describe('ScheduledTasksDialog editing', () => {
     expect(actions.createScheduledTask).not.toHaveBeenCalled();
   });
 
+  // 【補足】per_run タスクの編集で、保存済みのモデルとグループが選択状態で復元され、保存時にもそのまま送られることを検証する。
   it('preserves saved per-run model and group routing when editing', async () => {
     const task = baseTask({
       sessionMode: 'per_run',
@@ -1032,6 +1154,8 @@ describe('ScheduledTasksDialog editing', () => {
     );
   });
 
+  // 【補足】保存済みプロンプト内の参照（@mcp:… = MCP サーバー、/… = スキル、@ext:… = 拡張機能）が、編集時に名前だけを表示する
+  // インラインタグとして描画され（data-prompt-tag-serialized に元のトークンを保持）、保存時には元の文字列に戻ることを検証する。
   it('renders saved prompt references as inline tags when editing', async () => {
     const promptText = '@mcp:amap-maps3 /agent-reproduce-align @ext:clickhouse';
     await mount([baseTask({ prompt: promptText })]);
@@ -1065,6 +1189,8 @@ describe('ScheduledTasksDialog editing', () => {
     );
   });
 
+  // 【補足】タグの削除ボタン（aria-label 'Remove <名前>'）で中央のタグを消すと、隣接する区切りの空白も一緒に消え、
+  // 余分な空白が残らないことを検証する。
   it('removes a prompt reference tag and its adjacent spacer', async () => {
     await mount([
       baseTask({ prompt: '@ext:clickhouse /review @mcp:repo-tools' }),
@@ -1092,6 +1218,7 @@ describe('ScheduledTasksDialog editing', () => {
     );
   });
 
+  // 【補足】末尾のタグを削除した場合は、その直前の空白が消え、末尾に空白が残らないことを検証する。
   it('removes spacing before a trailing prompt reference tag', async () => {
     await mount([
       baseTask({ prompt: '@ext:clickhouse /review @mcp:repo-tools' }),
@@ -1116,6 +1243,8 @@ describe('ScheduledTasksDialog editing', () => {
     );
   });
 
+  // 【補足】タグを含む範囲をコピー/切り取りすると、表示名ではなく元のトークン（'@ext:clickhouse' など）のプレーンテキストが
+  // クリップボードに入り、切り取り後は編集欄が空になることを検証する。Range/Selection API で全体を選択してから操作する。
   it('copies and cuts prompt references as serialized tokens', async () => {
     const promptText = '@ext:clickhouse /review @mcp:repo-tools';
     await mount([baseTask({ prompt: promptText })]);
@@ -1143,6 +1272,7 @@ describe('ScheduledTasksDialog editing', () => {
     expect(prompt.textContent).toBe('');
   });
 
+  // 【補足】'/var/log' のようなファイルパスをスキル参照（/スキル名）と誤認してタグ化せず、テキストのまま残すことを検証する。
   it('does not render filesystem paths as skill tags', async () => {
     await mount([
       baseTask({ prompt: 'check /var/log and then /agent-reproduce-align' }),
@@ -1161,6 +1291,8 @@ describe('ScheduledTasksDialog editing', () => {
     );
   });
 
+  // 【補足】バックスラッシュのエスケープが大量に続く「スラッシュ参照に似た文字列」でも、参照の解析（正規表現）が
+  // 極端に遅くならず（ReDoS: 正規表現の破滅的バックトラック対策）、テキストがそのまま表示されることを検証する。
   it('does not hang on escaped slash-reference near-misses', async () => {
     const promptText = `check /${'\\a'.repeat(30)}/ after`;
     await mount([baseTask({ prompt: promptText })]);
@@ -1172,6 +1304,9 @@ describe('ScheduledTasksDialog editing', () => {
     );
   });
 
+  // 【補足】参照ピッカーの Extensions / Skills / MCP タブから項目を選ぶと、プロンプトに参照タグが挿入され、作成リクエストでは
+  // '@ext:… /… @mcp:…' のトークン列になることを検証する。拡張機能の表示名に含まれる ANSI エスケープや制御文字・
+  // 双方向テキスト制御文字（‮）は表示時に除去される（表示の改ざん防止）ことも確認する。
   it('inserts extension, skill, and MCP references into the created prompt', async () => {
     actions.createScheduledTask.mockResolvedValue(baseTask({}));
 
@@ -1249,6 +1384,8 @@ describe('ScheduledTasksDialog editing', () => {
     );
   });
 
+  // 【補足】空白を含むスキル名（'review task'）は、参照として挿入するときにバックスラッシュでエスケープ（'/review\ task'）され、
+  // 1 つのトークンとして保持されることを検証する。
   it('escapes skill names when inserting references', async () => {
     actions.createScheduledTask.mockResolvedValue(baseTask({}));
     await mount([]);
@@ -1281,6 +1418,8 @@ describe('ScheduledTasksDialog editing', () => {
     );
   });
 
+  // 【補足】Extensions → Skills とタブを素早く切り替え、応答が逆順（Skills が先、Extensions が後）に届いても、
+  // 最後に開いた Skills の結果が表示され続け、古い Extensions の結果で上書きされないことを検証する（deferred() で応答順を制御）。
   it('keeps the latest reference picker results when loads resolve out of order', async () => {
     await mount([]);
     const extensions = deferred();
@@ -1325,6 +1464,8 @@ describe('ScheduledTasksDialog editing', () => {
     expect(findButtonContaining('alibabacloud-compute-suite')).toBeUndefined();
   });
 
+  // 【補足】参照ピッカー（role="listbox"）が Web Shell のポータルルート内に描画されることを検証する。
+  // ポータルルート外に出るとテーマやスコープ付き CSS、z-index が効かなくなるため（AGENTS.md の Web Shell 規約）。
   it('renders the reference picker inside the Web Shell portal root', async () => {
     await mount([]);
     actions.loadSkillsStatus.mockResolvedValue({
@@ -1348,6 +1489,8 @@ describe('ScheduledTasksDialog editing', () => {
     expect(portalRoot?.contains(picker)).toBe(true);
   });
 
+  // 【補足】プロンプト欄へのドラッグ＆ドロップでは HTML ではなくプレーンテキストだけを execCommand('insertText') で挿入する
+  // ことを検証する（contentEditable に任意の HTML が入り込むのを防ぐため）。
   it('drops plain text only into the prompt editor', async () => {
     await mount([]);
     click(findButton('New scheduled task'));
@@ -1370,6 +1513,7 @@ describe('ScheduledTasksDialog editing', () => {
     execCommand.mockRestore();
   });
 
+  // 【補足】貼り付け（paste）でも同様に、HTML ではなくプレーンテキストだけを挿入することを検証する。
   it('pastes plain text only into the prompt editor', async () => {
     await mount([]);
     click(findButton('New scheduled task'));
@@ -1392,6 +1536,7 @@ describe('ScheduledTasksDialog editing', () => {
     execCommand.mockRestore();
   });
 
+  // 【補足】プロンプトがスケジュールタスクの上限（100,000 文字）を超えた場合、上限で切り詰めて送ることを検証する。
   it('caps contenteditable input at the scheduled-task prompt limit', async () => {
     actions.createScheduledTask.mockResolvedValue(baseTask({}));
     await mount([]);
@@ -1415,6 +1560,8 @@ describe('ScheduledTasksDialog editing', () => {
     );
   });
 
+  // 【補足】contentEditable がブラウザによって残す空要素（<br> だけの状態）があっても、参照を挿入したときにその残骸を
+  // プロンプトに含めず、'@ext:…' だけが送られることを検証する。
   it('does not preserve empty contenteditable leftovers before an inserted reference', async () => {
     actions.createScheduledTask.mockResolvedValue(baseTask({}));
 
@@ -1464,8 +1611,10 @@ describe('ScheduledTasksDialog editing', () => {
     );
   });
 
+  // 【補足】構造化ピッカーで表現できない cron 式（曜日リスト '1,3,5'）は「カスタム」欄に入り、保存時にも書き換えられずに
+  // そのまま送られる（情報が失われない）ことを検証する。
   it('an unrepresentable cron lands in the custom field, losslessly', async () => {
-    await mount([baseTask({ cron: '0 9 * * 1,3,5' })]); // day-of-week list
+    await mount([baseTask({ cron: '0 9 * * 1,3,5' })]); // day-of-week list （曜日のリスト指定）
 
     click(document.querySelector('[aria-label="Edit"]'));
     const frequency = findFrequencySelect();
@@ -1474,6 +1623,7 @@ describe('ScheduledTasksDialog editing', () => {
     click(findButton('Save'));
     await flush();
     // The raw expression round-trips unchanged rather than being rewritten.
+    // 元の式は書き換えられず、そのまま往復する。
     expect(actions.updateScheduledTask).toHaveBeenCalledWith(
       't1',
       expect.objectContaining({ cron: '0 9 * * 1,3,5' }),
@@ -1483,7 +1633,10 @@ describe('ScheduledTasksDialog editing', () => {
   });
 });
 
+// 【補足】タスクカードの実行履歴表示のテスト群。
 describe('ScheduledTasksDialog run history', () => {
+  // 【補足】実行履歴は既定で折りたたまれ、トグルボタンに件数（'Run history (2)'）を表示し、開くと新しい順に並び、
+  // 遅れて実行された catch-up の実行にはその旨のタグが付くことを検証する。
   it('toggles the run list open, newest-first, tagging late fires', async () => {
     await mount([
       baseTask({
@@ -1495,6 +1648,7 @@ describe('ScheduledTasksDialog run history', () => {
     ]);
 
     // Collapsed by default — no list items rendered.
+    // 既定では折りたたまれており、リスト項目は描画されない。
     expect(document.querySelectorAll('li').length).toBe(0);
     const toggle = document.querySelector<HTMLButtonElement>(
       'button[aria-expanded]',
@@ -1505,10 +1659,13 @@ describe('ScheduledTasksDialog run history', () => {
     const items = Array.from(document.querySelectorAll('li'));
     expect(items).toHaveLength(2);
     // Newest first: the catch-up fire (later timestamp) leads and is tagged.
+    // 新しい順: catch-up の実行（タイムスタンプが後）が先頭に来て、「遅延（late）」タグが付く。
     expect(items[0]!.textContent).toContain('late');
     expect(items[1]!.textContent).not.toContain('late');
   });
 
+  // 【補足】同じタスク ID が別々のセッション（所有者）に存在する場合でも、履歴件数と展開状態がタスクごとに独立し、
+  // 片方を開いてももう片方は開かないことを検証する（ID だけでなく所有セッションも含めてタスクを識別するため）。
   it('keeps same-id task history scoped to its session owner', async () => {
     await mount([
       baseTask({
@@ -1539,6 +1696,8 @@ describe('ScheduledTasksDialog run history', () => {
     ).toEqual(['true', 'false']);
   });
 
+  // 【補足】同じ ID の 2 タスクのうち一方の有効/無効切り替え（role="switch"）が応答待ちの間、そのスイッチだけが無効化され、
+  // もう一方は操作可能なままであること、応答後は両方とも操作可能に戻ることを検証する。
   it('keeps a same-id sibling interactive while another owner is pending', async () => {
     const tasks = [
       baseTask({ id: 'shared', sessionId: 'session-a' }),
@@ -1560,6 +1719,8 @@ describe('ScheduledTasksDialog run history', () => {
     expect(toggles.map((button) => button.disabled)).toEqual([false, false]);
   });
 
+  // 【補足】タスクの変更（ここでは有効/無効の切り替え）が成功したら onTaskMutated が 1 回呼ばれ、親（App.tsx 側の共有セッション状態）に
+  // 通知されることを検証する。
   it('notifies the shared session state after a successful mutation', async () => {
     const onTaskMutated = vi.fn();
     await mount([baseTask()], { onTaskMutated });
@@ -1570,13 +1731,23 @@ describe('ScheduledTasksDialog run history', () => {
     expect(onTaskMutated).toHaveBeenCalledOnce();
   });
 
+  // 【補足】一度も実行されていないタスクには実行履歴のトグルを表示しないことを検証する。
   it('shows no run-history toggle for a task that has never fired', async () => {
     await mount([baseTask({ runs: [] })]);
     expect(document.querySelector('button[aria-expanded]')).toBeNull();
   });
 });
 
+// 【補足】「今すぐ実行（Run now）」の手動実行のテスト群。手動実行の本体は utils/scheduledTaskManualRun.ts の
+// runScheduledTaskManually() で、次の 2 つを適切な順序で行う:
+//   - サーバー側の実行記録（actions.runScheduledTask。最終実行時刻の更新、一回限りタスクなら消費＝削除）
+//   - クライアント側でのプロンプト送信（onRunPrompt。紐付いたセッションでプロンプトを実行）
+// 繰り返しタスクは「送信 → 記録」、一回限りタスクは「記録（消費）→ 送信」。無効タスクの実行防止、サーバー状態の再確認、
+// 過負荷時の拒否（shouldRefuseManualRun）、二重クリック防止なども検証する。
+// onRunPrompt の引数は（プロンプト, セッション ID, ワークスペース cwd, 古くなったか判定関数, 送信直前フック）。
 describe('ScheduledTasksDialog run now', () => {
+  // 【補足】per_run タスクの手動実行はデーモン側（runScheduledTask）に新しいセッションでの実行を任せ、クライアントからは
+  // 制御用セッション（controller-1）にプロンプトを送らない（onRunPrompt を呼ばない）ことを検証する。
   it('lets the daemon run a per-run task without enqueueing its controller session', async () => {
     const onRunPrompt = vi.fn();
     await mount(
@@ -1600,6 +1771,7 @@ describe('ScheduledTasksDialog run now', () => {
     expect(onRunPrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】persistent タスクの手動実行で、サーバーへの実行記録と、紐付いたセッション sess-9 でのプロンプト実行の両方が行われることを検証する。
   it('records the run and executes the prompt in the task’s bound session', async () => {
     const onRunPrompt = vi.fn();
     await mount([baseTask({ sessionId: 'sess-9', prompt: 'do it' })], {
@@ -1608,11 +1780,14 @@ describe('ScheduledTasksDialog run now', () => {
     click(document.querySelector('[aria-label="Run now"]'));
     await flush();
     // Server-side run record (updates last-run) + client run in the bound session.
+    // サーバー側の実行記録（最終実行時刻を更新）と、紐付いたセッションでのクライアント側実行の両方。
+    // 【注意: 実装との差異】下の行末コメント「consumed」は一回限りタスク向けの表現。このタスクは baseTask の既定で繰り返し
+    // （recurring: true）なので、utils/scheduledTaskManualRun.ts では runScheduledTask は実行の記録であり、タスクの消費（削除）ではない。
     expect(actions.runScheduledTask).toHaveBeenCalledWith(
       't1',
       undefined,
       'sess-9',
-    ); // consumed
+    ); // consumed （消費済み）
     expect(onRunPrompt).toHaveBeenCalledWith(
       'do it',
       'sess-9',
@@ -1622,6 +1797,9 @@ describe('ScheduledTasksDialog run now', () => {
     );
   });
 
+  // 【補足】手動実行ではスケジューラーがゲートを実行しないため、ゲート付きタスクではモデルに「まずゲートコマンドを
+  // シェルで実行し、終了コード 0 かつ標準出力がある場合だけタスクを実行せよ」と指示する前置き文をプロンプトに付けることを、
+  // 文言の完全一致で検証する（デーモン側の同じ文言との乖離を防ぐため）。
   it('asks the model to run the gate first on a manual run of a gated task', async () => {
     const onRunPrompt = vi.fn();
     await mount(
@@ -1640,6 +1818,10 @@ describe('ScheduledTasksDialog run now', () => {
     // The literal the daemon-side copy is pinned to in
     // packages/cli/src/runtime/scheduled-task-run.test.ts: the two copies
     // must not drift apart.
+    //
+    // 日本語
+    // デーモン側のコピーが packages/cli/src/runtime/scheduled-task-run.test.ts で固定されているのと同じ文字列。
+    // 2 つのコピーが食い違ってはならない。
     expect(onRunPrompt).toHaveBeenCalledWith(
       'Manual run of a gated scheduled task. The scheduler runs its gate command before each scheduled fire; for this manual run, run that command yourself first, exactly as written, as a shell command:\n' +
         './probe.sh --gate\n' +
@@ -1652,6 +1834,7 @@ describe('ScheduledTasksDialog run now', () => {
     );
   });
 
+  // 【補足】セッションに紐付いていない（旧形式の）タスクでは、sessionId に null をそのまま渡すことを検証する。
   it('passes a null sessionId through for an unbound task', async () => {
     const onRunPrompt = vi.fn();
     await mount([baseTask({ sessionId: null, prompt: 'legacy' })], {
@@ -1668,6 +1851,9 @@ describe('ScheduledTasksDialog run now', () => {
     );
   });
 
+  // 【補足】一回限りタスクを実行記録（消費）している最中に、現在のセッション（所有者）が owner-a から owner-b に変わった場合、
+  // 古い所有者のプロンプトを送信せず、「タスクは削除されたがプロンプトは届かず実行されていない」というエラーで知らせることを検証する。
+  // runScheduledTask の完了を releaseRun() で手動制御し、その間に rerender で所有者を切り替える。
   it('does not deliver a consumed unbound one-shot after the owner changes', async () => {
     const task = baseTask({
       id: 'global-unbound-one-shot',
@@ -1715,9 +1901,14 @@ describe('ScheduledTasksDialog run now', () => {
     );
   });
 
+  // 【補足】無効（enabled: false）なタスクでは Run now ボタンが無効で、押してもプロンプト送信も実行記録も行わないことを検証する。
   it('does not run a DISABLED task (button disabled, prompt never enqueued)', async () => {
     // The server /run guard only refuses the record — the prompt must not even
     // be enqueued, or a disabled task would execute unrecorded.
+    //
+    // 日本語
+    // サーバーの /run のガードは記録を拒否するだけなので、プロンプトはキューに積むことすらしてはならない。
+    // さもないと、無効なタスクが記録されないまま実行されてしまう。
     const onRunPrompt = vi.fn();
     await mount([baseTask({ enabled: false, sessionId: 'sess-9' })], {
       onRunPrompt,
@@ -1726,15 +1917,20 @@ describe('ScheduledTasksDialog run now', () => {
       '[aria-label="Run now"]',
     ) as HTMLButtonElement;
     expect(btn.disabled).toBe(true);
-    click(btn); // disabled + handler guard → no-op
+    click(btn); // disabled + handler guard → no-op （ボタン無効 + ハンドラー側のガード → 何も起きない）
     await flush();
     expect(onRunPrompt).not.toHaveBeenCalled();
     expect(actions.runScheduledTask).not.toHaveBeenCalled();
   });
 
+  // 【補足】繰り返しタスクで紐付いたセッションが開けず onRunPrompt が失敗した場合、実行記録を行わず、エラーを通知することを検証する。
   it('does NOT record the run when the bound session fails to open', async () => {
     // onRunPrompt rejects (session archived/deleted): the prompt never ran, so
     // the run must not be recorded — otherwise history shows a phantom run.
+    //
+    // 日本語
+    // onRunPrompt が reject する（セッションがアーカイブ/削除済み）場合、プロンプトは実行されていないので、
+    // 実行を記録してはならない。さもないと履歴に実在しない実行が表示される。
     const onRunPrompt = vi.fn().mockRejectedValue(new Error('archived'));
     const onError = vi.fn();
     await mount([baseTask({ sessionId: 'sess-9', prompt: 'do it' })], {
@@ -1750,14 +1946,19 @@ describe('ScheduledTasksDialog run now', () => {
       expect.any(Function),
       expect.any(Function),
     );
-    expect(actions.runScheduledTask).not.toHaveBeenCalled(); // no phantom record
+    expect(actions.runScheduledTask).not.toHaveBeenCalled(); // no phantom record （実在しない実行の記録はない）
     expect(onError).toHaveBeenCalled();
   });
 
+  // 【補足】手動実行の直前にサーバーからタスクを再取得し、読み込み後に無効化されていたら実行しないことを検証する。
   it('re-checks server state and does NOT enqueue a task disabled after load', async () => {
     // The dialog loaded the task as enabled, but another tab/API disabled it
     // since. The server-authoritative re-check must catch that BEFORE enqueuing,
     // or a disabled task's prompt runs unrecorded.
+    //
+    // 日本語
+    // ダイアログはタスクを有効として読み込んだが、その後に別タブや API で無効化された。サーバーを正とする再確認で
+    // キューに積む前にそれを検出しなければならない。さもないと無効タスクのプロンプトが記録されずに実行される。
     const onRunPrompt = vi.fn();
     await mount(
       [baseTask({ enabled: true, sessionId: 'sess-9', prompt: 'do it' })],
@@ -1766,19 +1967,25 @@ describe('ScheduledTasksDialog run now', () => {
       },
     );
     // Server now reports it disabled (the re-check reload sees this).
+    // サーバーは今や無効と報告する（再確認の再読み込みがこれを見る）。
     actions.listScheduledTasks.mockResolvedValue([
       baseTask({ enabled: false, sessionId: 'sess-9', prompt: 'do it' }),
     ]);
     click(document.querySelector('[aria-label="Run now"]'));
     await flush();
-    expect(onRunPrompt).not.toHaveBeenCalled(); // never executed
+    expect(onRunPrompt).not.toHaveBeenCalled(); // never executed （一度も実行されない）
     expect(actions.runScheduledTask).not.toHaveBeenCalled();
   });
 
+  // 【補足】一回限りタスクでは「記録（消費）→ プロンプト送信」の順で処理することを、呼び出し順を記録する配列 order で検証する。
   it('consumes a bound ONE-SHOT before enqueuing (record → enqueue)', async () => {
     // /run deletes a one-shot (its single fire). Consuming it BEFORE the run
     // means a failed enqueue leaves a recoverable "recorded but never ran", not
     // a silent double execution at the task's own slot.
+    //
+    // 日本語
+    // /run は一回限りタスクを削除する（その 1 回きりの実行として）。実行の前に消費しておけば、キュー投入が失敗しても
+    // 「記録されたが実行されていない」という回復可能な状態になるだけで、本来の予定時刻に黙って二重実行されることはない。
     const order: string[] = [];
     const onRunPrompt = vi.fn(() => {
       order.push('enqueue');
@@ -1796,10 +2003,16 @@ describe('ScheduledTasksDialog run now', () => {
     expect(order).toEqual(['record', 'enqueue']);
   });
 
+  // 【補足】一回限りタスクの消費後にプロンプト送信が失敗した場合、'never ran' を含む専用のエラーメッセージで通知することを検証する。
+  // 一回限りタスクの onRunPrompt には送信直前フックを渡さないため、引数は 4 つになる。
   it('surfaces a consumed-but-failed error when a ONE-SHOT delivery fails', async () => {
     // The one-shot was deleted before the run; if delivery then rejects it is
     // gone AND un-run, so the error must say so — not the generic "run failed",
     // which would hide that the task no longer exists.
+    //
+    // 日本語
+    // 一回限りタスクは実行前に削除済みなので、その後の送信が失敗すると、タスクは消えたうえに実行もされていない。
+    // そのためエラーはそのことを伝えなければならない。汎用の「実行失敗」では、タスクがもう存在しないことが隠れてしまう。
     const onRunPrompt = vi.fn().mockRejectedValue(new Error('switch timeout'));
     const onError = vi.fn();
     await mount(
@@ -1832,6 +2045,8 @@ describe('ScheduledTasksDialog run now', () => {
     );
   });
 
+  // 【補足】デーモンが過負荷で新規セッションの受け付けを停止している場合（shouldRefuseManualRun が true）、未紐付けの
+  // 一回限りタスクを消費（削除）する前に実行を拒否し、onOverloadRefused を呼び、タスクが一覧に残ることを検証する。
   it('refuses an unbound ONE-SHOT run before consuming it when load admission is paused', async () => {
     const onRunPrompt = vi.fn();
     const onOverloadRefused = vi.fn();
@@ -1861,6 +2076,8 @@ describe('ScheduledTasksDialog run now', () => {
     expect(document.body.textContent).toContain('One-shot backup');
   });
 
+  // 【補足】紐付いたセッションがメモリ上に無く（cold）、再開に新たな割り当てが必要な一回限りタスクも、過負荷時には消費前に拒否する
+  // ことを検証する。判定関数にはサーバーから再取得したタスクが渡される。
   it('refuses a cold bound one-shot before consuming it when allocation is required', async () => {
     const onRunPrompt = vi.fn();
     const onOverloadRefused = vi.fn();
@@ -1897,6 +2114,7 @@ describe('ScheduledTasksDialog run now', () => {
     expect(onOverloadRefused).toHaveBeenCalledOnce();
   });
 
+  // 【補足】繰り返しの per_run タスクでも、過負荷時は実行を試みたと記録する前に拒否することを検証する。
   it('refuses a recurring per-run dispatch before recording it as attempted', async () => {
     const onRunPrompt = vi.fn();
     const onOverloadRefused = vi.fn();
@@ -1926,6 +2144,8 @@ describe('ScheduledTasksDialog run now', () => {
     expect(onOverloadRefused).toHaveBeenCalledOnce();
   });
 
+  // 【補足】過負荷判定はクリック時点ではなく、サーバーからの再取得が終わった後に改めて評価されることを検証する。
+  // クリック時は paused=false、再取得の応答待ちの間に paused=true にすると、実行は拒否される。
   it('re-reads the overload predicate after the server refresh resolves', async () => {
     const refreshed = deferred<ReturnType<typeof baseTask>[]>();
     let paused = false;
@@ -1959,6 +2179,8 @@ describe('ScheduledTasksDialog run now', () => {
     expect(onOverloadRefused).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】過負荷時でも、新しいセッションの割り当てを必要としない（既存の稼働中セッションを再利用する）一回限りタスクは
+  // 判定関数が false を返すので実行できる（記録 → 送信）ことを検証する。
   it('allows a one-shot that reuses the live session while paused', async () => {
     const onRunPrompt = vi.fn();
     await mount(
@@ -1994,6 +2216,9 @@ describe('ScheduledTasksDialog run now', () => {
     );
   });
 
+  // 【補足】persistent タスクの手動実行中に（チャット画面への切り替えなどで）ダイアログがアンマウントされても、実行が
+  // キャンセルされず、送信直前フック（onRunPrompt の第 5 引数）が通って受け付け（admitted）と実行記録が 1 回ずつ行われ、
+  // エラーにならないことを、繰り返し/一回限りの両方で検証する。
   it.each([true, false])(
     'does not cancel a persistent manual run when the manager unmounts ($recurring)',
     async (recurring) => {
@@ -2028,6 +2253,8 @@ describe('ScheduledTasksDialog run now', () => {
     },
   );
 
+  // 【補足】手動実行中にダイアログがアンマウントされても、実行記録後に onTaskMutated（ワークスペースと所有セッション付き）が
+  // 1 回呼ばれ、アンマウント後の不要な一覧の再読み込みは行われないことを検証する。
   it('notifies onTaskMutated after a manual run updates the task', async () => {
     const task = baseTask({
       recurring: true,
@@ -2053,9 +2280,15 @@ describe('ScheduledTasksDialog run now', () => {
       }),
     );
     // Mounted-only dialog reload skips redundant list fetches after showChat unmounts the dialog.
+    // ダイアログの再読み込みはマウント中だけ行われるので、showChat がダイアログをアンマウントした後の冗長な一覧取得は省かれる。
+    // 【補足】2 回 = 初回表示時の読み込み + 手動実行直前のサーバー状態の再確認。
     expect(actions.listScheduledTasks).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】ダイアログが読み込んだときのセッションモードと、実行直前に再取得したモードが異なる場合、再取得した（新しい）モードで
+  // 実行経路を判断することを検証する。persistent → per_run ならクライアントからのプロンプト送信は行わず（受け付け 0 回）、
+  // per_run → persistent ならクライアントから 1 回送信して記録する。所有者確認（assertScheduledTaskOwnerSelection）の完了は
+  // deferred() で制御し、途中でダイアログをアンマウントしても処理が正しく続くかを確認する。
   it.each([
     ['persistent', 'per_run', 0],
     ['per_run', 'persistent', 1],
@@ -2124,6 +2357,8 @@ describe('ScheduledTasksDialog run now', () => {
     },
   );
 
+  // 【補足】繰り返しタスクでは「プロンプト送信 → 実行記録」の順になることを検証する（受け付けに失敗したときに
+  // 「実行した」という偽の記録を残さないため。一回限りタスクとは逆順）。
   it('records a RECURRING task after enqueuing (enqueue → record)', async () => {
     const order: string[] = [];
     const onRunPrompt = vi.fn(() => {
@@ -2142,6 +2377,9 @@ describe('ScheduledTasksDialog run now', () => {
     expect(order).toEqual(['enqueue', 'record']);
   });
 
+  // 【補足】手動実行の直前の再取得が応答待ちの間に、このダイアログでそのタスクを削除した場合、遅れて届いた再取得結果で
+  // 削除済みタスクを実行しないことを検証する。別セッションに属する同じ ID のタスク（sibling）は残り、通常どおり実行できる。
+  // window.confirm（削除確認ダイアログ）は spyOn で常に OK を返すようにし、finally で元に戻す。
   it('invalidates a pending fresh read after this dialog confirms deletion', async () => {
     const task = baseTask({ sessionId: 'sess-9', prompt: 'do not run' });
     const sibling = baseTask({
@@ -2197,6 +2435,8 @@ describe('ScheduledTasksDialog run now', () => {
     }
   });
 
+  // 【補足】削除がこのダイアログ以外（Environment 画面など）で確定した場合も、isTaskDeleted が true を返すようになれば、
+  // 応答待ちだった再取得の後で実行しないことを検証する。
   it('invalidates a pending fresh read after Environment confirms deletion', async () => {
     const task = baseTask({ sessionId: 'sess-9', prompt: 'do not run' });
     const pendingRead = deferred<(typeof task)[]>();
@@ -2217,9 +2457,14 @@ describe('ScheduledTasksDialog run now', () => {
     expect(actions.runScheduledTask).not.toHaveBeenCalled();
   });
 
+  // 【補足】手動実行が処理中の間は Run now を直列化し、2 回目のクリックを無視する（二重実行・二重記録の防止）ことを検証する。
   it('serializes run now: a second click while one is pending is ignored', async () => {
     // Hold the first run pending (session still switching), then click again —
     // the button is disabled + the handler guards, so no second prompt/record.
+    //
+    // 日本語
+    // 最初の実行を保留状態（セッション切り替え中）のままにしてから再度クリックする。ボタンは無効化され、
+    // ハンドラーもガードするので、2 回目のプロンプト送信や記録は起きない。
     let resolveRun: (() => void) | undefined;
     const onRunPrompt = vi.fn().mockImplementation(
       () =>
@@ -2232,35 +2477,45 @@ describe('ScheduledTasksDialog run now', () => {
     });
     const btn = document.querySelector('[aria-label="Run now"]');
     click(btn);
-    await flush(); // first run pending → button disabled
+    await flush(); // first run pending → button disabled （最初の実行が保留中 → ボタン無効）
     expect((btn as HTMLButtonElement).disabled).toBe(true);
-    click(btn); // ignored while pending
+    click(btn); // ignored while pending （保留中は無視される）
     await flush();
     expect(onRunPrompt).toHaveBeenCalledTimes(1);
     resolveRun?.();
     await flush();
-    expect(actions.runScheduledTask).toHaveBeenCalledTimes(1); // one record
+    expect(actions.runScheduledTask).toHaveBeenCalledTimes(1); // one record （記録は 1 回だけ）
   });
 });
 
+// 【補足】次回実行時刻に合わせた再読み込みタイマーの上限処理のテスト。
 describe('ScheduledTasksDialog far-future countdown', () => {
+  // 【補足】数か月先の次回実行でも、setTimeout に渡す遅延が 32 ビット符号付き整数の上限（2,147,483,647 ms ≒ 24.8 日）を
+  // 超えないよう切り詰められることを、setTimeout のスパイで検証する。
   it('clamps the reload timer so a months-away schedule cannot overflow setTimeout', async () => {
     const spy = vi.spyOn(window, 'setTimeout');
     try {
       // ~100 days out: the raw delay exceeds setTimeout's 32-bit ceiling, which
       // would fire immediately and spin a reload loop. It must be clamped.
+      //
+      // 日本語
+      // 約 100 日先: そのままの遅延は setTimeout の 32 ビット上限を超え、即座に発火して再読み込みの無限ループに
+      // 陥ってしまう。上限で切り詰めなければならない。
       const farFuture = Date.now() + 100 * 86_400_000;
       await mount([baseTask({ nextRunAt: farFuture })]);
       const delays = spy.mock.calls.map((c) => Number(c[1] ?? 0));
       expect(delays.every((d) => d <= 2_147_483_647)).toBe(true);
-      expect(delays).toContain(2_147_483_647); // clamped to the ceiling
+      expect(delays).toContain(2_147_483_647); // clamped to the ceiling （上限値に切り詰められている）
     } finally {
       spy.mockRestore();
     }
   });
 });
 
+// 【補足】セッションに紐付いたタスクの「会話を表示」操作（onOpenSession でそのセッションのトランスクリプトを開く）のテスト群。
 describe('ScheduledTasksDialog view-history (bound session)', () => {
+  // 【補足】per_run タスクでは「会話を表示」ボタンは出さず、実行履歴の各項目から、その実行用に作られた個別の子セッション
+  // （child-1）を開けることを検証する。
   it('opens the individual child session for a per-run history entry', async () => {
     const onOpenSession = vi.fn();
     await mount(
@@ -2286,6 +2541,8 @@ describe('ScheduledTasksDialog view-history (bound session)', () => {
     expect(onOpenSession).toHaveBeenCalledWith('child-1');
   });
 
+  // 【補足】persistent に紐付いたタスクでは、インラインの展開トグルではなく、実行回数付きの「View conversation (1)」ボタンで
+  // 紐付いたセッションを開くことを検証する。
   it('opens the bound session when its history control is clicked', async () => {
     const onOpenSession = vi.fn();
     await mount(
@@ -2299,6 +2556,10 @@ describe('ScheduledTasksDialog view-history (bound session)', () => {
     );
     // A bound task shows a "View conversation" control (with a run count) that
     // opens its session transcript — not the inline expand toggle.
+    //
+    // 日本語
+    // 紐付いたタスクは、インラインの展開トグルではなく、セッションのトランスクリプトを開く（実行回数付きの）
+    // 「View conversation」操作を表示する。
     const btn = findButton('View conversation (1)');
     expect(btn).toBeDefined();
     expect(document.querySelector('button[aria-expanded]')).toBeNull();
@@ -2306,21 +2567,28 @@ describe('ScheduledTasksDialog view-history (bound session)', () => {
     expect(onOpenSession).toHaveBeenCalledWith('sess-42');
   });
 
+  // 【補足】まだ一度も実行されていない紐付きタスクでも、「View conversation」ボタンを表示することを検証する。
   it('shows the view-history control even before the first run (empty state)', async () => {
     const onOpenSession = vi.fn();
     await mount([baseTask({ sessionId: 'sess-42', runs: [] })], {
       onOpenSession,
     });
     // Discoverable even with zero runs — the original "can't find history" pain.
+    // 実行 0 回でも見つけられるようにする（もともとの「履歴が見つからない」という不満点への対応）。
     const btn = findButton('View conversation');
     expect(btn).toBeDefined();
     click(btn);
     expect(onOpenSession).toHaveBeenCalledWith('sess-42');
   });
 
+  // 【補足】onOpenSession が渡されていない場合は、押しても何も起きないボタンではなくインラインの履歴トグルを表示することを検証する。
   it('falls back to the inline toggle when session opening is not wired', async () => {
     // No onOpenSession (e.g. a minimal embed): a bound task with runs still gets
     // the inline timestamp list rather than a dead open button.
+    //
+    // 日本語
+    // onOpenSession が無い（例: 最小構成の埋め込み）場合、実行履歴のある紐付きタスクでも、機能しない「開く」ボタンではなく
+    // インラインのタイムスタンプ一覧を表示する。
     await mount([
       baseTask({ sessionId: 'sess-42', runs: [{ at: 1_700_000_100_000 }] }),
     ]);
@@ -2329,9 +2597,12 @@ describe('ScheduledTasksDialog view-history (bound session)', () => {
   });
 });
 
+// 【補足】次回実行までのカウントダウン表示（ピル型バッジ）のテスト群。
 describe('ScheduledTasksDialog next-run countdown', () => {
+  // 【補足】次回実行時刻のあるタスクにカウントダウン（'3h…'）が表示されることを検証する。
   it('renders a countdown pill for a task with a next run', async () => {
     // ~3h12m in the future — the hours unit is stable across the test's few ms.
+    // 約 3 時間 12 分後。テスト実行中の数ミリ秒の経過では「時間」単位の表示は変わらない。
     await mount([
       baseTask({ nextRunAt: Date.now() + 3 * 3_600_000 + 12 * 60_000 }),
     ]);
@@ -2342,6 +2613,7 @@ describe('ScheduledTasksDialog next-run countdown', () => {
     expect(pill!.textContent).toMatch(/3h/);
   });
 
+  // 【補足】次回実行が無い（無効化された）タスクにはカウントダウンを表示しないことを検証する。
   it('omits the countdown when there is no next run (disabled task)', async () => {
     await mount([baseTask({ enabled: false, nextRunAt: null })]);
     expect(
@@ -2350,7 +2622,11 @@ describe('ScheduledTasksDialog next-run countdown', () => {
   });
 });
 
+// 【補足】複数ワークスペースを扱うテスト群。デーモンは複数のワークスペース（プロジェクトディレクトリ）を持て、タスクは
+// ワークスペースごとのファイルに保存される。ダイアログは信頼済み（trusted）のワークスペースのタスクを集約表示し、
+// 作成先ワークスペースを選べる。プライマリは ID なし（undefined）のルートで、セカンダリは ID 付きで API を呼ぶ。
 describe('ScheduledTasksDialog multi-workspace', () => {
+  // 【補足】テスト用のワークスペース: プライマリ（main）、信頼済みのセカンダリ（other）、未信頼のセカンダリ（locked）。
   const WORKSPACES = [
     {
       id: 'id-main',
@@ -2373,6 +2649,15 @@ describe('ScheduledTasksDialog multi-workspace', () => {
   // (the primary is queried with undefined, secondaries with their id). The
   // dialog tags each task with its workspace and merges them. `ws` overrides the
   // registered workspaces (e.g. to make the primary untrusted).
+  //
+  // 日本語
+  // ファンアウト（複数先への一斉問い合わせ）用の mount: `listScheduledTasks(wsId)` は各ワークスペース自身のタスクを返す
+  // （プライマリは undefined で、セカンダリは各 ID で問い合わせる）。ダイアログは各タスクにワークスペースを付けて統合する。
+  // `ws` で登録済みワークスペースを上書きできる（例: プライマリを未信頼にする）。
+  // 【補足】byWorkspace は「'primary' またはワークスペース ID → そのワークスペースのタスク一覧」の対応表。
+  // Record<string, MockTask[]> は Java の Map<String, List<MockTask>> に相当するオブジェクト型。
+  // lockedWorkspace を渡すと、ホスト側で作成先ワークスペースが固定された状態を再現する。
+  // 戻り値の rerender はワークスペース一覧を変えて再描画するためのもの。
   async function mountMulti(
     byWorkspace: Record<string, MockTask[]>,
     ws: typeof WORKSPACES = WORKSPACES,
@@ -2415,6 +2700,7 @@ describe('ScheduledTasksDialog multi-workspace', () => {
     return { rerender, onRunPrompt };
   }
 
+  // 【補足】ラベル文言が「Workspace」の <label> 内にある作成先ワークスペースの <select> を探す（無ければ undefined）。
   const findWorkspaceSelect = () =>
     Array.from(document.querySelectorAll('label'))
       .find((label) =>
@@ -2424,6 +2710,9 @@ describe('ScheduledTasksDialog multi-workspace', () => {
       )
       ?.querySelector('select');
 
+  // 【補足】ワークスペースが 1 つだけの場合、カードに表示名のバッジ（title は cwd）を表示し、作成/編集フォームでは選択欄
+  // （<select>）ではなく読み取り専用の表示にすること、「ホストにより固定」の注記は出さないこと、保存がプライマリ
+  // （ワークスペース ID undefined）に対して行われることを検証する。
   it.each(['create', 'edit'])(
     'shows the single workspace on cards and in the read-only %s form',
     async (mode) => {
@@ -2471,6 +2760,9 @@ describe('ScheduledTasksDialog multi-workspace', () => {
     },
   );
 
+  // 【補足】ホストが作成先ワークスペースを固定（lockedWorkspace）している場合、ワークスペース一覧が空でも、一覧側に別の表示名が
+  // あっても、固定されたワークスペースの表示名（'Payments API'）を使い、「Fixed by host」と注記し、選択欄は出さず、
+  // そのワークスペースのタスクだけを取得する（プライマリは問い合わせない）ことを検証する。
   it.each([
     { context: 'without a workspace catalog', catalog: [] },
     {
@@ -2496,6 +2788,9 @@ describe('ScheduledTasksDialog multi-workspace', () => {
     expect(actions.listScheduledTasks).not.toHaveBeenCalledWith(undefined);
   });
 
+  // 【補足】per_run タスクの手動実行中（サーバーからの再取得待ちの間）にデーモンのランタイム（接続先クライアント）が
+  // 別のものに置き換わった場合は実行記録を送らず、置き換わっていなければ 1 回送ることを検証する。
+  // 古いランタイムに対して実行を指示してしまうのを防ぐため。mockWorkspace.client を差し替えて置き換えを模擬する。
   it.each([true, false])(
     'guards full-page per-run dispatch against runtime replacement ($runtimeReplaced)',
     async (runtimeReplaced) => {
@@ -2532,6 +2827,8 @@ describe('ScheduledTasksDialog multi-workspace', () => {
     },
   );
 
+  // 【補足】ワークスペース一覧を持たない旧来の構成でも、primaryWorkspaceCwd のディレクトリ名（'project'）をカードとフォームに
+  // 表示し、選択欄は出さず、「会話を表示」によるセッションの移動も従来どおり動くことを検証する。
   it('displays the legacy primary path without changing session navigation', async () => {
     const onOpenSession = vi.fn();
     await mount([baseTask({ sessionId: 'sess-42' })], {
@@ -2554,6 +2851,8 @@ describe('ScheduledTasksDialog multi-workspace', () => {
     expect(findWorkspaceSelect()).toBeUndefined();
   });
 
+  // 【補足】ワークスペース情報が無いとき、現在の会話の workspaceCwd から作成先ワークスペースを推測して表示しないことを検証する
+  // （無関係な会話のディレクトリを作成先と誤表示しないため）。
   it('does not infer a missing workspace from the current conversation', async () => {
     await mount([baseTask({})], {
       currentSession: { sessionId: 'unrelated', workspaceCwd: '/unrelated' },
@@ -2566,6 +2865,8 @@ describe('ScheduledTasksDialog multi-workspace', () => {
     expect(findWorkspaceSelect()).toBeUndefined();
   });
 
+  // 【補足】信頼済みのワークスペース（プライマリとセカンダリ）のタスクをまとめて表示し、未信頼のワークスペースは問い合わせないこと、
+  // 各カードにワークスペースの表示名バッジを付け、プライマリに「(primary)」タグを付けないことを検証する。
   it('aggregates trusted workspaces and badges each card by workspace', async () => {
     await mountMulti({
       primary: [baseTask({ id: 'p1', name: 'Primary task', createdAt: 1000 })],
@@ -2575,24 +2876,33 @@ describe('ScheduledTasksDialog multi-workspace', () => {
     });
 
     // Both workspaces' tasks show up together.
+    // 両方のワークスペースのタスクが一緒に表示される。
     expect(document.body.textContent).toContain('Primary task');
     expect(document.body.textContent).toContain('Second task');
 
     // The fan-out queried the primary (undefined) and the trusted secondary, but
     // NOT the untrusted one.
+    //
+    // 日本語
+    // 一斉問い合わせはプライマリ（undefined）と信頼済みのセカンダリに対して行われ、未信頼のものには行われない。
     expect(actions.listScheduledTasks).toHaveBeenCalledWith(undefined);
     expect(actions.listScheduledTasks).toHaveBeenCalledWith('id-other');
     expect(actions.listScheduledTasks).not.toHaveBeenCalledWith('id-locked');
 
     // Each card carries a workspace badge (title = cwd), labeled for display.
+    // 各カードにはワークスペースのバッジ（title = cwd）が付き、表示名でラベル付けされる。
     const primaryBadge = document.querySelector('[title="/repo/main"]');
     const secondaryBadge = document.querySelector('[title="/repo/other"]');
     expect(primaryBadge?.textContent).toContain('Main Workspace');
     // The primary is no longer singled out with a "(primary)" tag.
+    // プライマリはもはや「(primary)」タグで特別扱いされない。
     expect(primaryBadge?.textContent).not.toContain('(primary)');
     expect(secondaryBadge?.textContent).toContain('Payments API');
   });
 
+  // 【補足】作成フォームの選択欄で選んだワークスペース（id-other）にタスクが作成され、セッショングループとモデルの一覧も
+  // そのワークスペースの cwd で読み込み直されることを検証する。ラベル内に装飾用の要素を足しても選択欄を正しく見つけられること、
+  // 選択肢が信頼済みの 2 つだけで、表示名に「(primary)」が付かないことも確認する。
   it('creates a task in the workspace chosen in the picker', async () => {
     await mountMulti({ primary: [], 'id-other': [] });
     actions.listSessionGroups.mockResolvedValue({
@@ -2603,6 +2913,7 @@ describe('ScheduledTasksDialog multi-workspace', () => {
     click(findButton('New scheduled task'));
 
     // The picker offers the two trusted workspaces (untrusted excluded).
+    // ピッカーは信頼済みの 2 つのワークスペースを提示する（未信頼のものは除外）。
     const wsSelect = findWorkspaceSelect();
     expect(wsSelect).toBeDefined();
     const decoration = document.createElement('span');
@@ -2613,6 +2924,10 @@ describe('ScheduledTasksDialog multi-workspace', () => {
     // Options show each workspace label with no "(primary)" tag on the primary
     // entry (the label this PR removed). Guards the visible dropdown
     // text, which the count/value assertions above do not cover.
+    //
+    // 日本語
+    // 選択肢には各ワークスペースのラベルが表示され、プライマリの項目に「(primary)」タグ（この PR で削除したラベル）は付かない。
+    // 上の件数/値のアサーションでは確認できない、ドロップダウンに見えるテキストを保護する。
     expect(
       Array.from(wsSelect!.querySelectorAll('option')).map(
         (o) => o.textContent,
@@ -2620,6 +2935,7 @@ describe('ScheduledTasksDialog multi-workspace', () => {
     ).toEqual(['Main Workspace', 'Payments API']);
 
     // Choose the secondary workspace.
+    // セカンダリのワークスペースを選ぶ。
     act(() => {
       wsSelect!.value = 'id-other';
       wsSelect!.dispatchEvent(new Event('change', { bubbles: true }));
@@ -2644,6 +2960,8 @@ describe('ScheduledTasksDialog multi-workspace', () => {
     );
   });
 
+  // 【補足】グループとタスクの作成処理中（グループ作成の応答待ち）は、作成先ワークスペースの選択欄が無効化され、閉じるボタンも
+  // 消え、Escape キーでも閉じられないことを検証する（作成途中に作成先が変わるのを防ぐため）。
   it('keeps the workspace fixed while creating a group and task', async () => {
     await mountMulti({ primary: [], 'id-other': [] });
     actions.listSessionGroups.mockResolvedValue({
@@ -2705,6 +3023,8 @@ describe('ScheduledTasksDialog multi-workspace', () => {
     await flush();
   });
 
+  // 【補足】作成先ワークスペースを切り替えたとき、新しいワークスペースのグループ一覧の取得が失敗しても、前のワークスペースの
+  // グループ/モデルの選択肢を残さず（誤ったワークスペースのグループを指定しないため）、エラー文を表示することを検証する。
   it('does not retain routing options when the target workspace load fails', async () => {
     await mountMulti({ primary: [], 'id-other': [] });
     actions.listSessionGroups.mockResolvedValue({
@@ -2758,6 +3078,7 @@ describe('ScheduledTasksDialog multi-workspace', () => {
     expect(document.body.textContent).toContain('secondary groups unavailable');
   });
 
+  // 【補足】モデル（プロバイダー）一覧の取得だけが失敗した場合、取得できたグループの選択肢は残すことを検証する。
   it('keeps loaded groups when provider options fail', async () => {
     await mountMulti({ primary: [], 'id-other': [] });
     actions.listSessionGroups.mockResolvedValue({
@@ -2782,6 +3103,7 @@ describe('ScheduledTasksDialog multi-workspace', () => {
     expect(document.body.textContent).toContain('providers unavailable');
   });
 
+  // 【補足】逆にグループ一覧の取得だけが失敗した場合、取得できたモデルの選択肢は残し、エラー文を表示することを検証する。
   it('keeps loaded models when group options fail', async () => {
     await mountMulti({ primary: [], 'id-other': [] });
     actions.listSessionGroups.mockRejectedValue(
@@ -2810,6 +3132,7 @@ describe('ScheduledTasksDialog multi-workspace', () => {
     expect(document.body.textContent).toContain('groups unavailable');
   });
 
+  // 【補足】グループ一覧とモデル一覧の両方の取得が失敗した場合、両方のエラー文を表示することを検証する。
   it('reports both routing option failures', async () => {
     await mountMulti({ primary: [], 'id-other': [] });
     actions.listSessionGroups.mockRejectedValue(
@@ -2824,6 +3147,8 @@ describe('ScheduledTasksDialog multi-workspace', () => {
     expect(document.body.textContent).toContain('providers unavailable');
   });
 
+  // 【補足】モデルとグループを選んだ後で作成先ワークスペースを切り替えると、選択がクリアされ、作成リクエストに
+  // modelServiceId/groupId を含めないことを検証する（前のワークスペースのモデル/グループを別ワークスペースに持ち込まないため）。
   it('clears routing selections when the target workspace changes', async () => {
     await mountMulti({ primary: [], 'id-other': [] });
     actions.listSessionGroups
@@ -2894,6 +3219,9 @@ describe('ScheduledTasksDialog multi-workspace', () => {
     expect(input).not.toHaveProperty('groupId');
   });
 
+  // 【補足】プライマリのグループ/モデル一覧の読み込み中に作成先をセカンダリへ切り替えた後、プライマリの応答が遅れて届いても、
+  // その古い（置き換えられた）結果を選択肢に反映しないことを検証する。応答のタイミングは resolvePrimary* で手動制御する。
+  // Parameters<typeof f>[0] は「関数 f の第 1 引数の型」を取り出すユーティリティ型。
   it('ignores routing options from a superseded workspace load', async () => {
     await mountMulti({ primary: [], 'id-other': [] });
     let resolvePrimaryGroups!: (value: {
@@ -2979,6 +3307,8 @@ describe('ScheduledTasksDialog multi-workspace', () => {
     expect(document.querySelector('option[value="primary-model"]')).toBeNull();
   });
 
+  // 【補足】ホストがセカンダリのワークスペースに固定している場合、そのワークスペースのタスクだけを一覧表示し（プライマリは
+  // 問い合わせない）、選択欄なしで、そのワークスペース ID を付けてタスクを作成することを検証する。
   it('lists and creates tasks in a locked secondary workspace', async () => {
     const secondary = WORKSPACES[1]!;
     await mountMulti(
@@ -3011,6 +3341,7 @@ describe('ScheduledTasksDialog multi-workspace', () => {
     );
   });
 
+  // 【補足】複数ワークスペースがある場合、新規タスクの作成先の既定値はプライマリ（ワークスペース ID undefined）であることを検証する。
   it('defaults a new task to the primary workspace', async () => {
     await mountMulti({ primary: [], 'id-other': [] });
     click(findButton('New scheduled task'));
@@ -3022,12 +3353,14 @@ describe('ScheduledTasksDialog multi-workspace', () => {
     click(findButton('Create'));
     await flush();
     // Primary → undefined workspace id (its trust-free unqualified route).
+    // プライマリ → ワークスペース ID は undefined（信頼チェック不要の、ID 修飾なしのルート）。
     expect(actions.createScheduledTask).toHaveBeenCalledWith(
       expect.objectContaining({ prompt: 'primary work' }),
       undefined,
     );
   });
 
+  // 【補足】セカンダリのタスクの有効/無効切り替えと削除で、そのタスク自身のワークスペース ID（id-other）が API に渡ることを検証する。
   it('threads the task’s own workspace through toggle and delete', async () => {
     await mountMulti({
       primary: [],
@@ -3035,6 +3368,7 @@ describe('ScheduledTasksDialog multi-workspace', () => {
     });
 
     // The secondary's task is the only card → the only toggle switch.
+    // セカンダリのタスクが唯一のカード → 唯一の切り替えスイッチ。
     click(document.querySelector('[role="switch"]'));
     await flush();
     expect(actions.updateScheduledTask).toHaveBeenCalledWith(
@@ -3055,6 +3389,7 @@ describe('ScheduledTasksDialog multi-workspace', () => {
     confirmSpy.mockRestore();
   });
 
+  // 【補足】編集時はワークスペースの選択欄を表示するが無効化（読み取り専用）することを検証する。
   it('pins the workspace picker read-only while editing', async () => {
     await mountMulti({
       primary: [],
@@ -3064,9 +3399,15 @@ describe('ScheduledTasksDialog multi-workspace', () => {
     const wsSelect = findWorkspaceSelect();
     // The picker is shown (so the user sees the workspace) but disabled — a
     // PATCH can't move a task between per-workspace files.
+    //
+    // 日本語
+    // ピッカーは（ユーザーがワークスペースを確認できるよう）表示されるが無効化される。PATCH（部分更新）では、
+    // ワークスペースごとのファイル間でタスクを移動できないため。
     expect(wsSelect?.disabled).toBe(true);
   });
 
+  // 【補足】セカンダリのタスクの編集で、そのワークスペースの cwd でグループ/モデル一覧を読み込み、一覧に存在しない保存済みの
+  // モデル/グループ（missing-*）も選択肢として残して選択状態にし、保存時にそのまま送ることを検証する（勝手に消さないため）。
   it('edits a secondary task with its saved routing and workspace', async () => {
     const task = baseTask({
       id: 's1',
@@ -3110,6 +3451,9 @@ describe('ScheduledTasksDialog multi-workspace', () => {
     );
   });
 
+  // 【補足】編集中のタスクのワークスペースが一覧から削除された、または未信頼になった場合、そのワークスペースへのグループ/モデルの
+  // 読み込み・グループ作成・タスク保存をすべて行わず、「選択したワークスペースは利用できないか未信頼」というエラーを表示することを
+  // 検証する。expect.soft は失敗してもテストを中断せず、残りのアサーションも評価するソフトアサーション。
   it.each(['removed', 'untrusted'])(
     'blocks routing reads and writes when the edited workspace becomes %s',
     async (change) => {
@@ -3164,6 +3508,7 @@ describe('ScheduledTasksDialog multi-workspace', () => {
     },
   );
 
+  // 【補足】グループ/モデル一覧の読み込み中に編集中のワークスペースが消えた場合、遅れて届いた古い結果を選択肢に反映しないことを検証する。
   it('ignores pending routing options when the edited workspace disappears', async () => {
     const { rerender } = await mountMulti({
       'id-other': [baseTask({ sessionMode: 'per_run' })],
@@ -3195,12 +3540,19 @@ describe('ScheduledTasksDialog multi-workspace', () => {
     expect(document.querySelector('option[value="stale-model"]')).toBeNull();
   });
 
+  // 【補足】プライマリが未信頼でも、そのタスクを一覧に含め、作成フォームの選択欄でもプライマリ（値 ''）を既定で選択することを検証する。
   it('keeps an untrusted primary in the aggregate and picker (trust-free route)', async () => {
     // Rare: folder-trust on and the primary folder not trusted. The primary is
     // still reachable via its trust-free unqualified route, so it must not drop
     // out of the list, and it must stay the selectable default in the New form
     // (otherwise the picker shows a secondary while a create still lands on the
     // primary). Secondaries stay gated on trust.
+    //
+    // 日本語
+    // まれなケース: フォルダー信頼（folder-trust）機能が有効で、プライマリのフォルダーが未信頼。プライマリは信頼チェック不要の
+    // ID 修飾なしルートで引き続きアクセスできるため、一覧から外してはならず、新規作成フォームでも選択可能な既定値のままで
+    // なければならない（さもないと、ピッカーはセカンダリを表示しているのに作成はプライマリに行われてしまう）。
+    // セカンダリは引き続き信頼済みであることが条件。
     const wsUntrustedPrimary = [
       { id: 'id-main', cwd: '/repo/main', primary: true, trusted: false },
       { id: 'id-other', cwd: '/repo/other', primary: false, trusted: true },
@@ -3214,23 +3566,32 @@ describe('ScheduledTasksDialog multi-workspace', () => {
     );
 
     // The untrusted primary is queried (via its trust-free route) and shown.
+    // 未信頼のプライマリも（信頼チェック不要のルート経由で）問い合わせられ、表示される。
     expect(actions.listScheduledTasks).toHaveBeenCalledWith(undefined);
     expect(document.body.textContent).toContain('Primary task');
 
     // In the New form the primary is a selectable option and stays the default,
     // so the shown selection matches where a create actually lands.
+    //
+    // 日本語
+    // 新規作成フォームではプライマリが選択可能な選択肢であり既定値のままなので、表示上の選択と実際の作成先が一致する。
     click(findButton('New scheduled task'));
     const wsSelect = findWorkspaceSelect()!;
     const values = Array.from(wsSelect.querySelectorAll('option')).map(
       (o) => o.value,
     );
-    expect(values).toContain(''); // '' = the primary (its undefined action id)
-    expect(wsSelect.value).toBe(''); // default targets the primary, no desync
+    expect(values).toContain(''); // '' = the primary (its undefined action id) （'' = プライマリ。API 上の ID は undefined）
+    expect(wsSelect.value).toBe(''); // default targets the primary, no desync （既定値はプライマリで、表示と作成先がずれない）
   });
 });
 
+// 【補足】autofix-pr 監視（PR のレビュー指摘や CI 失敗を定期的に確認して自動修正するスケジュールタスク）のテスト群。
+// 監視は「/autofix-pr tick …」を実行するゲート付きの persistent タスクとして表現され、ダイアログはデーモンの
+// listAutofixPrWatches の結果をタスクと対応付けて、カードに状態を表示し、停止操作を提供する。
 describe('ScheduledTasksDialog autofix-pr watches', () => {
   const SESSION = '10000000-0000-4000-8000-000000000001';
+  // 【補足】watchTask は autofix-pr 監視に対応するスケジュールタスク（2 分ごと、ゲートで PR のスナップショットを確認）を作る。
+  // watch は listAutofixPrWatches が返す監視状態（PR 番号・リポジトリ・プッシュ回数と上限・紐付くセッション・停止状態など）を作る。
   const watchTask = (over: Partial<MockTask> = {}) =>
     baseTask({
       name: null,
@@ -3266,6 +3627,8 @@ describe('ScheduledTasksDialog autofix-pr watches', () => {
     ...over,
   });
 
+  // 【補足】監視対応タスクのカードに、PR（'O/R#12'）・プッシュ回数（'Pushes 3/10'）・人の判断待ち項目（'Needs your decision (1)'
+  // とその内容）が表示され、「Stop watch」で監視のセッションに '/autofix-pr stop 12' が送られることを検証する。
   it("shows a watch's state on its task's card, and stops it in the watch's session", async () => {
     actions.listAutofixPrWatches.mockResolvedValue({
       available: true,
@@ -3288,6 +3651,9 @@ describe('ScheduledTasksDialog autofix-pr watches', () => {
     expect(onRunPrompt).toHaveBeenCalledWith('/autofix-pr stop 12', SESSION);
   });
 
+  // 【補足】監視の停止送信が失敗したときのエラー処理を 3 パターンで検証する。送信先の置き換えによる構造化キャンセル
+  // （createScheduledTaskCancellation）や通常の AbortError（中断）はユーザーに通知せず、通信エラーなどの本当の失敗だけを
+  // 'Could not stop the watch' として onError で通知する。
   it.each([
     {
       label: 'structured cancellation',
@@ -3331,9 +3697,14 @@ describe('ScheduledTasksDialog autofix-pr watches', () => {
     },
   );
 
+  // 【補足】ワークスペースが 1 つだけのデーモンでも、監視の停止時には onRunPrompt の第 3 引数にそのワークスペースの cwd を
+  // 明示して渡すことを検証する（一覧取得は引数なしの単一プロジェクト用ルート）。
   it('names the one workspace of a single-project daemon when it stops a watch', async () => {
     // From a standalone or Live conversation, the session is restored in
     // the workspace, not in that context.
+    //
+    // 日本語
+    // 単独の会話や Live 会話から操作しても、セッションはその文脈ではなくワークスペースで復元される。
     actions.listAutofixPrWatches.mockResolvedValue({
       available: true,
       watches: [watch()],
@@ -3363,6 +3734,8 @@ describe('ScheduledTasksDialog autofix-pr watches', () => {
     );
   });
 
+  // 【補足】固定された別ワークスペースのタスクに対応する監視は、そのワークスペース ID で取得し、停止時もそのワークスペースの cwd で
+  // セッションを復元してコマンドを送ることを検証する。
   it("stops a watch of another workspace in its task's workspace", async () => {
     actions.listAutofixPrWatches.mockResolvedValue({
       available: true,
@@ -3391,6 +3764,9 @@ describe('ScheduledTasksDialog autofix-pr watches', () => {
     );
   });
 
+  // 【補足】タスクのプロンプト内のタスク ID が監視記録と異なる（新しいスケジュールに置き換えられた古いタスク）場合や、監視が別の
+  // セッションに引き継がれている場合は、「次回の実行時に停止する」と表示するだけで「Stop watch」ボタンを出さないことを検証する。
+  // ループで 2 パターンを順に描画し、各回の後で DOM を片付ける。
   it('offers no stop for a task an earlier schedule replaced, or another session took over', async () => {
     for (const [task, recorded] of [
       [
@@ -3418,6 +3794,8 @@ describe('ScheduledTasksDialog autofix-pr watches', () => {
     }
   });
 
+  // 【補足】デーモンが監視機能を提供しない場合や、タスクの中に監視対応タスクが無い場合は、listAutofixPrWatches を呼ばない
+  // （無駄なポーリングをしない）ことを検証する。
   it('asks for no watch without the daemon capability, or with no watch among the tasks', async () => {
     actions.listAutofixPrWatches.mockClear();
     await mount([watchTask()], { autofixPrWatchesAvailable: false });
@@ -3435,7 +3813,13 @@ describe('ScheduledTasksDialog autofix-pr watches', () => {
   });
 });
 
+// 【補足】外部チャネル（DingTalk・Feishu・WeCom などのチャットボット）へのタスク結果の配信設定のテスト群。
+// 配信先の入力欄は ScheduledTaskDeliveryFields.tsx で、ダイアログ側はセッションモードとの整合性（per_run では配信の注意が必要）、
+// デーモン機能の有無、ワークスペースの切り替え、保存時に変更がなければ delivery を送らないこと等を担う。
 describe('ScheduledTasksDialog Channel delivery', () => {
+  // 【補足】テスト用データ: workspaces はプライマリとセカンダリ、options は配信機能と連絡先取得機能が有効な既定の mount オプション、
+  // delivery は team-bot のグループ group-1 への配信設定、contacts は観測済み連絡先（同名 'Alex' のユーザーとグループ）、
+  // channelInstances は設定済みのチャネル（team-bot と ops-bot。Object.fromEntries で [名前, 設定] の配列からオブジェクトを作る）。
   const workspaces = [
     {
       id: 'id-main',
@@ -3493,6 +3877,7 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     ]),
   );
 
+  // 【補足】各テストの前に、チャネル一覧（既定配信先の宣言なし）・観測済み連絡先・作成 API の戻り値を設定する。
   beforeEach(() => {
     useDaemonChannels.mockReturnValue({
       catalog: [],
@@ -3509,6 +3894,7 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     actions.createScheduledTask.mockResolvedValue(baseTask({}));
   });
 
+  // 【補足】配信先フォーム部品（ScheduledTaskDeliveryFields）のチャネル選択・ID 入力・候補選択の各要素を id で取得するヘルパー。
   const channelSelect = () =>
     document.querySelector<HTMLSelectElement>(
       '#scheduled-task-delivery-channel',
@@ -3520,6 +3906,7 @@ describe('ScheduledTasksDialog Channel delivery', () => {
       '#scheduled-task-delivery-suggestion',
     )!;
 
+  // 【補足】<select> の値を変えて change イベントを送るヘルパー。
   function select(element: HTMLSelectElement, value: string) {
     expect(element).not.toBeNull();
     act(() => {
@@ -3528,6 +3915,7 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     });
   }
 
+  // 【補足】プロンプト欄に固定の文を入力するヘルパー。openCreate は作成フォームを開いてプロンプトを入力するまでを行う。
   function enterPrompt() {
     const editor = document.querySelector<HTMLElement>('[role="textbox"]')!;
     act(() => {
@@ -3542,6 +3930,8 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     enterPrompt();
   }
 
+  // 【補足】ワークスペース一覧が無く primaryWorkspaceCwd だけがある構成でも、その cwd でチャネルを取得し、候補から選んだ配信先で
+  // persistent タスクを作成できることを検証する。途中で props が変わって再描画されても ID 入力欄が作り直されず値が残ることも確認する。
   it('discovers and creates delivery with a primary cwd and no workspace list', async () => {
     const { rerender } = await mount([], {
       ...options,
@@ -3575,6 +3965,8 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     );
   });
 
+  // 【補足】ops-bot を、既定配信先（type 'chat', id 'default'）を宣言する Webhook 型チャネルに差し替えるヘルパー。
+  // 名前が use で始まるが React のフックではなく、モックの戻り値を設定する通常の関数。
   function useConfiguredWebhook(type = 'dingtalk-webhook') {
     const instances = {
       ...channelInstances,
@@ -3598,6 +3990,8 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     });
   }
 
+  // 【補足】DingTalk / Feishu / WeCom の各 Webhook チャネルでは、ID 入力欄も連絡先候補も出さず連絡先も取得せずに、
+  // 既定配信先（chat / default）を配信先としてタスクを作成できることを検証する。
   it.each(['dingtalk-webhook', 'feishu-webhook', 'wecom-webhook'])(
     'creates a task with the %s configured destination without contacts or a manual ID',
     async (type) => {
@@ -3625,6 +4019,8 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     },
   );
 
+  // 【補足】Webhook チャネルの既定配信先と異なる保存値（type 'user'、前後に空白のある ID）があるタスクで名前だけを変更して保存した場合、
+  // 配信先の不一致を注意表示し修復ボタンを出すが、更新リクエストには delivery を含めず保存値を変更しないことを検証する。
   it.each(['dingtalk-webhook', 'feishu-webhook', 'wecom-webhook'])(
     'preserves an unsupported %s saved destination when editing another task field',
     async (type) => {
@@ -3660,6 +4056,8 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     },
   );
 
+  // 【補足】プライマリの cwd しか無い構成で作成フォームを開いている間に cwd が変わった場合、下書きフォームを閉じて作成せず、
+  // 再度開くと新しい cwd でチャネルを取得し直すことを検証する（古いディレクトリのチャネルで作成しないため）。
   it('closes a primary-only draft when the primary cwd changes', async () => {
     const primaryOptions = {
       ...options,
@@ -3683,6 +4081,8 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     });
   });
 
+  // 【補足】セカンダリを作成先に選んで配信先を入力した後、そのワークスペースが削除/未信頼になった場合、プライマリに黙って
+  // フォールバックせず、チャネル取得を無効化（enabled: false）し連絡先も問い合わせず、作成を拒否してエラーを表示することを検証する。
   it.each(['removed', 'untrusted'])(
     'does not fall back to the primary when a selected secondary becomes %s',
     async (change) => {
@@ -3727,6 +4127,8 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     },
   );
 
+  // 【補足】チャネル一覧が未取得・読み込み中・取得失敗のいずれの場合も、保存済みの配信先チャネルを「チャネルが無い」「利用不可」と
+  // 誤表示せず、選択状態と ID 入力欄（編集可能）を保持することを検証する。
   it.each([
     { label: 'not started', loading: false, error: undefined },
     { label: 'loading', loading: true, error: undefined },
@@ -3756,6 +4158,8 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     },
   );
 
+  // 【補足】チャネルを選ぶまで（配信が有効になるまで）連絡先を取得せず、ID の入力ごとには再取得しないこと、配信をオフにすると
+  // 候補欄が消え、再度チャネルを選ぶともう一度取得することを、呼び出し回数で検証する。
   it('does not discover contacts before delivery is enabled', async () => {
     await mount([], options);
     await openCreate();
@@ -3776,6 +4180,7 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     expect(actions.listChannelObservedContacts).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】配信先が設定されていないタスクのカードには、デーモンの配信機能の有無にかかわらず配信の行（'Delivery off' 等）を表示しないことを検証する。
   it.each([true, false])(
     'omits the delivery row on an unconfigured card with capability %s',
     async (deliveryAvailable) => {
@@ -3787,6 +4192,7 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     },
   );
 
+  // 【補足】チャネルが設定されていても、新規タスクの配信は既定でオフ（未選択）で、作成リクエストに delivery を含めないことを検証する。
   it('keeps delivery off by default even with configured Channels', async () => {
     await mount([], options);
     await openCreate();
@@ -3798,6 +4204,8 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     );
   });
 
+  // 【補足】配信先付きタスクのカードに「チャネル名 · 配信先 ID」を種別（Chat/User）なしで表示し、title 属性（ツールチップ）にも
+  // 同じ文字列を入れる（長くて省略表示されても全体を確認できる）ことを検証する。
   it.each(['chat', 'user'] as const)(
     'identifies a %s delivery card by Channel name and destination ID',
     async (type) => {
@@ -3821,6 +4229,8 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     },
   );
 
+  // 【補足】per_run（実行ごとに新規セッション）モードは配信に対応しないため、配信先チャネルを選んでいる間だけ警告を表示し、
+  // 配信をオフに戻すと警告が消えることを検証する。
   it('only warns about per-run delivery while a target is selected', async () => {
     const warning =
       'A new session every run does not support Channel delivery.';
@@ -3836,6 +4246,8 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     expect(document.body.textContent).not.toContain(warning);
   });
 
+  // 【補足】配信機能の無いデーモンでは配信欄を表示せず、per_run の選択肢も無効化せず、連絡先も取得せず、作成リクエストに
+  // delivery を含めないことを検証する。
   it('hides delivery for a daemon without the capability', async () => {
     await mount([], { ...options, deliveryAvailable: false });
     await openCreate();
@@ -3853,6 +4265,8 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     );
   });
 
+  // 【補足】専用セッション（'dedicated' → sessionMode 'persistent'）で、観測済み連絡先の候補から配信先を選んでタスクを作成できることを
+  // 検証する。同じ表示名 'Alex' のユーザーとグループを区別できるよう、候補にはチャネル名と ID も表示される。
   it('creates a persistent task with an observed target and identifiable suggestions', async () => {
     await mount([], options);
     await openCreate();
@@ -3881,6 +4295,8 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     );
   });
 
+  // 【補足】連絡先取得機能が無い場合でも、種別と ID を手入力して配信先を設定できること、前後の空白を含む ID は（空白除去ボタンを
+  // 提示するが）自動でトリムせずそのまま送ることを検証する。
   it('preserves a manually entered raw ID without observed-contact capability', async () => {
     await mount([], { ...options, observedContactsAvailable: false });
     await openCreate();
@@ -3905,6 +4321,7 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     });
   });
 
+  // 【補足】「現在の会話」に紐付けた persistent タスクでも配信先を設定して作成できることを検証する。
   it('allows delivery to a persistent current conversation', async () => {
     const currentSession = {
       sessionId: '10000000-0000-4000-8000-000000000001',
@@ -3934,6 +4351,7 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     );
   });
 
+  // 【補足】チャネルが 1 つも設定されていない場合、選択肢は「オフ」だけで「No Channels」の説明を表示し、配信なしで作成することを検証する。
   it('explains an empty Channel list without opting the task into delivery', async () => {
     useDaemonChannels.mockReturnValue({
       catalog: [],
@@ -3954,6 +4372,9 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     );
   });
 
+  // 【補足】連絡先候補に無い保存済みの配信先（前後に空白のある ID）がカードと編集フォームにそのまま表示され、名前だけを変えて保存すると
+  // delivery を送らず保存値が変わらないこと、再度編集を開いても同じ値が表示されることを検証する。updateScheduledTask のモックは
+  // 受け取った変更を stored に反映し、サーバー側の保存を模擬する。
   it('round-trips a saved target absent from discovery and omits unchanged delivery', async () => {
     const saved = {
       ...delivery,
@@ -3996,6 +4417,7 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     ).toBe('New name');
   });
 
+  // 【補足】配信先 ID を変更すると新しい delivery を送り、チャネルを空にして保存すると delivery: null（配信解除の明示）を送ることを検証する。
   it('updates a saved target and explicitly clears delivery with null', async () => {
     await mount([baseTask({ delivery })], options);
     click(document.querySelector('[aria-label="Edit"]'));
@@ -4027,6 +4449,8 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     );
   });
 
+  // 【補足】デーモンが配信機能を失っていても、保存済みの配信先をカードと編集フォームに表示し（連絡先は取得せず、空白除去ボタンは無効）、
+  // 配信と両立しない per_run の選択肢を無効化し、名前だけの変更では delivery を送らずに保存できることを検証する。
   it('preserves saved delivery and persistent mode without capability', async () => {
     const saved = {
       ...delivery,
@@ -4068,6 +4492,8 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     );
   });
 
+  // 【補足】配信付きタスクの編集で per_run を選んだ後に配信機能が失われた場合、配信と per_run の矛盾として保存を拒否しエラーを表示し、
+  // 専用セッションに戻せば delivery を送らずに保存できることを検証する。
   it('blocks a selected per-run conflict after delivery capability disappears', async () => {
     const { rerender } = await mount([baseTask({ delivery })], options);
     click(document.querySelector('[aria-label="Edit"]'));
@@ -4096,6 +4522,8 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     );
   });
 
+  // 【補足】配信先の変更/解除を入力した後に配信機能が失われた場合、配信の変更を伴う保存を拒否してエラーを表示し、「配信の変更を破棄」
+  // ボタンで配信先だけを元に戻せば、名前・プロンプトなど他の編集は保持したまま（delivery を送らずに）保存できることを検証する。
   it.each(['change', 'clear'])(
     'blocks a %s to delivery when its capability disappears',
     async (operation) => {
@@ -4144,6 +4572,8 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     },
   );
 
+  // 【補足】配信付きタスクで per_run を選んでも、配信先を勝手に消さず保持したまま保存を拒否（エラー表示）し、ユーザーが明示的に
+  // 配信をオフにして初めて per_run と delivery: null で保存できることを検証する。
   it('keeps the chosen per-run mode and destination until the user explicitly clears delivery', async () => {
     await mount([baseTask({ delivery })], options);
     click(document.querySelector('[aria-label="Edit"]'));
@@ -4173,6 +4603,9 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     );
   });
 
+  // 【補足】プライマリでの連絡先取得が応答待ちの間に作成先をセカンダリへ切り替えた場合、チャネル選択がリセットされ、セカンダリの
+  // 候補（other-group）だけが表示され、遅れて届いたプライマリの連絡先（group-1）で上書きされないことを検証する。
+  // 最終的な作成もセカンダリ（id-other）に対して行われ、チャネル取得もその cwd で行われる。
   it('keeps new workspace suggestions when old contacts arrive', async () => {
     const oldContacts = deferred<typeof contacts>();
     const otherContacts = {
@@ -4222,6 +4655,8 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     );
   });
 
+  // 【補足】ホストが固定する作成先ワークスペースが変わった場合、配信先入力中の下書きフォームを閉じて作成せず、開き直すと配信は
+  // オフに戻り、新しいワークスペースに作成されることを検証する。
   it('closes an open delivery draft when the locked workspace changes', async () => {
     const { rerender } = await mount([], {
       ...options,
@@ -4248,6 +4683,8 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     );
   });
 
+  // 【補足】チャネル一覧と連絡先の両方の取得に失敗しても、保存済みの配信先を保持・編集可能のまま「読み込めなかった」旨を表示し、
+  // 「チャネル利用不可」とは表示せず、そのまま保存しても delivery を送らないことを検証する。
   it('keeps existing configuration when Channels and contact discovery fail', async () => {
     useDaemonChannels.mockReturnValue({
       catalog: [],
@@ -4276,6 +4713,8 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     );
   });
 
+  // 【補足】新規作成の下書きで配信先を入力した後に配信機能が失われた場合、作成を拒否し、「配信の変更を破棄」で配信欄だけを
+  // 捨てれば、プロンプトやセッションモードなど他の入力を保ったまま作成できることを検証する。
   it('allows a create draft to discard delivery after capability loss without losing other fields', async () => {
     const { rerender } = await mount([], options);
     await openCreate();
@@ -4306,6 +4745,7 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     );
   });
 
+  // 【補足】チャネルを選んだのに配信先 ID が空または空白だけの場合、作成を拒否して「チャネルを選び配信先 ID を入力」と表示することを検証する。
   it.each(['', '   '])(
     'refuses an empty destination ID %j before creating a task',
     async (id) => {
@@ -4323,6 +4763,8 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     },
   );
 
+  // 【補足】チャネルを切り替えると、種別と ID の入力がリセットされ（種別は既定の chat、ID は空）、候補もそのチャネルのものだけに
+  // 絞られることを検証する。ID が空のままでは作成できず、新しいチャネルの候補を選べば作成できる。
   it('resets the destination and scopes loaded suggestions when switching Channels', async () => {
     const otherContact = {
       ...contacts.groups[0]!,
@@ -4369,6 +4811,8 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     });
   });
 
+  // 【補足】連絡先取得機能がいったん無効になってから再び有効になった場合（フォームは作り直さない）、再取得した最新の候補を表示し、
+  // 最初のリクエストの古い応答が後から届いても反映しないことを検証する。ID 入力欄の要素が同じまま（再マウントされない）ことも確認する。
   it('ignores an old contact response after discovery capability changes without remounting the form', async () => {
     const oldContacts = deferred<typeof contacts>();
     const currentContacts = {
@@ -4395,6 +4839,8 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     expect(suggestionSelect().textContent).not.toContain('group-1');
   });
 
+  // 【補足】作成/更新の両方で、配信先 ID に前後の空白があると「空白も配信先の一部として送られる」と警告し、「前後の空白を除去」ボタンで
+  // 明示的に除去できる（自動では除去しない）こと、除去後はボタンが消え、除去後の ID が送られることを検証する。
   it.each(['create', 'update'])(
     'offers explicit surrounding whitespace removal on %s',
     async (operation) => {
@@ -4440,6 +4886,8 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     },
   );
 
+  // 【補足】チャネル一覧の取得が成功し、保存済みの配信先チャネルが本当に存在しないと確認できた場合に限り「チャネル利用不可」と表示し、
+  // 配信先の編集（ID 入力・空白除去）を無効化すること、他の保存では delivery を送らないことを検証する。
   it('marks a saved Channel unavailable only after discovery confirms it is missing', async () => {
     useDaemonChannels.mockReturnValue({
       catalog: [],
@@ -4467,6 +4915,9 @@ describe('ScheduledTasksDialog Channel delivery', () => {
     );
   });
 
+  // 【補足】親が AutofixPrContext（autofix-pr 監視状態をアプリ全体で共有するコンテキスト）を提供している場合、ダイアログは自分で
+  // listAutofixPrWatches をポーリングせず、共有コンテキストの値と reload() を使って監視状態（'Watching'、'Pushes 2/10'）を
+  // 表示することを検証する。重複したポーリングで API 負荷を増やさないため。この it は mount() を使わず、Provider で包んで直接描画している。
   it('reuses shared AutofixPrContext without issuing a duplicate listAutofixPrWatches poll', async () => {
     const sharedWatch = {
       pr: 12,

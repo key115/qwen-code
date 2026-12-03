@@ -3,12 +3,24 @@ import type {
   WebShellFootnotePreviewInfo,
 } from '../customization';
 
+// 【補足】このファイルの役割: 埋め込み先ホストが用意する「独自の脚注プレビュー」のデモ実装。
+// footnote-citation-demo.tsx が ?preview=custom のとき markdown.mountFootnotePreview に渡す。
+// Web Shell は脚注ホバー時などにプレビュー用コンテナ要素を用意してこの関数を呼び、
+// 返されたハンドルの update()（表示内容の更新）と dispose()（後始末）を使う。
+// React を使わず素の DOM API で組み立てるのは、ホストが任意の UI 技術で実装できることを示すため【推測】。
+// web-shell.footnotes.spec.ts が data-* 属性（mountId / mountWidth / index / ids）を見て
+// マウント回数・幅・表示中の脚注を検証する。
+
+// 【補足】マウントごとに増える連番。再マウントされたかどうかをテストで判別するのに使う。
+
 let nextMountId = 0;
 
 export const mountDemoFootnotePreview: WebShellFootnotePreviewMount = (
   container,
   initial,
 ) => {
+  // 【補足】グローバルの document ではなくコンテナの ownerDocument を使う。
+  // Shadow DOM や別ドキュメント（iframe 等）に描画される場合にも正しく要素を作るため。
   const document = container.ownerDocument;
   const content = document.createElement('article');
   content.dataset['demoPreviewContent'] = '';
@@ -45,6 +57,8 @@ export const mountDemoFootnotePreview: WebShellFootnotePreviewMount = (
   toggle.addEventListener('click', onToggle);
   content.append(label, source, title, summary, toggle, details);
   container.append(content);
+  // 【補足】表示内容の更新。sourceLink は Web Shell が管理する要素なので、
+  // 中身を作り直さずそのまま配置する（replaceChildren で差し込む）。
   const update = (info: WebShellFootnotePreviewInfo) => {
     content.dataset['index'] = String(info.index);
     content.dataset['ids'] = info.footnotes.map((note) => note.id).join(',');
@@ -54,6 +68,7 @@ export const mountDemoFootnotePreview: WebShellFootnotePreviewMount = (
     details.textContent = info.footnote.definitionMarkdown;
   };
   update(initial);
+  // 【補足】ハンドルを返す。dispose ではイベントリスナー解除と DOM 削除を行い、リークを防ぐ。
   return {
     update,
     dispose() {

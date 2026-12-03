@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: managed-session-resource-references.ts の managedSessionNestedResourceRefs
+// （resource のバイト列から、それが参照する他の resource の durable ref を列挙する関数）を検証する。
+// この関数は local-managed-journal-snapshot.ts（スナップショット作成）と local-managed-session-writer.ts
+// （セッション書き出し）で「参照先 resource も漏れなく含める」ための依存グラフ探索に使われる。
+// テストの主眼は 2 点: (1) スキーマで宣言された位置の ref は取りこぼさない、
+// (2) ユーザーデータやメッセージ本文に紛れた ref らしき値は依存として扱わない（偽の依存を作らせない）。
 import { expect, it } from 'vitest';
 import { managedSessionNestedResourceRefs } from './managed-session-resource-references.js';
 import {
@@ -13,6 +19,8 @@ import {
 import type { ManagedSessionDurableRef } from './managed-session-records.js';
 import { encodeChildLaunchEnvelope } from './managed-child-operations.js';
 
+// 【補足】テスト用ヘルパー: ref は指定 kind の durable ref を作る（id 省略時は kind を ID に流用）。
+// json は値を JSON 文字列化して Buffer（resource の生バイト列相当）にする。
 const ref = (kind: string, id = kind): ManagedSessionDurableRef => ({
   resourceId: id,
   kind,
@@ -22,6 +30,9 @@ const ref = (kind: string, id = kind): ManagedSessionDurableRef => ({
 });
 const json = (value: unknown) => Buffer.from(JSON.stringify(value));
 
+// 【補足】'managed-definition' kind では宣言パス（sessionSkillsRef → agentDefinition.* →
+// publicChildExtensionAgent.*）の順に ref を返し、同じ ref が複数位置にあれば重複したまま返すことを確認する。
+// arbitrary.userData の ref は宣言パス外なので結果に含まれない。
 it('takes only declared definition edges, ignoring arbitrary nested data', () => {
   const instructionsRef = ref('managed-agent-instructions');
   const skillsRef = ref('managed-agent-skills');
@@ -50,6 +61,9 @@ it('takes only declared definition edges, ignoring arbitrary nested data', () =>
   ]);
 });
 
+// 【補足】'managed-input' kind で、チャネル入力として解釈できないバイト列は子エージェント起動エンベロープ
+// （encodeChildLaunchEnvelope で作成）として解釈され、publicLaunch の skillsRef / bundleRef / contributionsRef が
+// 依存として残ることを確認する（子エージェント起動時に必要な Skills と拡張機能の設定を失わないため）。
 it('retains public child launch Skills and extension dependencies', () => {
   const skillsRef = ref('managed-agent-skills');
   const bundleRef = ref('managed-extension-config-bundle');
@@ -94,6 +108,11 @@ it('retains public child launch Skills and extension dependencies', () => {
   );
 });
 
+// 【補足】3 つのケースを順に確認する:
+// 1. 拡張設定バンドル → packages[].contributionsRef
+// 2. 拡張コントリビューション → parts[]（ページ分割された各パート）
+// 3. file_history の schemaVersion 2 + 'csi-files-retirement/1' プロファイル → preparation 配下の
+//    intentRef と各 invocation の inputRef / toolDefinitionRef
 it('includes extension contribution pages and explicit CSI preparation inputs', () => {
   const contributions = ref('managed-extension-contributions');
   expect(
@@ -126,6 +145,11 @@ it('includes extension contribution pages and explicit CSI preparation inputs', 
   ).toEqual([intent, input, definition]);
 });
 
+// 【補足】チェックポイントの 2 形式を確認する:
+// - インライン（v1、encodeHarnessCheckpointV1 で作成）: resume.apiHistoryRef だけが返る。
+// - ページ化（storageProfile 'managed-checkpoint-paged/1'）: さらに history.ref（履歴ページ）も返る。
+// 最後に 'managed-api-history' kind の中身（メッセージ本文）は辿らず空配列になることを確認する。
+// `{ ...checkpoint, resume: {...} }` はスプレッド構文による浅いコピー + 一部上書き（不変更新）。
 it('preserves inline and paged checkpoint references without walking message content', () => {
   const checkpoint = createInitialHarnessCheckpoint({
     sessionKey: {

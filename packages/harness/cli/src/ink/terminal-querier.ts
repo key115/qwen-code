@@ -35,6 +35,17 @@
 // VT100 以降の端末は DA1 に応答し、問い合わせへの応答も順番どおり届く。
 // DA1 より先に返事があれば対応し、先に DA1 が到着すれば非対応と分かる。
 // 原文の例は2つの DEC モードを問い合わせ、対応していれば DECRPM、非対応なら undefined を得る。
+//
+// 【補足】このファイルの役割: 端末への「問い合わせ（query）」の生成関数群と、応答を待ち合わせる TerminalQuerier クラス。
+// 主な利用箇所:
+// - packages/harness/cli/src/ink/components/App.tsx（TerminalQuerier を生成し、起動時に xtversion / programStatus を問い合わせ、
+//   入力パース結果のうち応答（kind: 'response'）を onResponse() に渡す）
+// - packages/harness/cli/src/ui/contexts/TerminalContext.tsx（oscColor(11) で背景色を問い合わせ、購読者へ通知する）
+// 【補足】使用例の流れ（Promise.all で並行に待つ）:
+// 1. send() が問い合わせを stdout に書き、キューに「応答待ち」を積む。
+// 2. flush() が DA1（ESC [ c）を書き、キューに「目印（sentinel）」を積む。
+// 3. 端末は受け取った順に応答する。対応している問い合わせには応答し、非対応のものは黙って無視する。
+// 4. DA1 の応答が届いた時点で、まだ応答の無い問い合わせを undefined（非対応）で解決する。
 
 import type { TerminalResponse } from './parse-keypress.js';
 import { csi } from './termio/csi.js';
@@ -46,6 +57,8 @@ import { PROGRAM_STATUS_QUERY } from './termio/programStatus.js';
  *  `oscColor()`, `kittyKeyboard()`, etc. */
 // 端末への問い合わせは、送信用シーケンスと、期待する応答を識別する判定関数の組。
 // decrqm()、oscColor()、kittyKeyboard() などが生成する。
+// 【補足】`T extends TerminalResponse = TerminalResponse` はジェネリクスの上限境界と既定型（Java の <T extends X> に既定値が付いた形）。
+// match の戻り値型 `r is T` は型ガード（type guard）で、true を返すと呼び出し側で r が T 型に絞り込まれる。
 export type TerminalQuery<T extends TerminalResponse = TerminalResponse> = {
   /** Escape sequence to write to stdout */
   // 標準出力に書くエスケープシーケンス。
@@ -58,6 +71,8 @@ export type TerminalQuery<T extends TerminalResponse = TerminalResponse> = {
   match: (r: TerminalResponse) => r is T;
 };
 
+// 【補足】Extract<Union, 条件> はユニオン型 TerminalResponse から type が一致するメンバーだけを取り出すユーティリティ型。
+// TerminalResponse は parse-keypress.ts で定義された判別可能ユニオン（discriminated union、type フィールドで種類を区別）。
 type DecrpmResponse = Extract<TerminalResponse, { type: 'decrpm' }>;
 type Da1Response = Extract<TerminalResponse, { type: 'da1' }>;
 type Da2Response = Extract<TerminalResponse, { type: 'da2' }>;
@@ -177,6 +192,8 @@ export function programStatus(): TerminalQuery<OscResponse> {
 // 内部に保持し、flush() が書き出す。
 const SENTINEL = csi('c');
 
+// 【補足】キューの要素。'query' は send() による応答待ち、'sentinel' は flush() による DA1 の目印。
+// kind フィールドで判別するユニオン型なので、`p.kind === 'query'` の判定後は p.match などに安全にアクセスできる。
 type Pending =
   | {
       kind: 'query';
@@ -196,6 +213,7 @@ export class TerminalQuerier {
   // 端末が同じ順で応答するので、各 flush() ではその目印より前の問い合わせだけを完了させ、別の呼び出し側が同時に送った組と混ざらない。
   private queue: Pending[] = [];
 
+  // 【補足】`private stdout` のように引数にアクセス修飾子を付けると、同名のフィールド宣言と代入を省略できる（パラメータープロパティ）。
   constructor(private stdout: NodeJS.WriteStream) {}
 
   /**
@@ -228,6 +246,10 @@ export class TerminalQuerier {
 
   /** Whether an incomplete OSC/DCS prefix belongs to an outstanding query. */
   // 未完了の OSC や DCS の先頭部分が、応答待ちの問い合わせに属するかを調べる。
+  // 【補足】OSC / DCS の応答は長く、stdin の 1 回の読み取りで途中までしか届かないことがある。
+  // App.tsx の processInput() が parse-keypress.ts の parseMultipleKeypresses() にこの関数を渡し、
+  // 「未完了のシーケンスを応答の途中として次の読み取りまで保留すべきか（キー入力として扱わないか）」の判定に使う。
+  // sequence.length > 2 は、ESC ] や ESC P だけの短い断片では判定しないための条件。
   expectsResponsePrefix(sequence: string): boolean {
     return this.queue.some(
       (pending) =>
@@ -285,6 +307,7 @@ export class TerminalQuerier {
   // 後ろにある別の問い合わせの組には触れない。
   // 一致する問い合わせも目印もない、要求していない応答は通知せず破棄する。
   onResponse(r: TerminalResponse): void {
+    // 【補足】1. 応答に一致する問い合わせがあればキューから取り除いて解決する。
     const idx = this.queue.findIndex((p) => p.kind === 'query' && p.match(r));
     if (idx !== -1) {
       const [q] = this.queue.splice(idx, 1);
@@ -292,6 +315,8 @@ export class TerminalQuerier {
       return;
     }
 
+    // 【補足】2. 一致しない DA1 は目印への応答とみなす。キュー先頭から最初の目印までを取り出し（splice）、
+    //    問い合わせは undefined で、目印は resolve() で完了させる。
     if (r.type === 'da1') {
       const s = this.queue.findIndex((p) => p.kind === 'sentinel');
       if (s === -1) return;

@@ -16,6 +16,11 @@
  */
 // DEC（Digital Equipment Corporation）のプライベートモードを扱うシーケンス。
 // CSI ? N h で設定し、CSI ? N l で解除する、ANSI 規格に対する端末固有の拡張。
+//
+// 【補足】このファイルの役割: DEC プライベートモードの番号表と、その有効化/解除シーケンスを定数として提供する。
+// 主な利用箇所: packages/harness/cli/src/ink/terminal.ts（BSU/ESU, SHOW_CURSOR/HIDE_CURSOR）、ink.tsx、
+// components/App.tsx（ブラケットペーストやフォーカス通知の有効化）、components/AlternateScreen.tsx（代替画面とマウス追跡）。
+// 【補足】例: decset(2026) は '\x1b[?2026h'（同期出力の開始 = BSU）、decreset(2026) は '\x1b[?2026l'（終了 = ESU）。
 
 import { csi } from './csi.js';
 
@@ -23,6 +28,9 @@ import { csi } from './csi.js';
  * DEC private mode numbers
  */
 // DEC プライベートモード番号
+// 【補足】`as const` を付けると各値が number ではなくリテラル型（25, 47, ...）になり、オブジェクト全体も readonly になる。
+// Java の enum に近い「名前付き定数の集合」として使う TypeScript の定番パターン。
+// ALT_SCREEN（47）は定義のみで、実際の代替画面切り替えには画面の保存と消去も行う 1049 を使う。
 export const DEC = {
   CURSOR_VISIBLE: 25,
   ALT_SCREEN: 47,
@@ -50,6 +58,8 @@ export function decreset(mode: number): string {
 
 // Pre-generated sequences for common modes
 // よく使うモードのためにあらかじめ生成したシーケンス。
+// 【補足】略語: BSU/ESU = 同期更新の開始/終了、EBP/DBP = ブラケットペースト（貼り付け内容を ESC[200~ … ESC[201~ で囲む）の有効化/無効化、
+// EFE/DFE = フォーカスイベント通知の有効化/無効化。
 export const BSU = decset(DEC.SYNCHRONIZED_UPDATE);
 export const ESU = decreset(DEC.SYNCHRONIZED_UPDATE);
 export const EBP = decset(DEC.BRACKETED_PASTE);
@@ -72,6 +82,7 @@ export const ENABLE_MOUSE_TRACKING =
   decset(DEC.MOUSE_BUTTON) +
   decset(DEC.MOUSE_ANY) +
   decset(DEC.MOUSE_SGR);
+// 【補足】無効化は有効化と逆順に解除する（SGR 形式 → 全移動 → ボタン移動 → 通常）。
 export const DISABLE_MOUSE_TRACKING =
   decreset(DEC.MOUSE_SGR) +
   decreset(DEC.MOUSE_ANY) +

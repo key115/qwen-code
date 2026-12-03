@@ -13,6 +13,15 @@ import type {
   ManagedWorkspaceArtifactReader,
 } from './managed-tool-result-types';
 
+// 【補足】このファイルの役割: マネージドモードで、ワークスペース内の全セッションが生成した成果物
+// （artifact: ツール実行の出力など）を一覧・プレビューする ManagedArtifactLibraryPage.tsx のテスト。
+// 次を検証する:
+//   - 一覧行にセッション名（不明なら "Session <ID 先頭>" の代替ラベル）・サイズ・利用可否を表示すること
+//   - 行の選択時に、そのセッション単位の reader（getArtifact/readRange）経由でプレビューすること
+//   - cursor ページングの追記・重複除去・途中失敗時の挙動
+//   - 404 エラーの種類（ワークスペース消失 / サーバーで機能無効）に応じたメッセージの出し分け
+// 呼び出し元は ManagedSessionsPage.tsx。
+// 【補足】other は「既知のセッションに属さず、内容も読めない（unavailable）」成果物のテストデータ。
 const other: ManagedArtifact = {
   ...artifact,
   id: 'artifact-2',
@@ -21,6 +30,7 @@ const other: ManagedArtifact = {
   availability: 'unavailable',
 };
 
+// 【補足】セッション一覧（タイトル解決に使う）の要約データを作るファクトリ。
 function session(sessionId: string, title: string): ManagedAgentSessionSummary {
   return {
     sessionId,
@@ -35,6 +45,8 @@ function session(sessionId: string, title: string): ManagedAgentSessionSummary {
   };
 }
 
+// 【補足】listArtifacts の 1 ページ分の応答を作る。availability が 'available' の成果物だけ内容読み取りを許可する。
+// `hasMore = false` のように既定値付き引数は Java のオーバーロードの代わりによく使われる。
 function page(
   data: ManagedArtifact[],
   hasMore = false,
@@ -57,6 +69,8 @@ describe('ManagedArtifactLibraryPage', () => {
   let reader: ManagedToolResultReader;
   let close: ReturnType<typeof vi.fn>;
 
+  // 【補足】library はワークスペース単位の一覧 API、reader はセッション単位で成果物のメタ情報・内容範囲を読む API。
+  // readRange は 'hello' のバイト列から指定範囲を切り出して返す。
   beforeEach(() => {
     container = document.createElement('div');
     document.body.appendChild(container);
@@ -89,6 +103,7 @@ describe('ManagedArtifactLibraryPage', () => {
     container.remove();
   });
 
+  // 【補足】マイクロタスクを 20 回進め、連鎖する非同期処理（一覧取得→メタ情報取得など）を完了させる。
   const flush = async () => {
     for (let i = 0; i < 20; i++) await Promise.resolve();
   };
@@ -125,12 +140,15 @@ describe('ManagedArtifactLibraryPage', () => {
     });
   }
 
+  // 【補足】aria-pressed 付きボタン（一覧行）のうち、サイズ表示（5 B / 6 B）で対象の成果物の行を見分けて返す。
   function row(id: string) {
     return [...document.body.querySelectorAll('button[aria-pressed]')].find(
       (node) => node.textContent?.includes(id === artifact.id ? '5 B' : '6 B'),
     )!;
   }
 
+  // 【補足】一覧取得の引数（ワークスペース ID・limit 50）、行の表示内容、未知セッションの代替ラベル、
+  // 利用不可表示、先頭行のメタ情報取得（getArtifact）を検証。
   it('lists workspace rows with session titles, fallback labels and availability', async () => {
     await render();
     expect(library.listArtifacts).toHaveBeenCalledWith('ws-1', {
@@ -155,6 +173,8 @@ describe('ManagedArtifactLibraryPage', () => {
     );
   });
 
+  // 【補足】行を選ぶとその成果物のセッション ID で getArtifact を呼び、読み取り権限が無ければ内容（readRange）を
+  // 読まずに「利用できない」旨を表示することを検証。
   it('previews the selected row through the session-scoped reader', async () => {
     await render();
     vi.mocked(reader.readRange).mockClear();
@@ -173,6 +193,7 @@ describe('ManagedArtifactLibraryPage', () => {
     expect(reader.readRange).not.toHaveBeenCalled();
   });
 
+  // 【補足】「Load more」で次ページを cursor 付きで取得し、既存行を残したまま追記、最終ページでボタンが消えることを検証。
   it('appends cursor pages without dropping earlier rows', async () => {
     vi.mocked(library.listArtifacts)
       .mockResolvedValueOnce(page([artifact], true, 'page-2'))
@@ -196,6 +217,7 @@ describe('ManagedArtifactLibraryPage', () => {
     ).toBe(false);
   });
 
+  // 【補足】ページをまたいで同じ成果物が返っても 1 行にまとめることを検証。
   it('deduplicates rows repeated across cursor pages', async () => {
     vi.mocked(library.listArtifacts)
       .mockResolvedValueOnce(page([artifact], true, 'page-2'))
@@ -207,6 +229,7 @@ describe('ManagedArtifactLibraryPage', () => {
     );
   });
 
+  // 【補足】次ページ取得中はボタンを無効化し、失敗時はエラー表示しつつ既存行を保ち、ボタンを再度有効にすることを検証。
   it('keeps earlier rows and re-enables Load more when a cursor page fails', async () => {
     let rejectPage: (reason: unknown) => void = () => {};
     vi.mocked(library.listArtifacts)
@@ -239,6 +262,7 @@ describe('ManagedArtifactLibraryPage', () => {
     expect(row(artifact.id).textContent).toContain('stdout · 5 B');
   });
 
+  // 【補足】成果物が 0 件のとき空状態メッセージを表示することを検証。
   it('shows the empty state for a workspace without artifacts', async () => {
     vi.mocked(library.listArtifacts).mockResolvedValue(page([]));
     await render();
@@ -247,6 +271,8 @@ describe('ManagedArtifactLibraryPage', () => {
     );
   });
 
+  // 【補足】404 + workspace_not_found（ワークスペースへのアクセス権が失われた）では「ワークスペースが利用できない」と表示し、
+  // 他のメッセージと混同しないことを検証。
   it('answers a revoked workspace grant with the workspace-gone message', async () => {
     vi.mocked(library.listArtifacts).mockRejectedValue(
       new JavaManagedAgentHttpError(404, 'workspace_not_found', 'gone'),
@@ -263,6 +289,7 @@ describe('ManagedArtifactLibraryPage', () => {
     );
   });
 
+  // 【補足】404 + artifact_not_found（サーバーのデプロイ設定で機能が無効）では「このサーバーでは利用できない」と表示することを検証。
   it('answers the deployment gate 404 with the unavailable message', async () => {
     vi.mocked(library.listArtifacts).mockRejectedValue(
       new JavaManagedAgentHttpError(404, 'artifact_not_found', 'off'),
@@ -279,6 +306,7 @@ describe('ManagedArtifactLibraryPage', () => {
     );
   });
 
+  // 【補足】それ以外のエラーは汎用メッセージにエラー内容を添えて表示することを検証。
   it('surfaces other failures with their message', async () => {
     vi.mocked(library.listArtifacts).mockRejectedValue(new Error('boom'));
     await render();
@@ -288,6 +316,7 @@ describe('ManagedArtifactLibraryPage', () => {
     expect(document.body.textContent).toContain('boom');
   });
 
+  // 【補足】Refresh で一覧を再取得し、Close で onClose が呼ばれることを検証。
   it('refreshes the page and closes on demand', async () => {
     await render();
     await click('Refresh');

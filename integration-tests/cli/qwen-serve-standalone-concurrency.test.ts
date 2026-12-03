@@ -10,6 +10,18 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawnDaemon, type SpawnedDaemon } from './_daemon-harness.js';
 
+// 【補足】このファイルの役割: 別々のワークスペースで起動した 2 つの `qwen serve` daemon プロセスが、
+// 同じ HOME（＝同じ ~/.qwen/conversations ルート）と同じ QWEN_RUNTIME_DIR を共有するとき、
+// standalone セッション（ワークスペースに属さない会話）を互いに奪い合わないことを検証する。
+// - 一方の daemon が作ったセッションを他方が load しようとすると 409 session_writer_conflict
+//   （書き込み主体の競合）で拒否される＝同一セッションへの書き込みを排他（fence）していること。
+// - 読み取り系ルートを叩いても runtime-owner.json（1 プロセスがルート全体を所有する方式の所有者ファイル）が
+//   作られないこと＝ルート全体を 1 プロセスが占有せず共有していること。
+// 所有権の実装は packages/cli/src/serve/conversations/conversation-runtime-ownership.ts。
+// OPENAI_BASE_URL はポート 9（discard）を指しており、モデル呼び出しは行わない前提。
+
+// 【補足】QWEN_SANDBOX が設定され 'false' 以外ならサンドボックス実行中とみなしてスキップする。
+
 const sandboxed = Boolean(
   process.env['QWEN_SANDBOX'] &&
     process.env['QWEN_SANDBOX']!.toLowerCase() !== 'false',
@@ -37,6 +49,8 @@ describe.skipIf(process.platform === 'win32' || sandboxed)(
             bootTimeoutMs: 60_000,
             env: {
               // Stable Live discovery uses the OS home, independently of QWEN_HOME.
+              // 安定版（Stable）の Live 検出は QWEN_HOME とは無関係に OS のホームディレクトリを使う。
+              // 【補足】そのため両 daemon で HOME を同じにし、QWEN_HOME（設定）だけを別々にしている。
               HOME: fixtureDirectory,
               QWEN_HOME: path.join(fixtureDirectory, `config-${name}`),
               QWEN_RUNTIME_DIR: sharedRuntime,
@@ -57,6 +71,9 @@ describe.skipIf(process.platform === 'win32' || sandboxed)(
       }
     });
 
+    // 【補足】手順: (1) 2 つの daemon が別プロセスであることを確認、(2) 両方で一覧系ルートを並列に叩いて 200 を確認、
+    // (3) その時点で runtime-owner.json が存在しない（ENOENT）こと、(4) それぞれがセッションを作成し、
+    // 相手のセッションの load が 409 になること、(5) 最後まで runtime-owner.json が作られないことを検証する。
     it('shares one Conversations root while fencing the same session', async () => {
       const [first, second] = daemons;
       expect(first.daemon.pid).not.toBe(second.daemon.pid);

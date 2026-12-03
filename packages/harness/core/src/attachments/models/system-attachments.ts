@@ -13,20 +13,36 @@ import type {
 } from '../types.js';
 import { systemReminder } from '../message-helpers.js';
 
+// 【補足】このファイルの役割:
+// - システム状態に関する雑多な添付クラスを定義する。
+//   - DateChangeAttachment: 現在日付（初回）／日付が変わったことの通知
+//   - CriticalSystemReminderAttachment: 高優先度のシステムリマインダー
+//   - StreamInterruptionAttachment: 前回の応答が途中で途切れた理由の通知
+//   - TokenUsageAttachment: トークン使用量の報告
+//   - CompactionReminderAttachment: コンパクションの利用を促す
+// - 生成元: generators/system-generators.ts、event-bus/conversation/presentation.ts
+//   （StreamInterruptionAttachment）など。
+
 /**
  * Notifies the LLM that the date has changed since the session started.
+ *
+ * 日本語
+ * セッション開始後に日付が変わったことを LLM に知らせる。
+ * 【補足】isInitial のときは「Current date: …」だけを伝える（日付の初回告知）。
  */
 export class DateChangeAttachment extends BaseAttachment {
   readonly type = 'date_change' as const;
   declare newDate: string;
   // ISO date string, e.g. "2026-04-13"
-  /** True when this is the first turn of the session (not a day rollover). */
+  // （上の newDate の形式）ISO 形式の日付文字列。例: "2026-04-13"
+  /** True when this is the first turn of the session (not a day rollover). （セッションの最初のターンなら true（日付の切り替わりではない）） */
   declare isInitial?: boolean;
 
   constructor(data: AttachmentData<DateChangeAttachment>) {
     super(data);
   }
 
+  // 【補足】再開時に「最後にモデルへ伝えた日付」を ctx に戻し、同じ日付を再告知しないようにする。
   override restoreAttachmentContext(ctx: AttachmentToolUseContext): void {
     if (typeof this.newDate === 'string') ctx.lastDateSeen = this.newDate;
   }
@@ -45,6 +61,10 @@ export class DateChangeAttachment extends BaseAttachment {
 /**
  * A critical system reminder injected with high priority.
  * Normalized as <system-reminder>{content}</system-reminder>.
+ *
+ * 日本語
+ * 高優先度で注入される重要なシステムリマインダー。
+ * <system-reminder>{content}</system-reminder> として正規化される。
  */
 export class CriticalSystemReminderAttachment extends BaseAttachment {
   readonly type = 'critical_system_reminder' as const;
@@ -55,6 +75,9 @@ export class CriticalSystemReminderAttachment extends BaseAttachment {
   }
 
   // Legacy serverNames cannot establish or replace a tool-level MCP baseline.
+  // 旧形式の serverNames では、ツール単位の MCP 基準を確立したり置き換えたりできない。
+  // 【補足】そのため、このクラスは restoreAttachmentContext() をオーバーライドしていない
+  // （旧データに serverNames が残っていても、MCP の告知済み状態の復元には使わない）【推測】。
 
   override toUserMessages(): ModelStreamUserMessage[] {
     return [systemReminder(this.content)];
@@ -65,10 +88,17 @@ export class CriticalSystemReminderAttachment extends BaseAttachment {
  * Tells the model why its previous response ended early and that the retained
  * output and tool results are authoritative. Per-tool outcomes stay in their
  * tool_results; this carries request-level facts only.
+ *
+ * 日本語
+ * 前回の応答が途中で終わった理由と、保持されている出力とツール結果が正であることを
+ * モデルに伝える。ツールごとの結果はそれぞれの tool_result に残り、これはリクエスト単位の
+ * 事実だけを運ぶ。
+ * 【補足】ストリーミング中に接続が切れた場合などに、完了済みのツール呼び出しを
+ * モデルが重複実行しないようにするための添付。
  */
 export class StreamInterruptionAttachment extends BaseAttachment {
   readonly type = 'stream_interruption' as const;
-  /** Redacted, human-readable cause, e.g. "the upstream connection was closed". */
+  /** Redacted, human-readable cause, e.g. "the upstream connection was closed". （秘匿情報を除いた人間が読める原因。例: "the upstream connection was closed"） */
   declare cause: string;
 
   constructor(data: AttachmentData<StreamInterruptionAttachment>) {
@@ -91,6 +121,10 @@ export class StreamInterruptionAttachment extends BaseAttachment {
 /**
  * Token usage reporting for budget-aware agents.
  * Normalized as <system-reminder> token usage report.
+ *
+ * 日本語
+ * 予算を意識するエージェント向けのトークン使用量の報告。
+ * <system-reminder> のトークン使用量レポートとして正規化される。
  */
 export class TokenUsageAttachment extends BaseAttachment {
   readonly type = 'token_usage' as const;
@@ -114,6 +148,9 @@ export class TokenUsageAttachment extends BaseAttachment {
 
 /**
  * Reminder that context compression (compaction) is available.
+ *
+ * 日本語
+ * コンテキストの圧縮（コンパクション）が利用できることを知らせるリマインダー。
  */
 export class CompactionReminderAttachment extends BaseAttachment {
   readonly type = 'compaction_reminder' as const;

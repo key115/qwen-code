@@ -14,10 +14,28 @@ import type { DaemonVoiceContext } from './resolve-voice-config.js';
 import type { VoiceStreamSession } from '../../ui/voice/voice-stream-session.js';
 import type { WorkspaceRuntime } from '../workspace-registry.js';
 
+// 【補足】このファイルの役割: voice-ws.ts の createVoiceWsConnectionHandler()
+// （Web Shell からの音声 WebSocket `/voice/stream` を処理するハンドラー）の単体テスト。
+// - クライアントは JSON テキストフレーム（start / stop / abort）とバイナリ PCM フレームを送り、
+//   サーバーは ready / interim / final / error を JSON で返して close コードで終了を伝える。
+// - 前半の describe は openStream / transcribe / loadContext を差し替え、状態遷移・エラー秘匿・
+//   タイムアウト・メモリ上限・同時接続数上限・リース解放を検証する。
+// - 後半の describe は差し替えずに本番既定実装を動かし、プライベートネットワーク向け
+//   baseUrl のガード（許可リスト）が正しく配線されているかを検証する。
+// - 同時実行管理は workspace-voice-coordinator.ts、本番での配線は packages/cli/src/serve/server.ts。
+
 // The daemon defaults (defaultOpenStream/defaultTranscribe) pass the resolved
 // config into assertVoiceBaseUrlNetworkAllowed; the default-wiring tests below
 // drive them without injected openStream/transcribe, so the upstream `ws`
 // module is swapped for a dial-recording fake to keep the tests offline.
+//
+// 日本語
+// デーモンの既定実装（defaultOpenStream / defaultTranscribe）は解決済み設定を
+// assertVoiceBaseUrlNetworkAllowed に渡す。下の既定配線テストは openStream / transcribe を
+// 注入せずにそれらを動かすので、テストをオフラインに保つため、上流の `ws` モジュールを
+// 接続先 URL を記録するだけの偽物（fake）に差し替える。
+// 【補足】FakeUpstreamSocket は生成された全インスタンスを static 配列に記録し、
+// テストは最後のインスタンスの url を見て「どこへ接続しようとしたか」を確認する。
 const { FakeUpstreamSocket } = vi.hoisted(() => {
   class FakeUpstreamSocket {
     static instances: FakeUpstreamSocket[] = [];
@@ -60,7 +78,10 @@ const { FakeUpstreamSocket } = vi.hoisted(() => {
 
 vi.mock('ws', () => ({ default: FakeUpstreamSocket }));
 
-/** Minimal stand-in for a `ws` WebSocket the handler attaches to. */
+/** Minimal stand-in for a `ws` WebSocket the handler attaches to. （ハンドラーが接続する `ws` WebSocket の最小限の代用品） */
+// 【補足】クライアント側ソケットの偽物。send されたデータを sent に記録し、close() で
+// close コード/理由を記録する。emitCloseOnClose=false にすると close() しても 'close' イベントを
+// 発火しない（「close を無視する壊れたソケット」を再現し、スロット解放の堅牢性を検証するため）。
 class FakeWs {
   readonly OPEN = 1;
   readyState = 1;
@@ -89,6 +110,9 @@ class FakeWs {
   }
 
   // ── test drivers ──
+  // ── テスト用の操作メソッド ──
+  // 【補足】text() は JSON をテキストフレーム（isBinary=false）、binary() は PCM を
+  // バイナリフレーム（isBinary=true）として受信させる。frames() は送信済みの JSON だけを取り出す。
   text(obj: unknown): void {
     this.emit('message', Buffer.from(JSON.stringify(obj)), false);
   }
@@ -105,8 +129,11 @@ class FakeWs {
   }
 }
 
+// 【補足】setImmediate で 1 回イベントループを進め、保留中の Promise（マイクロタスク）を消化させる。
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
+// 【補足】外部から resolve できる Promise を作るヘルパー。openStream の完了タイミングを
+// テスト側で制御し、「接続確立前に abort / close が来た」競合状態を再現するのに使う。
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((res) => {
@@ -115,6 +142,8 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+// 【補足】streamingCtx はリアルタイム（ストリーミング）モデル、batchCtx は停止時に
+// まとめて文字起こしするバッチモデルの音声コンテキストを返す。
 function streamingCtx(): DaemonVoiceContext {
   return {
     settings: {} as DaemonVoiceContext['settings'],
@@ -134,10 +163,13 @@ function batchCtx(): DaemonVoiceContext {
 }
 
 describe('createVoiceWsConnectionHandler', () => {
+  // 【補足】一部のテストが偽タイマー（vi.useFakeTimers）を使うため、毎回実タイマーに戻す。
   afterEach(() => {
     vi.useRealTimers();
   });
 
+  // 【補足】ストリーミングの正常系: start → ready 応答、PCM が上流 pushAudio へ転送、
+  // 途中結果（interim）がクライアントへ中継、stop → finish() の結果を final として返し 1000 で閉じる。
   it('streams audio to the upstream session and returns the final transcript', async () => {
     const pushed: Uint8Array[] = [];
     let onInterim: ((t: string) => void) | undefined;
@@ -181,6 +213,8 @@ describe('createVoiceWsConnectionHandler', () => {
     expect(ws.closeCode).toBe(1000);
   });
 
+  // 【補足】start メッセージなしで最初の音声フレームが来ても、その時点で設定読込と
+  // セッション開始を行い（遅延開始）、そのフレームを取りこぼさないことを検証する。
   it('lazily starts on the first audio frame', async () => {
     const loadContext = vi.fn(() => streamingCtx());
     const session: VoiceStreamSession = {
@@ -201,6 +235,8 @@ describe('createVoiceWsConnectionHandler', () => {
     expect(session.pushAudio).toHaveBeenCalledOnce();
   });
 
+  // 【補足】非ストリーミングモデルでは音声をメモリに溜め、stop 時に連結して 1 回だけ
+  // transcribe を呼ぶことを検証する。
   it('buffers audio and batch-transcribes non-streaming models on stop', async () => {
     const transcribe = vi.fn(
       async (_ctx, pcm: Uint8Array) => `batched:${pcm.byteLength}`,
@@ -222,12 +258,15 @@ describe('createVoiceWsConnectionHandler', () => {
 
     expect(transcribe).toHaveBeenCalledOnce();
     // The two 3- and 2-byte frames concatenate to 5 bytes.
+    // 3 バイトと 2 バイトの 2 フレームが連結されて 5 バイトになる。
     expect(ws.frames().at(-1)).toMatchObject({
       type: 'final',
       text: 'batched:5',
     });
   });
 
+  // 【補足】「音声モデル未設定」エラーだけはユーザー向けの安全な文言なので、そのまま
+  // クライアントへ返し、1011（サーバー内部エラー）で閉じることを検証する。
   it('reports no-model voice config errors to the client', async () => {
     const ws = new FakeWs();
     const handler = createVoiceWsConnectionHandler('/ws', {
@@ -246,6 +285,8 @@ describe('createVoiceWsConnectionHandler', () => {
     expect(ws.closeCode).toBe(1011);
   });
 
+  // 【補足】想定外のエラー（API キー名やローカルパスを含みうる）はクライアントへ漏らさず、
+  // 汎用メッセージに置き換えることを検証する（情報漏えい防止）。
   it('keeps unexpected voice config errors generic', async () => {
     const ws = new FakeWs();
     const handler = createVoiceWsConnectionHandler('/ws', {
@@ -264,6 +305,7 @@ describe('createVoiceWsConnectionHandler', () => {
     expect(ws.closeCode).toBe(1011);
   });
 
+  // 【補足】上流の finish() が失敗しても、内部の詳細（エンドポイント等）は隠して汎用エラーを返す。
   it('reports a generic error frame when streaming finalization fails', async () => {
     const session: VoiceStreamSession = {
       pushAudio: vi.fn(),
@@ -291,6 +333,7 @@ describe('createVoiceWsConnectionHandler', () => {
     expect(ws.closeCode).toBe(1011);
   });
 
+  // 【補足】クライアントの abort メッセージで上流セッションを中断し、正常終了（1000）で閉じる。
   it('aborts the upstream session on abort', async () => {
     const session: VoiceStreamSession = {
       pushAudio: vi.fn(),
@@ -312,6 +355,8 @@ describe('createVoiceWsConnectionHandler', () => {
     expect(ws.closeCode).toBe(1000);
   });
 
+  // 【補足】競合状態の検証: openStream が完了する前に abort が来た場合、後から確立された
+  // セッションも確実に abort される（上流接続がリークしない）ことを確認する。
   it('lets abort preempt a pending streaming start', async () => {
     const sessionReady = deferred<VoiceStreamSession>();
     const session: VoiceStreamSession = {
@@ -337,6 +382,8 @@ describe('createVoiceWsConnectionHandler', () => {
     expect(session.abort).toHaveBeenCalledOnce();
   });
 
+  // 【補足】接続確立待ちの間に stop → abort の順で届いた場合、abort が優先され、
+  // 遅れて確立したセッションで finish() を呼んだり final を送ったりしないことを検証する。
   it('does not finalize after abort closes a pending streaming start', async () => {
     const sessionReady = deferred<VoiceStreamSession>();
     const session: VoiceStreamSession = {
@@ -363,6 +410,7 @@ describe('createVoiceWsConnectionHandler', () => {
     expect(ws.frames().some((frame) => frame['type'] === 'final')).toBe(false);
   });
 
+  // 【補足】クライアントのソケットが先に閉じた後でセッションが確立した場合も abort される。
   it('aborts a streaming session that resolves after the socket closed', async () => {
     const sessionReady = deferred<VoiceStreamSession>();
     const session: VoiceStreamSession = {
@@ -386,6 +434,9 @@ describe('createVoiceWsConnectionHandler', () => {
     expect(session.abort).toHaveBeenCalledOnce();
   });
 
+  // 【補足】接続処理中（openStream 実行中）に切断されたら、openStream に渡した AbortSignal が
+  // 発火して上流接続を中止し、コーディネーターのリース（ワークスペースの利用カウント）も
+  // 0 に戻ることを検証する。リースが残るとワークスペース削除時の待機などに影響する。
   it('aborts an in-flight upstream open and releases the lease on disconnect', async () => {
     const coordinator = new WorkspaceVoiceCoordinator();
     const runtime = { workspaceId: 'secondary' } as WorkspaceRuntime;
@@ -418,6 +469,8 @@ describe('createVoiceWsConnectionHandler', () => {
     expect(coordinator.getWorkspaceActivity(runtime)).toBe(0);
   });
 
+  // 【補足】finish() が永遠に解決しない場合でも、接続全体の上限時間（6 分、MAX_CONNECTION_MS）
+  // で打ち切ってセッションを abort し、エラーを返すことを偽タイマーで検証する。
   it('aborts the streaming session if finalization times out', async () => {
     vi.useFakeTimers();
     const session: VoiceStreamSession = {
@@ -446,6 +499,8 @@ describe('createVoiceWsConnectionHandler', () => {
     expect(ws.closeCode).toBe(1011);
   });
 
+  // 【補足】バッチモードで上限（10 MiB、MAX_BATCH_AUDIO_BYTES）を 1 バイト超える音声は
+  // バッファに積む前に拒否する（メモリ枯渇攻撃への対策）。
   it('fails oversized batch audio before buffering it', async () => {
     const ws = new FakeWs();
     const handler = createVoiceWsConnectionHandler('/ws', {
@@ -465,6 +520,8 @@ describe('createVoiceWsConnectionHandler', () => {
     expect(ws.closeCode).toBe(1011);
   });
 
+  // 【補足】ストリーミング接続確立待ちの間に溜まる音声キューにも上限（20 MiB、
+  // MAX_QUEUED_AUDIO_BYTES）があり、超えたら失敗させることを検証する。
   it('rejects queued audio while streaming start is pending', async () => {
     const sessionReady = deferred<VoiceStreamSession>();
     const ws = new FakeWs();
@@ -486,6 +543,7 @@ describe('createVoiceWsConnectionHandler', () => {
     expect(ws.closeCode).toBe(1011);
   });
 
+  // 【補足】stop が来ないまま 6 分経過したら、ハードタイマーでセッションを中断しエラー終了する。
   it('fails and cleans up when the hard timer fires', async () => {
     vi.useFakeTimers();
     const session: VoiceStreamSession = {
@@ -512,6 +570,9 @@ describe('createVoiceWsConnectionHandler', () => {
     expect(ws.closeCode).toBe(1011);
   });
 
+  // 【補足】上限 8 本の接続がタイムアウトで失敗し、しかもソケットが 'close' イベントを
+  // 発火しない（FakeWs(false)）場合でも、同時接続スロットが解放されて次の接続が
+  // 1013（混雑）で拒否されないことを検証する。'close' 頼みの解放だとスロットが漏れるため。
   it('frees a voice slot when a failed socket ignores close', async () => {
     vi.useFakeTimers();
     const handler = createVoiceWsConnectionHandler('/ws', {
@@ -532,6 +593,8 @@ describe('createVoiceWsConnectionHandler', () => {
     expect(next.closeCode).not.toBe(1013);
   });
 
+  // 【補足】acquireVoiceLease を注入しない場合のローカル同時接続上限
+  // （MAX_CONCURRENT_VOICE_SESSIONS = 8）を検証する。
   it('rejects connections past the concurrency cap and frees slots on close', async () => {
     const handler = createVoiceWsConnectionHandler('/ws', {
       loadContext: () => streamingCtx(),
@@ -542,6 +605,7 @@ describe('createVoiceWsConnectionHandler', () => {
       }),
     });
     // Open the cap (8) and hold them; the 9th must be refused with 1013.
+    // 上限（8）まで接続を開いて保持する。9 本目は 1013 で拒否されなければならない。
     const open = Array.from({ length: 8 }, () => new FakeWs());
     for (const ws of open) handler(ws as never, {} as never);
     const overflow = new FakeWs();
@@ -550,12 +614,15 @@ describe('createVoiceWsConnectionHandler', () => {
     expect(overflow.frames().at(-1)).toMatchObject({ type: 'error' });
 
     // Closing one frees a slot for a new connection.
+    // 1 本閉じると、新しい接続用のスロットが空く。
     open[0].close();
     const next = new FakeWs();
     handler(next as never, {} as never);
     expect(next.closeCode).not.toBe(1013);
   });
 
+  // 【補足】正常に final まで完了したセッションは、ソケットが 'close' を発火しなくても
+  // スロットを解放する。その後 8 本すべて受け付けられることで確認する。
   it('releases a finalized session even when the socket never emits close', async () => {
     const handler = createVoiceWsConnectionHandler('/ws', {
       loadContext: () => streamingCtx(),
@@ -577,6 +644,9 @@ describe('createVoiceWsConnectionHandler', () => {
     expect(next.every((ws) => ws.closeCode !== 1013)).toBe(true);
   });
 
+  // 【補足】ここから下は acquireVoiceLease（ワークスペース単位のリース取得）の結果に応じた
+  // close コードの検証。draining（ランタイム停止処理中）なら 1012（サービス再起動）で、
+  // エラーフレームは送らずに閉じる。
   it('closes with restart semantics when the target runtime is draining', () => {
     const ws = new FakeWs();
     const handler = createVoiceWsConnectionHandler('/ws', {
@@ -589,6 +659,7 @@ describe('createVoiceWsConnectionHandler', () => {
     expect(ws.frames()).toEqual([]);
   });
 
+  // 【補足】容量超過（capacity）なら error フレームを送ってから 1013（混雑、後で再試行）で閉じる。
   it('closes with busy semantics when Voice capacity is exhausted', () => {
     const ws = new FakeWs();
     const handler = createVoiceWsConnectionHandler('/ws', {
@@ -601,6 +672,9 @@ describe('createVoiceWsConnectionHandler', () => {
     expect(ws.frames()).toEqual([expect.objectContaining({ type: 'error' })]);
   });
 
+  // 【補足】コーディネーターがランタイムを破棄（disposeRuntime）すると、そのランタイムの
+  // 音声セッションが 1012 と理由文 'Workspace removed' で閉じられ、リースが解放される。
+  // 下の 2 テストは破棄理由ごとの close 理由文（信頼設定変更 / デーモン停止）を検証する。
   it('closes only the disposed runtime session and releases its lease', async () => {
     const coordinator = new WorkspaceVoiceCoordinator();
     const runtime = { workspaceId: 'secondary' } as WorkspaceRuntime;
@@ -653,8 +727,18 @@ describe('createVoiceWsConnectionHandler', () => {
 // so a revert that drops allowInsecureBaseUrl from the default guard wiring
 // fails instead of staying green (CLI analogue of the desktop
 // voice-ws-handler.isolated.ts default-wiring tests).
+//
+// 日本語
+// これらのテストは本番の既定実装（openStream / transcribe を注入しない）を動かす。
+// これにより、既定のガード配線から allowInsecureBaseUrl を落とすような変更（リバート）が
+// 入ったときに、テストが通ったままにならず失敗するようにしている
+// （デスクトップ版 voice-ws-handler.isolated.ts の既定配線テストの CLI 版）。
+// 【補足】プライベート IP（10.0.0.8）宛ての baseUrl は通常ブロックされ、設定
+// security.allowedInsecureVoiceBaseUrls に明示的に列挙したときだけ許可される（SSRF 対策）。
 describe('daemon default guard wiring', () => {
   const PRIVATE_BASE_URL = 'http://10.0.0.8/v1';
+
+  // 【補足】PRIVATE_BASE_URL を許可リストに入れた設定と、その URL を使うモデルを返すコンテキスト。
 
   function allowlistedCtx(
     voiceModel: string,
@@ -681,6 +765,9 @@ describe('daemon default guard wiring', () => {
     };
   }
 
+  // 【補足】許可リストありのバッチモデル: globalThis.fetch を差し替えて送信先を記録し、
+  // プライベート URL の /chat/completions へ実際に要求が飛び、結果が final になることを確認する。
+  // finally で fetch を元に戻し、他テストへの影響を防ぐ。
   it('reaches the default batch transport when the private-network opt-in is set', async () => {
     const fetchedUrls: string[] = [];
     const originalFetch = globalThis.fetch;
@@ -719,6 +806,9 @@ describe('daemon default guard wiring', () => {
     }
   });
 
+  // 【補足】許可リストなしでプライベート IP を指定した場合は fetch が一切呼ばれず、
+  // エラーフレームが返ることを検証する。`satisfies` は型に適合するかだけを検査し、
+  // 式の型自体は変えない TypeScript の演算子（Java のキャストとは異なる）。
   it('blocks the default batch transport for a private gateway without the opt-in', async () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = vi.fn() as typeof fetch;
@@ -761,6 +851,8 @@ describe('daemon default guard wiring', () => {
     }
   });
 
+  // 【補足】ストリーミングモデル版: 偽の ws（FakeUpstreamSocket）が生成され、その接続先 URL が
+  // プライベートゲートウェイの realtime エンドポイントになっていることを検証する。
   it('reaches the default streaming transport when the private-network opt-in is set', async () => {
     FakeUpstreamSocket.instances.length = 0;
     const ws = new FakeWs();
@@ -774,6 +866,10 @@ describe('daemon default guard wiring', () => {
 
     // The guard let the allowlisted gateway through: the production default
     // dialed the upstream realtime socket instead of rejecting.
+    //
+    // 日本語
+    // ガードが許可リスト上のゲートウェイを通したので、本番既定実装は拒否せずに
+    // 上流のリアルタイム用ソケットへ接続した。
     const upstream = FakeUpstreamSocket.instances.at(-1);
     expect(upstream?.url).toBe(
       'ws://10.0.0.8/api-ws/v1/realtime?model=qwen3-asr-flash-realtime',

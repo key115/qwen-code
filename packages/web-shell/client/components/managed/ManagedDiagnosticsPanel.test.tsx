@@ -16,11 +16,21 @@ import {
   diagnosticTrace,
 } from './managed-diagnostics.test-fixtures';
 
+// 【補足】このファイルの役割: マネージドモードのセッション診断パネル ManagedDiagnosticsPanel.tsx のテスト。
+// パネルは Context（コンテキスト使用量）/ Statistics（トークン・リクエスト統計とツール活動）/
+// Resources（スキル・MCP サーバー）/ Child agents（子エージェントの呼び出しツリー）のタブを持ち、
+// 各データを ManagedDiagnosticsProvider（Java managed-agent-server の診断 API ラッパー）から取得する。
+// テストでは「不明（Unknown）」や「部分的（partial）」なデータを推測で埋めずにそのまま表示すること、
+// 権限のない子セッションへのリンクを出さないこと、他セッションのデータ混入を拒否すること、
+// ページング失敗・権限喪失・一時的エラーからの回復、多言語表示などを検証する。
+// テストデータは managed-diagnostics.test-fixtures.ts / managed-activity.test-fixtures.ts にある。
+// 呼び出し元は ManagedSessionsPage.tsx と ManagedChildSessionView.tsx。
 describe('ManagedDiagnosticsPanel', () => {
   let root: Root;
   let container: HTMLDivElement;
   let provider: ManagedDiagnosticsProvider;
   let onOpenChild: ReturnType<typeof vi.fn>;
+  // 【補足】各テストの前に診断プロバイダーの全メソッドをフィクスチャを返すモックで用意する。
   beforeEach(() => {
     container = document.createElement('div');
     document.body.append(container);
@@ -35,12 +45,14 @@ describe('ManagedDiagnosticsPanel', () => {
       listActivity: vi.fn().mockResolvedValue(activityPage),
     };
   });
+  // 【補足】フェイクタイマーを使ったテストがあるため、後片付けで実タイマーに戻す。
   afterEach(async () => {
     await act(async () => root.unmount());
     container.remove();
     vi.restoreAllMocks();
     vi.useRealTimers();
   });
+  // 【補足】言語を指定してパネルを描画するヘルパー。running={false} は親セッションがアイドル状態であることを表す。
   async function render(language: 'en' | 'zh-CN' | 'zh-TW' = 'en') {
     await act(async () =>
       root.render(
@@ -58,6 +70,7 @@ describe('ManagedDiagnosticsPanel', () => {
       ),
     );
   }
+  // 【補足】表示名でタブを探してクリックする。Radix UI のタブは mousedown で切り替わるため、click と併せて発火させる。
   async function selectTab(text: string) {
     const element = [
       ...document.querySelectorAll<HTMLButtonElement>('[role="tab"]'),
@@ -71,6 +84,8 @@ describe('ManagedDiagnosticsPanel', () => {
     });
   }
 
+  // 【補足】Context タブ: 入力トークンが不明なら「Unknown」と表示し、カテゴリ別内訳はローカル推定値として示し、
+  // コンテキスト変更より前のデータ（stale）である旨を表示すること、タブとパネルが aria-controls で結ばれることを検証。
   it('shows estimated categories and unknown usage independently of the saved request', async () => {
     vi.mocked(provider.getContextUsage).mockResolvedValue({
       ...diagnosticContext,
@@ -91,6 +106,7 @@ describe('ManagedDiagnosticsPanel', () => {
     ).toBe(panel.id);
   });
 
+  // 【補足】Statistics タブ: このセッション自身の集計値を表示し、部分的なカバレッジ（古い履歴）の注意書きを残すことを検証。
   it('displays the Session-owned model totals and preserves partial coverage', async () => {
     vi.mocked(provider.getStatistics).mockResolvedValue({
       ...diagnosticStats,
@@ -110,6 +126,8 @@ describe('ManagedDiagnosticsPanel', () => {
     expect(document.body.textContent).not.toContain('Input tokensUnknown');
   });
 
+  // 【補足】Resources タブ（zh-CN）: 手動スキルの呼び出し可否と、過去に発見した MCP サーバー情報を表示しつつ、
+  // 「サーバーが現在オンラインであることを意味しない」と明記することを検証。
   it('keeps manual Skills and historical MCP discovery visible without claiming live connectivity', async () => {
     await render('zh-CN');
     await selectTab('资源');
@@ -121,6 +139,7 @@ describe('ManagedDiagnosticsPanel', () => {
     expect(provider.getResources).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】zh-TW（繁体字）指定時に簡体字の翻訳が混ざらないことを検証。
   it('reads the zh-TW diagnostics cells, not the Simplified ones', async () => {
     await render('zh-TW');
     expect(document.body.textContent).toContain('系統提示詞');
@@ -129,6 +148,7 @@ describe('ManagedDiagnosticsPanel', () => {
     expect(document.body.textContent).not.toContain('提示模板');
   });
 
+  // 【補足】一部のモデル呼び出しでしか使用量が記録されていないとき、「記録済み呼び出し: 1/2」と範囲を明示することを検証。
   it('labels token totals that cover only some model calls', async () => {
     const statistics = diagnosticStats.statistics!;
     vi.mocked(provider.getStatistics).mockResolvedValue({
@@ -154,6 +174,8 @@ describe('ManagedDiagnosticsPanel', () => {
     );
   });
 
+  // 【補足】Child agents タブ: childSessionId が null（閲覧権限なし）の子には「Open child Session」リンクを出さず、
+  // 権限のある子のリンクだけが onOpenChild を呼ぶことを検証。
   it('offers a child link only for an authorized child identity', async () => {
     vi.mocked(provider.listAgentTrace).mockResolvedValue({
       ...diagnosticTrace,
@@ -178,6 +200,8 @@ describe('ManagedDiagnosticsPanel', () => {
     expect(onOpenChild).toHaveBeenCalledWith('child-a');
   });
 
+  // 【補足】Resources の出力が切り詰められた場合や、拡張機能の帰属情報が取れない場合、
+  // サーバーごとのツール発見が部分的な場合に、それぞれ説明を表示することを検証。
   it('explains resource truncation and individual partial discovery', async () => {
     const server = diagnosticResources.servers[0];
     vi.mocked(provider.getResources).mockResolvedValue({
@@ -200,6 +224,7 @@ describe('ManagedDiagnosticsPanel', () => {
     expect(document.body.textContent).toContain('Tools · Partial');
   });
 
+  // 【補足】観測時刻が 0（不明）なら 1970 年と誤表示せず「Unknown」とし、未完了ターンによる欠落理由を表示することを検証。
   it('shows an unknown observation time and the specific model coverage gap', async () => {
     vi.mocked(provider.getStatistics).mockResolvedValue({
       ...diagnosticStats,
@@ -214,6 +239,7 @@ describe('ManagedDiagnosticsPanel', () => {
     expect(document.body.textContent).not.toContain('1970');
   });
 
+  // 【補足】次ページ取得（cursor 付き）が失敗したら古い行を消してエラーを表示しつつ、「前のページ」で戻れることを検証。
   it('keeps the previous-page control after a failed trace page without retaining old rows', async () => {
     vi.mocked(provider.listAgentTrace).mockImplementation(
       async (_session, request) => {
@@ -242,6 +268,8 @@ describe('ManagedDiagnosticsPanel', () => {
     );
   });
 
+  // 【補足】Statistics の Tools 活動一覧で、ツールの実行結果（Execution）と結果の配送状態（Delivery）を独立に表示し、
+  // 計測開始時点（Observed since）も示すことを検証。
   it('shows partial delivery independently of successful execution and its collection start', async () => {
     await render();
     await selectTab('Statistics');
@@ -269,6 +297,9 @@ describe('ManagedDiagnosticsPanel', () => {
     expect(document.body.textContent).toContain('assistant-1');
   });
 
+  // 【補足】計測値 0 を「不明」と区別して表示すること、モデルが提案した差分行数と実際に適用された差分行数を別々に示すこと、
+  // 平均実行時間を全リクエスト数（4）ではなく計測サンプル数（2）で割る（6/2 = 3.0 ms）ことを検証。
+  // structuredClone はフィクスチャを深いコピーして、他テストに変更が漏れないようにするため。
   it('shows measured zero, independent model/applied lines and a sample-based duration mean', async () => {
     const statistics = structuredClone(activityStatistics);
     statistics.statistics!.tools.requested = 4;
@@ -323,6 +354,8 @@ describe('ManagedDiagnosticsPanel', () => {
     expect(text).toContain('DeliveryUnavailable');
   });
 
+  // 【補足】応答のセッション ID や種別（kind）が要求と食い違う場合はデータを表示せずエラーにすることを検証
+  // （他セッションのデータ混入を防ぐ防御的チェック）。
   it.each(['statistics-session', 'page-session', 'page-kind'])(
     'rejects mismatched activity identity: %s',
     async (mismatch) => {
@@ -352,6 +385,7 @@ describe('ManagedDiagnosticsPanel', () => {
     },
   );
 
+  // 【補足】子セッション自身の使用量を表示する際も、partial / unsupported の可用性表示を保つことを検証。
   it.each(['partial', 'unsupported'] as const)(
     'preserves %s availability beside a child Session own usage',
     async (availability) => {
@@ -378,6 +412,8 @@ describe('ManagedDiagnosticsPanel', () => {
     },
   );
 
+  // 【補足】フェイクタイマーで 5 秒進めて定期再取得を起こし、権限が取り消されて失敗したら表示中のツリーを消すことを検証
+  // （権限を失ったデータを画面に残さないため）。
   it('clears a stopped Session tree when the next visible permission check fails', async () => {
     vi.mocked(provider.listAgentTrace).mockResolvedValue({
       ...diagnosticTrace,
@@ -397,6 +433,7 @@ describe('ManagedDiagnosticsPanel', () => {
     expect(document.body.textContent).toContain('Could not read diagnostics');
   });
 
+  // 【補足】親がアイドルでも実行中の子の使用量は定期的に再取得し、一時的な失敗から自動回復することを検証。
   it('refreshes active child usage after a transient failure while the parent is idle', async () => {
     let childReads = 0;
     vi.mocked(provider.listAgentTrace).mockResolvedValue({
@@ -425,6 +462,7 @@ describe('ManagedDiagnosticsPanel', () => {
     );
   });
 
+  // 【補足】子の呼び出しツリーは展開操作時に初めて取得し（遅延読み込み）、その前に祖先（s1）の権限確認を行うことを検証。
   it('expands verified child sessions lazily and checks ancestors before reading descendants', async () => {
     vi.mocked(provider.getStatistics).mockImplementation(async (sessionId) => ({
       ...diagnosticStats,
@@ -468,6 +506,7 @@ describe('ManagedDiagnosticsPanel', () => {
     expect(document.querySelectorAll('[role="treeitem"]')).toHaveLength(2);
   });
 
+  // 【補足】initialTab="statistics" で開くと、Context の取得を行わずに統計だけを読み込むことを検証（不要な API 呼び出しの回避）。
   it('opens directly on initialTab="statistics" without reading context usage first', async () => {
     await act(async () =>
       root.render(

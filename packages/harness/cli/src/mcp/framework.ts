@@ -7,6 +7,13 @@
 
 // Process-level MCP helpers shared by AppFramework and its product subclass.
 // AppFramework と製品側の派生クラスが共有する、プロセス単位の MCP 補助関数。
+// 【補足】このファイルの役割: MCP（Model Context Protocol。外部ツールサーバーと LLM をつなぐ規格）の
+// サーバー接続を「プロセス全体で共有するプール」（McpManager）を作り、そこへ常時接続しておく
+// ユーザー単位のサーバー一覧を集める。
+// 主な呼び出し元: src/framework/*AppFramework.ts（tui / acp / daemon / sdk / headless など起動モードごとの
+// フレームワーク）が createMcpManagerSettings() → createDefaultFrameworkMcpManager() で McpManager を作る。
+// デーモンは src/thread-manager/mcp/admin/poolSync.ts からも collectDaemonUserMcpRegistrations() を使う。
+// プロジェクト単位のサーバーはここでは扱わず、各セッション（SessionMcpManager）が登録する。
 
 import { realpathSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -32,6 +39,8 @@ import type { ResourceService } from '@qwen-code/resource';
 import type { LoadedSettings } from '../config/settings.js';
 import { createCorePluginManager } from '@qwen-code/core/plugin-management';
 
+// 【補足】シンボリックリンクを解決した実パスを返す。ファイルが無い等で失敗したら引数をそのまま返す。
+// 同じ設定ファイルが別のパス表記で参照されても、同じプールキーになるようにするため。
 function realpathOrSelf(path: string): string {
   try {
     return realpathSync(path);
@@ -40,6 +49,9 @@ function realpathOrSelf(path: string): string {
   }
 }
 
+// 【補足】McpManager に渡す設定値を設定ファイルから組み立てる。
+// sanitizationConfig は MCP サーバー（子プロセス）へ渡す環境変数のうち、秘密情報を伏せる（redaction）ための許可/拒否リスト。
+// 設定が無い項目は `?? 既定値` で補う（`??` は左辺が null/undefined のときだけ右辺を使う演算子）。
 export function createMcpManagerSettings(
   settings: LoadedSettings,
 ): {
@@ -59,6 +71,7 @@ export function createMcpManagerSettings(
 
 /** Pool key for a user-level server: the realpath'd user settings file + name. */
 // ユーザー単位のサーバーのプールキー。実パスに解決したユーザー設定ファイルと名前を組み合わせる。
+// 【補足】キーに「どの設定ファイル由来か」を含めることで、同名のサーバーがプロジェクト設定にもあっても区別できる。
 export function userMcpServerKey(name: string): McpServerKey {
   const settingsPath = realpathOrSelf(Storage.getGlobalSettingsPath());
   return mcpServerKey(fileMcpSourceId(settingsPath), name);
@@ -81,6 +94,8 @@ export function collectUserMcpRegistrations(
     | Record<string, MCPServerConfig>
     | undefined;
   if (!userServers) return [];
+  // 【補足】rootsDir は MCP の roots（サーバーに公開する作業ディレクトリ）として使う、ユーザー設定ファイルのディレクトリ。
+  // `.filter(([, config]) => ...)` は [名前, 設定] の配列を分割代入し、名前を読み飛ばしている。
   const rootsDir = dirname(realpathOrSelf(Storage.getGlobalSettingsPath()));
   return Object.entries(userServers)
     .filter(([, config]) => config.disabled !== true)
@@ -116,11 +131,16 @@ export function collectUserMcpRegistrations(
 // 読み込み自体がサインインを開始することはない。`factory` はそれらを
 // 提供する製品のプラグインマネージャーのファクトリー。読み込めなければ例外を
 // 投げる。
+// 【補足】この説明は直後の interface ではなく、その下の collectUserPluginMcpRegistrations() 関数のもの。
 export interface UserPluginLoadOptions {
   readonly factory?: PluginManagerFactory;
   readonly skipAdditionalPlugins?: boolean;
 }
 
+// 【補足】処理の流れ: プラグインマネージャーでユーザー単位のプラグインを読み込む →
+// 設定ファイルの pluginConfigs を各プラグインに適用する → 有効かつ mcpServers を持つプラグインだけ残す →
+// それぞれの MCP サーバー登録情報に変換して平坦化（flatMap）する。
+// `...(cond ? { factory } : {})` は条件付きでプロパティを追加するスプレッド構文のイディオム。
 export async function collectUserPluginMcpRegistrations(
   userSettings: LoadedSettings,
   options: UserPluginLoadOptions = {},
@@ -168,6 +188,8 @@ export async function collectDaemonUserMcpRegistrations(
   }
 }
 
+// 【補足】既定のコネクター（stdio / HTTP など MCP の接続方式ごとの実装）で McpManager を生成する。
+// resourceService はプロセス単位の資源管理サービスで、接続プールの寿命管理に使われる【推測】。
 export function createDefaultFrameworkMcpManager(
   resourceService: ResourceService,
   clientVersion: string,

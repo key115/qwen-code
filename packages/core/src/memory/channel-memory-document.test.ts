@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: channel-memory-document.ts（チャネルメモリの保存形式 CHANNEL.json の
+// パース・検証・シリアライズを行う純粋関数群）を検証するテスト。
+// - 新形式（version 1 の JSON）は未知キー・重複キー・不正 ID・上限超過などを厳格に拒否すること。
+// - 旧形式（1 行 1 エントリのテキスト）からの移行で、決定的な ID と移行元ハッシュが付くこと。
+// - ファイル I/O を伴う上位処理は channel-memory.ts（channel-memory.test.ts で検証）。
 import { describe, expect, it } from 'vitest';
 import {
   CHANNEL_MEMORY_ID_RE,
@@ -17,6 +22,8 @@ import {
   serializeChannelMemoryDocument,
 } from './channel-memory-document.js';
 
+// 【補足】テスト共通の定数・ヘルパー。ID は "m-" + 12 桁 16 進数の正しい形式。
+// parse は値を JSON 文字列化してからパーサーに通す。v1 は version 1 のドキュメントを組み立てる。
 const ID = 'm-123456789abc';
 const T0 = '2026-07-14T00:00:00.000Z';
 const parse = (value: unknown) =>
@@ -24,6 +31,7 @@ const parse = (value: unknown) =>
 const v1 = (...entries: unknown[]) => ({ version: 1, entries });
 
 describe('channel memory document', () => {
+  // 【補足】重複判定用の正規化: 前後の空白除去、NBSP（\u00a0）を通常の空白へ、小文字化。
   it('normalizes channel memory text', () => {
     expect(normalizeChannelMemoryText('  USE\u00a0staging  ')).toBe(
       'use staging',
@@ -42,6 +50,7 @@ describe('channel memory document', () => {
     ).toThrow('Invalid channel memory entry');
   });
 
+  // 【補足】省略可能なフィールド（migration・createdAt・updatedAt・createdBy）をすべて含む正しい文書がそのまま受理される。
   it('validates the complete version-1 document shape', () => {
     const value = {
       version: 1,
@@ -63,6 +72,8 @@ describe('channel memory document', () => {
   });
 
   it.each([
+    // 【補足】[テスト名, 入力] の組。entries 欠落・配列でない・空白のみの text・上限超過・ID 重複・
+    // 省略可能フィールドの型不正（大文字の 16 進ハッシュや null の createdAt）をいずれも拒否する。
     ['missing entries', { version: 1 }],
     ['entries is not an array', { version: 1, entries: {} }],
     ['empty text', v1({ id: ID, text: ' ' })],
@@ -86,6 +97,7 @@ describe('channel memory document', () => {
     expect(() => parse(value)).toThrow('Invalid channel memory');
   });
 
+  // 【補足】JSON.parse は重複キーを後勝ちで黙って受け入れるが、このパーサーは改ざんや手編集ミスの検出のため拒否する。
   it('rejects duplicate JSON object keys', () => {
     expect(() =>
       parseChannelMemoryDocument('{"version":1,"entries":[],"entries":[]}'),
@@ -93,6 +105,7 @@ describe('channel memory document', () => {
   });
 
   it.each([
+    // 【補足】最上位・migration・entry のどの階層でも未知キーは拒否する（黙って捨てると情報が失われるため）。
     ['top-level', { version: 1, entries: [], futureMetadata: 'preserve me' }],
     [
       'migration',
@@ -124,6 +137,8 @@ describe('channel memory document', () => {
     expect(() => parse(v1(...entries))).toThrow('maximum number of entries');
   });
 
+  // 【補足】文字数上限は UTF-16 のコード単位ではなくコードポイントで数える。絵文字（U+1F600）は JS の文字列長では 2 だが、
+  // 1 文字として数えるので上限ちょうどまでは受理し、1 文字超えると拒否する。
   it('counts astral Unicode text by code point', () => {
     const astralCharacter = '\u{1f600}';
     const acceptedText = astralCharacter.repeat(
@@ -139,6 +154,9 @@ describe('channel memory document', () => {
     );
   });
 
+  // 【補足】旧形式テキストの移行: 空行と、正規化後に重複する行（' use   STAGING '）を除外し、
+  // 内容から決定的な ID を生成する（同じ入力なら何度変換しても同じ結果）。旧データには作成日時を付けず、
+  // 移行元バイト列の SHA-256 を migration.legacySha256 に記録する。
   it('converts legacy lines with stable ids and a migration hash', () => {
     const raw = Buffer.from('Use staging\n\n use   STAGING \nRun tests\n');
     const first = parseLegacyChannelMemory(raw);
@@ -158,6 +176,7 @@ describe('channel memory document', () => {
     expect(first.migration?.legacySha256).toMatch(/^[a-f0-9]{64}$/u);
   });
 
+  // 【補足】旧形式の行テキストはトリムせずそのまま保持する（正規化は重複判定にだけ使う）。
   it('preserves surrounding whitespace in legacy entry text', () => {
     const document = parseLegacyChannelMemory(
       Buffer.from('  Keep surrounding whitespace  \n'),
@@ -170,6 +189,7 @@ describe('channel memory document', () => {
     expect(() => parseLegacyChannelMemory(Buffer.from([0xff]))).toThrow();
   });
 
+  // 【補足】新規エントリ作成: text はトリムされ、ID は randomHex から作られ、createdAt/updatedAt は now になる。
   it('creates a timestamped channel memory entry', () => {
     expect(
       createChannelMemoryEntry({
@@ -187,6 +207,7 @@ describe('channel memory document', () => {
     });
   });
 
+  // 【補足】randomHex が小文字 16 進 12 桁でなければ（ここでは大文字）ID 形式を満たせないためエラー。
   it('rejects random values that cannot form a channel memory id', () => {
     expect(() =>
       createChannelMemoryEntry({
@@ -197,6 +218,7 @@ describe('channel memory document', () => {
     ).toThrow('randomHex');
   });
 
+  // 【補足】プロンプトへ注入する想起（recall）テキストは、メタデータを除いた text を 1 行ずつ並べたもの。
   it('renders recall text without entry metadata', () => {
     expect(
       renderChannelMemoryRecall([
@@ -213,6 +235,7 @@ describe('channel memory document', () => {
     );
   });
 
+  // 【補足】シリアライズ時も検証を行い、未知キーを含む文書は書き出さずに例外にする。
   it('does not silently discard unknown keys during serialization', () => {
     const document = {
       version: 1 as const,

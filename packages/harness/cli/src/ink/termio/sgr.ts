@@ -16,10 +16,15 @@
  */
 // 表示属性を選ぶ SGR のパラメーターを解析し、TextStyle に適用する。
 // セミコロン区切りとコロン区切りの両方を扱う。
+//
+// 【補足】このファイルの役割: 'ESC [ ... m' の「...」部分（例: '1;31' や '38;2;255;0;0'）を解釈し、
+// 現在のテキストスタイル（TextStyle）に適用した新しいスタイルを返す。
+// 呼び出し元: packages/harness/cli/src/ink/termio/parser.ts の Parser（SGR シーケンスを受け取るたびに applySGR() を呼ぶ）。
 
 import type { NamedColor, TextStyle, UnderlineStyle } from './types.js';
 import { defaultStyle } from './types.js';
 
+// 【補足】SGR 30〜37 / 40〜47 が先頭 8 色、90〜97 / 100〜107 が明るい 8 色（配列の後半、インデックス + 8）に対応する。
 const NAMED_COLORS: NamedColor[] = [
   'black',
   'red',
@@ -39,6 +44,7 @@ const NAMED_COLORS: NamedColor[] = [
   'brightWhite',
 ];
 
+// 【補足】拡張下線 'ESC [ 4:N m' の N（0〜5）に対応する下線の種類（none/一重/二重/波線/点線/破線）。
 const UNDERLINE_STYLES: UnderlineStyle[] = [
   'none',
   'single',
@@ -48,8 +54,13 @@ const UNDERLINE_STYLES: UnderlineStyle[] = [
   'dashed',
 ];
 
+// 【補足】1 つのパラメーター。value は主値、subparams はコロン区切りの副値、colon はコロン形式だったかどうか。
+// 例: '38:2::255:0:0' → { value: 38, subparams: [2, 255, 0, 0], colon: true }（空の副値は捨てられる）。
 type Param = { value: number | null; subparams: number[]; colon: boolean };
 
+// 【補足】パラメーター文字列を 1 文字ずつ走査する小さな状態機械（state machine）。
+// ';' で次のパラメーターへ、':' で副値モードへ移る。ループを str.length まで回し、末尾（c === undefined）を ';' と同様に扱って最後の値を確定する。
+// 空文字列（'ESC [ m'）は SGR 0（リセット）と同じ意味なので value: 0 を返す。
 function parseParams(str: string): Param[] {
   if (str === '') return [{ value: 0, subparams: [], colon: false }];
 
@@ -88,6 +99,10 @@ function parseParams(str: string): Param[] {
   return result;
 }
 
+// 【補足】拡張色（38=前景、48=背景、58=下線色）の色指定を解釈する。2 つの書式に対応する:
+// - コロン形式: '38:5:N'（256 色）、'38:2:R:G:B' または '38:2:色空間ID:R:G:B'（24 ビット色、副値が 5 個なら先頭の色空間 ID を飛ばす）
+// - セミコロン形式: '38;5;N'、'38;2;R;G;B'（後続のパラメーターを読む）
+// 戻り値は { index }（パレット番号）か { r, g, b }、解釈できなければ null。
 function parseExtendedColor(
   params: Param[],
   idx: number,
@@ -136,6 +151,8 @@ function parseExtendedColor(
   return null;
 }
 
+// 【補足】引数の style は変更せず、スプレッド構文 `{ ...style }` で浅いコピーを作ってから書き換えて返す（イミュータブルな更新）。
+// パラメーターを先頭から順に処理し、コードごとに属性を設定/解除する。未知のコードは無視して次へ進む。
 export function applySGR(paramStr: string, style: TextStyle): TextStyle {
   const params = parseParams(paramStr);
   let s = { ...style };
@@ -282,6 +299,8 @@ export function applySGR(paramStr: string, style: TextStyle): TextStyle {
           'index' in c
             ? { type: 'indexed', index: c.index }
             : { type: 'rgb', ...c };
+        // 【補足】消費したパラメーター数だけ進める。コロン形式は 1 個にまとまっているので 1、
+        // セミコロン形式は '38;5;N' なら 3 個、'38;2;R;G;B' なら 5 個。
         i += p.colon ? 1 : 'index' in c ? 3 : 5;
         continue;
       }

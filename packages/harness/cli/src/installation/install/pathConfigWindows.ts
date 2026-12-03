@@ -30,6 +30,15 @@
 // - PATH が Windows の上限（2047 文字）を超える場合は書き込まない。
 // - 既存の PATH を確実に読めない場合は書き込まない。
 
+// 【補足】このファイルの役割: Windows でユーザー単位の PATH（HKCU\Environment\Path）に
+// ネイティブ版 qwen のディレクトリ（~/.qwen/bin/qwen）を追加する。
+// - 主な呼び出し元: qwen/operations.ts の configureEntryPath()（`qwen install` と
+//   `qwen configure-path`）。packages/harness/cli/installation.ts からパッケージ外にも公開している。
+// - レジストリの読み取りは install/windowsRegistryPath.ts、変更通知は
+//   install/windowsPathNotification.ts（Bun 同梱版）または rundll32.exe（それ以外）に任せる。
+// - PATH はユーザー環境全体に影響するため、「壊すくらいなら何もしない」方針で
+//   読み取り失敗・空値・長さ超過のときは書き込まずにエラー結果を返す。
+
 import { execFileSync } from 'node:child_process';
 import { normalize } from 'node:path';
 import { isInBundledMode, runLogger } from '@qwen-code/core';
@@ -41,12 +50,13 @@ export type { RegistryPathEntry } from './windowsRegistryPath.js';
 
 const TAG = '[PathConfigWindows]';
 
+// 【補足】ユーザー PATH として安全に書き込める最大文字数。超える場合は書き込まずにエラー結果を返す。
 export const MAX_USER_PATH_LENGTH = 2047;
 
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
-// 公開 API
+// 公開する API
 
 /**
  * Configure PATH on Windows by modifying the HKCU Registry.
@@ -57,6 +67,12 @@ export const MAX_USER_PATH_LENGTH = 2047;
 // HKCU レジストリを更新して Windows の PATH を設定する。
 // 引数：installDir：PATH に追加するディレクトリ（例：C:\Users\xxx\.qwen\bin\qwen）。
 // 戻り値：実際に行った処理を示す結果。
+//
+// 【補足】第 2 引数は分割代入（destructuring）と既定値の組み合わせ。省略時は {} になり、
+// rebroadcast は false になる。rebroadcast=true は `qwen configure-path` から渡され、
+// PATH が登録済みでも変更通知だけは送り直す（エクスプローラー経由で新しく起動するシェルに
+// 確実に反映させるため【推測】）。
+// 関数は async だが、内部の reg.exe 呼び出しは execFileSync による同期実行。
 export async function configurePATHWindows(
   installDir: string,
   { rebroadcast = false }: { rebroadcast?: boolean } = {},
@@ -176,12 +192,16 @@ export async function configurePATHWindows(
 const REG_RETRY_BACKOFF_MS = [500, 1500];
 const REG_MAX_ATTEMPTS = REG_RETRY_BACKOFF_MS.length + 1;
 
+// 【補足】タイムアウト（ETIMEDOUT）だけを「一時的なエラー」として再試行の対象にする。
 function isTransientExecError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   const code = (err as NodeJS.ErrnoException).code;
   return code === 'ETIMEDOUT' || err.message.includes('ETIMEDOUT');
 }
 
+// 【補足】同期的に待つための小技。Atomics.wait は値が変わるまで（ここでは変わらないので
+// タイムアウトまで）スレッドを止める。Java の Thread.sleep に近いが、イベントループも止まる。
+// execReg 自体が同期関数なので、await の代わりにこれを使う。
 function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
@@ -194,6 +214,7 @@ function sleepSync(ms: number): void {
 // cmd.exe を介さず reg.exe を直接実行し、一時的なタイムアウトの場合は再試行する。
 // キーがない場合の終了コード 1 など、タイムアウト以外の失敗はすぐ例外にして、
 // 呼び出し元で余分な再試行待ちなしに処理できるようにする。
+// 【補足】最大試行回数は REG_MAX_ATTEMPTS（= 3）。待ち時間は 1 回目の失敗後 500ms、2 回目の後 1500ms。
 function execReg(args: string[], timeout: number): void {
   for (let attempt = 0; attempt < REG_MAX_ATTEMPTS; attempt++) {
     try {
@@ -238,6 +259,9 @@ function execReg(args: string[], timeout: number): void {
 // - 成功時は { value, type }。
 // - Path キーが存在しなければ null。新規作成可能なのでエラーにはしない。
 // - 想定外の読み込み失敗では例外を投げる。呼び出し元は変更を中止する。
+//
+// 【補足】実際の解析は windowsRegistryPath.ts の readWindowsRegistryPath() に任せ、
+// ここでは reg.exe の実行方法（タイムアウト 10 秒・再試行付きの execReg）だけを渡す。
 export function readRegistryPath() {
   return readWindowsRegistryPath((args) => execReg(args, 10_000));
 }
@@ -286,6 +310,10 @@ export function writeRegistryPath(
 // PowerShell の Add-Type/PInvoke は使わない。
 // 制限の厳しい企業端末では制約付き言語モードで Add-Type が禁止され、インストーラーの
 // 出力に CLIXML のエラーレコードが混じるため。
+//
+// 【補足】Bun で単体実行ファイルとして動いている場合（isInBundledMode()）は、まず
+// windowsPathNotification.ts の SendMessageTimeoutW 呼び出しを試し、失敗したら
+// rundll32.exe による通知にフォールバックする。どちらも失敗しても例外は投げない。
 export function broadcastSettingChange(): void {
   if (isInBundledMode()) {
     try {

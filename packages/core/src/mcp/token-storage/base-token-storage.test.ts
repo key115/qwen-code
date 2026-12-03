@@ -4,10 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: base-token-storage.ts の抽象クラス BaseTokenStorage が提供する共通ロジック
+// （資格情報の検証・トークン期限切れ判定・サーバー名のサニタイズ）を検証するテスト。
+// BaseTokenStorage は MCP の OAuth トークン保存先（keychain-token-storage.ts / file-token-storage.ts /
+// hybrid-token-storage.ts）の基底クラス。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { BaseTokenStorage } from './base-token-storage.js';
 import type { OAuthCredentials, OAuthToken } from './types.js';
 
+// 【補足】抽象メソッドをメモリ上の Map で実装したテスト用サブクラス。
+// 基底の protected メソッドを `override` で public として再公開し、テストから直接呼べるようにしている
+// （TypeScript ではサブクラスで可視性を広げることができる。Java の protected → public のオーバーライドと同様）。
 class TestTokenStorage extends BaseTokenStorage {
   private storage = new Map<string, OAuthCredentials>();
 
@@ -56,10 +63,12 @@ describe('BaseTokenStorage', () => {
     storage = new TestTokenStorage('qwen-code-mcp-oauth');
   });
 
+  // 【補足】フェイクタイマーを使うテストがあるため、毎回実時間に戻して他テストへの影響を防ぐ。
   afterEach(() => {
     vi.useRealTimers();
   });
 
+  // 【補足】保存前の必須項目チェック: サーバー名・トークン・アクセストークン・トークン種別のいずれが欠けても例外になる。
   describe('validateCredentials', () => {
     it('should validate valid credentials', () => {
       const credentials: OAuthCredentials = {
@@ -92,6 +101,7 @@ describe('BaseTokenStorage', () => {
     it('should throw for missing token', () => {
       const credentials = {
         serverName: 'test-server',
+        // 【補足】`as unknown as T` は型チェックを意図的に回避する二段キャスト。不正な入力（null）を再現するために使う。
         token: null as unknown as OAuthToken,
         updatedAt: Date.now(),
       } as OAuthCredentials;
@@ -132,6 +142,8 @@ describe('BaseTokenStorage', () => {
     });
   });
 
+  // 【補足】トークンの期限切れ判定。expiresAt が無ければ無期限、あれば「現在時刻 + 5 分の余裕（buffer）」と比較する。
+  // 余裕を持たせるのは、通信中に期限が切れて MCP リクエストが失敗するのを避けるため。
   describe('isTokenExpired', () => {
     it('should return false for tokens without expiry', () => {
       const credentials: OAuthCredentials = {
@@ -174,6 +186,7 @@ describe('BaseTokenStorage', () => {
       expect(storage.isTokenExpired(credentials)).toBe(true);
     });
 
+    // 【補足】残り 4 分のトークンは、まだ有効でも 5 分の余裕に入るので期限切れ扱いになる。
     it('should apply 5-minute buffer for expiry check', () => {
       const fourMinutesFromNow = Date.now() + 4 * 60 * 1000;
       const credentials: OAuthCredentials = {
@@ -189,6 +202,7 @@ describe('BaseTokenStorage', () => {
       expect(storage.isTokenExpired(credentials)).toBe(true);
     });
 
+    // 【補足】境界値テスト: フェイクタイマーで現在時刻を固定し、ちょうど 5 分後に切れるトークンは期限切れ（以上で判定）になる。
     it('should expire tokens exactly at the 5-minute buffer boundary', () => {
       const now = new Date('2026-01-01T00:00:00.000Z');
       vi.useFakeTimers();
@@ -207,6 +221,7 @@ describe('BaseTokenStorage', () => {
       expect(storage.isTokenExpired(credentials)).toBe(true);
     });
 
+    // 【補足】境界値テスト: 5 分 + 1ms 後に切れるトークンはまだ有効と判定される。
     it('should keep tokens valid just outside the 5-minute buffer boundary', () => {
       const now = new Date('2026-01-01T00:00:00.000Z');
       vi.useFakeTimers();
@@ -226,6 +241,8 @@ describe('BaseTokenStorage', () => {
     });
   });
 
+  // 【補足】サーバー名を保存キー（キーチェーンのアカウント名やファイル名）として安全な文字列に変換する。
+  // 英数字・`.`・`_`・`-` 以外の文字は `_` に置き換えられる。
   describe('sanitizeServerName', () => {
     it('should keep valid characters', () => {
       expect(storage.sanitizeServerName('test-server.example_123')).toBe(

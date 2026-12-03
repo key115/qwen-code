@@ -6,10 +6,21 @@ import { execSync } from 'node:child_process';
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: インストール処理が使う実行環境の情報を集める小さな関数群。
+// - detectShell(): PATH 設定先の判断に使う（install/pathConfig.ts の configurePATHUnix()）。
+// - detectMusl(): Linux で musl 版（Alpine など）の実行ファイルを選ぶため
+//   （qwen/releasePolicy.ts の artifact()）。
+// - detectExistingVersion()/detectDiskSpace(): 診断情報用。packages/harness/cli/installation.ts から
+//   パッケージ外へ公開されている。
+// どの関数も失敗時は例外を投げず、undefined/false/'sh' などの無難な値を返す。
+// 【注意】import 文がライセンスヘッダーより上にある（動作には影響しない）。
+
 import { existsSync, readdirSync, statfsSync } from 'node:fs';
 import { basename, dirname } from 'node:path';
 import { BRAND_CLI_BIN } from '@qwen-code/core';
 
+// 【補足】Windows では PSModulePath 環境変数の有無で PowerShell か cmd かを推定する。
+// Unix では $SHELL の末尾（例: /bin/zsh → "zsh"）を返し、未設定なら "sh"。
 export function detectShell(): string {
   if (process.platform === 'win32') {
     if (process.env['PSModulePath']) return 'powershell';
@@ -21,6 +32,9 @@ export function detectShell(): string {
   return 'sh';
 }
 
+// 【補足】binDir 内の "qwen-<version>"（Windows は .exe 付き）という名前のファイルから
+// バージョン部分を取り出す。並べ替えは文字列順なので "0.10.0" < "0.9.0" となり、
+// semver として最新とは限らない（下の英語コメントのとおり診断用途に限る）。
 export function detectExistingVersion(binDir: string): string | undefined {
   try {
     const entries = readdirSync(binDir);
@@ -68,6 +82,7 @@ export function detectMusl(): boolean {
   }
 }
 
+// 【補足】戻り値は空き容量の MiB（1024 * 1024 バイト単位）を四捨五入した値。取得できなければ undefined。
 export function detectDiskSpace(targetDir: string): number | undefined {
   try {
     const stats = statfsSync(targetDir);

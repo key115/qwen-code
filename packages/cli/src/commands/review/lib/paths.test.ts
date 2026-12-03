@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: lib/paths.ts（`qwen review` サブコマンド群のパス定数・パス計算・
+// 書き込み前の安全確認）の単体テスト。主な検証対象は次のとおり:
+//   - reviewTrustStateDir / reviewRepositoryRootForWorktree: 信頼状態ディレクトリを ~/.qwen 配下に置き、
+//     入れ子 worktree・symlink・大文字小文字違いでも同じリポジトリなら同じ名前空間になること
+//   - tmpFile / probeWorktreePath / scratchWorktreePath など: 生成パスが一時ディレクトリから
+//     逃げ出さないこと（パストラバーサル対策）と、cleanup.ts と生成側で接尾辞がずれないこと
+//   - inertPath: PR 由来のパス文字列から改行・制御文字・不可視文字を無害化すること
+//   - ensureReviewTmpDir / assertUnredirectedParent: PR ブランチにコミットされた symlink や
+//     サブモジュールで書き込み先を外へ逸らす攻撃を拒否すること
+// 実ファイルシステムと実 git を使う統合寄りのテストが多く、symlink を使うケースは Windows でスキップする。
+
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { basename, dirname, join, resolve, sep } from 'node:path';
@@ -43,6 +54,9 @@ import {
 } from './paths.js';
 import { isolateHostGitConfig } from './test-utils.js';
 
+// 【補足】信頼状態ディレクトリ（reviewTrustStateDir）の配置と名前空間の一意性を検証する。
+// QWEN_HOME を一時ディレクトリへ差し替え（vi.stubEnv）、Storage.getGlobalQwenDir() の向き先を
+// テスト専用にしている。afterEach の vi.unstubAllEnvs() で環境変数を元に戻す。
 describe('trusted review state paths', () => {
   let home: string;
   let repo: string;
@@ -59,6 +73,8 @@ describe('trusted review state paths', () => {
     rmSync(repo, { recursive: true, force: true });
   });
 
+  // 【補足】状態ディレクトリが ~/.qwen/review-state 配下にあり、リポジトリ内（PR が書き換え得る場所）に
+  // 無いことを確認する。リポジトリ内に置くと PR ブランチから信頼情報を改ざんできてしまう。
   it('keeps repository authority under the global protected root', () => {
     const state = reviewTrustStateDir(repo);
     expect(state.startsWith(join(home, REVIEW_TRUST_STATE_DIR) + sep)).toBe(
@@ -67,6 +83,8 @@ describe('trusted review state paths', () => {
     expect(state.startsWith(repo + sep)).toBe(false);
   });
 
+  // 【補足】`<repo>/.qwen/tmp/review-pr-9` のような入れ子 worktree（さらにその中の入れ子も）が、
+  // 外側リポジトリと同じ状態ディレクトリ・同じルートに解決されること（ロック範囲の共有）を確認する。
   it('shares one lock scope across nested review worktrees', () => {
     const outer = join(repo, '.qwen', 'tmp', 'review-pr-9');
     const inner = join(outer, '.qwen', 'tmp', 'review-pr-1');
@@ -74,6 +92,7 @@ describe('trusted review state paths', () => {
     expect(reviewRepositoryRootForWorktree(inner)).toBe(repo);
   });
 
+  // 【補足】別リポジトリは別のハッシュ（別ディレクトリ）になることを確認する。
   it('separates different repositories', () => {
     const other = realpathSync(
       mkdtempSync(join(tmpdir(), 'review-state-other-')),
@@ -85,6 +104,9 @@ describe('trusted review state paths', () => {
     }
   });
 
+  // 【補足】大文字小文字だけが違う 2 つのディレクトリを作れるファイルシステム（Linux の ext4 など）では、
+  // それらを別リポジトリとして扱うことを確認する。作れない（mkdir が失敗する、または realpath が一致する）
+  // 大文字小文字を区別しない FS（macOS/Windows の既定）では検証自体をスキップ（return）する。
   it('keeps case-distinct repositories separate when the filesystem does', () => {
     const parent = realpathSync(
       mkdtempSync(join(tmpdir(), 'review-state-case-')),
@@ -105,6 +127,8 @@ describe('trusted review state paths', () => {
     }
   });
 
+  // 【補足】上のテストの裏返し。大文字に変えた綴りが同じ実体（dev と ino が一致）を指す FS でのみ、
+  // 同じ状態ディレクトリになることを確認する。綴りが存在しない FS では stat が失敗し何も検証しない。
   it('shares one namespace for case variants of the same repository', () => {
     const variant = join(dirname(repo), basename(repo).toUpperCase());
     let sameRepository = false;
@@ -121,6 +145,8 @@ describe('trusted review state paths', () => {
     }
   });
 
+  // 【補足】symlink 経由の別名でも realpath で正規化され、同じ状態ディレクトリになることを確認する。
+  // `it.skipIf(条件)` は条件が真ならテストをスキップする vitest の API（Windows では symlink 作成に権限が要るため）。
   it.skipIf(process.platform === 'win32')(
     'uses one namespace for symlink and canonical repository spellings',
     () => {
@@ -137,6 +163,9 @@ describe('trusted review state paths', () => {
     },
   );
 
+  // 【補足】字句上 `.qwen/tmp` を含まない symlink 経由で入れ子 worktree に到達した場合でも、
+  // realpath 後に境界ルールを再適用して外側リポジトリと同じ名前空間になることを確認する
+  // （paths.ts の canonicalReviewRepositoryRoot() の 2 回目の切り詰めが必要な理由）。
   it.skipIf(process.platform === 'win32')(
     'recognizes a nested review worktree reached through a symlink',
     () => {
@@ -155,6 +184,7 @@ describe('trusted review state paths', () => {
     },
   );
 
+  // 【補足】`<root>/.qwen/tmp/<name>` の形でない worktree はルートを決められないので例外になることを確認する。
   it('refuses a worktree outside the review geometry', () => {
     expect(() =>
       reviewRepositoryRootForWorktree(join(repo, 'arbitrary-worktree')),
@@ -162,13 +192,17 @@ describe('trusted review state paths', () => {
   });
 });
 
+// 【補足】最後に指定された effort（レビューの労力レベル）の保存先パスを検証する。
 describe('lastReviewEffortPath', () => {
+  // 【補足】親セッションが渡したプロジェクトディレクトリ（第 2 引数）があれば、その直下を使うことを確認する。
   it('uses the project storage owner exported by the parent session', () => {
     expect(
       lastReviewEffortPath('/workspace/repo', '/runtime/projects/repo'),
     ).toBe(resolve('/runtime/projects/repo/review-last-effort'));
   });
 
+  // 【補足】第 2 引数が無いときは Storage のプロジェクト別ディレクトリへフォールバックし、
+  // プロジェクトごとに別パスで、かつリポジトリ内の `.qwen` には置かれない（PR から書き換えられない）ことを確認する。
   it('keeps fallback storage private and project-scoped', () => {
     const first = lastReviewEffortPath('/workspace/one');
     const second = lastReviewEffortPath('/workspace/two');
@@ -183,13 +217,21 @@ describe('PARSE_ARGS_REPORT', () => {
     // The skill's Step 0 hard-codes `.qwen/tmp/qwen-review-parse-args.json` as
     // `parse-args --out`. If this constant drifts from that literal the
     // fallback silently stops reading the report and the original bug returns.
+    //
+    // 日本語
+    // SKILL の Step 0 は `parse-args --out` に `.qwen/tmp/qwen-review-parse-args.json` を
+    // ハードコードしている。この定数がそのリテラルからずれると、フォールバックが黙ってレポートを
+    // 読まなくなり、元のバグが再発する。
     expect(PARSE_ARGS_REPORT).toBe(
       join('.qwen', 'tmp', 'qwen-review-parse-args.json'),
     );
   });
 });
 
+// 【補足】tmpFile(target, suffix) が `.qwen/tmp/qwen-review-<target>-<suffix>` を作る際、
+// target が 1 つの安全なパス要素に平坦化される（safeTarget 経由）ことを検証する。
 describe('tmpFile — target is a single safe component', () => {
+  // 【補足】普通のラベル（`pr-6771`、`local`）はそのまま名前に入ることを確認する。
   it('keeps ordinary labels intact', () => {
     expect(tmpFile('pr-6771', 'diff.txt')).toContain(
       'qwen-review-pr-6771-diff.txt',
@@ -202,23 +244,32 @@ describe('tmpFile — target is a single safe component', () => {
   it('flattens a file-path target so its parent is not a missing directory', () => {
     // `src/foo.ts` used to make `.qwen/tmp/qwen-review-src/foo.ts-diff.txt`, whose
     // `src/` parent nobody created — ENOENT.
+    // 日本語
+    // 以前は `src/foo.ts` から `.qwen/tmp/qwen-review-src/foo.ts-diff.txt` が作られ、その親の `src/` は
+    // 誰も作成していなかったため ENOENT（ファイル/ディレクトリが存在しない）になっていた。
     const p = tmpFile('src/foo.ts', 'diff.txt');
     expect(p).not.toContain('src/foo.ts');
     expect(dirname(p)).toBe(join('.qwen', 'tmp'));
     // The separator is flattened to an underscore, so the target survives as a
     // single component directly under the temp dir.
+    // 日本語
+    // 区切り文字はアンダースコアに平坦化されるので、target は一時ディレクトリ直下の 1 要素として残る。
     expect(basename(p)).toBe('qwen-review-src_foo.ts-diff.txt');
   });
 
+  // 【補足】`../../evil` のような細工された target でも一時ディレクトリの外へ出られない
+  // （パストラバーサル対策）ことを確認する。
   it('refuses to escape the temp dir with a crafted target', () => {
     const p = tmpFile('../../evil', 'diff.txt');
     expect(dirname(p)).toBe(join('.qwen', 'tmp'));
     expect(p).not.toContain('..');
     // The dot-segment traversal is stripped to a plain component, not nested.
+    // （ドット区切りによるトラバーサルは取り除かれ、入れ子ではなく普通の 1 要素になる。）
     expect(basename(p)).toBe('qwen-review-evil-diff.txt');
   });
 });
 
+// 【補足】テスト有効性プローブ（test-efficacy probe）用の使い捨て worktree パス（`<worktree>-probe`）を検証する。
 describe('probeWorktreePath', () => {
   it('appends -probe to an absolute worktree path', () => {
     const worktree = resolve('/a/b/review-pr-1');
@@ -229,6 +280,10 @@ describe('probeWorktreePath', () => {
     // The probe drives `git worktree add` with the shared worktree as cwd, so a
     // relative probe path would resolve against that worktree and nest the probe
     // tree inside it. Absolute keeps it a sibling wherever it is called from.
+    // 日本語
+    // プローブは共有 worktree を cwd として `git worktree add` を実行するので、相対パスだとその
+    // worktree を基準に解決され、プローブ用ツリーがその中に入れ子になってしまう。絶対パスにすれば、
+    // どこから呼ばれても兄弟（sibling）ディレクトリのままになる。
     expect(probeWorktreePath('.qwen/tmp/review-pr-1')).toBe(
       `${resolve('.qwen/tmp/review-pr-1')}-probe`,
     );
@@ -237,18 +292,26 @@ describe('probeWorktreePath', () => {
   it('is the single source of the -probe suffix both call sites share', () => {
     // cleanup.ts sweeps `probeWorktreePath(worktreePath(n))`; the probe creates
     // `probeWorktreePath(worktree)`. One helper, one suffix — they cannot drift.
+    // 日本語
+    // cleanup.ts は `probeWorktreePath(worktreePath(n))` を掃除し、プローブは
+    // `probeWorktreePath(worktree)` を作る。ヘルパーも接尾辞も 1 つなので、両者がずれることはない。
     expect(probeWorktreePath(worktreePath(7))).toBe(
       `${resolve(worktreePath(7))}-probe`,
     );
   });
 });
 
+// 【補足】エージェントごとの作業用（scratch）worktree パス `<worktree>-scratch-<label>` を検証する。
+// label は CLI フラグ経由で外部から来るので、平坦化・長さ制限・空ラベル拒否が安全上重要。
 describe('scratchWorktreePath', () => {
   const worktree = resolve('/a/b/review-pr-1');
 
   it('names the tree after the agent that owns it', () => {
     // The label is what keeps concurrent verifier shards apart; a scratch tree
     // they share is the race the whole mechanism exists to remove.
+    // 日本語
+    // ラベルこそが並行して動く検証用シャード（verifier shard）同士を分けるものであり、
+    // 共有されたスクラッチツリーは、この仕組み全体が取り除くために存在する競合状態（race）そのものである。
     expect(scratchWorktreePath(worktree, 'verify--round-2--abc')).toBe(
       `${worktree}-scratch-verify--round-2--abc`,
     );
@@ -260,6 +323,9 @@ describe('scratchWorktreePath', () => {
   it('resolves a relative worktree so the tree is a SIBLING, not a child', () => {
     // `git worktree add` runs with the review worktree as cwd. A relative path
     // would land the scratch tree inside the one tree it must never touch.
+    // 日本語
+    // `git worktree add` はレビュー worktree を cwd として実行される。相対パスだと、スクラッチツリーが
+    // 決して触れてはいけないそのツリーの中に作られてしまう。
     expect(scratchWorktreePath('.qwen/tmp/review-pr-1', 'verify')).toBe(
       `${resolve('.qwen/tmp/review-pr-1')}-scratch-verify`,
     );
@@ -268,12 +334,17 @@ describe('scratchWorktreePath', () => {
   it('flattens a crafted label instead of following it out of the temp dir', () => {
     // The label reaches this over a CLI flag, and the path it builds is both
     // created by `git worktree add` and later DELETED by cleanup's sweep.
+    // 日本語
+    // ラベルは CLI フラグ経由でここに届き、それから作られるパスは `git worktree add` で作成され、
+    // 後で cleanup の掃除によって「削除」もされる（外へ逃げると任意ディレクトリの削除につながる）。
     const p = scratchWorktreePath(worktree, '../../../etc/passwd');
     expect(p).not.toContain('..');
     expect(dirname(p)).toBe(dirname(worktree));
     expect(p.startsWith(`${worktree}-scratch-`)).toBe(true);
   });
 
+  // 【補足】長いラベルは 64 文字に切り詰められることを確認する（既に深いパスに付く接尾辞なので、
+  // パス長の上限を超えないようにする）。
   it('caps a long label — the suffix rides on an already-deep path', () => {
     const p = scratchWorktreePath(worktree, 'v'.repeat(400));
     expect(basename(p).length).toBeLessThanOrEqual(
@@ -286,6 +357,10 @@ describe('scratchWorktreePath', () => {
     // fallback would name both trees after the prefix itself — one tree for
     // every shard whose label was unusable, and a path cleanup's prefix sweep
     // matches as a whole family.
+    // 日本語
+    // `???` と `!!!` は別々のラベルだが、どちらも平坦化すると空になる。フォールバックを設けると、
+    // 両方のツリーが接頭辞そのものの名前になってしまう——ラベルが使えなかったすべてのシャードで 1 つのツリーを
+    // 共有し、しかも cleanup の接頭辞による掃除がファミリー全体として一致するパスになる。
     expect(() => scratchWorktreePath(worktree, '???')).toThrow(TypeError);
     expect(scratchLabel('???')).toBe('');
   });
@@ -298,6 +373,11 @@ describe('scratchWorktreePrefix', () => {
     // which is the dangerous direction: `cleanup` feeds this to a
     // `startsWith` filter over the temp dir and deletes every match, so a
     // prefix of `…/review-pr-7` alone would delete PR 70's live worktrees.
+    // 日本語
+    // `path.startsWith(prefix)` だけを確認するのはトートロジー（パスはその接頭辞から「作られて」いる）で、
+    // しかもより広い接頭辞でも成り立ってしまう。それは危険な方向だ: `cleanup` はこれを一時ディレクトリに
+    // 対する `startsWith` フィルターに渡し、一致したものをすべて削除するので、`…/review-pr-7` だけの
+    // 接頭辞では PR 70 の稼働中 worktree まで削除してしまう。
     expect(scratchWorktreePrefix(worktreePath(7))).toBe(
       `${resolve(worktreePath(7))}-scratch-`,
     );
@@ -314,6 +394,11 @@ describe('inertPath', () => {
   // and three sinks that render it: a brief the agent treats as its whole
   // instructions, the roster's separator lines, and the orchestrator's
   // terminal. The character class IS the safety property.
+  //
+  // 日本語
+  // git が報告した（PR やエージェントが制御し得る）パスと、それを表示する 3 つの出力先との間にある唯一の
+  // サニタイザー: エージェントが自分への指示のすべてとして扱うブリーフ、ロスター（roster）の区切り行、
+  // そしてオーケストレーターの端末。置換対象の文字クラスそのものが安全性の担保である。
   it('flattens everything that could act rather than name', () => {
     expect(inertPath('a\nb.ts')).toBe('a b.ts');
     expect(inertPath('a\u001b[31mb.ts')).toBe('a [31mb.ts');

@@ -15,6 +15,14 @@
 // ユーザーのシェルを検出し、インストール先がすでに PATH にあるかを調べる。
 // なければ、シェルの RC ファイルに対応する export 行を加える。
 
+// 【補足】このファイルの役割: macOS/Linux で、ネイティブ版 qwen の起動用エントリー
+// （~/.local/bin/qwen を置くディレクトリ）を PATH に通す。
+// - 主な呼び出し元: qwen/operations.ts の configureEntryPath()（`qwen install` と
+//   隠しコマンド `qwen configure-path` から使われる）。
+// - 対応する Windows 版は install/pathConfigWindows.ts（レジストリを更新する）。
+// - 変更はユーザーのシェル設定ファイルへの「追記」だけで、既存行の書き換えや削除はしない。
+// - 結果は PathConfigResult（install/installTypes.ts）で返し、失敗しても例外は投げない。
+
 import { existsSync, readFileSync } from 'node:fs';
 import { appendFile, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -29,7 +37,7 @@ const TAG = '[PathConfig]';
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
-// 公開 API
+// 公開する API
 
 /**
  * Configure PATH on Unix by appending to the user's shell RC file.
@@ -45,6 +53,9 @@ export async function configurePATHUnix(
 ): Promise<PathConfigResult> {
   const detectedShell = detectShell();
 
+  // 【補足】処理の流れ: 1) 実行中プロセスの PATH に既にあれば何もしない →
+  // 2) シェルに応じて RC ファイルを決める → 3) RC ファイルに設定済みなら何もしない →
+  // 4) export 行を追記する。どの段階でも例外ではなく PathConfigResult で結果を返す。
   // 1. Check if already on runtime PATH
   // 1. 実行中の環境の PATH にすでに含まれるか調べる。
   const currentPath = process.env['PATH'] || '';
@@ -125,6 +136,7 @@ export async function configurePATHUnix(
 // Shell detection
 // ---------------------------------------------------------------------------
 // シェルの検出
+// 【補足】この見出しの下は空。シェル検出の実体は install/systemInfo.ts の detectShell() に移っている。
 
 // ---------------------------------------------------------------------------
 // RC file selection
@@ -187,6 +199,8 @@ export function selectRCFile(shell: string): string | null {
 // ---------------------------------------------------------------------------
 // RC ファイル内の PATH 設定の検出
 
+// 【補足】検出は正規表現による簡易判定。コメントアウトされた行や条件分岐の中の設定も
+// 「設定済み」とみなすため、重複追記を避ける方向に倒れている（追記しすぎより安全）。
 /**
  * Check if the RC file content already configures PATH to include the target directory.
  */
@@ -233,6 +247,10 @@ function isPathAlreadyConfigured(
  * Build the export line to append to the RC file.
  */
 // RC ファイルに追記する export 行を組み立てる。
+// 【補足】例: targetDir が /home/alice/.local/bin、シェルが bash、BRAND_CLI_BIN が qwen なら
+// 次の文字列を返す。
+//   \n# Added by qwen install\nexport PATH="$PATH:$HOME/.local/bin"\n
+// PATH の末尾に足すので、既存のコマンドより優先されることはない。
 function buildExportLine(targetDir: string, shell: string): string {
   // Use $HOME-relative path for portability
   // 別環境でも使えるよう、$HOME を基準にした相対パスを使う。
@@ -259,7 +277,7 @@ function buildExportLine(targetDir: string, shell: string): string {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-// 補助関数
+// 補助の関数
 
 /**
  * Normalize a path for comparison (resolve trailing slashes, etc.)

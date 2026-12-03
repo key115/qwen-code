@@ -13,6 +13,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 // Import the packaged browser runtime inside the real Node REPL kernel,
 // including its pinned Playwright dependency and its VM process binding.
+//
+// 日本語
+// パッケージ済み（ビルド・配置済み）のブラウザランタイムを、本物の Node REPL カーネル内で
+// import する。固定バージョンの Playwright 依存と、VM 内で使う process バインディングも含めて検証する。
+// 【補足】このファイルの役割: 統合寄りのテスト。packages/node-repl のカーネル（モデルが JS を
+// 実行するサンドボックス）の中で、スキル資産としてコピーされた Browser Use ランタイム
+// （scripts/copy-browser-use-assets.js が配置）を読み込み、setupBrowserRuntime() から
+// browsers.list() まで到達できるかを確認する。ビルド成果物（dist/）が無ければ skip する。
+// Chrome には接続せず、ソケットの代わりに普通のファイルを置くことで「Chrome Host に接続できない」
+// エラーを期待値とし、そこまでロードが成功したことの証拠にしている。
 const repoRoot = fileURLToPath(new URL('../../../', import.meta.url));
 const browserUseDist = path.join(repoRoot, 'packages/browser-use/dist');
 const nodeReplDist = path.join(repoRoot, 'packages/node-repl/dist');
@@ -24,6 +34,8 @@ const requiredArtifacts = [
   path.join(browserUseDist, 'native-host.js'),
 ];
 
+// 【補足】以下の interface は動的 import する node-repl の dist モジュールの形を、テストで必要な
+// 範囲だけ手書きしたもの（ビルド成果物を直接参照するため型を import できない）。
 interface KernelOutcome {
   status: string;
   error?: { name: string; message: string; code?: string };
@@ -60,6 +72,9 @@ describe(
       vi.unstubAllEnvs();
     });
 
+    // 【補足】一連の準備（成果物チェック → node-repl の各モジュールを動的 import → 一時ディレクトリへ
+    // ランタイム資産をコピー → prepareRuntime で壊す → 偽ソケット設定 → カーネルで実行）を行い、
+    // カーネルの実行結果を返す共通ヘルパー。finally でカーネル破棄と一時ディレクトリ削除を必ず行う。
     async function runBrowserRuntime(
       context: TestContext,
       prepareRuntime: (runtimeDir: string) => void = () => {},
@@ -95,12 +110,17 @@ describe(
       prepareRuntime(runtimeDir);
       // A regular file in place of a socket fails the private peer check after
       // the runtime has loaded, without touching the user's Chrome.
+      // ソケットの代わりに通常ファイルを置くと、ランタイムのロード完了後に「プライベートな
+      // ピア確認」で失敗する。これにより、ユーザーの Chrome に触れずに済む。
       const invalidSocket = path.join(tmpRootDir, 'bridge.sock');
       fs.writeFileSync(invalidSocket, 'not a socket');
       vi.stubEnv('QWEN_BROWSER_USE_SOCKET_PATH', invalidSocket);
       // The kernel also resolves bare packages from the cwd's node_modules, and
       // this package's own node_modules holds playwright-core. An empty
       // workspace leaves the SDK's own lookup as the only way to find it.
+      // カーネルは cwd の node_modules からも素のパッケージ名を解決し、このパッケージ自身の
+      // node_modules には playwright-core がある。空のワークスペースを cwd にすることで、
+      // SDK 自身の探索処理だけが playwright-core を見つける手段になる。
       const workspace = path.join(tmpRootDir, 'workspace');
       fs.mkdirSync(workspace);
       const manager = new NodeReplKernelManager({
@@ -122,6 +142,7 @@ describe(
       }
     }
 
+    // 【補足】カーネル実行結果が BrowserRuntimeError（指定コード・メッセージを含む）であることを確認する。
     function expectRuntimeError(
       outcome: KernelOutcome,
       code: string,
@@ -142,6 +163,11 @@ describe(
       // runtime lost the kernel-realm `process` binding that build.mjs adds
       // through createRequire; "cannot resolve package 'playwright-core'"
       // means the SDK stopped loading its bundled dependency by itself.
+      // ここで `ReferenceError: process is not defined` が出たら、配置されたランタイムが
+      // build.mjs が createRequire 経由で付与するカーネル側 realm の `process` バインディングを
+      // 失ったことを意味する。"cannot resolve package 'playwright-core'" が出たら、SDK が
+      // 同梱の依存を自力で読み込まなくなったことを意味する。
+      // 【補足】期待するのは TRANSPORT_UNAVAILABLE（Chrome Host 未接続）＝ロード自体は成功したという証拠。
       expectRuntimeError(
         outcome,
         'TRANSPORT_UNAVAILABLE',
@@ -149,6 +175,8 @@ describe(
       );
     });
 
+    // 【補足】同梱の playwright-core を削除した場合、分かりにくい解決エラーではなく
+    // 「ランタイムが不完全」という OPERATION_FAILED を報告すること。
     it('reports an incomplete runtime when its bundled playwright-core is missing', async (context) => {
       const { outcome, runtimeDir } = await runBrowserRuntime(
         context,
@@ -170,6 +198,9 @@ describe(
     it('refuses a playwright-core other than the pinned version', async (context) => {
       // Stands in for a missing bundled copy that Node's lookup replaced with
       // an unrelated install further up the directory tree.
+      // 同梱コピーが無く、Node のモジュール探索がディレクトリツリーの上位にある無関係な
+      // インストールを代わりに拾ってしまった状況の代用。
+      // 【補足】package.json の version を書き換え、固定バージョン以外を拒否することを検証する。
       const { outcome, runtimeDir } = await runBrowserRuntime(
         context,
         (runtime) => {

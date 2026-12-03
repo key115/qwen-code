@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ターン終了後に daemon がプッシュしてくる「次の入力候補」
+// （followup suggestion、入力欄に薄く表示されるゴーストテキスト）を Web Shell の入力欄へつなぐフック。
+// - 入力源: トランスクリプトストアの lastFollowupSuggestion と、./followupSidechannel.ts の
+//   サイドチャネル（どちらも DaemonSessionProvider が更新する）。
+// - 表示制御: このファイル内の createDaemonFollowupController()（表示遅延・受理・却下・計測）。
+// - 利用元: App.tsx と components/ChatPane.tsx が呼び、戻り値を ChatEditor に渡す。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSyncExternalStore } from 'react';
 import {
@@ -16,9 +22,12 @@ import {
   subscribeSidechannelFollowupSuggestion,
 } from './followupSidechannel.js';
 
+// 【補足】SUGGESTION_DELAY_MS: 候補を受け取ってから表示するまでの遅延（ちらつき防止）。
+// ACCEPT_DEBOUNCE_MS: 受理後、次の受理を受け付けるまでの間隔（キー連打による二重受理の防止）。
 const SUGGESTION_DELAY_MS = 300;
 const ACCEPT_DEBOUNCE_MS = 100;
 
+// 【補足】入力欄に渡す表示状態。shownAt は表示開始時刻（ミリ秒）で、受理/無視までの時間計測に使う。
 export interface FollowupState {
   suggestion: string | null;
   isVisible: boolean;
@@ -31,6 +40,11 @@ const INITIAL_FOLLOWUP_STATE: Readonly<FollowupState> = Object.freeze({
   shownAt: 0,
 });
 
+// 【補足】フックのオプション。
+// - enabled: false なら候補を表示しない（既定 true）。
+// - onAccept: 候補が受理されたときに候補テキストを受け取るコールバック（入力欄への反映や送信）。
+// - onOutcome: 受理/無視の結果と表示時間・文字数を通知するコールバック（テレメトリ用途）【推測】。
+//   `'tab' | 'enter' | 'right'` は文字列リテラルのユニオン型で、Java の enum に近い役割を持つ。
 export interface UseDaemonFollowupSuggestionOptions {
   enabled?: boolean;
   onAccept?: (suggestion: string) => void;
@@ -53,6 +67,9 @@ interface DaemonFollowupController {
   cleanup: () => void;
 }
 
+// 【補足】トランスクリプトストアにキャッシュされた候補を消す。ストアの型定義には
+// clearFollowupSuggestion が無い可能性があるため、交差型（`&`）でメソッドを任意として付け足し、
+// `?.()` で「存在すれば呼ぶ」形にしている（ダックタイピング的な安全呼び出し）。
 function clearStoreFollowupSuggestion(
   store: ReturnType<typeof useDaemonTranscriptStore>,
 ): void {
@@ -62,6 +79,11 @@ function clearStoreFollowupSuggestion(
   maybeStore.clearFollowupSuggestion?.();
 }
 
+// 【補足】候補表示の状態機械を、React に依存しない素の関数 + クロージャで実装したもの。
+// クラスの代わりにローカル変数（currentState, timeoutId, accepting 等）をクロージャで保持し、
+// 操作関数をまとめたオブジェクトを返す（Java でいう private フィールドを持つ匿名クラスに近い）。
+// 状態が変わるたびに onStateChange（フック側では React の setState）を呼ぶ。
+// getOnAccept/getOnOutcome は関数で受け取り、呼び出し時点の最新コールバックを参照できるようにする。
 function createDaemonFollowupController(options: {
   enabled?: boolean;
   onStateChange: (state: FollowupState) => void;
@@ -90,6 +112,8 @@ function createDaemonFollowupController(options: {
     }
   }
 
+  // 【補足】候補を設定する。null/空なら即座に非表示へ。有効なら SUGGESTION_DELAY_MS 後に表示する
+  // （その間に新しい候補が来れば前の予約は取り消される）。
   const setSuggestion = (text: string | null): void => {
     if (timeoutId) {
       clearTimeout(timeoutId);
@@ -105,6 +129,12 @@ function createDaemonFollowupController(options: {
     }, SUGGESTION_DELAY_MS);
   };
 
+  // 【補足】表示中の候補を受理する。
+  // 1. accepting フラグで多重受理を防ぐ（ACCEPT_DEBOUNCE_MS 後に解除）。
+  // 2. onOutcome に 'accepted' と受理方法・表示時間を通知（例外はログのみで握りつぶす）。
+  // 3. 表示状態を初期化した後、queueMicrotask で onAccept を呼ぶ。マイクロタスクにすることで
+  //    現在の同期処理（キー入力ハンドラ等）が終わってから入力欄への反映を行う。
+  //    skipOnAccept 指定時は onAccept を呼ばない（呼び出し側が自前で反映する場合）。
   const accept = (
     method?: 'tab' | 'enter' | 'right',
     options?: { skipOnAccept?: boolean },
@@ -154,6 +184,8 @@ function createDaemonFollowupController(options: {
     });
   };
 
+  // 【補足】候補を却下する。実際に表示中だった場合だけ 'ignored' を通知する
+  // （表示待ちの段階で消された場合は計測対象にしない）。
   const dismiss = (): void => {
     if (timeoutId) {
       clearTimeout(timeoutId);
@@ -175,6 +207,8 @@ function createDaemonFollowupController(options: {
     applyState(INITIAL_FOLLOWUP_STATE);
   };
 
+  // 【補足】clear は計測通知なしで即座に初期状態へ戻す。cleanup はタイマー解除のみで状態は
+  // 通知しない（アンマウント時など、setState を呼ぶべきでない場面用）。
   const clear = (): void => {
     clearTimers();
     accepting = false;
@@ -194,6 +228,10 @@ export interface UseDaemonFollowupSuggestionReturn {
    * Current follow-up suggestion display state — pass directly to
    * `<ChatEditor followupState={...} />`. Reflects the controller's
    * post-debounce visible state, not the raw daemon push.
+   *
+   * 日本語
+   * 現在のフォローアップ候補の表示状態。`<ChatEditor followupState={...} />` にそのまま渡す。
+   * daemon から届いた生の値ではなく、コントローラーの遅延処理後の表示状態を反映する。
    */
   followupState: FollowupState;
   /**
@@ -203,6 +241,12 @@ export interface UseDaemonFollowupSuggestionReturn {
    * consumer-provided `onAccept` from options) AND clears the daemon
    * store's `lastFollowupSuggestion` so the same suggestion does not
    * re-push into the controller on the next render.
+   *
+   * 日本語
+   * 表示中の候補を受理する。`<ChatEditor onAcceptFollowup={...} />` に接続する。
+   * 内部コントローラーの accept（オプションで渡した `onAccept` を呼ぶ）を実行し、さらに
+   * daemon ストアの `lastFollowupSuggestion` を消して、次のレンダーで同じ候補が
+   * コントローラーに再投入されないようにする。
    */
   onAcceptFollowup: (
     method?: 'tab' | 'enter' | 'right',
@@ -212,6 +256,10 @@ export interface UseDaemonFollowupSuggestionReturn {
    * Dismiss the visible suggestion. Wire to
    * `<ChatEditor onDismissFollowup={...} />`.
    * Same store-clear semantics as `onAcceptFollowup`.
+   *
+   * 日本語
+   * 表示中の候補を却下する。`<ChatEditor onDismissFollowup={...} />` に接続する。
+   * ストアを消す挙動は `onAcceptFollowup` と同じ。
    */
   onDismissFollowup: () => void;
   /**
@@ -220,6 +268,11 @@ export interface UseDaemonFollowupSuggestionReturn {
    * synchronously — no wire round-trip needed (the daemon does not
    * emit a "suggestion cleared" event on prompt boundaries; clients
    * self-invalidate).
+   *
+   * 日本語
+   * 明示的な無効化フック。アダプターは `actions.sendPrompt(...)` を呼ぶ直前にこれを呼び、
+   * 前のターンのゴーストテキストを同期的に消す。通信の往復は不要（daemon はプロンプトの
+   * 区切りで「候補クリア」イベントを送らないので、クライアント側で自ら無効化する）。
    */
   clear: () => void;
 }
@@ -246,6 +299,26 @@ export interface UseDaemonFollowupSuggestionReturn {
  *
  * Must be called within a `<DaemonSessionProvider>` — throws via
  * `useDaemonTranscriptStore` otherwise.
+ *
+ * 日本語
+ * daemon がサーバー側からプッシュする `followup_suggestion` イベントを Web Shell の入力欄
+ * （コンポーザー）へつなぐ。利用側は次のようにする:
+ *
+ *   1. ここで返される 3 つの値を使って `<ChatEditor followupState={...} onAcceptFollowup={...}
+ *      onDismissFollowup={...} />` を描画する。`ChatEditor` はちょうどこの 3 つの props を、
+ *      このインターフェースから型付けして宣言している。このフックを呼んで値を下へ渡している
+ *      ツリー内のホストは `ChatPane` と `App` の 2 つ。
+ *   2. `actions.sendPrompt(...)` の直前にフックの `clear()` を呼び、前のターンの
+ *      ゴーストテキストを即座に消す。
+ *
+ * このフックは daemon のフォローアップ用サイドチャネルを購読し、daemon ローカルの
+ * 受理/却下コントローラーを駆動する。入力欄に何を描画するかの信頼できる情報源（source of truth）は
+ * コントローラーであり、このセッションに daemon が最後に送ったものの情報源はストア/サイドチャネルである。
+ *
+ * `onAccept` と `onOutcome` を渡すと、そのまま daemon ローカルのコントローラーへ伝わる。
+ *
+ * `<DaemonSessionProvider>` の内側で呼ぶ必要がある。そうでなければ
+ * `useDaemonTranscriptStore` が例外を投げる。
  */
 export function useDaemonFollowupSuggestion(
   opts: UseDaemonFollowupSuggestionOptions = {},
@@ -258,6 +331,9 @@ export function useDaemonFollowupSuggestion(
   onAcceptRef.current = onAccept;
   const onOutcomeRef = useRef(onOutcome);
   onOutcomeRef.current = onOutcome;
+  // 【補足】候補の入力源は 2 つ。ストアの lastFollowupSuggestion（トランスクリプトの reducer 経由）と、
+  // グローバルなサイドチャネル（生イベントを直接 publish したもの）。サイドチャネルの値が現在の
+  // セッションのものであればそちらを優先し、そうでなければストアの値を使う。
   const lastFollowupSuggestion = useSyncExternalStore(
     store.subscribe,
     () => store.getSnapshot().lastFollowupSuggestion,
@@ -273,6 +349,8 @@ export function useDaemonFollowupSuggestion(
       ? sidechannelFollowupSuggestion
       : lastFollowupSuggestion;
 
+  // 【補足】コントローラーは enabled が変わったときだけ作り直す（useMemo）。
+  // 下の effect で、無効化時はクリアし、作り直し・アンマウント時は旧コントローラーのタイマーを解除する。
   const controller = useMemo(
     () =>
       createDaemonFollowupController({
@@ -298,6 +376,12 @@ export function useDaemonFollowupSuggestion(
   // after the user dismisses it locally — `dismiss` clears the
   // controller's React state, which would otherwise re-trigger this
   // effect on the next render and re-show the suggestion.
+  //
+  // 日本語
+  // ストアの最新候補を、(promptId, suggestion) の組ごとにちょうど 1 回だけコントローラーへ投入する。
+  // 最後に投入した promptId を追跡していることで、ユーザーがローカルで却下した後に同じ候補を
+  // 再投入するのを防いでいる — `dismiss` はコントローラーの React state を消すので、そうしないと
+  // 次のレンダーでこの effect が再実行されて候補が再表示されてしまう。
   const lastPushedPromptIdRef = useRef<string | undefined>(undefined);
   const previousSessionIdRef = useRef<string | undefined>(sessionId);
   useEffect(() => {
@@ -312,11 +396,16 @@ export function useDaemonFollowupSuggestion(
     // sidechannel value, but not the transcript store: the provider resets
     // that store for the new session, and it may already contain the new
     // session's own follow-up suggestion.
+    // セッション切り替え時は、古いローカル表示とグローバルなサイドチャネルの値は捨てるが、
+    // トランスクリプトストアは消さない。ストアはプロバイダーが新セッション用にリセットしており、
+    // すでに新セッション自身のフォローアップ候補を含んでいる可能性があるため。
     controller.clear();
     clearSidechannelFollowupSuggestion();
     lastPushedPromptIdRef.current = undefined;
   }, [controller, sessionId]);
 
+  // 【補足】有効な候補の promptId が前回投入時と異なるときだけコントローラーへ渡す
+  // （候補が消えた＝undefined の場合は null を渡して非表示にする）。
   useEffect(() => {
     const nextPromptId = activeFollowupSuggestion?.promptId;
     if (nextPromptId === lastPushedPromptIdRef.current) return;
@@ -328,10 +417,15 @@ export function useDaemonFollowupSuggestion(
     // Clear local controller state immediately (no debounce) — the
     // user is about to type, so a 300ms-delayed display would be
     // jarring.
+    // ローカルのコントローラー状態を（遅延なしで）即座に消す — ユーザーはこれから
+    // 入力するところなので、300ms 遅れて表示が変わると違和感がある。
     controller.clear();
     // Drop the store's cached suggestion so the effect doesn't re-push
     // it. Also so that a reconnecting peer client doesn't see a stale
     // suggestion in the SDK reducer's sidechannel.
+    // ストアにキャッシュされた候補を捨て、effect が再投入しないようにする。また、
+    // 再接続してきた他のクライアントが SDK の reducer のサイドチャネルで古い候補を
+    // 見ないようにするためでもある。
     clearStoreFollowupSuggestion(store);
     clearSidechannelFollowupSuggestion();
     lastPushedPromptIdRef.current = undefined;
@@ -345,6 +439,7 @@ export function useDaemonFollowupSuggestion(
       controller.accept(method, options);
       // Same invalidation rationale as `clear` — once the suggestion is
       // consumed, the store should not redeliver it.
+      // `clear` と同じ無効化の理由 — 候補が使われた後は、ストアがそれを再配信すべきではない。
       clearStoreFollowupSuggestion(store);
       clearSidechannelFollowupSuggestion();
       lastPushedPromptIdRef.current = undefined;
@@ -359,6 +454,7 @@ export function useDaemonFollowupSuggestion(
     lastPushedPromptIdRef.current = undefined;
   }, [controller, store]);
 
+  // 【補足】戻り値オブジェクトを useMemo で安定させ、利用側の props 比較による不要な再レンダーを避ける。
   return useMemo(
     () => ({
       followupState: state,

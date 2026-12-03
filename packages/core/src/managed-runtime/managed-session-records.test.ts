@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: managed-session-records.ts（マネージドセッションのジャーナルに書かれるレコード形式の
+// 型定義と厳密なパーサー/検証器）の単体テスト。ジャーナルの 3 種のレコード（イベント・ヘッダー・コミットマーカー）、
+// トランザクション検証、イベント内容ダイジェスト、書き込み主体（actor）の権限判定、ライフサイクル遷移表、
+// 生 JSON の安全なパース（重複キー・深さ・サイズ）を網羅的に検証する。
+// これらの検証器はジャーナルの読み書き（managed-session-storage.ts の scanManagedSessionJournal、
+// managed-session-authority.ts の追記）で使われ、Java 側ストアと同じ仕様で「不正な入力は必ず拒否（fail closed）」
+// することが求められる。多くのテストは「境界値ちょうどは受理・1 つ超えたら拒否」の形で上限を固定している。
 import { describe, expect, it } from 'vitest';
 import {
   MANAGED_SESSION_DOMAINS,
@@ -25,6 +32,13 @@ import {
   type ManagedSessionLifecycleState,
 } from './managed-session-records.js';
 
+// 【補足】以下はテストデータ生成ヘルパー群。
+// - DIGEST / sessionKey: 共通のダミーダイジェストとセッションキー。
+// - Expected: toThrow に渡す期待値（正規表現でメッセージを照合するか、エラークラスで照合するか）。
+// - ref: 指定 kind の durable ref。inputEvent / harnessEvent: 正常な input.accepted / model.attempt イベント
+//   （overrides で一部を上書き可能）。eventForKind: 種別ごとの正常イベント（activation subject が必要な種別には付与）。
+// - envelope: 任意種別のイベント外枠。cancelPayload / wakeEvent / activationEvent / actionEvent / lifecycleEvent:
+//   各イベント種別の正常ペイロード。expectEventError: parseManagedSessionEvent が期待どおり失敗することの検査。
 const DIGEST = 'a'.repeat(64);
 
 const sessionKey = { tenantId: 't1', workspaceId: 'w1', sessionId: 's1' };
@@ -157,6 +171,8 @@ function eventForKind(
       rootSnapshotRef: ref(),
     },
   } satisfies Record<string, Record<string, unknown>>;
+  // 【補足】`satisfies` は「型に適合するか検査するが、推論された具体的な型（キーごとの型）は保持する」演算子。
+  // `as` や型注釈と違い、payloads[kind] の型が Record<string, unknown> に広がらない。
   const needsActivation = new Set([
     'message.committed',
     'tool.intent',
@@ -175,7 +191,7 @@ function eventForKind(
   };
 }
 
-/** `event` with `patch` merged into its payload. */
+/** `event` with `patch` merged into its payload. （`event` の payload に `patch` をマージしたもの） */
 function withPayload(
   event: Record<string, unknown>,
   patch: Record<string, unknown>,
@@ -183,7 +199,7 @@ function withPayload(
   return { ...event, payload: { ...(event['payload'] as object), ...patch } };
 }
 
-/** Envelope `{ v, sequence, eventId: evt-<sequence>, sessionKey, kind, occurredAt: 1, ...extra, payload }`. */
+/** Envelope `{ v, sequence, eventId: evt-<sequence>, sessionKey, kind, occurredAt: 1, ...extra, payload }`. （イベントの外枠（エンベロープ）を組み立てる） */
 function envelope(
   kind: string,
   sequence: number,
@@ -261,6 +277,9 @@ const lifecycleEvent = (from: string, to: string) =>
 const expectEventError = (input: unknown, error: Expected) =>
   expect(() => parseManagedSessionEvent(input)).toThrow(error);
 
+// 【補足】イベント外枠（エンベロープ）の基本検証: 正常な input.accepted の受理、任意フィールド notBefore
+// （時刻 / null / 省略のいずれも可、時刻以外は拒否）、未知の種別・未知フィールドの拒否（読み飛ばさない）、
+// 必須フィールドの欠落検出、シーケンスは 1 始まり、タイムスタンプの範囲（負数・ECMAScript の Date 上限超え）、バージョン 1 固定。
 describe('managed session record envelope', () => {
   it('accepts a well-formed input.accepted event', () => {
     const event = parseManagedSessionEvent(inputEvent());
@@ -280,6 +299,7 @@ describe('managed session record envelope', () => {
     );
     expect(immediate.payload['notBefore']).toBeNull();
     // Absent stays valid: notBefore is optional, existing producers omit it.
+    // 省略しても有効のまま: notBefore は任意フィールドであり、既存の生成元はこれを省略している。
     const legacy = parseManagedSessionEvent(inputEvent());
     expect(legacy.payload['notBefore']).toBeUndefined();
   });
@@ -355,6 +375,11 @@ describe('managed session record envelope', () => {
   });
 });
 
+// 【補足】全フィールド共通の規則: 制御文字の拒否、ID の長さは UTF-16 のコード単位でなく UTF-8 のバイト数で数える、
+// 孤立サロゲートや NFC でない ID の拒否、自由テキストの 4096 バイト上限、Array のサブクラスの拒否
+// （上書きしたメソッドで検証をすり抜けさせない）、エラーメッセージに未検証のキー名の制御文字を混ぜない
+// （ログ・端末へのエスケープシーケンス注入防止）、小文字 SHA-256、セッションキーの 3 要素必須、シーケンスの範囲、
+// JSON でない値（NaN・Date・循環参照）の拒否、共有参照によるサイズ爆発・深さ超過の検出。
 describe('managed session shared field rules', () => {
   it('rejects control characters and oversized identifiers', () => {
     expectEventError(inputEvent({ eventId: 'a\u0000b' }), /control characters/);
@@ -367,6 +392,7 @@ describe('managed session shared field rules', () => {
   });
 
   it('counts identifier length in UTF-8 bytes, not code units', () => {
+    // 【補足】'é'（U+00E9）は UTF-16 では 1 コード単位だが UTF-8 では 2 バイト。文字数は上限未満でもバイト数で超過する。
     const justOver = '\u00e9'.repeat(MANAGED_SESSION_LIMITS.maxIdBytes / 2 + 1);
     expect(justOver.length).toBeLessThan(MANAGED_SESSION_LIMITS.maxIdBytes);
     expectEventError(
@@ -473,6 +499,9 @@ describe('managed session shared field rules', () => {
     expectEventError(cancellation(cycle), /must not contain cycles/);
   });
 
+  // 【補足】同じオブジェクトを複数箇所から参照する DAG（有向非巡回グラフ）を作り、検証器が各オブジェクトを 1 回だけ
+  // 走査（メモ化）しつつ、展開後（JSON 文字列化後）のサイズと各経路の深さを正しく制限することを確認する。
+  // 24 段の {a: x, b: x} は 25 個のオブジェクトで約 2^24 経路に展開される（指数的膨張）。
   it('walks a shared-reference graph once per distinct object', () => {
     let shared: Record<string, unknown> = { leaf: 1 };
     for (let level = 0; level < 24; level++) {
@@ -481,6 +510,10 @@ describe('managed session shared field rules', () => {
     // 25 distinct objects holding ~2^24 paths serialize to ~350 MB, and
     // commit() stringifies before its byte check, so the expansion has to be
     // refused here; a small shared graph stays legal.
+    //
+    // 日本語
+    // 約 2^24 の経路を持つ 25 個の別個のオブジェクトは、文字列化すると約 350 MB になる。commit() はバイト数チェックの
+    // 前に文字列化するので、この膨張はここ（パース時）で拒否しなければならない。小さな共有グラフは合法のまま。
     expectEventError(
       envelope('cancel.requested', 2, cancelPayload(shared)),
       /expands past 8388608 bytes through shared references/,
@@ -501,6 +534,8 @@ describe('managed session shared field rules', () => {
     }
     // The second path to the shared chain ends one level past the bound, so
     // the memo must not short-circuit the depth check.
+    // 共有チェーンへの 2 つ目の経路は上限を 1 段超えたところで終わるので、メモ化によって深さチェックを
+    // 省略してはならない（1 つ目の経路で検証済みでも、より深い位置から再到達したら再判定が必要）。
     expectEventError(
       envelope(
         'cancel.requested',
@@ -512,6 +547,8 @@ describe('managed session shared field rules', () => {
 
     // One object shorter, the second path ends exactly at the bound: the
     // shared value must be accepted, as its unshared copy is.
+    // オブジェクト 1 つ分短ければ 2 つ目の経路はちょうど上限で終わる: 共有されていないコピーと同様に、
+    // 共有された値も受理されなければならない。
     const fits = (chain as { nested: unknown }).nested;
     expect(() =>
       parseManagedSessionEvent(
@@ -525,6 +562,7 @@ describe('managed session shared field rules', () => {
 
     // Array-shaped sharing goes through the same memo: heights propagate,
     // and expansion is bounded for arrays exactly as for objects.
+    // 配列による共有も同じメモを通る: 高さ（部分木の深さ）が伝播し、展開サイズはオブジェクトと全く同様に配列でも制限される。
     let rows: unknown = [1];
     for (let level = 0; level < 24; level++) {
       rows = [rows, rows];
@@ -568,6 +606,13 @@ describe('managed session shared field rules', () => {
   });
 });
 
+// 【補足】イベント種別ごとの規則:
+// - ハーネス系イベント（model.attempt / tool.intent / context.compacted / checkpoint.committed）は activation subject 必須。
+// - activation.changed の phase とリース・境界フィールドの組み合わせ（active なら boundaryRef は null、
+//   released / revoked なら必須、など）、payload の subject が変更対象の activation を指すこと、
+//   エンベロープの subject と payload の subject の一致（識別フィールドが 1 つでも違えば拒否）。
+// - action.changed の decided と decisionRef の対応、domain.committed のドメイン登録と recordRef の kind/版の一致。
+// - シーケンス参照は 1 始まり、自分自身を前任として参照しない、圧縮範囲の順序、登録ドメイン数、ライフサイクル遷移の妥当性。
 describe('managed session per-kind rules', () => {
   it.each([
     ['model.attempt', () => harnessEvent()],
@@ -649,6 +694,7 @@ describe('managed session per-kind rules', () => {
     );
     // hook_operation is the hosted Hook caller's legal subject and must
     // stay accepted.
+    // hook_operation はホスト型 Hook 呼び出し元にとって正当な subject であり、受理され続けなければならない。
     expect(
       parseManagedSessionEvent(
         activationEvent('active', {
@@ -700,6 +746,8 @@ describe('managed session per-kind rules', () => {
     );
     // Negative coverage for the hook_operation and activation comparison
     // branches: each differing identity field on its own must fail.
+    // hook_operation と activation の比較分岐に対する否定側のカバレッジ: 異なる識別フィールドが 1 つだけでも
+    // それぞれ単独で失敗しなければならない。
     const hookSubject = {
       type: 'hook_operation',
       operationId: 'op-1',
@@ -879,6 +927,11 @@ describe('managed session per-kind rules', () => {
   });
 });
 
+// 【補足】書き込み主体（actor: harness / coordinator / trusted_entry / authority）ごとの許可判定
+// （assertManagedSessionEventActor）: activation なしの投影入力は trusted_entry だけ、activation.changed は
+// coordinator だけ、wake.requested は authority 内部だけ、action.changed はツール呼び出し由来の requested なら harness、
+// それ以外（自動化由来・decided）は trusted_entry が書く。権限のない主体がイベントを偽造できないようにするため。
+// asActor は検証をクロージャに包むヘルパー（`() => ...` を返す関数を返す、カリー化された形）。
 describe('managed session actor eligibility', () => {
   const asActor =
     (event: ManagedSessionEvent, actor: ManagedSessionActorClass) => () =>
@@ -919,6 +972,7 @@ describe('managed session actor eligibility', () => {
 
   it('splits action.changed between the harness and the trusted entry', () => {
     // Parses inside the asserted closure, as each check did originally.
+    // 元の各チェックと同様に、パースも検証対象のクロージャの中で行う。
     const check =
       (source: string, state: string, actor: ManagedSessionActorClass) => () =>
         assertManagedSessionEventActor(
@@ -946,6 +1000,10 @@ describe('managed session actor eligibility', () => {
   });
 });
 
+// 【補足】セッションのライフサイクル遷移表（isManagedSessionLifecycleTransitionAllowed）の検証。
+// null（新規）からは idle のみ、active から直接 closed は不可（closing を経由）、deleted からはどこへも行けない。
+// recovery_blocked へは deleted 以外のどの状態からも入れ、そこから元のどの段階にも戻れる。
+// 不正な状態名を直接渡した場合も false（fail closed）。第 2 引数のメッセージ `${from} -> ${to}` は失敗時の表示用。
 describe('managed session lifecycle transitions', () => {
   type State = ManagedSessionLifecycleState;
   const expectTransitions = (cases: Array<[State | null, State, boolean]>) => {
@@ -997,6 +1055,9 @@ describe('managed session lifecycle transitions', () => {
   });
 });
 
+// 【補足】ジャーナルのヘッダー検証: formatVersion 1 と minimumReader（このファイルを読むのに必要なリーダーの最低版）の
+// 互換性判定。省略や 0〜2 は受理、新しすぎる版（4）や形式不正（先頭ゼロ・空・空白・小数）は「このリーダーでは非対応」。
+// baseTranscriptProof（元の会話記録の証明）は任意だが、あれば ref として検証する。engine は 'managed' 固定。
 describe('managed session header', () => {
   const header = (overrides: Record<string, unknown> = {}) => ({
     formatVersion: 1,
@@ -1080,6 +1141,8 @@ describe('managed session header', () => {
   });
 });
 
+// 【補足】コミットマーカー（トランザクションの確定記録）の検証: シーケンス範囲（first〜last）と eventCount の一致、
+// 範囲は 1 以上から始まる、イベント数は 1〜256。
 describe('managed session commit marker', () => {
   const marker = (overrides: Record<string, unknown> = {}) => ({
     transactionId: 'tx-1',
@@ -1124,6 +1187,12 @@ describe('managed session commit marker', () => {
   });
 });
 
+// 【補足】トランザクション（1 回のコミットでまとめて書くイベント群）の検証（assertManagedSessionTransaction）と
+// イベント内容ダイジェスト（managedSessionEventsDigest）の検証:
+// - 連続したシーケンス・単一セッション・1〜256 件・エンコード後 8 MiB 以下・サイズ引数は正の安全な整数。
+// - リスト検証器の中でも JSON 深さ上限が保たれる（イベント外枠の分を差し引いた深さで payload を作って境界を確認）。
+// - Array サブクラス（forEach を空に上書き）で検証を骨抜きにさせない。
+// - ダイジェストは固定値（Java と同じ計算）で安定し、順序・時刻・セッションキー・payload の変化に反応する。
 describe('managed session transactions', () => {
   function event(sequence: number, key = sessionKey): ManagedSessionEvent {
     return parseManagedSessionEvent(
@@ -1247,6 +1316,10 @@ describe('managed session transactions', () => {
   });
 });
 
+// 【補足】生 JSON テキストのパース（parseManagedSessionRecordJson）の検証: JSON.parse は重複キーを黙って後勝ちにするが、
+// ここでは（エスケープ表記が違っても）重複キーを拒否する。兄弟オブジェクトや配列内の同名キー、キーに見える文字列値、
+// 文字列内の波括弧は誤検出しない。パース前のバイト上限、深さ上限、不正 JSON、指数オーバーフローで Infinity になる数値の拒否、
+// ヘッダー用の上限（65536 バイト）での境界も確認する。
 describe('managed session raw record parsing', () => {
   const parseJson =
     (text: string, byteCap = 1024) =>
@@ -1323,6 +1396,10 @@ describe('managed session raw record parsing', () => {
   });
 });
 
+// 【補足】ホスト型ランタイムの復旧（recovery）用に追加されたイベント拡張の検証:
+// - model.attempt の recoveryRef: 旧形式（なし）も読め、ある場合は kind が 'hosted-model-request' であること。
+// - message.retracted: throughSequence / sourceBootId / sourceEventEpoch は 3 つ揃えて指定し、範囲の順序が正しいこと。
+// - hosted.batch.planned / hosted.cleanup: harness だけが書け、cleanup の state は許可された値のみ。
 describe('Hosted recovery envelopes', () => {
   it('keeps old attempts readable and validates new references', () => {
     expect(parseManagedSessionEvent(harnessEvent()).kind).toBe('model.attempt');
@@ -1408,6 +1485,7 @@ describe('Hosted recovery envelopes', () => {
   });
 });
 
+// 【補足】durable ref の等価判定が 5 フィールド（resourceId / kind / schemaVersion / byteLength / digest）すべてを比較すること。
 describe('managedSessionDurableRefsEqual', () => {
   it('compares every field of a reference', () => {
     const ref: ManagedSessionDurableRef = {

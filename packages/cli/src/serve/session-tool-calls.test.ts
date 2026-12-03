@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: session-tool-calls.ts の readSessionToolCalls()（1 ターン分のツール呼び出しを
+// 永続化トランスクリプトから再構成する。HTTP の tool-calls API 本体で routes/session.ts から呼ばれる）の単体テスト。
+// 実際の一時ディレクトリに JSONL トランスクリプトを書き、本物の SessionTranscriptReader でページ読みさせて検証する:
+// - 複数ページにまたがる結果・計測（timing）の対応付け、注入メッセージの除外、次のプロンプトでの停止
+// - サブエージェント（agent ツール）結果の要約化と、通常ツール結果の保持
+// - 不正なアンカー・別セッションのページ・終わらないページング・部分リプレイ・サイズ超過のエラー
+// - スケジュール（cron）/realtime 境界でのターン分割
+// - 中断シグナル（AbortSignal）の伝搬
+// readPage などは vi.spyOn で必要な時だけ差し替え、afterEach の vi.restoreAllMocks() で元に戻す。
+
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -24,6 +34,7 @@ const sessionId = '550e8400-e29b-41d4-a716-446655440000';
 const timestamp = '2026-09-21T08:00:00.000Z';
 let directory: string;
 let reader: SessionTranscriptReader;
+// 【補足】ページングカーソルを符号化/復号するコーデック。32 バイトの固定鍵（全バイト 7）で決定的にしている。
 const codec = new SessionTranscriptCursorCodec(Buffer.alloc(32, 7));
 
 beforeEach(async () => {
@@ -35,6 +46,10 @@ afterEach(async () => {
   await fs.rm(directory, { recursive: true, force: true });
 });
 
+// 【補足】トランスクリプトレコードを作るヘルパー群:
+// - record: 既定は user メッセージ（テキストに uuid を入れる）。uuid はターン ID としても使われる。
+// - call: モデル（assistant）が functionCall でツールを呼んだレコード。
+// - result: tool_result レコード（functionResponse と toolCallResult を持つ）。
 function record(
   uuid: string,
   fields: Record<string, unknown> = {},
@@ -76,6 +91,8 @@ function result(
     },
   });
 }
+// 【補足】レコードを JSONL として書き出す。parentUuid を直前レコードの uuid に付け替え、
+// 1 本の会話の連鎖（親子リンク）として読み取れるようにする。
 async function write(records: ChatRecord[]) {
   const file = reader.getSessionFilePath(sessionId);
   await fs.mkdir(path.dirname(file), { recursive: true });
@@ -91,6 +108,7 @@ async function write(records: ChatRecord[]) {
       .join('\n') + '\n',
   );
 }
+// 【補足】既定の引数（turn-1、プロンプト実行中でない）で readSessionToolCalls を呼ぶ短縮形。
 const read = () =>
   readSessionToolCalls({
     sessionId,
@@ -100,6 +118,11 @@ const read = () =>
     hasActivePrompt: () => false,
   });
 
+// 【補足】ツール呼び出しの後に 248 件のフィラーを挟み、結果と計測（ui_telemetry）が次のページに来るようにする。
+// 検証内容: readPage が 2 回呼ばれる（実際にページをまたぐ）こと、ラップされたツール（tool_call 経由の
+// mcp__db__query）の結果と timing が同じ call_id で対応付くこと、ターン途中の注入メッセージ
+// （mid_turn_user_message）やモデルのテキスト（'working'）は含まれないこと、次のターン（turn-2）の
+// ツール呼び出し（'excluded'）は含まれないこと。
 it('keeps wrapped tool timings across real pages, ignores injections, and stops before the next prompt', async () => {
   await write([
     record('turn-1'),
@@ -166,6 +189,10 @@ it('keeps wrapped tool timings across real pages, ignores injections, and stops 
   expect(JSON.stringify(events)).not.toContain('injected');
 });
 
+// 【補足】サブエージェント（agent ツール）の結果は要約される: リプレイ直後（射影前）には content に
+// プロンプト全文が含まれるが、最終出力では content が空、rawOutput から入れ子の toolCalls が除かれ、
+// 'private long task' が一切含まれないこと。一方、通常のツール（read_file）の出力は残ること。
+// replayTranscriptRecordPage をスパイして、変換前の中間結果も検証している。
 it('returns agent summaries and keeps ordinary tool results intact', async () => {
   const replay = vi.spyOn(historyReplay, 'replayTranscriptRecordPage');
   await write([
@@ -226,6 +253,8 @@ it('returns agent summaries and keeps ordinary tool results intact', async () =>
   expect(JSON.stringify(events)).toContain('ordinary output');
 });
 
+// 【補足】プロンプト実行中（hasActivePrompt が true）なら、結果がまだ書かれていない末尾のツール呼び出しを
+// failed として確定（finalize）しないこと。間にスケジュール境界（cron レコード）があってもなくても同じ。
 it.each([false, true])(
   'does not finalize a still-running tail call after scheduled boundary=%s',
   async (scheduled) => {
@@ -254,6 +283,8 @@ it.each([false, true])(
   },
 );
 
+// 【補足】(1) 存在しない turnId なら 'Invalid transcript turn anchor' エラー。
+// (2) readPage が別セッションのレコードを返したら（スナップショット不整合）'snapshot is unavailable' エラー。
 it('rejects an unknown turn and a page from another session', async () => {
   await write([record('other')]);
   await expect(read()).rejects.toThrow('Invalid transcript turn anchor');
@@ -272,6 +303,8 @@ it('rejects an unknown turn and a page from another session', async () => {
   await expect(read()).rejects.toThrow('snapshot is unavailable');
 });
 
+// 【補足】readPage が常に hasMore: true を返し、コーデックが毎回異なるカーソルを返す（無限に続く）場合、
+// ページ数上限に達して SessionToolCallsLimitError で明示的に失敗すること（無限ループ防止）。
 it('fails explicitly when pagination never completes', async () => {
   await write([record('turn-1')]);
   const original = reader.readPage.bind(reader);
@@ -306,6 +339,7 @@ it('fails explicitly when pagination never completes', async () => {
   ).rejects.toBeInstanceOf(SessionToolCallsLimitError);
 });
 
+// 【補足】リプレイが partial（不完全）を返したら、欠けた一覧を成功として返さず SessionToolCallsReplayError にすること。
 it('rejects partial replay instead of returning a successful partial list', async () => {
   await write([record('turn-1')]);
   vi.spyOn(historyReplay, 'replayTranscriptRecordPage').mockResolvedValue({
@@ -319,6 +353,10 @@ it('rejects partial replay instead of returning a successful partial list', asyn
   await expect(read()).rejects.toThrow(SessionToolCallsReplayError);
 });
 
+// 【補足】ターン境界の検証。通常のプロンプトと、表示テキストを持つ cron（スケジュール実行）レコードは
+// それぞれ独立したターンになるが、displayText が空の cron（hidden-cron）はターンを区切らず直前の
+// スケジュールターンに含まれる。readTurnIndexPage のターン一覧と、各ターンのツール呼び出し ID、
+// およびアンカーとなる user_message_chunk の sourceRecordIds を確認する。
 it('uses navigation boundaries for ordinary prompts and consecutive visible scheduled prompts', async () => {
   await write([
     record('turn-1'),
@@ -393,6 +431,9 @@ it('uses navigation boundaries for ordinary prompts and consecutive visible sche
   }
 });
 
+// 【補足】ツール呼び出しの後に cron / realtime_message の境界が来て、結果と timing が境界の後
+// （しかも 246 件のフィラーを挟んで別ページ）に遅れて届く場合でも、結果は呼び出しを開始したターンに
+// 正しく対応付けられること。各ターンには自分が開始した呼び出しだけが 1 件ずつ含まれ、next-prompt 以降は除外される。
 it.each(['cron', 'realtime_message'] as const)(
   'pairs late results and timing with calls begun before %s boundaries across pages',
   async (subtype) => {
@@ -480,6 +521,8 @@ it.each(['cron', 'realtime_message'] as const)(
   },
 );
 
+// 【補足】サブエージェントの起動失敗時は、構造化された要約（resultDisplay）の有無にかかわらず
+// failed ステータスとエラー文言（'Agent launch failed'）が残ること。成功時と違い診断情報を消さない。
 it.each([false, true])(
   'keeps agent failure diagnostics with structured summary=%s',
   async (structured) => {
@@ -525,6 +568,8 @@ it.each([false, true])(
   },
 );
 
+// 【補足】1 MiB のテキストを含むレコードを返させ、バイト数上限を超えたら、リプレイ（イベント生成）を
+// 実行する前に 'replay scan exceeds its byte budget' で拒否すること（メモリ保護）。
 it('rejects an oversized replay segment before materializing its events', async () => {
   await write([record('turn-1'), call('later', 'later', 'read_file')]);
   const page = await reader.readPage(sessionId, { limit: 1 });
@@ -551,6 +596,9 @@ it('rejects an oversized replay segment before materializing its events', async 
   expect(replay).not.toHaveBeenCalled();
 });
 
+// 【補足】中断シグナル（AbortSignal）が readTurnIndexPage と各 readPage に渡され、1 ページ目の読み取り中に
+// abort（クライアント切断を想定）されたら、2 ページ目を読まずに AbortError で終わること。
+// limit: 1 に強制して確実に複数ページになるようにしている。R2-2 はレビュー指摘番号【推測】。
 it('propagates AbortSignal to readTurnIndexPage and each readPage step and stops pagination on abort (R2-2)', async () => {
   await write([
     record('turn-1'),

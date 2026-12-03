@@ -11,6 +11,16 @@ import {
   MANAGED_SURFACE_DECISIONS,
 } from './managed-surface-decisions';
 
+// 【補足】このファイルの役割: ManagedSurfaceDecisionsDialog.tsx（daemon 版 Web Shell にあって Managed 版で
+// 使えない／一部だけ使える機能（surface）の一覧と理由を表示するダイアログ）と、そのデータ
+// managed-surface-decisions.ts のテスト。検証内容は大きく 3 つ:
+// 1. データの棚卸し: 35 件の ID・並び順・カテゴリ別件数・追跡 Issue 番号・文言（スナップショット＋一部は文字列で固定）
+// 2. 表示: 各言語での文言・リンク、デスクトップ版（Tauri）でのリンクの開き方
+// 3. 検索: ロケール非依存の小文字化、IME 変換中の扱い、Escape の扱い、閉じたときのリセット
+// ダイアログは静的データのみを表示し、バックエンドへの通信（fetch）をしないことも確認する。
+
+// 【補足】期待される surface ID の完全な一覧（この順序で並んでいること）。
+// `as const` で各要素を文字列リテラル型の readonly タプルとして扱う。
 const EXPECTED_SURFACE_IDS = [
   'settings',
   'providers',
@@ -49,6 +59,8 @@ const EXPECTED_SURFACE_IDS = [
   'session-probes',
 ] as const;
 
+// 【補足】既定の Issue #15084 以外で追跡される surface とその Issue 番号。
+// Record<string, 13396 | 16546> は Java の Map<String, Integer> に近いが、値をこの 2 つの数値リテラルに限定している。
 const SPECIFIC_ISSUE_OWNERS: Readonly<Record<string, 13396 | 16546>> = {
   memory: 13396,
   agents: 16546,
@@ -63,6 +75,8 @@ let container: HTMLDivElement;
 let portal: HTMLDivElement;
 let fetchMock: ReturnType<typeof vi.fn>;
 
+// 【補足】Radix ダイアログはポータルに描画されるため、container とは別に portal 要素を用意し、
+// WebShellPortalRootContext で渡す。fetch はモックに差し替え、通信が発生しないことを後で確認する。
 beforeEach(() => {
   container = document.createElement('div');
   portal = document.createElement('div');
@@ -79,6 +93,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+// 【補足】指定言語でダイアログ（トリガーボタン）を描画する。
 async function render(language: 'en' | 'zh-CN' | 'zh-TW' | 'ru' = 'en') {
   await act(async () =>
     root.render(
@@ -97,6 +112,8 @@ async function click(button: Element) {
   );
 }
 
+// 【補足】React 管理下の input の値を変えるヘルパー。input.value = ... と直接代入すると React が
+// 変更を検知しないため、HTMLInputElement.prototype のネイティブ setter を呼んでから input イベントを発火する。
 async function setFilterValue(search: HTMLInputElement, value: string) {
   await act(async () => {
     Object.getOwnPropertyDescriptor(
@@ -107,6 +124,7 @@ async function setFilterValue(search: HTMLInputElement, value: string) {
   });
 }
 
+// 【補足】描画してトリガーボタンをクリックし、ダイアログを開く。戻り値はトリガー要素。
 async function open(language: 'en' | 'zh-CN' | 'zh-TW' | 'ru' = 'en') {
   await render(language);
   const trigger = container.querySelector(
@@ -117,6 +135,8 @@ async function open(language: 'en' | 'zh-CN' | 'zh-TW' | 'ru' = 'en') {
 }
 
 describe('ManagedSurfaceDecisionsDialog', () => {
+  // 【補足】データの棚卸し: 35 件で ID が重複せず期待順に並ぶこと、カテゴリ別件数、
+  // 全件で英語・中国語のラベルと理由が空でないこと、Issue 番号が SPECIFIC_ISSUE_OWNERS（無ければ 15084）と一致することを検証。
   it('inventories all 35 unique groups in five categories with explicit owners', () => {
     expect(MANAGED_SURFACE_DECISIONS).toHaveLength(35);
     expect(
@@ -150,10 +170,13 @@ describe('ManagedSurfaceDecisionsDialog', () => {
     }
   });
 
+  // 【補足】全データをスナップショット（__snapshots__ に保存）と比較し、文言の意図しない変更を検出する。
   it('keeps all 35 decision texts independently pinned', () => {
     expect(MANAGED_SURFACE_DECISIONS).toMatchSnapshot();
   });
 
+  // 【補足】レビュー済みの 12 件について、文言をテスト内に直接書いて固定する。スナップショットは --update で
+  // 簡単に上書きできてしまうため、重要な説明はここで二重に守っている【推測】。ID 順にソートして比較する。
   it('keeps reviewed surface explanations independently pinned', () => {
     const pinned = [
       {
@@ -312,6 +335,8 @@ describe('ManagedSurfaceDecisionsDialog', () => {
     ).toEqual(pinned);
   });
 
+  // 【補足】英語表示で 35 行すべてにラベル・理由・GitHub Issue へのリンク（rel="noreferrer"）が出ること、
+  // 一部の行の具体的な文言、そして fetch が一度も呼ばれないことを検証。
   it('renders every English reason and source issue without a backend request', async () => {
     await open();
     expect(portal.querySelectorAll('[data-managed-surface]')).toHaveLength(35);
@@ -336,6 +361,7 @@ describe('ManagedSurfaceDecisionsDialog', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】簡体中国語表示で全行が中国語のラベル・理由になり、Issue リンクは言語に関わらず同じであることを検証。
   it('renders every zh-CN label and reason with unchanged ownership', async () => {
     await open('zh-CN');
     for (const surface of MANAGED_SURFACE_DECISIONS) {
@@ -350,6 +376,11 @@ describe('ManagedSurfaceDecisionsDialog', () => {
     }
   });
 
+  // 【補足】4 言語それぞれで、ダイアログの枠部分（タイトル・説明・検索欄プレースホルダー・カテゴリ見出し・
+  // 「追跡中」バッジ・リンク文言・閉じるボタン・検索結果なし表示）が翻訳されることを検証。
+  // surface の label/reason は英語と簡体中国語しか持たないため、zh-CN 以外（zh-TW・ru）では
+  // 先頭行のラベル・理由が英語にフォールバックすることも併せて確認している。
+  // $language はテスト名に expected.language を埋め込む vitest の書式。
   it.each([
     {
       language: 'en',
@@ -463,6 +494,9 @@ describe('ManagedSurfaceDecisionsDialog', () => {
     );
   });
 
+  // 【補足】通常のブラウザではリンクのクリックを妨げない（defaultPrevented=false）こと、
+  // デスクトップアプリ（グローバルに __TAURI__ がある環境）ではデフォルト動作を止めて
+  // Tauri の opener プラグイン（plugin:opener|open_url）で外部ブラウザに URL を開かせることを検証。
   it('uses the desktop opener for issue links without changing browser behavior', async () => {
     await open();
     const link = portal.querySelector<HTMLAnchorElement>(
@@ -492,6 +526,9 @@ describe('ManagedSurfaceDecisionsDialog', () => {
     });
   });
 
+  // 【補足】検索の大文字小文字変換が toLocaleLowerCase に依存しないことを検証。トルコ語ロケールでは
+  // 'I' が点なしの 'ı' になり 'UI' が 'uı' となって一致しなくなるため、toLocaleLowerCase をトルコ語動作に
+  // 差し替えても検索が成功し、かつ呼ばれていないことを確認する。
   it('uses locale-independent casing for inventory search', async () => {
     const localeLower = String.prototype.toLocaleLowerCase;
     const spy = vi
@@ -518,6 +555,8 @@ describe('ManagedSurfaceDecisionsDialog', () => {
     }
   });
 
+  // 【補足】検索対象に、Issue 番号（'15084'、'#13396'）、「Tracked in」というリンク文言、カテゴリ見出し、
+  // 理由文の一部が含まれることを、[クエリ, 期待件数, 含まれるべき ID] の組で検証。
   it('searches visible owners, tracking chrome and category titles', async () => {
     await open();
     const search = portal.querySelector<HTMLInputElement>(
@@ -541,6 +580,8 @@ describe('ManagedSurfaceDecisionsDialog', () => {
     expect(search.value).toBe('cross-session artifact library');
   });
 
+  // 【補足】IME（日本語・中国語入力の変換）中は入力途中のローマ字（'xiaoxishanchu'）で絞り込まず直前の結果を保ち、
+  // 「結果なし」表示も出さないこと、compositionend（変換確定）で確定文字列 '消息删除' により絞り込むことを検証。
   it('keeps committed results during IME composition and filters on commit', async () => {
     await open();
     const search = portal.querySelector<HTMLInputElement>(
@@ -569,6 +610,9 @@ describe('ManagedSurfaceDecisionsDialog', () => {
     expect(search.value).toBe('消息删除');
   });
 
+  // 【補足】IME 変換中の Escape（isComposing=true、または古いブラウザが使う keyCode 229 の 2 種類）は
+  // 変換のキャンセルに使われるので、ダイアログを閉じず preventDefault もしないこと、
+  // 変換外の通常の Escape ではダイアログが閉じることを検証。
   it('preserves both composition Escape variants but closes on a plain Escape', async () => {
     await open();
     const search = portal.querySelector<HTMLInputElement>(
@@ -618,6 +662,8 @@ describe('ManagedSurfaceDecisionsDialog', () => {
     expect(portal.querySelector('[role="dialog"]')).toBeNull();
   });
 
+  // 【補足】ローカルで絞り込み（該当カテゴリの見出しのみ残る）、0 件時に「一致なし」を表示し、
+  // ダイアログを閉じて再度開くと検索がリセットされて 35 件すべて表示されること、fetch しないことを検証。
   it('filters locally, reports an empty result and resets on close', async () => {
     const trigger = await open();
     const search = portal.querySelector('input[type="search"]')!;

@@ -15,6 +15,15 @@ import type {
   Message,
 } from '../../protocol/transcript/message.js';
 
+// 【補足】このファイルの役割:
+// - セッションの周辺情報（ユーザーのメール、紐付いたプロジェクト、git status、Perforce モード）を
+//   モデルに伝える SessionContextAttachment を定義する。
+// - 生成元: generators/session-context-generators.ts（セッション開始時や、コンパクション・
+//   設定変更などで内容を読み直したとき）。reason はその読み直しのきっかけを表す。
+// - zod スキーマで保存データを検証してから描画する（壊れたデータは送らない）。
+
+// 【補足】`as const` を付けると配列が readonly のタプル型になり、要素が string ではなく
+// 'userEmail' などのリテラル型として扱われる（z.enum に渡せるようにするため）。
 export const SESSION_CONTEXT_FIELDS = [
   'userEmail',
   'attachedProject',
@@ -23,12 +32,15 @@ export const SESSION_CONTEXT_FIELDS = [
 ] as const;
 
 // Fields are sparse: a snapshot carries only the values that were collected.
+// フィールドは疎（sparse）: スナップショットは実際に収集できた値だけを持つ。
 export const sessionContextSchema = z.partialRecord(
   z.enum(SESSION_CONTEXT_FIELDS),
   z.string(),
 );
 export type SessionContext = z.infer<typeof sessionContextSchema>;
 
+// 【補足】読み直しのきっかけ（reason）ごとの説明文。キーの集合がそのまま
+// SessionContextReason 型になる（keyof typeof reasonText）。
 const reasonText = {
   session_start: 'when this session started',
   compaction: 'after the conversation was compacted',
@@ -50,7 +62,8 @@ const reasonSchema = z.enum(
   Object.keys(reasonText) as [SessionContextReason, ...SessionContextReason[]],
 );
 
-/** Current non-Git values; Git keeps its independent retained-snapshot policy. */
+/** Current non-Git values; Git keeps its independent retained-snapshot policy. （現在の Git 以外の値。Git は独立した「保持済みスナップショット」の方針を持つ） */
+// 【補足】Omit<T, K> は T から K のプロパティを除いた型。
 export interface SessionContextInput {
   context: Omit<SessionContext, 'gitStatus'>;
   reason?: SessionContextReason;
@@ -60,6 +73,8 @@ export const sessionContextAttachmentSchema = z.object({
   type: z.literal('session_context'),
   context: sessionContextSchema,
   // Unknown metadata from another version must not hide a readable context.
+  // 別バージョン由来の未知のメタデータのせいで、読めるはずのコンテキストが隠れてはならない。
+  // 【補足】.catch(undefined) は検証に失敗したら例外にせず undefined として扱う指定。
   changed: z.boolean().optional().catch(undefined),
   reason: reasonSchema.optional().catch(undefined),
 });
@@ -77,7 +92,10 @@ export function isSessionContextMessage(
   );
 }
 
-/** An empty context also records that Git was omitted or unavailable. */
+/** An empty context also records that Git was omitted or unavailable. （空のコンテキストも、Git が省略された・利用できなかったことの記録になる） */
+// 【補足】toUserMessages() の出力:
+//   - 値が 1 つも無い: changed なら「以前の値はもう当てはまらない」と伝え、そうでなければ何も送らない
+//   - 値がある: 導入文（初回 / 変更 / 読み直しの理由付き）＋ 各フィールドを「# 名前\n値」で列挙
 export class SessionContextAttachment extends BaseAttachment {
   readonly type = 'session_context' as const;
   declare context: SessionContext;

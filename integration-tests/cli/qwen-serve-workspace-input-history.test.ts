@@ -20,6 +20,21 @@ import {
 } from './_daemon-harness.js';
 import { Storage } from '@qwen-code/qwen-code-core/config/storage.js';
 
+// 【補足】このファイルの役割: `qwen serve` daemon の「ワークスペース入力履歴」API
+// （GET/POST /workspace/input-history と /workspaces/:id/input-history）を実 daemon で検証する統合テスト。
+// 入力履歴とは、ユーザーが入力したプロンプト（kind=prompt）とシェルコマンド（kind=shell）の履歴で、
+// TUI の上矢印キーでの呼び出しなどに使われ、デスクトップ/モバイル等の複数クライアント間で共有される。
+// 主な検証点:
+// - 通常プロンプト・ターン途中の追加メッセージ（mid-turn message）・セッションシェルの入力が記録され、
+//   TUI 側の既存シェル履歴を上書きせずに追記されること。
+// - ロックを持ったまま落ちたプロセスがいても、古いロック（stale lock）を回収して書き込めること。
+// - 認証・ワークスペースの所有と信頼（trust）・入力検証・ETag キャッシュ・破損ファイル保護の各契約。
+// - 複数ワークスペースで runtimeOutputDir を別々に設定したとき、各ワークスペース自身のルートにだけ書かれること。
+// モデルは mock ACP 子プロセス（integration-tests/fixtures/mock-acp-child/agent.mjs）で代替する。
+
+// 【補足】ESM では __dirname が無いので import.meta.url から求める。SHELL_HISTORY_SOURCE は TUI が実際に使う
+// シェル履歴書き込み関数のソース（packages/cli/src/utils/shell-history-file.ts）で、子プロセスから直接 import する。
+// execFileAsync は promisify でコールバック API の execFile を Promise 化したもの。
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MOCK_CHILD = path.resolve(
   __dirname,
@@ -33,6 +48,9 @@ const execFileAsync = promisify(execFile);
 
 // An external ACP child replaces only the model capability. Everything from
 // the real daemon and HTTP/SSE socket to the project-history files is real.
+// 外部の ACP 子プロセスが置き換えるのはモデルの機能だけである。実 daemon、HTTP/SSE ソケットから
+// プロジェクト履歴ファイルに至るまで、それ以外はすべて本物。
+// 【補足】Windows と Docker サンドボックス内ではスキップする。
 const SKIP =
   process.platform === 'win32' ||
   Boolean(process.env['QWEN_SANDBOX'] === 'docker');
@@ -44,6 +62,8 @@ describe.skipIf(SKIP)('daemon workspace input history', () => {
   let shellFile: string;
   let promptFile: string;
 
+  // 【補足】入力履歴 API への認証付きリクエスト。workspaceId 指定時は /workspaces/:id/input-history（追加ワークスペース）、
+  // 無指定時は /workspace/input-history（プライマリワークスペース）を使う。ボディがあれば Content-Type を付ける。
   async function request(
     route: string,
     init: RequestInit = {},
@@ -62,6 +82,8 @@ describe.skipIf(SKIP)('daemon workspace input history', () => {
     });
   }
 
+  // 【補足】履歴に 1 件追記し、200 であることを確認して最新の { kind, entries, revision } を返す。
+  // revision は内容の版を表す値で、ETag（キャッシュ検証用ヘッダー）にも使われる。
   async function append(entry: string, kind = 'prompt', workspaceId?: string) {
     const response = await request(
       '',
@@ -73,6 +95,7 @@ describe.skipIf(SKIP)('daemon workspace input history', () => {
     return body as { kind: string; entries: string[]; revision: string };
   }
 
+  // 【補足】指定 kind の履歴を取得する。
   async function get(kind = 'prompt', workspaceId?: string) {
     const response = await request(`?kind=${kind}`, {}, workspaceId);
     expect(response.status).toBe(200);
@@ -86,6 +109,14 @@ describe.skipIf(SKIP)('daemon workspace input history', () => {
   /**
    * A real SSE reader. Parsing starts before the desktop prompt is admitted,
    * so a successful assertion cannot be satisfied by an offline file write.
+   *
+   * 日本語
+   * 本物の SSE リーダー。デスクトップ側のプロンプトが受け付けられる前から解析を始めるため、
+   * オフラインのファイル書き込みだけで検証が通ってしまうことはない。
+   *
+   * 【補足】GET /session/:id/events を別クライアント ID（例: mobile-client）で購読し、
+   * 受信バイト列を空行（\n\n）区切りのフレームに分け、data: 行を連結して JSON として events に積む。
+   * close() で AbortController により購読を止め、done はその読み取りループの完了を表す Promise。
    */
   async function subscribe(
     sessionId: string,
@@ -133,6 +164,7 @@ describe.skipIf(SKIP)('daemon workspace input history', () => {
                 events.push(JSON.parse(payload));
               } catch {
                 // Keep unconditional event and heartbeat frames non-fatal.
+                // 無条件に送られるイベントやハートビートのフレーム（JSON でないもの）は致命的エラーにしない。
               }
             }
             boundary = pending.match(/\r?\n\r?\n/);
@@ -145,6 +177,11 @@ describe.skipIf(SKIP)('daemon workspace input history', () => {
     return { events, done, close: () => abort.abort() };
   }
 
+  // 【補足】準備: 一時ルートにワークスペース・HOME・ランタイムを作り、フォルダー信頼を有効化した設定を置いて
+  // mock ACP 子プロセス（プロンプトごとに 5 秒待つ＝ターン途中にメッセージを差し込める）で daemon を起動する。
+  // capabilities に workspace_input_history 機能があることを確認し、ワークスペースを信頼済みにする。
+  // 最後に、ビルド済みの本番モジュール（dist の workspace-input-history.js）を別プロセスで呼んで、
+  // shell / prompt の履歴ファイルの実パスを求める（テスト側で推測せず本番のパス解決を使うため）。
   beforeAll(async () => {
     root = await fs.realpath(
       await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-input-history-real-')),
@@ -219,6 +256,14 @@ describe.skipIf(SKIP)('daemon workspace input history', () => {
     if (root) await fs.rm(root, { recursive: true, force: true });
   });
 
+  // 【補足】検証の流れ:
+  // 1. desktop-client としてセッションを作成・ロードし、mobile-client として SSE を購読する。
+  // 2. desktop がプロンプトを送信（_meta の qwen.submittedPrompt が履歴に残る「ユーザーが打った原文」）し、
+  //    ターン途中に mid-turn メッセージを追加する。mobile 側の SSE にプロンプトが流れることを確認。
+  // 3. prompt 履歴が ['explain @src/main.ts', 'mid-turn follow-up'] になることを確認。
+  // 4. TUI の実際の書き込み関数で 2 件のシェル履歴を並行追記し、さらに daemon 経由でシェルコマンドを実行。
+  //    API とディスク上のファイルの両方で、TUI の 2 件が失われず daemon の 1 件が末尾に追記されることを確認。
+  // 5. 同じワークスペースの別セッションのプロンプトも共有履歴に追記されることを確認する。
   it('records real prompt, mid-turn and shell input for another client without overwriting shell history', async () => {
     const created = await DaemonSessionClient.createOrAttach(
       new DaemonClient({ baseUrl: daemon.base, token: daemon.token }),
@@ -292,6 +337,8 @@ describe.skipIf(SKIP)('daemon workspace input history', () => {
 
     // The TUI producer has the real format and execution path, not a mock
     // write in this test, while daemon-controlled commands append in parallel.
+    // TUI 側の書き込み主体は、このテスト内のモック書き込みではなく、本物の形式と実行経路を使う。
+    // その一方で、daemon が制御するコマンドが並行して追記する。
     const childScript = `
       const { appendShellHistoryFile } = await import(${JSON.stringify(pathToFileURL(SHELL_HISTORY_SOURCE).href)});
       appendShellHistoryFile(process.argv[1], process.argv[2]);
@@ -329,6 +376,7 @@ describe.skipIf(SKIP)('daemon workspace input history', () => {
     ]);
 
     // A second session in the same workspace preserves the shared history.
+    // 同じワークスペースの 2 つ目のセッションでも、共有された履歴が保たれる。
     const second = await DaemonSessionClient.createOrAttach(
       new DaemonClient({ baseUrl: daemon.base, token: daemon.token }),
       { workspaceCwd: workspace },
@@ -348,6 +396,11 @@ describe.skipIf(SKIP)('daemon workspace input history', () => {
     });
   }, 90_000);
 
+  // 【補足】ロックを握ったまま死んだ書き込みプロセスからの回復を検証する:
+  // 1. 子プロセスで proper-lockfile（<file>.lock ディレクトリを作るプロセス間ロック）を取得し、IPC で 'locked' を通知させる。
+  // 2. その子を SIGKILL で強制終了し、ロックディレクトリが残っていることを確認する。
+  // 3. その状態で daemon に追記させると、stale 判定（10 秒）まで待つため 8 秒以上かかるが、最終的に成功し、
+  //    既存の履歴を保ったまま追記され、ロックディレクトリも片付けられることを確認する。
   it('persists a shared shell entry after a producer dies holding its lock', async () => {
     await fs.writeFile(shellFile, JSON.stringify(['from-before-crash']));
     const holder = spawn(
@@ -373,6 +426,8 @@ describe.skipIf(SKIP)('daemon workspace input history', () => {
     try {
       const errors: Buffer[] = [];
       holder.stderr?.on('data', (chunk: Buffer) => errors.push(chunk));
+      // 【補足】once(emitter, 'event') はイベントを 1 回待つ Promise を返す。ロック前に子が終了したら
+      // earlyFailure が reject し、Promise.race で即座に失敗として扱う。
       const holderExit = once(holder, 'exit');
       const earlyFailure = holderExit.then(([code, signal]) => {
         throw new Error(
@@ -403,6 +458,14 @@ describe.skipIf(SKIP)('daemon workspace input history', () => {
     }
   }, 60_000);
 
+  // 【補足】API 契約の網羅的な検証:
+  // - 認証なしは 401。
+  // - 直前と同じ内容の追記は重複として無視され、revision も変わらない。
+  // - If-None-Match に "v1:<revision>" を送ると、未変更なら 304、変更後は 200（ETag による条件付き GET）。
+  // - 不正な kind / 上限超えの limit / 空白だけの entry は 400。未知のワークスペース ID も 400。
+  // - 未信頼の追加ワークスペースは 403。信頼付与後は書き込めるが、プライマリの履歴とは分離されている。
+  // - 履歴ファイルが壊れている（JSON として不正）ときの追記は 500 になり、破損ファイルを上書きしない（データ保護）。
+  // - プライマリの履歴ファイルはこのテストの隔離ルート配下にある（ホストの実ファイルを汚さない）。
   it('enforces auth, workspace ownership and trust, bounded validation, and cache contracts', async () => {
     const unauthenticated = await fetch(
       `${daemon.base}/workspace/input-history?kind=prompt`,
@@ -491,6 +554,8 @@ describe.skipIf(SKIP)('daemon workspace input history', () => {
 
     // The secondary append must leave the real primary file untouched, and
     // the primary file itself must live under this test's isolated root.
+    // 追加ワークスペースへの追記は実際のプライマリのファイルに一切触れてはならず、
+    // プライマリのファイル自体もこのテストの隔離されたルート配下に存在しなければならない。
     expect((await get()).entries).toContain('local slash /recap');
     await expect(fs.readFile(promptFile, 'utf8')).resolves.toBe(
       primaryBeforeSecondary,
@@ -499,6 +564,10 @@ describe.skipIf(SKIP)('daemon workspace input history', () => {
   }, 60_000);
 });
 
+// 【補足】2 つ目の describe: プライマリと追加ワークスペースがそれぞれ .qwen/settings.json の
+// advanced.runtimeOutputDir で別々のランタイム出力先を持つとき、追加ワークスペースの入力履歴は
+// そのワークスペース自身の出力先にだけ書かれ、HOME やプライマリの出力先には漏れないことを検証する。
+// あわせて CORS（--allow-origin で許可したオリジンからのプリフライトと ETag 付き条件付き GET）も確認する。
 describe.skipIf(process.platform === 'win32')(
   'qwen serve per-workspace input history runtime roots',
   () => {
@@ -562,6 +631,8 @@ describe.skipIf(process.platform === 'win32')(
           QWEN_HOME: home,
           // Do not set QWEN_RUNTIME_DIR: it would override both workspaces'
           // independently configured advanced.runtimeOutputDir values.
+          // QWEN_RUNTIME_DIR は設定しないこと: 設定すると、両ワークスペースで個別に設定した
+          // advanced.runtimeOutputDir の値を両方とも上書きしてしまう。
           QWEN_CLI_ENTRY: MOCK_CHILD,
           MOCK_ACP_PROMPT_DELAY_MS: '5000',
           QWEN_CODE_TRUSTED_FOLDERS_PATH: path.join(
@@ -588,6 +659,10 @@ describe.skipIf(process.platform === 'win32')(
       await fs.rm(root, { recursive: true, force: true });
     });
 
+    // 【補足】追加ワークスペースでセッションを作り、suppressInputHistory: true のプロンプト（ホストが合成したコマンド扱い）は
+    // 記録されず、通常プロンプト・mid-turn メッセージ・シェルコマンドは記録されることを確認する。
+    // Storage（packages/core の config/storage）で求めた追加ワークスペースの出力先に input_history.json と
+    // シェル履歴ファイルがあり、HOME / プライマリの出力先には存在しない（ENOENT）ことを確認する。
     it('records prompt, mid-turn and shell input only in the secondary runtime root', async () => {
       const capabilities = await daemon!.client.capabilities();
       const secondaryId = capabilities.workspaces?.find(
@@ -643,6 +718,8 @@ describe.skipIf(process.platform === 'win32')(
         JSON.parse(await fs.readFile(storage.getHistoryFilePath(), 'utf8')),
       ).toEqual(['printf secondary-shell']);
 
+      // 【補足】CORS の検証: OPTIONS プリフライトが 204 で許可オリジンと If-None-Match ヘッダーを許可し、
+      // 実リクエストで得た ETag を If-None-Match に付けると 304（未変更）になることを確認する。
       const allowedOrigin = 'https://input-history.test';
       const preflight = await fetch(`${daemon!.base}/workspace/input-history`, {
         method: 'OPTIONS',

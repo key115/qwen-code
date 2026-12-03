@@ -8,6 +8,14 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: Ink インスタンス（ink.tsx の Ink クラス）を作成・取得して React ツリーを描画する
+// 低レベルの入口 API を定義する。
+// - renderSync(): 同期的にマウントして Instance を返す。render.ts の render()（GMN 互換アダプター）と
+//   ui/utils/staticRender.tsx から呼ばれる。
+// - wrappedRender()（default エクスポート）/ createRoot(): マイクロタスク 1 つ分遅らせてから作る非同期版。
+//   createRoot は index.ts から公開されるが、現時点の UI コードからの直接利用は見当たらない。
+// - instances.ts の Map<stdout, Ink> で「同じ stdout には同じ Ink インスタンス」を保証する（シングルトン管理）。
+
 import type { ReactNode } from 'react';
 import { logForDebugging } from './stubs/debug.js';
 import { Stream } from 'stream';
@@ -64,6 +72,8 @@ export type RenderOptions = {
   onFrame?: (event: FrameEvent) => void;
 };
 
+// 【補足】`Ink['render']` はインデックスアクセス型で、「Ink クラスの render メソッドの型」をそのまま取り出す。
+// メソッドのシグネチャを二重に書かずに済む（Java には直接対応する構文がない）。
 export type Instance = {
   /**
    * Replace previous root node with a new one or update props of the current root node.
@@ -104,6 +114,8 @@ export const renderSync = (
   node: ReactNode,
   options?: NodeJS.WriteStream | RenderOptions,
 ): Instance => {
+  // 【補足】既定値を先に並べ、`...opts`（スプレッド構文）で利用側の指定を後から上書きする。
+  // 注意: opts に `stdout: undefined` のように明示的な undefined があると既定値も undefined で上書きされる。
   const opts = getOptions(options);
   const inkOptions: InkOptions = {
     stdout: process.stdout,
@@ -133,6 +145,9 @@ export const renderSync = (
 
   instance.render(node);
 
+  // 【補足】Ink のメソッドを関数として直接渡している（rerender / waitUntilExit）。JavaScript では通常
+  // メソッドを取り出すと this が外れるが、ink.tsx のコンストラクターが autoBind(this) で全メソッドを
+  // インスタンスに束縛済みなので、このまま呼んでも正しく動く。
   return {
     rerender: instance.render,
     unmount() {
@@ -201,6 +216,8 @@ export async function createRoot({
   };
 }
 
+// 【補足】第 2 引数の互換処理。npm 版 Ink は render(node, stdout) のようにストリームを直接渡す書き方も
+// 受け付けるため、Stream のインスタンスなら { stdout, stdin } の形に変換する。
 const getOptions = (
   stdout: NodeJS.WriteStream | RenderOptions | undefined = {},
 ): RenderOptions => {
@@ -214,6 +231,8 @@ const getOptions = (
   return stdout;
 };
 
+// 【補足】stdout をキーに既存インスタンスを探し、なければ createInstance() で作って登録する（遅延生成）。
+// 同じ stdout に 2 回 render() しても Ink が 2 つ作られず、同じインスタンスで再描画される。
 const getInstance = (
   stdout: NodeJS.WriteStream,
   createInstance: () => Ink,

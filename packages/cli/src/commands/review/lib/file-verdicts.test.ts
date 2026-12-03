@@ -13,6 +13,15 @@
 // 内容による識別は Git 自身の働きであり、リベース前後でファイルの組が同じなら判定を引き継げるという性質は実際のオブジェクトIDで確かめてこそ意味がある。
 // 解析側はモデルが採用したキャッシュを信頼せず、不正なマップには例外を出さず null を返す。
 
+// 【補足】このファイルの役割: file-verdicts.ts（ファイルごとの「レビュー済み判定」を、コミット SHA ではなく
+// Git ツリーエントリ `<mode> <oid>` のベース側・head 側の組で記録し、リベース後も引き継げるようにする仕組み）のテスト。
+// 主な検証対象:
+//   - blobsAt / blobPairs: 実際の一時 Git リポジトリでツリーエントリを列挙する（モード・.gitattributes・
+//     作業ディレクトリ非依存・不正な ref・__proto__ という名前・200 件超・コロン付き名・U+FFFD を含む名前）
+//   - readFileVerdicts: キャッシュから読み戻したマップを検証し、不正なら null（例外にしない）
+//   - changedPairs: 前回の記録と現在の組を比べ、判定を引き継げないファイルを列挙する（迷ったら変更扱い＝fail closed）
+// 生成側の本番呼び出し元は packages/cli/src/commands/review/fetch-pr.ts（blobPairs() の結果をキャッシュ候補に書き出す）。
+
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import {
@@ -34,6 +43,8 @@ import {
 import { UNHASHABLE } from './local-anchor.js';
 import { isolateHostGitConfig } from './test-utils.js';
 
+// 【補足】各テストで作り直す一時リポジトリのパス、元の作業ディレクトリ、ホストの Git 設定を隔離するハンドル。
+// `ReturnType<typeof isolateHostGitConfig>` は「関数の戻り値の型」を取り出す TypeScript の型演算（Java にはない書き方）。
 let repo: string;
 let cwd: string;
 let gitIsolation: ReturnType<typeof isolateHostGitConfig>;
@@ -48,6 +59,10 @@ function write(rel: string, content: string): void {
   writeFileSync(abs, content);
 }
 
+// 【補足】毎回まっさらな Git リポジトリを一時ディレクトリに作り、そこへ chdir する。
+// isolateHostGitConfig()（test-utils.ts）でホストの ~/.gitconfig（gpgsign やフック等）の影響を遮断し、
+// 署名なしでコミットできるよう設定する。realpathSync は macOS の /tmp シンボリックリンク等で
+// Git が返すパスと比較がずれないようにするため。
 beforeEach(() => {
   repo = realpathSync(mkdtempSync(join(tmpdir(), 'review-fv-')));
   cwd = process.cwd();
@@ -65,7 +80,10 @@ afterEach(() => {
   gitIsolation.dispose();
 });
 
+// 【補足】ツリーエントリの列挙そのものの正しさを、実際の Git で検証するグループ。
+// 末尾の `!` は TypeScript の非 null アサーション（null でないと宣言して型から null を外す。実行時の検査はしない）。
 describe('blobsAt / blobPairs', () => {
+  // 【補足】存在するパスは "100644 <oid>" 形式、存在しないパスは NO_BLOB（'absent'）になることを確認する。
   it('lists mode+oid identities at a ref, absent paths as NO_BLOB', () => {
     write('a.ts', 'A\n');
     write('dir/b.ts', 'B\n');
@@ -155,6 +173,7 @@ describe('blobsAt / blobPairs', () => {
     });
   });
 
+  // 【補足】process.cwd() がサブディレクトリでも、リポジトリのルート基準で同じ結果になることを確認する。
   it('is cwd-independent: identical listings from the root and a subdirectory', () => {
     write('pkg/deep/a.ts', 'A\n');
     git('add', '-A');
@@ -173,6 +192,7 @@ describe('blobsAt / blobPairs', () => {
     }
   });
 
+  // 【補足】ref が不正なとき「全部不在」ではなく null（使用不可）を返すこと。全部不在だと差分全体を新規扱いする等の誤判定につながるため。
   it('returns null — unusable, not "everything absent" — on a bad ref, and on ONE bad side of a pair', () => {
     write('a.ts', 'A\n');
     git('add', '-A');
@@ -183,6 +203,7 @@ describe('blobsAt / blobPairs', () => {
     expect(blobPairs(repo, sha, 'deadbeef', ['a.ts'])).toBeNull();
   });
 
+  // 【補足】この仕組みの核心: commit --amend で SHA が変わっても、内容が同じなら組が一致し判定を引き継げることを確認する。
   it('pairs survive a history rewrite that preserves content', () => {
     write('a.ts', 'A\n');
     git('add', '-A');
@@ -223,6 +244,7 @@ describe('blobsAt / blobPairs', () => {
     );
   });
 
+  // 【補足】blobsAt() は 200 パスごとに git ls-tree を分けて実行するので、その境界を超える 201 件でも全件が対応付くことを確認する。
   it('a batch past 200 paths still maps every file', () => {
     const many: string[] = [];
     for (let i = 0; i < 201; i++) {
@@ -280,6 +302,7 @@ describe('blobsAt — decode aliasing', () => {
   );
 });
 
+// 【補足】キャッシュ（信頼できない入力）から読んだ値の検証。正しい形は往復で同じ値になり、欠損・型違い・null は null を返す。
 describe('readFileVerdicts', () => {
   it('round-trips a valid map and rejects every malformation', () => {
     const good = { 'a.ts': { base: 'b1', head: 'h1' } };
@@ -296,6 +319,7 @@ describe('readFileVerdicts', () => {
   });
 });
 
+// 【補足】記録済みの組と現在の組を比較し、判定を引き継げない（再レビューが必要な）パスだけを返すことを検証する。
 describe('changedPairs', () => {
   const recorded = {
     'same.ts': { base: 'b1', head: 'h1' },
@@ -330,6 +354,7 @@ describe('changedPairs', () => {
     expect(changedPairs(rec, cur, ['added.ts'])).toEqual(['added.ts']);
   });
 
+  // 【補足】削除（ベースに blob、head に不在）は同じ組なら引き継げる。引き継がないのはベース側が不在の場合だけ。
   it('an identical DELETION pair (blob, NO_BLOB) transfers — only absent-BASE never does', () => {
     const rec = { 'gone.ts': { base: '100644 b1', head: NO_BLOB } };
     const cur = { 'gone.ts': { base: '100644 b1', head: NO_BLOB } };
@@ -352,6 +377,7 @@ describe('changedPairs', () => {
     expect(changedPairs(cur, rec, ['a.ts'])).toEqual(['a.ts']);
   });
 
+  // 【補足】JSON.parse は __proto__ を通常のキーとして作るので、比較側でもプロトタイプ汚染にならず普通のキーとして扱えることを確認する。
   it('a path named __proto__ compares as an ordinary key', () => {
     const rec = JSON.parse(
       '{"__proto__": {"base": "b1", "head": "h1"}}',
@@ -359,6 +385,7 @@ describe('changedPairs', () => {
     expect(changedPairs(rec, {}, ['__proto__'])).toEqual(['__proto__']);
   });
 });
+// 【補足】blob が同じでも、未追跡の .gitattributes によって git diff の表示が変わるなら記録も変わる（attrs 成分）ことを検証する。
 describe('blobPairs — the rendering the reviewer actually gets', () => {
   it('moves when an UNTRACKED .gitattributes changes how git renders', () => {
     // The two blobs answer "did the content move". They cannot answer "would
@@ -392,6 +419,8 @@ describe('blobPairs — the rendering the reviewer actually gets', () => {
     expect(changedPairs(withAttr, withoutAttr, ['x.txt'])).toContain('x.txt');
   });
 });
+// 【補足】attrs 成分がキャッシュの往復で失われないこと、および取得失敗（'unanswered'）や UNHASHABLE は
+// 自分自身とも一致しない扱い（fail closed）になることを検証する。
 describe('the attrs component survives the cache, and fails closed', () => {
   it('round-trips through readFileVerdicts, so a verdict can transfer', () => {
     // The validated reader rebuilt each pair as `{base, head}` and dropped

@@ -8,6 +8,14 @@
  * See packages/cli/src/ink/LICENSE for the full MIT text.
  */
 
+// 【補足】このファイルの役割: DOM ツリー（Yoga レイアウト計算済み）を画面バッファー（Screen）に描き、
+// 1 枚の Frame を作る「レンダラー」関数を生成する。描画パイプラインの第 1 段階。
+// - ink.tsx のコンストラクターで createRenderer(rootNode, stylePool) が 1 度呼ばれ、
+//   onRender() のたびに返された関数 `this.renderer({...})` が実行される。
+// - 実際のノード走査は render-node-to-output.ts の renderNodeToOutput() が行い、Output に書き込む。
+// - 作られた Frame は log-update.ts で前フレームと比較され、差分だけが端末へ送られる。
+// 【補足】blit（ブリット）とは、変化のない領域を前フレームの画面バッファーからそのままコピーする最適化のこと。
+
 import { logForDebugging } from './stubs/debug.js';
 import { type DOMElement, markDirty } from './dom.js';
 import type { Frame } from './frame.js';
@@ -39,8 +47,13 @@ export type RenderOptions = {
   prevFrameContaminated: boolean;
 };
 
+// 【補足】関数型の別名。Java なら関数型インターフェース（Function<RenderOptions, Frame>）に相当する。
 export type Renderer = (options: RenderOptions) => Frame;
 
+// 【補足】クロージャーで output（前回の Output）を保持したレンダラー関数を返すファクトリー。
+// 処理の流れ: ① Yoga の寸法を検証（不正なら空フレーム）→ ② 画面高さを決定（代替画面なら端末行数に固定）
+// → ③ Output を再利用・リセット → ④ renderNodeToOutput() で描画（条件付きで前画面から blit）
+// → ⑤ 続きのスクロールがあれば dirty を付け直す → ⑥ Frame を組み立てて返す。
 export default function createRenderer(
   node: DOMElement,
   stylePool: StylePool,
@@ -126,6 +139,8 @@ export default function createRenderer(
         { level: 'warn' },
       );
     }
+    // 【補足】背面バッファー（backFrame の screen）を描画先として使い回し、毎フレームの確保を避ける
+    // （ダブルバッファー方式。ink.tsx が描画後に frontFrame と backFrame を入れ替える）。
     const screen =
       backScreen ??
       createScreen(width, height, stylePool, charPool, hyperlinkPool);
@@ -135,6 +150,8 @@ export default function createRenderer(
       output = new Output({ width, height, stylePool, screen });
     }
 
+    // 【補足】render-node-to-output.ts がモジュールレベル変数に記録する「フレーム単位の情報」を初期化する。
+    // 描画中に再設定され、下の getScrollHint() / getScrollDrainNode() で読み出される。
     resetLayoutShifted();
     resetScrollHint();
     resetScrollDrainNode();

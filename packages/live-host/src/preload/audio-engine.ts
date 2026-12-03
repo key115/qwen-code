@@ -1,3 +1,12 @@
+// 【補足】このファイルの役割: Qwen Live ホスト（Electron アプリ）のオーバーレイウィンドウの preload で動く
+// 音声エンジン HostAudioEngine。Web Audio API を使って次の 3 つを担当する。
+// 1. マイク入力のキャプチャ: getUserMedia → AudioWorklet（resources/audio-input-worklet.js）で 16kHz PCM16 化
+//    → IPC 'live:audio:input' でメインプロセスへ送る（メインがデーモン経由で音声モデルに送信）
+// 2. 応答音声の再生: メインから 'live:audio:play' で届く 24kHz PCM16 フレームを AudioBufferSourceNode で連結再生
+// 3. 自己診断（self-check）: 入出力デバイスが使えるかを調べ 'live:audio:self-check' で報告
+// 生成・IPC の配線は src/preload/index.ts。メイン側の受信は src/main/index.ts の ipcMain.on('live:audio:*')。
+// 【補足】preload はレンダラープロセス内で動くため navigator.mediaDevices / AudioContext / localStorage が使え、
+// かつ ipcRenderer でメインプロセスと通信できる。
 import { ipcRenderer } from 'electron';
 import { liveMessage } from '@qwen-code/qwen-live/i18n';
 import { HostAudioLifecycle } from './audio-lifecycle.ts';
@@ -16,9 +25,12 @@ import { StreamingOutputResampler } from './audio-output-resampler.ts';
 import type { AudioInputDevice } from '../shared/host-api.ts';
 import type { PlaybackIdentity } from '../shared/protocol.ts';
 
+// 【補足】OUTPUT_SAMPLE_RATE: デーモンから届く応答音声 PCM のサンプルレート（24kHz）。
+// MICROPHONE_DEVICE_STORAGE_KEY: ユーザーが設定画面で選んだマイクのデバイス ID を保存する localStorage キー。
 const OUTPUT_SAMPLE_RATE = 24_000;
 const MICROPHONE_DEVICE_STORAGE_KEY = 'qwen-live-microphone-input-device-id';
 
+// 【補足】自己診断結果。'live:audio:self-check' でメインへ送られ、UI の権限・セルフチェック表示に使われる。
 type AudioSelfCheck = {
   audioInput: boolean;
   audioOutput: boolean;
@@ -26,21 +38,31 @@ type AudioSelfCheck = {
   outputError?: string;
 };
 
+// 【補足】診断イベントの詳細情報。Readonly<Record<...>> は「キーが文字列・値がプリミティブの読み取り専用マップ」型。
+// 診断が有効なときだけ src/preload/index.ts が 'live:audio:diagnostic' でメインへ送る。
 type AudioDiagnosticDetails = Readonly<
   Record<string, string | number | boolean | undefined>
 >;
 
+// 【補足】errorCode: DOMException（NotAllowedError 等）は name を、それ以外は汎用コードを返す。
 function errorCode(error: unknown): string {
   if (error instanceof DOMException && error.name) return error.name;
   return 'audio_unavailable';
 }
 
+// 【補足】音声エンジン本体。状態は大きく「キャプチャ（capture*）」「出力（output*）」「サービス全体」に分かれる。
+// 多くの非同期処理で「世代（generation）」番号を使い、await の間に状態が変わったら古い処理を捨てる
+// （captureGeneration / outputGeneration / selfCheckGeneration、および HostAudioLifecycle の世代）。
 export class HostAudioEngine {
+  // 【補足】キャプチャ用の Web Audio グラフ: captureStream（マイク）→ captureSource → captureNode（AudioWorklet）
+  // → MediaStreamDestination（captureOutputStream）。
   private captureContext: AudioContext | undefined;
   private captureStream: MediaStream | undefined;
   private captureOutputStream: MediaStream | undefined;
   private captureSource: MediaStreamAudioSourceNode | undefined;
   private captureNode: AudioWorkletNode | undefined;
+  // 【補足】出力側: outputSources は再生中/予約済みのノード、outputCursor は次フレームの開始予定時刻（秒）、
+  // outputQueue は play/finish を直列化する Promise チェーン、outputResamplers は応答ごとのリサンプラー。
   private outputContext: AudioContext | undefined;
   private outputSources = new Set<AudioBufferSourceNode>();
   private outputCursor = 0;
@@ -51,6 +73,8 @@ export class HostAudioEngine {
     string,
     StreamingOutputResampler
   >();
+  // 【補足】captureEpoch: メインから指定されたキャプチャの世代番号（会話/接続ごと）。送信 PCM に付けて
+  // メイン側で古いエポックのフレームを捨てられるようにする。serviceActive: initialize〜dispose の間 true。
   private outputEndMarkerMode = false;
   private outputMuted = false;
   private captureRequested = false;
@@ -64,6 +88,9 @@ export class HostAudioEngine {
   private firstCaptureFrameEpoch: number | undefined;
   private readonly lifecycle = new HostAudioLifecycle();
 
+  // 【補足】コンストラクタ引数に private readonly を付けると、その場でフィールド宣言と代入を兼ねる
+  // （TypeScript のパラメータプロパティ。Java ならフィールド＋代入を別に書く部分）。
+  // コールバックは src/preload/index.ts で IPC 送信や入力レベル購読者への配信に接続される。
   constructor(
     private readonly onInputLevel: (level: number) => void = () => {},
     private readonly onDiagnostic: (
@@ -78,6 +105,9 @@ export class HostAudioEngine {
     ) => void = () => {},
   ) {}
 
+  // 【補足】OS のオーディオデバイス構成が変わった（'devicechange'）ときのハンドラー。
+  // 録音中なら入力ストリームだけ差し替え、録音していなければ自己診断をやり直す。
+  // アロー関数のフィールドにしているのは this を固定し、add/removeEventListener で同じ参照を使うため。
   private readonly handleDeviceChange = (): void => {
     if (this.captureRequested && this.captureContext && this.captureNode) {
       void this.lifecycle
@@ -90,6 +120,8 @@ export class HostAudioEngine {
     }
   };
 
+  // 【補足】メインからの 'live:audio:initialize'（マイク権限の有無付き）で呼ばれる。新しい世代として
+  // サービスを有効化し、デバイス変更の監視を始め、自己診断を実行する。
   initialize(microphoneAllowed: boolean): Promise<void> {
     return this.lifecycle.activate(async () => {
       this.serviceActive = true;
@@ -99,6 +131,8 @@ export class HostAudioEngine {
     });
   }
 
+  // 【補足】設定パネル（src/renderer/settings-panel.ts）のマイク選択肢を返す。'default' という仮想デバイスと
+  // ID 空（権限未許可時）は除外し、ラベルが取れなければ「デバイス N」相当の多言語文言で補う。
   async listInputDevices(): Promise<AudioInputDevice[]> {
     const selectedDeviceId = this.selectedInputDeviceId();
     const devices = await navigator.mediaDevices.enumerateDevices();
@@ -118,6 +152,7 @@ export class HostAudioEngine {
       }));
   }
 
+  // 【補足】選択マイクを localStorage に保存（undefined なら既定に戻す）し、録音中なら入力を差し替える。
   setInputDevice(deviceId?: string): Promise<void> {
     if (deviceId) localStorage.setItem(MICROPHONE_DEVICE_STORAGE_KEY, deviceId);
     else localStorage.removeItem(MICROPHONE_DEVICE_STORAGE_KEY);
@@ -128,6 +163,11 @@ export class HostAudioEngine {
     return this.lifecycle.runIfCurrent(() => this.recheckCurrent(reason));
   }
 
+  // 【補足】自己診断のやり直し。手順:
+  // 1. キャプチャ要求を解除し、まず「入出力とも不可（理由 reason）」を即座に報告する（UI を一旦未確認状態にする）
+  // 2. AudioContext をすべて閉じてリセット
+  // 3. runSelfCheck() で改めて入出力を確認して報告
+  // 各 await の後で selfCheckGeneration を比べ、新しい再チェックや dispose が割り込んだら中断する。
   private async recheckCurrent(reason: string): Promise<void> {
     if (!this.serviceActive) return;
     const generation = ++this.selfCheckGeneration;
@@ -145,6 +185,8 @@ export class HostAudioEngine {
     await this.runSelfCheck(generation);
   }
 
+  // 【補足】出力（AudioContext の有無）と、マイク権限があれば入力（audioinput デバイスの有無）を確認する。
+  // 実際にマイクを開くわけではなく、存在確認のみ。
   private async runSelfCheck(generation: number): Promise<void> {
     const result: AudioSelfCheck = {
       audioInput: false,
@@ -170,6 +212,8 @@ export class HostAudioEngine {
     }
   }
 
+  // 【補足】メインからの 'live:audio:set-capture' で呼ばれ、録音の開始/停止・ミュートを切り替える。
+  // 成功すると src/preload/index.ts が 'live:audio:capture-ready' を、失敗すると 'live:audio:capture-error' を送る。
   setCapture(enabled: boolean, muted: boolean, epoch?: number): Promise<void> {
     return this.lifecycle.runIfCurrent(() =>
       this.setCaptureCurrent(enabled, muted, epoch),
@@ -189,6 +233,9 @@ export class HostAudioEngine {
     ) {
       throw new Error('audio_epoch_unavailable');
     }
+    // 【補足】録音有効時はエポック必須（非負の安全な整数）。エポックが変わったら（新しい会話等）、
+    // 既存キャプチャを止めて作り直し、古いエポックのグラフからの送信が混ざらないようにする。
+    // 無効化またはミュート時は入力レベル表示を 0 にしてキャプチャを完全停止する（マイク使用表示も消える）。
     const epochChanged = this.captureEpoch !== epoch;
     this.captureRequested = enabled;
     this.inputMuted = muted;
@@ -219,11 +266,15 @@ export class HostAudioEngine {
     });
   }
 
+  // 【補足】スピーカーミュート。ミュート時は再生中・予約済みの音声もすべて破棄する。
   setOutputMuted(muted: boolean): void {
     this.outputMuted = muted;
     if (muted) this.clearOutput();
   }
 
+  // 【補足】デーモンが応答音声の終端マーカー（outputAudioEndMarkerV1）に対応しているかを
+  // src/main/index.ts の syncOutputAudioEndMarkerMode() が通知してくる。モードが変わったら出力をリセットする。
+  // 有効時はリサンプラーで連続変換＋終端で完了判定、無効時はフレームごとに 24kHz の AudioBuffer を再生する。
   setOutputEndMarkerMode(enabled: boolean): void {
     const next = enabled === true;
     if (next === this.outputEndMarkerMode) return;
@@ -233,6 +284,9 @@ export class HostAudioEngine {
     this.onDiagnostic('output_end_marker_mode_changed', { enabled: next });
   }
 
+  // 【補足】応答音声フレーム（PCM16 リトルエンディアン）の再生要求。'live:audio:play' から呼ばれる。
+  // サービス停止中・ミュート中・空や奇数バイト（16bit で割り切れない）・不正な識別子のフレームは診断を残して捨てる。
+  // 呼び出し時点の outputGeneration を捕捉してキューに積み、実行時に clearOutput() 済みなら破棄する。
   play(frame: Uint8Array, identity: PlaybackIdentity): Promise<void> {
     if (
       !this.serviceActive ||
@@ -260,6 +314,10 @@ export class HostAudioEngine {
     );
   }
 
+  // 【補足】応答音声の終端マーカー（'live:audio:output-finished'）の処理。終端マーカーモード時のみ有効。
+  // 1. その応答のリサンプラーに残っている末尾サンプル（tail）を吐き出して再生予約する
+  // 2. OutputPlaybackTracker.finish() で終端受信を記録し、全フレーム再生済みなら完了を通知する
+  // play() と同じ outputQueue で直列化されるので、先に届いたフレームの処理より後に実行される。
   finishOutputAudio(identity: PlaybackIdentity): Promise<void> {
     const playbackIdentity = { ...identity };
     const generation = this.outputGeneration;
@@ -326,12 +384,20 @@ export class HostAudioEngine {
     });
   }
 
+  // 【補足】出力処理を順番に実行するための Promise チェーン。前の失敗はチェーン継続のため握りつぶすが、
+  // 戻り値 result は呼び出し元（src/preload/index.ts の .catch）にエラーを伝える。
   private enqueueOutput(operation: () => Promise<void> | void): Promise<void> {
     const result = this.outputQueue.catch(() => undefined).then(operation);
     this.outputQueue = result.catch(() => undefined);
     return result;
   }
 
+  // 【補足】キューから実行される 1 フレーム分の再生処理。手順:
+  // 1. 世代・状態チェック（AudioContext 準備の await 前後で 2 回）
+  // 2. OutputPlaybackTracker.beginFrame() で受付判定（完了済み応答の遅延フレームは拒否）
+  // 3. Int16 → Float32（-1.0〜1.0）へ変換しつつ、診断用に peak / RMS / ゼロ交差数を計算
+  // 4. 終端マーカーモードならリサンプラーで出力デバイスのレートへ変換
+  // 5. scheduleOutput() で AudioBufferSourceNode を作り再生予約
   private async playCurrent(
     frame: Uint8Array,
     playbackIdentity: PlaybackIdentity,
@@ -402,6 +468,8 @@ export class HostAudioEngine {
       let outputSamples: Float32Array = channel;
       let sampleRate = OUTPUT_SAMPLE_RATE;
       // Legacy peers cannot mark the end, so retain their per-frame drain path.
+      // 旧来の相手（デーモン）は終端をマークできないため、フレームごとに出し切る従来の経路を残す。
+      // 【補足】非マーカーモードでは 24kHz の AudioBuffer をそのまま作り、ブラウザ側に変換を任せる。
       if (this.outputEndMarkerMode) {
         const key = this.outputKey(playbackIdentity);
         let resampler = this.outputResamplers.get(key);
@@ -429,6 +497,7 @@ export class HostAudioEngine {
         },
       );
     } catch (error) {
+      // 【補足】途中で clearOutput() された（世代が変わった）ための失敗なら無視。それ以外は出力を破棄して投げ直す。
       if (generation !== this.outputGeneration) {
         this.onDiagnostic('output_frame_stale', {
           bytes: frame.byteLength,
@@ -447,6 +516,9 @@ export class HostAudioEngine {
     return `${identity.epoch}:${identity.outputId}`;
   }
 
+  // 【補足】サンプル列を AudioBuffer に詰め、outputCursor の直後に隙間なく再生予約する。
+  // サンプルが 0 個（リサンプラーがまだ出力を確定できない等）なら、フレームの受付だけ終わらせる。
+  // 応答の最初のフレームなら onPlaybackStarted、ノード再生終了で応答全体が終われば onPlaybackCompleted を呼ぶ。
   private scheduleOutput(
     context: AudioContext,
     samples: Float32Array,
@@ -511,6 +583,9 @@ export class HostAudioEngine {
     });
   }
 
+  // 【補足】出力を即座に全停止して状態を破棄する（割り込み・ミュート・エラー時）。世代を進めることで
+  // キュー内の未実行フレームも実行時に破棄される。AudioContext も閉じ、次回再生時に作り直す。
+  // メインからの 'live:audio:clear'（ユーザーの割り込み発話など）でも呼ばれる。
   clearOutput(): void {
     this.onDiagnostic('output_clear', {
       generation: this.outputGeneration,
@@ -527,6 +602,7 @@ export class HostAudioEngine {
         source.stop();
       } catch {
         // A source that ended between iteration and stop is already clear.
+        // 反復中から stop までの間に再生が終わったソースは、すでに片付いているので無視してよい。
       }
     }
     this.outputSources.clear();
@@ -536,6 +612,8 @@ export class HostAudioEngine {
     void context?.close().catch(() => undefined);
   }
 
+  // 【補足】サービス停止（'live:audio:deactivate' やウィンドウ破棄時）。状態フラグの解除と出力停止は
+  // 同期的に即実行し、キャプチャの close と AudioContext のリセットは HostAudioLifecycle のキュー最後で待つ。
   dispose(): Promise<void> {
     let captureClose = Promise.resolve();
     return this.lifecycle.deactivate(
@@ -580,6 +658,8 @@ export class HostAudioEngine {
       this.outputContext ??
       new AudioContext({
         // Keep the device clock; changing it can disrupt other apps' audio.
+        // デバイスのクロック（サンプルレート）はそのまま使う。変更すると他アプリの音声を乱すおそれがある。
+        // 【補足】そのため sampleRate を 24kHz に指定せず、必要ならリサンプラーで変換している。
         latencyHint: 'interactive',
       });
     this.outputContext = context;
@@ -597,6 +677,13 @@ export class HostAudioEngine {
     return context;
   }
 
+  // 【補足】マイクキャプチャの開始。手順:
+  // 1. マイクの MediaStream を開く（openInputStream）
+  // 2. AudioContext を作り、AudioWorklet モジュール（audio-input-worklet.js、renderer と同じディレクトリに配置）を読み込む
+  // 3. マイク → Worklet（'qwen-pcm16-input'）→ MediaStreamDestination をつなぐ
+  // 4. Worklet から port.postMessage で届く { level, pcm16 } を受け、入力レベルを UI へ、PCM を
+  //    'live:audio:input'（エポック付き）でメインへ送る
+  // 各 await の後で世代・要求状態・エポックを再確認し、途中で停止や変更があればストリームを閉じて中断する。
   private async startCapture(): Promise<void> {
     const epoch = this.captureEpoch;
     if (
@@ -687,6 +774,8 @@ export class HostAudioEngine {
     }
   }
 
+  // 【補足】キャプチャ停止。世代を進めて進行中の startCapture/refreshCaptureInput を無効化し、
+  // フィールドを先にクリアしてからノード切断・トラック停止・AudioContext の close を行う。
   private async stopCapture(): Promise<void> {
     this.captureGeneration += 1;
     this.firstCaptureFrameEpoch = undefined;
@@ -707,6 +796,8 @@ export class HostAudioEngine {
     await context?.close().catch(() => undefined);
   }
 
+  // 【補足】録音中にマイクだけを差し替える（デバイス変更・マイク選択変更時）。AudioContext と Worklet は
+  // そのまま再利用し、新しいソースを接続してから古いソースを切断するので、送信が途切れにくい。
   private async refreshCaptureInput(): Promise<void> {
     const context = this.captureContext;
     const worklet = this.captureNode;
@@ -735,6 +826,8 @@ export class HostAudioEngine {
     for (const track of previousStream?.getTracks() ?? []) track.stop();
   }
 
+  // 【補足】マイクのトラックが終了（デバイス取り外し・OS 側で無効化など）したら、そのキャプチャ世代が
+  // まだ現役の場合に限り自己診断をやり直す。
   private monitorInputTracks(stream: MediaStream, generation: number): void {
     for (const track of stream.getAudioTracks()) {
       const handleUnavailable = (): void => {
@@ -759,6 +852,10 @@ export class HostAudioEngine {
     return selected || undefined;
   }
 
+  // 【補足】マイクストリームを開く。段階的フォールバック:
+  // 1. 保存済みデバイスを exact 指定で開く（そのデバイスが無い/条件不一致なら次へ、それ以外のエラーは投げる）
+  // 2. 既定デバイスで開く
+  // 3. 既定で NotSupportedError の場合のみ、列挙で見つけた最初の実デバイスを明示指定して開く
   private async openInputStream(): Promise<MediaStream> {
     const selectedDeviceId = this.selectedInputDeviceId();
     if (selectedDeviceId) {
@@ -797,6 +894,7 @@ export class HostAudioEngine {
     }
   }
 
+  // 【補足】出力・キャプチャの両方の AudioContext を閉じる（再チェック時と dispose 時）。
   private async resetAudioContexts(): Promise<void> {
     this.clearOutput();
     await this.stopCapture();

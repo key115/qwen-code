@@ -824,12 +824,21 @@ describe('managed session authority activation fences', () => {
     await opened.release();
   });
 
+  // 【補足】activation の更新（renewal = 有効期限の延長）・解放（release）・インストール（install）が
+  // 並行に呼ばれたときの競合を検証するグループ。authority の書き込みは直列キュー（runSerial）で
+  // 1 つずつ処理されるため、「キューに入る前に読んだ状態」と「キュー内で実際にコミットする時点の
+  // 状態」がずれうる。各テストは holdCommitOf などで特定のコミットをキュー内で一時停止させ、
+  // その隙に別の操作を割り込ませて、古い前提で動いた操作が状態を壊さず「スキップ」されることを確かめる。
   describe('activation renewal', () => {
     afterEach(() => {
       // The commit gate spies on the journal handle's prototype.
+      // コミットゲートはジャーナルハンドルのプロトタイプをスパイするので、テストごとに元に戻す。
       vi.restoreAllMocks();
     });
 
+    // 【補足】更新系テスト用に authority を開く。openAuthority との違いは、偽の時計 now と
+    // リソースストア（activation のインストール本体を publish する先）を渡す点。
+    // installActivation / renewActivation は now() + leaseDurationMs を有効期限として使う。
     async function openRenewable(fixture: Fixture, now: () => number) {
       const lease = await SessionWriterLease.acquire({
         runtimeBaseDir: fixture.runtimeBaseDir,
@@ -868,6 +877,15 @@ describe('managed session authority activation fences', () => {
     // gated call still occupies it — so a later call reads the pre-commit
     // state and queues behind it. `committing` resolves once the gate holds,
     // `finish` lets the append through.
+    //
+    // 日本語
+    // `operation` のコミットをすべて直列キューの内側で止める（止められた呼び出しがキューを
+    // 占有している間に）。これにより後から来た呼び出しはコミット前の状態を読み、その後ろに並ぶ。
+    // `committing` はゲートが止めた時点で解決し、`finish` で追記を通過させる。
+    // 【補足】vi.spyOn でジャーナルハンドルの appendTransaction を差し替え、書き込むレコードに
+    // 該当 operation が含まれていれば gate（手動で解決する Promise）を待ってから本来の処理を呼ぶ。
+    // `let started!: () => void` の `!` は「後で必ず代入される」ことをコンパイラに伝える
+    // 明確な代入アサーション（definite assignment assertion）。
     function holdCommitOf(operation: string): {
       committing: Promise<void>;
       finish: () => void;
@@ -898,6 +916,8 @@ describe('managed session authority activation fences', () => {
       return { committing, finish: mayFinish };
     }
 
+    // 【補足】更新すると activationId と epoch はそのままで、有効期限（expiresAt）だけが
+    // 「更新時刻 + leaseDurationMs」に延び、renewalSeq（更新回数）が 1 ずつ増えることを確認する。
     it('extends the horizon without changing the activation identity', async () => {
       const fixture = await createFixture();
       let now = 1_000_000;
@@ -938,6 +958,9 @@ describe('managed session authority activation fences', () => {
       await opened.release();
     });
 
+    // 【補足】解放（release）のコミットをキュー内で止めている間に更新を呼ぶ。更新はキュー前では
+    // まだ active を見ているが、キュー内で解放済みと分かった時点で何もせず undefined を返す
+    // （解放済みの activation を更新で「生き返らせない」）。
     it('does not revive a released activation when a renewal commits after the release', async () => {
       const fixture = await createFixture();
       const opened = await openRenewable(fixture, () => 1_000_000);
@@ -952,6 +975,9 @@ describe('managed session authority activation fences', () => {
         // Hold the release commit inside the serial queue, so the renewal
         // below reads the still-'active' pre-commit state and queues behind
         // the release it must not outlive.
+        // 日本語
+        // 解放のコミットを直列キューの内側で止める。これにより下の更新はまだ 'active' のままの
+        // コミット前状態を読み、自分が生き延びてはならない解放の後ろに並ぶ。
         const releaseGate = holdCommitOf('releaseActivation');
         const release = authority.releaseActivation();
         await releaseGate.committing;
@@ -969,6 +995,10 @@ describe('managed session authority activation fences', () => {
       }
     });
 
+    // 【補足】act-a の解放を止めている間に、新しい act-b のインストールと act-a 前提の更新を
+    // この順でキューに並べる。解放 → act-b インストール → 更新 の順にコミットされ、更新は
+    // 「自分が見ていた activation（act-a）ではなくなった」ので何もしない。更新が解決した時点の
+    // 状態も act-b/epoch 2/active であることを stateAtRenewal で固定して確認する。
     it('skips a queued renewal when a fresh activation installs behind the release', async () => {
       const fixture = await createFixture();
       const opened = await openRenewable(fixture, () => 1_000_000);
@@ -983,6 +1013,12 @@ describe('managed session authority activation fences', () => {
         // The install queues its commit only once its body publish resolves,
         // so the renewal below must wait for that publish or it would enter
         // the serial queue ahead of the install it has to lose to.
+        // 日本語
+        // インストールは本体の publish が解決して初めてコミットをキューに入れる。そのため下の更新は
+        // その publish を待たなければならない。さもないと、負けるべきインストールより先に
+        // 直列キューへ入ってしまう。
+        // 【補足】resources.publish をスパイし、act-b のインストール本体が publish された直後
+        // （setImmediate で 1 ティック後）に installBodyVisible を解決させている。
         let installBodyPublished!: () => void;
         const installBodyVisible = new Promise<void>((resolve) => {
           installBodyPublished = resolve;
@@ -1006,6 +1042,9 @@ describe('managed session authority activation fences', () => {
         // Hold the release commit inside the serial queue, so the renewal
         // below reads the still-'active' pre-commit state and queues behind
         // the install that replaces it.
+        // 日本語
+        // 解放のコミットを直列キューの内側で止める。これにより下の更新はまだ 'active' のままの
+        // コミット前状態を読み、それを置き換えるインストールの後ろに並ぶ。
         const releaseGate = holdCommitOf('releaseActivation');
         const release = authority.releaseActivation();
         await releaseGate.committing;
@@ -1022,6 +1061,12 @@ describe('managed session authority activation fences', () => {
         // renewal from surfacing as an unhandled rejection against whatever
         // test is running when it settles — the assertion below still fails
         // on undefined, so the pin keeps its force.
+        // 日本語
+        // 後続の await より前、更新が解決した瞬間に状態を取得する: スキップは、どの実行順でも
+        // 最終的に行き着く状態だけでなく、更新が見た状態そのものを固定して検証しなければならない。
+        // 失敗側のハンドラーは、更新が reject した場合に、それが解決した時点で実行中の
+        // 別テストに対する未処理の reject（unhandled rejection）として表面化するのを防ぐ。
+        // その場合も下のアサーションは undefined で失敗するので、この固定の検証力は保たれる。
         const stateAtRenewal = renewed.then(
           () => authority.currentActivation,
           () => undefined,
@@ -1048,6 +1093,10 @@ describe('managed session authority activation fences', () => {
       }
     });
 
+    // 【補足】回復ブロック（blockRecovery = 異常検出時に Session への書き込みを止める）の永続化を
+    // 止めている間に更新を呼ぶ。更新はキュー前の recoveryBlocked 検査を通過してしまうが、
+    // キュー内でブロック済みと判明して破棄される（sequence は増えず、renewalSeq も 0 のまま）。
+    // ここではジャーナルハンドルの blockRecovery を直接差し替えてゲートにしている。
     it('drops a renewal that queued behind a recovery block', async () => {
       const fixture = await createFixture();
       const lease = await SessionWriterLease.acquire({
@@ -1064,6 +1113,9 @@ describe('managed session authority activation fences', () => {
         // Hold the block's durable write inside the serial queue, so the
         // renewal below passes the pre-queue recoveryBlocked check and queues
         // behind the block it must not outlive.
+        // 日本語
+        // ブロックの永続書き込みを直列キューの内側で止める。これにより下の更新はキュー前の
+        // recoveryBlocked 検査を通過し、自分が生き延びてはならないブロックの後ろに並ぶ。
         let blockWriteStarted!: () => void;
         const blockInFlight = new Promise<void>((resolve) => {
           blockWriteStarted = resolve;
@@ -1119,6 +1171,9 @@ describe('managed session authority activation fences', () => {
       }
     });
 
+    // 【補足】1 回目の更新のコミットを止めている間に 2 回目の更新を呼ぶ。2 回目は同じ
+    // renewalSeq（0）を前提にしているので、1 回目のコミット後には条件が合わずスキップされる。
+    // 結果としてコミットは 1 件だけ（sequence +1）、renewalSeq は 1 になる。
     it('skips a renewal that overlaps an in-flight renewal of the same horizon', async () => {
       const fixture = await createFixture();
       const lease = await SessionWriterLease.acquire({
@@ -1156,6 +1211,10 @@ describe('managed session authority activation fences', () => {
         // Hold the first renewal's commit inside the serial queue, so the
         // second renewal captures the same pre-commit renewalSeq and queues
         // behind it; the hold's renewalSeq conjunct is what drops it.
+        // 日本語
+        // 1 回目の更新のコミットを直列キューの内側で止める。これにより 2 回目の更新は同じ
+        // コミット前の renewalSeq を取得してその後ろに並ぶ。2 回目を落とすのは、キュー内の
+        // 保持条件のうち renewalSeq の一致条件である。
         let renewalCommitStarted!: () => void;
         const renewalCommitting = new Promise<void>((resolve) => {
           renewalCommitStarted = resolve;
@@ -1198,6 +1257,8 @@ describe('managed session authority activation fences', () => {
       }
     });
 
+    // 【補足】更新の場合と同様に、回復ブロックの後ろに並んだ解放も破棄されることを確認する
+    // （ブロック後は何もコミットされず、activation は active のまま残る）。
     it('drops a release that queued behind a recovery block', async () => {
       const fixture = await createFixture();
       const lease = await SessionWriterLease.acquire({
@@ -1265,6 +1326,9 @@ describe('managed session authority activation fences', () => {
       }
     });
 
+    // 【補足】後継 act-b のインストールのコミットを止めている間に、act-a 前提の解放を呼ぶ。
+    // 解放は act-b のインストールの後に処理され、もう act-a ではないのでエラーにせずスキップする
+    // （新しい activation を誤って解放しない）。
     it('skips a release that loses the serial queue to a successor install', async () => {
       const fixture = await createFixture();
       const opened = await openRenewable(fixture, () => 1_000_000);
@@ -1280,6 +1344,10 @@ describe('managed session authority activation fences', () => {
         // the release below captures act-a as its pre-queue current and
         // queues behind the install that replaces it; the release's in-queue
         // hold is what skips it instead of rejecting.
+        // 日本語
+        // 後継インストールのコミットを直列キューの内側で止める。これにより下の解放はキュー前の
+        // 現在値として act-a を取得し、それを置き換えるインストールの後ろに並ぶ。解放をエラーではなく
+        // スキップにしているのは、解放のキュー内での保持条件である。
         const installGate = holdCommitOf('installActivation');
         const installed = authority.installActivation({
           activationId: 'act-b',
@@ -1304,6 +1372,7 @@ describe('managed session authority activation fences', () => {
       }
     });
 
+    // 【補足】更新後の有効期限と renewalSeq がログから復元されることを確認する。
     it('recovers the renewed horizon from a cold reopen', async () => {
       const fixture = await createFixture();
       let now = 1_000_000;
@@ -1327,6 +1396,8 @@ describe('managed session authority activation fences', () => {
       await reopened.release();
     });
 
+    // 【補足】一度インストールした activationId は（解放後でも）再利用できない。拒否は本体の
+    // publish より前に行われる（不要なリソースを残さない）ので、publish は呼ばれず sequence も変わらない。
     it('refuses to install an activation ID the log already holds', async () => {
       const fixture = await createFixture();
       const opened = await openRenewable(fixture, () => 1_000_000);
@@ -1372,6 +1443,11 @@ describe('managed session authority activation fences', () => {
 
       // Whichever install commits first wins; the order depends on when each
       // publishes its body.
+      // 日本語
+      // どちらのインストールが先にコミットするかで勝者が決まる。順序はそれぞれが本体を
+      // publish するタイミングに依存する。
+      // 【補足】Promise.allSettled は全 Promise の成功/失敗をまとめて待つ（1 つが失敗しても中断しない）。
+      // 1 つだけ成功し、もう 1 つは「既にインストール済み」で拒否、activation.changed も 1 件のみ。
       const results = await Promise.allSettled([install(), install()]);
       expect(
         results.filter((result) => result.status === 'fulfilled'),
@@ -1394,6 +1470,7 @@ describe('managed session authority activation fences', () => {
       await opened.release();
     });
 
+    // 【補足】解放済みの activation への更新は何もせず undefined を返す（例外にはしない）。
     it('does not renew a released activation', async () => {
       const fixture = await createFixture();
       const opened = await openRenewable(fixture, () => 1_000_000);
@@ -1411,6 +1488,8 @@ describe('managed session authority activation fences', () => {
       await opened.release();
     });
 
+    // 【補足】hasSessionContent は「activation の管理記録以外の中身があるか」。インストール・解放
+    // だけでは false のままで、入力を受け付けると true になる（空 Session 判定に使われる）。
     it('counts only records beyond activation bookkeeping as session content', async () => {
       const fixture = await createFixture();
       const opened = await openRenewable(fixture, () => 1_000_000);
@@ -1428,6 +1507,7 @@ describe('managed session authority activation fences', () => {
       await opened.release();
     });
 
+    // 【補足】一度もインストールしていなければ更新は何もしない。
     it('does not renew when no activation was ever installed', async () => {
       const fixture = await createFixture();
       const opened = await openRenewable(fixture, () => 1_000_000);
@@ -1438,6 +1518,13 @@ describe('managed session authority activation fences', () => {
     });
   });
 
+  // 【補足】ツール実行の許可要求（action）のライフサイクルを検証する:
+  //   1. 要求（requestToolAction）できるのは現在の Harness だけ。未要求のものは解決できない。
+  //   2. 同じ requestId の再要求は既存の結果を返す（冪等）。
+  //   3. resolveAction の第 3 引数（承認判定コールバック）が false なら 'was not admitted' で拒否し、何も書かない。
+  //   4. 決定（decided）後は、同じ決定の再送は判定を問わず記録済みの結果を返す。
+  //   5. 決定後のキャンセルや再要求は 'already decided' で拒否。
+  //   6. 決定内容（decisionRef）はコールドリオープン後も復元される。
   it('records a tool_call request and recovers the trusted decision', async () => {
     const fixture = await createFixture();
     const opened = await withActivation(fixture);
@@ -1512,6 +1599,7 @@ describe('managed session authority activation fences', () => {
     expect(decided.state).toBe('decided');
     expect(decided.decisionRef).toEqual(ref());
     // A recorded outcome is answered without asking again.
+    // 記録済みの結果は、再度問い合わせることなくそのまま返される。
     expect(
       await opened.authority.resolveAction(
         inputCommand(fixture, {
@@ -1563,7 +1651,12 @@ describe('managed session authority activation fences', () => {
   });
 });
 
+// 【補足】ログの完全性検査: 開く（open）ときにログ全体を検証し、不整合があれば
+// 黙って修復せずに失敗する（fail closed）。壊れた履歴を前提に動くと、モデルへ渡す
+// 会話履歴やツール実行記録が誤ったものになるため。
 describe('managed session authority log integrity', () => {
+  // 【補足】最後のコミットマーカー行を削ると、マーカーの無いイベント（未コミット末尾）が残る。
+  // この状態では ManagedSessionUncommittedTailError で開けない（明示的な回復操作が必要）。
   it('blocks opening when a transaction has no commit marker', async () => {
     const fixture = await createFixture();
     const opened = await openAuthority(fixture);
@@ -1579,6 +1672,8 @@ describe('managed session authority log integrity', () => {
     );
   });
 
+  // 【補足】イベント書き込み後・マーカー書き込み前にクラッシュした状態を、リース経由で
+  // イベント 1 行だけ追記して再現する。この場合も未コミット末尾として開けない。
   it('blocks opening after a crash between the events and the marker', async () => {
     const fixture = await createFixture();
     const opened = await openAuthority(fixture);
@@ -1586,6 +1681,9 @@ describe('managed session authority log integrity', () => {
 
     // Append events the way a crashed transaction would leave them: through
     // the lease, so the transcript proof stays consistent, but with no marker.
+    // 日本語
+    // クラッシュしたトランザクションが残すのと同じ形でイベントを追記する: リース経由で書くので
+    // トランスクリプトの証明（proof）は整合したままだが、マーカーは無い。
     const lease = await SessionWriterLease.acquire({
       runtimeBaseDir: fixture.runtimeBaseDir,
       sessionId: fixture.sessionId,
@@ -1624,6 +1722,8 @@ describe('managed session authority log integrity', () => {
     );
   });
 
+  // 【補足】コミット済みイベントの内容を書き換えると、マーカーが持つ内容ダイジェストと
+  // 一致しなくなり開けない（改ざん検出）。
   it('refuses a marker whose events were altered', async () => {
     const fixture = await createFixture();
     const opened = await openAuthority(fixture);
@@ -1644,6 +1744,7 @@ describe('managed session authority log integrity', () => {
     );
   });
 
+  // 【補足】ヘッダー行を削除すると、イベントがヘッダーより前にある不正なログになり拒否される。
   it('refuses a log whose records precede the header', async () => {
     const fixture = await createFixture();
     const opened = await openAuthority(fixture);
@@ -1659,6 +1760,7 @@ describe('managed session authority log integrity', () => {
     );
   });
 
+  // 【補足】ヘッダーの sessionKey を別ワークスペースに書き換えると「別 Session のもの」として拒否。
   it('refuses a header belonging to another session', async () => {
     const fixture = await createFixture();
     const opened = await openAuthority(fixture);
@@ -1681,6 +1783,8 @@ describe('managed session authority log integrity', () => {
     );
   });
 
+  // 【補足】既に旧形式（通常のチャット）の記録があるトランスクリプトを Managed Session として
+  // 新規作成することはできない（履歴の取り込みは未対応）。
   it('refuses to adopt a transcript that already holds other records', async () => {
     const fixture = await createFixture();
     await rewrite(fixture, [
@@ -1698,6 +1802,7 @@ describe('managed session authority log integrity', () => {
     );
   });
 
+  // 【補足】空のトランスクリプトを create パラメータ無しで開こうとするとエラー（作るか開くかの曖昧さを排除）。
   it('requires creation parameters for an empty transcript', async () => {
     const fixture = await createFixture();
     await expect(openAuthority(fixture, { create: false })).rejects.toThrow(
@@ -1705,6 +1810,8 @@ describe('managed session authority log integrity', () => {
     );
   });
 
+  // 【補足】追記に 1 度失敗すると writesStopped が true になり、以後の書き込みは
+  // 'writes stopped after an earlier failure' で拒否される（ディスクとメモリの不整合を抱えたまま進まない）。
   it('stops accepting work once an append has failed', async () => {
     const fixture = await createFixture();
     const lease = await SessionWriterLease.acquire({
@@ -1729,6 +1836,8 @@ describe('managed session authority log integrity', () => {
 
     // Releasing the lease under the authority makes the next append fail for
     // real rather than through an injected stub.
+    // 日本語
+    // authority の下にあるリースを解放することで、差し込んだスタブではなく実際に次の追記を失敗させる。
     expect(authority.writesStopped).toBe(false);
     await lease.release();
     await expect(
@@ -1745,13 +1854,19 @@ describe('managed session authority log integrity', () => {
   });
 });
 
+// 【補足】直列化: 同時に呼ばれたトランザクションも 1 本の増加する sequence に並べられること、
+// イベント ID の重複が検出されることを検証する。
 describe('managed session authority serialisation', () => {
+  // 【補足】2 つの submitInput を Promise.all で同時に開始しても、sequence は 1,2 と 3,4 に
+  // 重複なく割り当てられ、ログ上も 1〜4 の順で並び、再オープン後も 4 まで復元される。
   it('serialises concurrent transactions into one increasing sequence', async () => {
     const fixture = await createFixture();
     const opened = await openAuthority(fixture);
 
     /* Started together, so neither can observe the other's committed
        sequence before choosing its own. */
+    // 日本語
+    // 同時に開始するので、どちらも自分の sequence を決める前に相手のコミット済み sequence を観測できない。
     const [first, second] = await Promise.all([
       opened.authority.submitInput(inputCommand(fixture), inputRequest),
       opened.authority.submitInput(
@@ -1779,6 +1894,8 @@ describe('managed session authority serialisation', () => {
     await reopened.release();
   });
 
+  // 【補足】イベント ID（ここでは入力 ID から導出される in-1:accepted）は、別の commandId から
+  // 再度コミットすることはできない（同じ入力の二重受付を防ぐ）。
   it('refuses to reuse an event id under a different command id', async () => {
     const fixture = await createFixture();
     const opened = await openAuthority(fixture);
@@ -1793,6 +1910,7 @@ describe('managed session authority serialisation', () => {
     expect(await readLines(fixture)).toHaveLength(5);
   });
 
+  // 【補足】1 つのトランザクション内で同じイベント ID が 2 回現れる場合も拒否される。
   it('refuses an event id repeated inside one transaction', async () => {
     const fixture = await createFixture();
     const opened = await openAuthority(fixture);
@@ -1824,7 +1942,9 @@ describe('managed session authority serialisation', () => {
   });
 });
 
+// 【補足】ログ走査の厳格さ: ヘッダー以降に未知のレコードや空行があれば開かない。
 describe('managed session authority scan strictness', () => {
+  // 【補足】ヘッダーの後に subtype を持たない通常レコード（type: 'user'）を差し込むと拒否される。
   it('refuses an unknown record after the header', async () => {
     const fixture = await createFixture();
     const opened = await openAuthority(fixture);
@@ -1850,6 +1970,7 @@ describe('managed session authority scan strictness', () => {
     );
   });
 
+  // 【補足】ログ途中の空行も破損とみなして拒否する。
   it('refuses a blank line inside the log', async () => {
     const fixture = await createFixture();
     const opened = await openAuthority(fixture);
@@ -1866,7 +1987,11 @@ describe('managed session authority scan strictness', () => {
   });
 });
 
+// 【補足】未コミット末尾の回復: LocalManagedSessionAuthority.recoverUncommittedTail() で、
+// マーカーの無い末尾を切り捨ててコミット済みの部分から再開できることを検証する。
 describe('managed session uncommitted tail recovery', () => {
+  // 【補足】入力を 1 件コミットした後、マーカー無しのイベントを 1 行追記して「破れた末尾」を作る。
+  // 戻り値はコミット済み部分のバイト数（回復時の切り詰め位置として使う）。
   async function seedTornTail(fixture: Fixture): Promise<number> {
     const opened = await openAuthority(fixture);
     await opened.authority.submitInput(inputCommand(fixture), inputRequest);
@@ -1875,6 +2000,8 @@ describe('managed session uncommitted tail recovery', () => {
 
     /* Append an event through a lease with no marker, the way a crash between
        the records and the marker would leave it. */
+    // 日本語
+    // レコードとマーカーの間でクラッシュした場合と同じように、マーカー無しのイベントをリース経由で追記する。
     const lease = await SessionWriterLease.acquire({
       runtimeBaseDir: fixture.runtimeBaseDir,
       sessionId: fixture.sessionId,
@@ -1908,6 +2035,10 @@ describe('managed session uncommitted tail recovery', () => {
     return committedBytes;
   }
 
+  // 【補足】回復の一連の流れ: (1) 通常の open は未コミット末尾で失敗 → (2) recoverUncommittedTail で
+  // 末尾を切り捨て（discardedBytes > 0）→ (3) 再度 open するとコミット済みの 2 イベントだけが見える
+  // → (4) 同じリースのまま次の入力を sequence 3 から書ける → (5) 孤立イベントはファイルから消え、
+  // 再オープン後は sequence 4 まで復元される。
   it('discards the tail and reopens on the committed prefix', async () => {
     const fixture = await createFixture();
     const committedBytes = await seedTornTail(fixture);
@@ -1953,6 +2084,9 @@ describe('managed session uncommitted tail recovery', () => {
 
     /* The writer stays usable: its pinned proof was rebuilt, so the next
        transaction continues from the recovered tail. */
+    // 日本語
+    // ライターは引き続き使える: 固定していた証明（pinned proof）が再構築されたので、
+    // 次のトランザクションは回復後の末尾から続く。
     const receipt = await authority.submitInput(
       inputCommand(fixture, { commandId: 'cmd-after-recovery' }),
       { ...inputRequest, inputId: 'in-after' },
@@ -1973,6 +2107,8 @@ describe('managed session uncommitted tail recovery', () => {
     await reopened.release();
   });
 
+  // 【補足】切り捨てたバイト列は捨てずに診断用ファイル（diagnosticPath）へ保存され、
+  // その大きさが discardedBytes と一致することを確認する（事後調査のため）。
   it('keeps the discarded bytes for diagnosis', async () => {
     const fixture = await createFixture();
     await seedTornTail(fixture);
@@ -1991,6 +2127,7 @@ describe('managed session uncommitted tail recovery', () => {
     expect(Buffer.byteLength(kept, 'utf8')).toBe(recovered.discardedBytes);
   });
 
+  // 【補足】未コミット末尾が無い健全なログに回復操作をすると拒否される（誤操作でデータを削らない）。
   it('refuses to recover a log with nothing uncommitted', async () => {
     const fixture = await createFixture();
     const opened = await openAuthority(fixture);
@@ -2011,6 +2148,7 @@ describe('managed session uncommitted tail recovery', () => {
     await lease.release();
   });
 
+  // 【補足】リースの truncateTo はファイルサイズを超える位置や負の位置を拒否し、ファイルを変更しない。
   it('refuses a truncation past the end of the transcript', async () => {
     const fixture = await createFixture();
     const opened = await openAuthority(fixture);
@@ -2030,7 +2168,13 @@ describe('managed session uncommitted tail recovery', () => {
   });
 });
 
+// 【補足】実行エンジンの所有権: トランスクリプト先頭の session_execution_engine レコードで
+// 「この Session は managed エンジンのもの」と記録し、旧形式（legacy）向けの操作
+// （fork・rename・設定ガードなど）がこの Session を触らないようにする。
 describe('managed session engine ownership', () => {
+  // 【補足】readSessionTranscriptSnapshot（../services/session-transcript-reader.ts）が
+  // engine: 'managed' を検証済みとして報告し、assertSessionExecutionEngine が legacy 前提の
+  // 操作を拒否、managed 前提の操作は許可することを確認する。
   it('records managed ownership so legacy-only operations refuse the session', async () => {
     const fixture = await createFixture();
     const opened = await openAuthority(fixture);
@@ -2049,6 +2193,9 @@ describe('managed session engine ownership', () => {
 
     /* Without this record the reader reports a verified legacy session, and
        fork, rename and the config guards would all operate on it. */
+    // 日本語
+    // このレコードが無いと、リーダーは検証済みの legacy Session と報告し、fork・rename・
+    // 設定ガードがすべてこの Session に対して動作してしまう。
     expect(() =>
       assertSessionExecutionEngine(
         snapshot?.executionEngine,
@@ -2065,6 +2212,8 @@ describe('managed session engine ownership', () => {
     ).not.toThrow();
   });
 
+  // 【補足】エンジンレコードだけ書いてヘッダーを書く前に中断した状態から、create 付きで開けば
+  // ヘッダーを書き足して作成を完了できる（エンジンレコードは重複しない）。
   it('completes a create interrupted between the engine record and the header', async () => {
     const fixture = await createFixture();
     const lease = await SessionWriterLease.acquire({
@@ -2099,7 +2248,10 @@ describe('managed session engine ownership', () => {
   });
 });
 
+// 【補足】最初のトランザクションがコミットされる前にクラッシュした場合の回復。
 describe('managed session first transaction recovery', () => {
+  // 【補足】コミット済み sequence が 0 のときに末尾を切り詰めても、ヘッダーまでは残す
+  // （エンジンレコード + ヘッダーの 2 行に戻る）。その後は sequence 1 から正常に書ける。
   it('retains the header when the first transaction never committed', async () => {
     const fixture = await createFixture();
     const created = await openAuthority(fixture);
@@ -2109,6 +2261,9 @@ describe('managed session first transaction recovery', () => {
     /* No commit marker exists yet, so the committed sequence is still zero.
        Truncating to that offset would delete the header and leave a session
        that can never be opened again. */
+    // 日本語
+    // まだコミットマーカーが無いので、コミット済み sequence は 0 のまま。そのオフセットまで
+    // 切り詰めるとヘッダーまで消え、二度と開けない Session が残ってしまう。
     const crashed = await SessionWriterLease.acquire({
       runtimeBaseDir: fixture.runtimeBaseDir,
       sessionId: fixture.sessionId,
@@ -2177,6 +2332,7 @@ describe('managed session first transaction recovery', () => {
     await lease.release();
   });
 
+  // 【補足】ヘッダーが無くいきなりコミットマーカーがあるログは、残すべき接頭部分が無いので回復も拒否する。
   it('refuses recovery when there is no prefix to retain', async () => {
     const fixture = await createFixture();
     const lease = await SessionWriterLease.acquire({
@@ -2215,7 +2371,13 @@ describe('managed session first transaction recovery', () => {
   });
 });
 
+// 【補足】停止中の書き込みバリア: Managed Session は close() 時にライターロックを削除せず
+// 「封印（seal）」してコミット証明（どこまでコミットされたか + ハッシュ）を残す。
+// 次に開くときは acquireWriter で封印を引き継ぎ（takeover）、証明と実ファイルを照合する。
+// これにより、旧形式のライターが勝手にロックを取ってログを書き換えることを防ぐ。
 describe('managed session write barrier at rest', () => {
+  // 【補足】実際のリソースストアに定義・ルートスナップショット・入力本体を publish し、入力を
+  // 1 件コミットしてから close()（封印）した Session を用意する。
   async function seedSealedSession(fixture: Fixture): Promise<void> {
     const lease = await LocalManagedSessionAuthority.acquireWriter({
       runtimeBaseDir: fixture.runtimeBaseDir,
@@ -2257,6 +2419,8 @@ describe('managed session write barrier at rest', () => {
     await authority.close();
   }
 
+  // 【補足】通常の SessionWriterLease.acquire（封印を引き継げないライター）は、封印済み
+  // トランスクリプトの取得を拒否される。ログは 5 行のまま。
   it('declines a writer that cannot take over the seal', async () => {
     const fixture = await createFixture();
     await seedSealedSession(fixture);
@@ -2264,6 +2428,9 @@ describe('managed session write barrier at rest', () => {
     /* Releasing would have removed the lock outright, letting any writer
        acquire the transcript and append legacy records into the authoritative
        log -- after which the authority could not reopen it at all. */
+    // 日本語
+    // もし close が単にロックを解放していたら、任意のライターがトランスクリプトを取得して
+    // 権威あるログに legacy レコードを追記できてしまい、その後 authority はそれを全く開けなくなる。
     await expect(
       SessionWriterLease.acquire({
         runtimeBaseDir: fixture.runtimeBaseDir,
@@ -2275,6 +2442,8 @@ describe('managed session write barrier at rest', () => {
     expect(await readLines(fixture)).toHaveLength(5);
   });
 
+  // 【補足】acquireWriter（Managed 用の取得）なら封印を引き継いで開け、続けて書き込める
+  // （sequence 3 から）。再度封印・引き継ぎしても sequence 4 まで復元される。
   it('lets the managed writer take over its own seal and continue', async () => {
     const fixture = await createFixture();
     await seedSealedSession(fixture);
@@ -2334,6 +2503,7 @@ describe('managed session write barrier at rest', () => {
     await reopened.close();
   });
 
+  // 【補足】封印後にトランスクリプトへ行が追記されていたら、証明と一致しないので引き継ぎを拒否する。
   it('refuses a takeover when the sealed transcript was altered', async () => {
     const fixture = await createFixture();
     await seedSealedSession(fixture);
@@ -2360,6 +2530,15 @@ describe('managed session write barrier at rest', () => {
   });
 });
 
+// 【補足】Harness チェックポイント: モデル実行の途中状態（会話・保留中ツール等）を永続化したもの。
+// プロセス再起動後に Harness を「どこから再開できるか」を決める根拠になる。
+// - restoreBasis(): 'initial'（まだ実行していない）/ 'checkpoint'（最新チェックポイントから再開）/
+//   'blocked'（実行したのにチェックポイントが無く再開不能）
+// - harnessRunAuthorization(): チェックポイント本体を実際に読んで解析し、'runnable' / 'initial' /
+//   'blocked'（理由付き: missing_state, opaque_state, identity_mismatch, invalid_state, missing_checkpoint）を返す
+// - commitTurnComplete(): ターン完了（turn.settled）と次ターン用チェックポイントを 1 トランザクションで書く
+// 後半は「読み手（コールドリーダー）が復元できない本体を書き込み時点で拒否する」フェンスの検証。
+// checkpointId は authority が割り当て、checkpoint.committed イベントの sequence に基づく `ckpt-<n>` になる。
 describe('managed session checkpoints', () => {
   const HOLDS = {
     class: 'harness',
@@ -2373,6 +2552,9 @@ describe('managed session checkpoints', () => {
     close(): Promise<void>;
   }
 
+  // 【補足】HOLDS は act-1/epoch 1 を保持する Harness としての書き込み主体。
+  // openWithResources は実際のリソースストアと acquireWriter（封印対応のライター取得）で authority を
+  // 開く。チェックポイント本体や結果レコードを実際に publish / read するテストのために使う。
   async function openWithResources(
     fixture: Fixture,
     options: { create?: boolean } = {},
@@ -2419,6 +2601,8 @@ describe('managed session checkpoints', () => {
     };
   }
 
+  // 【補足】coordinator として act-1/epoch 1 の activation を指定 sequence でコミットする。
+  // installRef は実在するリソースとして publish しておく（参照検証を通すため）。
   async function activate(
     harness: CheckpointHarness,
     sequence: number,
@@ -2485,6 +2669,8 @@ describe('managed session checkpoints', () => {
     };
   }
 
+  // 【補足】実行が一度も無い Session は 'initial'。入力を受け付けただけでは実行の継続とはみなさず
+  // 'initial' のまま。restoreBundle（復元に必要な情報一式）も initial / 参照 null / ok になる。
   it('treats a session with no execution as an initial basis', async () => {
     const harness = await openWithResources(await createFixture());
     expect(harness.authority.restoreBasis()).toBe('initial');
@@ -2494,6 +2680,7 @@ describe('managed session checkpoints', () => {
       inputRequest,
     );
     /* Accepted input is not execution continuation. */
+    // 受け付けただけの入力は、実行の継続ではない。
     expect(harness.authority.restoreBasis()).toBe('initial');
     await expect(harness.authority.restoreBundle()).resolves.toMatchObject({
       formatVersion: MANAGED_SESSION_FORMAT_VERSION,
@@ -2507,6 +2694,8 @@ describe('managed session checkpoints', () => {
     await harness.close();
   });
 
+  // 【補足】model.attempt（実行）があるのにチェックポイントが無いと 'blocked'。途中状態が
+  // 分からないまま再開すると二重実行などが起きうるため、復元を止める。
   it('blocks recovery when execution ran without a checkpoint', async () => {
     const harness = await openWithResources(await createFixture());
     await harness.authority.submitInput(
@@ -2532,6 +2721,8 @@ describe('managed session checkpoints', () => {
     await harness.close();
   });
 
+  // 【補足】チェックポイントをコミットすると coveredSequence（どの sequence までを反映したか）=3、
+  // 前チェックポイントなし、restoreBasis が 'checkpoint' になり、本体をそのまま読み戻せる。
   it('commits a checkpoint and reads its state back', async () => {
     const harness = await openWithResources(await createFixture());
     await harness.authority.submitInput(
@@ -2557,6 +2748,8 @@ describe('managed session checkpoints', () => {
     await harness.close();
   });
 
+  // 【補足】2 つ目のチェックポイントは 1 つ目の ID を previousCheckpointId に持つ（連鎖）。
+  // 再オープン後は最新（2 つ目）とその境界（before_model）・本体が復元される。
   it('chains each checkpoint and recovers the newest after a cold reopen', async () => {
     const fixture = await createFixture();
     const first = await openWithResources(fixture);
@@ -2605,6 +2798,8 @@ describe('managed session checkpoints', () => {
     await reopened.close();
   });
 
+  // 【補足】チェックポイントを書けるのは現在の activation を保持する Harness だけ。
+  // trusted_entry や別 activation（act-9）からのコミットは拒否される。
   it('lets only the current harness commit a checkpoint', async () => {
     const harness = await openWithResources(await createFixture());
     await harness.authority.submitInput(
@@ -2635,6 +2830,9 @@ describe('managed session checkpoints', () => {
     await harness.close();
   });
 
+  // 【補足】チェックポイント本体ファイルを削除すると、空状態として扱わずに明示的なエラーになる:
+  // readCheckpointState は例外、harnessRunAuthorization は blocked/missing_state、
+  // restoreBundle は recoveryStatus: 'blocked'。黙って空から再開すると会話が失われるため。
   it('surfaces a missing checkpoint body instead of an empty state', async () => {
     const harness = await openWithResources(await createFixture());
     await harness.authority.submitInput(
@@ -2674,6 +2872,9 @@ describe('managed session checkpoints', () => {
     await harness.close();
   });
 
+  // 【補足】正しい形式（v1）の初期チェックポイント本体を作るヘルパー。overrides で一部の識別情報を
+  // 上書きして、不一致ケースを作るのに使う。`Parameters<typeof f>[0]` は「関数 f の第 1 引数の型」を
+  // 取り出す TypeScript のユーティリティ型。
   function initialV1State(
     fixture: Fixture,
     overrides: Partial<
@@ -2697,6 +2898,8 @@ describe('managed session checkpoints', () => {
     );
   }
 
+  // 【補足】JSON でない不透明なバイト列のチェックポイントは、restoreBasis 上は 'checkpoint' だが、
+  // 実行許可は blocked/opaque_state（解析できないので再開できない）。
   it('does not treat an opaque checkpoint blob as runnable', async () => {
     const harness = await openWithResources(await createFixture());
     await harness.authority.submitInput(
@@ -2729,6 +2932,8 @@ describe('managed session checkpoints', () => {
     await harness.close();
   });
 
+  // 【補足】識別情報が一致する v1 チェックポイント（9 グループの構造を持つ形式）なら 'runnable' で、
+  // 解析済みのチェックポイントが返り、restoreBundle も ok になる。
   it('authorizes a matching nine-group v1 checkpoint as runnable', async () => {
     const harness = await openWithResources(await createFixture());
     await harness.authority.submitInput(
@@ -2772,6 +2977,9 @@ describe('managed session checkpoints', () => {
     await harness.close();
   });
 
+  // 【補足】Harness が古い・誤った識別情報（checkpointId=ckpt-99, coveredSequence=0, 前 ID=ckpt-1）で
+  // 本体を作っても、authority が割り当てた正しい値（ckpt-4, 3, null）に揃えて保存する。
+  // 保存された本体を解析しても揃った値になっており、runnable と判定される。
   it('aligns stale v1 coverage to the assigned checkpoint identity', async () => {
     const harness = await openWithResources(await createFixture());
     await harness.authority.submitInput(
@@ -2813,6 +3021,7 @@ describe('managed session checkpoints', () => {
     await harness.close();
   });
 
+  // 【補足】本体の sessionKey が別 Session のものなら blocked/identity_mismatch（他 Session の状態で再開しない）。
   it('blocks a v1 checkpoint whose sessionKey does not match', async () => {
     const harness = await openWithResources(await createFixture());
     await harness.authority.submitInput(
@@ -2846,6 +3055,7 @@ describe('managed session checkpoints', () => {
     await harness.close();
   });
 
+  // 【補足】schemaVersion はあるが中身が不完全な JSON は blocked/invalid_state。
   it('blocks a versioned but unparseable checkpoint as invalid_state', async () => {
     const harness = await openWithResources(await createFixture());
     await harness.authority.submitInput(
@@ -2876,6 +3086,7 @@ describe('managed session checkpoints', () => {
     await harness.close();
   });
 
+  // 【補足】未使用の Session（入力受付後も含む）は 'initial' で、チェックポイント無しで最初から実行してよい。
   it('authorizes an unused session as initial, not runnable', async () => {
     const harness = await openWithResources(await createFixture());
     expect(harness.authority.restoreBasis()).toBe('initial');
@@ -2892,6 +3103,7 @@ describe('managed session checkpoints', () => {
     await harness.close();
   });
 
+  // 【補足】実行済みでチェックポイントが無い場合の実行許可は blocked/missing_checkpoint。
   it('blocks continuation without a checkpoint as missing_checkpoint', async () => {
     const harness = await openWithResources(await createFixture());
     await harness.authority.submitInput(
@@ -2915,6 +3127,13 @@ describe('managed session checkpoints', () => {
     await harness.close();
   });
 
+  // 【補足】commitTurnComplete の正常系。v1 チェックポイント（ckpt-4）の後、ターン結果レコードを
+  // publish してターンを完了させると:
+  //   - sequence 5 に turn.settled、6 に checkpoint.committed が 1 トランザクションで書かれる
+  //   - 新チェックポイントは ckpt-6、coveredSequence 4、前は ckpt-4、境界は HARNESS_TURN_COMPLETE_BOUNDARY
+  //   - state コールバックは authority が決めた identity と前チェックポイントを受け取り、
+  //     createNextTurnReadyHarnessCheckpoint で「次ターンのモデル呼び出し前（before_model）」状態を作る
+  // ターン完了と再開地点が別々にコミットされると、間でクラッシュしたときに再開地点がずれるため 1 トランザクションにする。
   it('commits turn.settled with the next-turn checkpoint in one transaction', async () => {
     const harness = await openWithResources(await createFixture());
     await harness.authority.submitInput(
@@ -3021,6 +3240,8 @@ describe('managed session checkpoints', () => {
     await harness.close();
   });
 
+  // 【補足】ターン結果の本体が、トランスクリプトの読み手（reader）が解釈できるレコード形式
+  // （uuid・sessionId・timestamp 等を持つ）でなければ拒否し、何もコミットしない。
   it('rejects a turn-complete whose result body is not a reader-facing record', async () => {
     const harness = await openWithResources(await createFixture());
     await harness.authority.submitInput(
@@ -3089,6 +3310,8 @@ describe('managed session checkpoints', () => {
     await harness.close();
   });
 
+  // 【補足】入力受付・activation・v1 チェックポイントまで済ませ、commitTurnComplete を呼べる状態にする。
+  // turnResultBody は正しいターン結果レコード本体を作り、overrides で一部を壊すために使う。
   async function openRunnableHarness(): Promise<CheckpointHarness> {
     const harness = await openWithResources(await createFixture());
     await harness.authority.submitInput(
@@ -3129,6 +3352,11 @@ describe('managed session checkpoints', () => {
     );
   }
 
+  // 【補足】不正なターン結果本体のパターン集（it.each で 1 件ずつ実行）。別 Session のレコード、
+  // 制御文字（ANSI エスケープ \x1b）入りの巨大な sessionId、cwd / version の欠落、不正な message、
+  // JSON でないバイト列、65 段の深いラッパーで形を隠したもの。いずれも 'invalid reader-facing record' と
+  // 個別の詳細メッセージで拒否され、sequence は変わらない。assertMessage があるケースでは、
+  // エラーメッセージから制御文字が除去され長さが制限されていること（ログ汚染の防止）も確認する。
   it.each([
     {
       label: 'a record from another session',
@@ -3150,6 +3378,9 @@ describe('managed session checkpoints', () => {
       assertMessage: (message: string) => {
         // The refusal interpolates the body-supplied sessionId: stripped of
         // control bytes and bounded, or the daemon log takes both raw.
+        // 日本語
+        // 拒否メッセージには本体由来の sessionId が埋め込まれる: 制御文字を除去し長さを制限しないと、
+        // デーモンのログがその両方を生のまま受け取ってしまう。
         expect(message).not.toContain('\x1b');
         expect(message.length).toBeLessThanOrEqual(4_300);
       },
@@ -3242,6 +3473,14 @@ describe('managed session checkpoints', () => {
   // The fence decodes the way the cold reader does, so a body JSON.parse
   // accepts must commit: a fence stricter than its reader refuses a valid
   // body and the refusal latches the session writer off.
+  //
+  // 日本語
+  // フェンスはコールドリーダーと同じ方法でデコードするので、JSON.parse が受け付ける本体は
+  // コミットできなければならない: 読み手より厳しいフェンスは正当な本体を拒否し、その拒否が
+  // Session のライターを停止状態にラッチしてしまう。
+  // 【補足】具体例: 通信路の深さ上限（66 段）を超える入れ子と、JSON.parse が後勝ちで 1 つにまとめる
+  // 重複キー。どちらも読み手は受け付けるので、フェンスも受け付けてコミットし、
+  // readManagedSessionRecords で復元できることを確認する。
   it.each([
     {
       label: 'nested past the wire depth cap the reader does not share',
@@ -3305,6 +3544,7 @@ describe('managed session checkpoints', () => {
       );
       expect(harness.authority.committedSequence).toBeGreaterThan(before);
       // The cold reader restores the body the fence admitted.
+      // フェンスが受け入れた本体を、コールドリーダーが復元できる。
       const restored = await readManagedSessionRecords({
         transcriptPath: harness.fixture.transcriptPath,
         runtimeBaseDir: harness.fixture.runtimeBaseDir,
@@ -3315,6 +3555,7 @@ describe('managed session checkpoints', () => {
     },
   );
 
+  // 【補足】resultRef が null（型を `as unknown as` で偽装して渡す）なら拒否。
   it('rejects a turn-complete whose result reference is null', async () => {
     const harness = await openRunnableHarness();
     const before = harness.authority.committedSequence;
@@ -3352,6 +3593,7 @@ describe('managed session checkpoints', () => {
     await harness.close();
   });
 
+  // 【補足】message.committed イベントの本体（contentRef）も同様に、書き込み時点で形式を検証する。
   it('rejects a committed message whose content body is not reader-facing', async () => {
     const harness = await openRunnableHarness();
     const contentRef = await harness.store.publish(
@@ -3361,6 +3603,9 @@ describe('managed session checkpoints', () => {
     const before = harness.authority.committedSequence;
     // The cold projection validates this channel too, so the write-time fence
     // must refuse the body before it can poison the whole history at restore.
+    // 日本語
+    // コールドプロジェクション（再起動後の履歴復元）はこの経路も検証するので、書き込み時のフェンスは
+    // 復元時に履歴全体を汚染しうる本体を事前に拒否しなければならない。
     await expect(
       harness.authority.appendExecutionEvent(
         inputCommand(harness.fixture, {
@@ -3394,11 +3639,16 @@ describe('managed session checkpoints', () => {
     await harness.close();
   });
 
+  // 【補足】domain.committed（file_history などドメインレコード）の封筒（envelope）本体に、
+  // 読み手向けレコード（record プロパティ）が無ければ拒否する。
   it('rejects a committed domain envelope that carries no record', async () => {
     const harness = await openRunnableHarness();
     // commitDomainRecord refuses this content before publishing, so the
     // fence's backstop is reached the way a hand-composed envelope reaches
     // it: through the raw event channel.
+    // 日本語
+    // commitDomainRecord はこの内容を publish 前に拒否するので、手組みの封筒が到達するのと同じ経路
+    // （生のイベント経路 appendExecutionEvent）を通して、フェンスの最終防衛線に到達させる。
     const recordRef = await harness.store.publish(
       'managed-file_history',
       Buffer.from(
@@ -3434,10 +3684,13 @@ describe('managed session checkpoints', () => {
     await harness.close();
   });
 
+  // 【補足】封筒本体が JSON の null の場合も、プロパティを読む前に形を確認して拒否する。
   it('rejects a committed domain envelope whose record body is null', async () => {
     const harness = await openRunnableHarness();
     // JSON.parse accepts a null body, so the unwrap must shape-check
     // before reading `record` off the parsed value.
+    // 日本語
+    // JSON.parse は null の本体を受け付けるので、展開処理は解析結果から `record` を読む前に形を検査しなければならない。
     const recordRef = await harness.store.publish(
       'managed-file_history',
       Buffer.from('null', 'utf8'),
@@ -3470,11 +3723,16 @@ describe('managed session checkpoints', () => {
     await harness.close();
   });
 
+  // 【補足】commitDomainRecord に不正な record（version 欠落）を渡すと、封筒を publish する前に拒否する
+  // （publish が一度も呼ばれない = 不要なリソースを残さない）。
   it('refuses a record-carrying domain record before its envelope publishes', async () => {
     const harness = await openRunnableHarness();
     const before = harness.authority.committedSequence;
     // The fence in commit() would refuse this record too, but only after the
     // envelope is durable; the refusal must come first so no body is left.
+    // 日本語
+    // commit() 内のフェンスもこのレコードを拒否するが、それは封筒が永続化された後になる。
+    // 本体を残さないよう、拒否が先に来なければならない。
     const publish = vi.spyOn(harness.store, 'publish');
     await expect(
       harness.authority.commitDomainRecord(
@@ -3507,6 +3765,7 @@ describe('managed session checkpoints', () => {
     await harness.close();
   });
 
+  // 【補足】context.compacted（コンテキスト圧縮）の要約本体（summaryRef）も読み手向けレコードでなければ拒否する。
   it('rejects a compaction whose summary body is not a reader-facing record', async () => {
     const harness = await openRunnableHarness();
     const summaryRef = await harness.store.publish(
@@ -3516,6 +3775,9 @@ describe('managed session checkpoints', () => {
     const before = harness.authority.committedSequence;
     // The cold projection replays this channel too, so a malformed summary
     // body must be refused at write time or the whole log fails at restore.
+    // 日本語
+    // コールドプロジェクションはこの経路も再生するので、不正な要約本体は書き込み時に拒否しないと、
+    // 復元時にログ全体が失敗してしまう。
     await expect(
       harness.authority.appendExecutionEvent(
         inputCommand(harness.fixture, {
@@ -3551,6 +3813,7 @@ describe('managed session checkpoints', () => {
     await harness.close();
   });
 
+  // 【補足】resultRef が指すリソースが存在しない（publish されていない）場合は 'turn result is unreadable'。
   it('rejects a turn-complete whose result resource was never published', async () => {
     const harness = await openRunnableHarness();
     const before = harness.authority.committedSequence;
@@ -3588,6 +3851,8 @@ describe('managed session checkpoints', () => {
     await harness.close();
   });
 
+  // 【補足】現在のチェックポイントが不透明（非 JSON）だと、ターン完了は安全な再開地点として扱えないので
+  // 拒否され、turn.settled も書かれず、最新チェックポイントは ckpt-4 のまま、実行許可も opaque_state のまま。
   it('does not treat an opaque checkpoint as a turn-complete safety point', async () => {
     const harness = await openWithResources(await createFixture());
     await harness.authority.submitInput(
@@ -3640,6 +3905,7 @@ describe('managed session checkpoints', () => {
     await harness.close();
   });
 
+  // 【補足】state コールバックが v1 形式でない本体（'healed'）を返すと JSON エラーで拒否され、何もコミットされない。
   it('rejects a turn-complete body that is not a matching v1 checkpoint', async () => {
     const harness = await openWithResources(await createFixture());
     await harness.authority.submitInput(
@@ -3688,6 +3954,12 @@ describe('managed session checkpoints', () => {
   });
 });
 
+// 【補足】復元バンドル（restoreBasis・checkpointRef・restoreProofRef・recoveryStatus の組）の整合性検証。
+// 許される組み合わせ:
+//   initial: 両参照 null、recoveryStatus は ok のみ
+//   checkpoint: checkpointRef 必須、restoreProofRef は null（blocked でも可）
+//   history_rewind / history_copy（履歴メンテナンス由来の復元）: restoreProofRef 必須、checkpointRef は null
+//   null（基準なし）: recoveryStatus は blocked でなければならない
 describe('assertManagedSessionRestoreBundle', () => {
   const sessionKey = {
     tenantId: 't1',
@@ -3711,6 +3983,7 @@ describe('assertManagedSessionRestoreBundle', () => {
     };
   }
 
+  // 【補足】上記の正当な組み合わせがすべて受理されることを確認する。
   it('accepts the legal initial, checkpoint, and history-maintenance combinations', () => {
     expect(() => assertManagedSessionRestoreBundle(bundle({}))).not.toThrow();
     expect(() =>
@@ -3748,6 +4021,7 @@ describe('assertManagedSessionRestoreBundle', () => {
     ).not.toThrow();
   });
 
+  // 【補足】不正な組み合わせがそれぞれ個別のエラーメッセージで拒否されることを確認する。
   it('rejects illegal restoreBasis/checkpointRef/restoreProofRef combinations', () => {
     expect(() =>
       assertManagedSessionRestoreBundle(bundle({ restoreBasis: 'checkpoint' })),

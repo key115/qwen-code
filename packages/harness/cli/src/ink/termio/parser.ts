@@ -23,6 +23,15 @@
 // ANSI エスケープシーケンスを逐次受け取り、その意味に対応する構造化した操作を返すパーサー。
 // トークナイザーで境界を検出してから各シーケンスを解釈する。
 // 入力を部分ごとに処理でき、文字列トークンにとどまらず操作を返し、現在の文字スタイルも追跡する。
+//
+// 【補足】このファイルの役割: 端末への「出力」文字列（ANSI エスケープ入り）を解析し、Action の配列
+// （text / cursor / erase / scroll / mode / link / bell / unknown など）に変換する。キー入力の解析（parse-keypress.ts）とは別物。
+// 主な呼び出し元: packages/harness/cli/src/ink/components/Ansi.tsx の parseToSpans()（ANSI 付き文字列を
+// <Text> の書式区間に変換して表示する）。
+// 【補足】処理の流れ:
+// 1. tokenize.ts のトークナイザーで入力を「テキスト」と「エスケープシーケンス」のトークンに分ける（途中で切れたシーケンスは次回の feed まで保持）。
+// 2. テキストは書記素（grapheme）単位に分割し、表示幅（1 か 2）と現在のスタイルを付けた text アクションにする。
+// 3. シーケンスは種類（CSI / OSC / ESC / SS3）を判別して個別の解析関数に渡す。SGR はアクションを返さず内部スタイルを更新するだけ。
 
 import { getGraphemeSegmenter } from '../stubs/intl.js';
 import { C0 } from './ansi.js';
@@ -40,6 +49,8 @@ import { defaultStyle } from './types.js';
 // =============================================================================
 // 書記素を扱う補助関数。
 
+// 【補足】以下の幅判定は Unicode の East Asian Width を簡略化した範囲表。代表的な絵文字ブロックと
+// CJK（ハングル、漢字、かな、全角記号など）を幅 2 とみなす。厳密な判定は stringWidth.ts 側にある。
 function isEmoji(codePoint: number): boolean {
   return (
     (codePoint >= 0x2600 && codePoint <= 0x26ff) ||
@@ -74,6 +85,8 @@ function hasMultipleCodepoints(str: string): boolean {
   return false;
 }
 
+// 【補足】複数のコードポイントからなる書記素（ZWJ で結合した絵文字、国旗、異体字セレクター付きなど）は幅 2 とみなす。
+// 結合文字付きのラテン文字（'é' を e + 結合アクセントで書いた場合など）も 2 になる簡易判定である点に注意。
 function graphemeWidth(grapheme: string): 1 | 2 {
   if (hasMultipleCodepoints(grapheme)) return 2;
   const codePoint = grapheme.codePointAt(0);
@@ -82,6 +95,8 @@ function graphemeWidth(grapheme: string): 1 | 2 {
   return 1;
 }
 
+// 【補足】`function*` はジェネレーター関数。yield で 1 つずつ値を返す遅延イテレーター（Java の Iterator を簡潔に書ける構文）。
+// 呼び出し側は `[...segmentGraphemes(s)]` で配列に展開している。
 function* segmentGraphemes(str: string): Generator<Grapheme> {
   for (const { segment } of getGraphemeSegmenter().segment(str)) {
     yield { value: segment, width: graphemeWidth(segment) };
@@ -93,6 +108,7 @@ function* segmentGraphemes(str: string): Generator<Grapheme> {
 // =============================================================================
 // シーケンスの解析。
 
+// 【補足】'1;2' → [1, 2]。空の要素（';5' の先頭など）は 0 とする。区切りにスペースも許容している。
 function parseCSIParams(paramStr: string): number[] {
   if (paramStr === '') return [];
   return paramStr.split(/[;:]/).map((s) => (s === '' ? 0 : parseInt(s, 10)));
@@ -101,6 +117,9 @@ function parseCSIParams(paramStr: string): number[] {
 /** Parse a raw CSI sequence (e.g., "\x1b[31m") into an action */
 // 生の CSI シーケンスを解析して、対応する操作を返す。
 function parseCSI(rawSequence: string): Action | null {
+  // 【補足】CSI シーケンスの構造: ESC [ <プライベート接頭辞 ?>=> <パラメーター> <中間バイト> <終端バイト>
+  // 例: '\x1b[?25h' → privateMode='?'、paramStr='25'、finalByte='h'。'\x1b[2 q' → paramStr='2'、intermediate=' '、finalByte='q'。
+  // 先頭 2 文字（ESC と '['）を除き、最後の 1 文字を終端バイトとして取り出してから、前後の要素を順に切り分ける。
   const inner = rawSequence.slice(2);
   if (inner.length === 0) return null;
 
@@ -123,6 +142,7 @@ function parseCSI(rawSequence: string): Action | null {
   }
 
   const params = parseCSIParams(paramStr);
+  // 【補足】移動量などのパラメーターは省略時 1 が既定（CSI の慣習）。ただし消去系は 0 が既定なので params[0] ?? 0 を個別に使う。
   const p0 = params[0] ?? 1;
   const p1 = params[1] ?? 1;
 
@@ -266,6 +286,7 @@ function parseCSI(rawSequence: string): Action | null {
  * Identify the type of escape sequence from its raw form.
  */
 // 生のシーケンスからエスケープシーケンスの種類を識別する。
+// 【補足】ESC の次の文字で判別する: '[' = CSI（制御シーケンス）、']' = OSC（OS コマンド）、'O' = SS3、それ以外 = 2 文字の ESC シーケンス。
 function identifySequence(
   seq: string,
 ): 'csi' | 'osc' | 'esc' | 'ss3' | 'unknown' {
@@ -294,7 +315,11 @@ function identifySequence(
  * const actions2 = parser.feed('31mred')  // state maintained internally
  * ```
  */
-// 使い方
+// Parser クラス: ストリーミング（逐次的）な解析のために状態を保持する。
+// 使い方の例では、'partial\x1b[' のように途中で切れたシーケンスを渡しても、
+// 次の feed('31mred') で続きとして解釈される（状態は内部で保持される）。
+// 【補足】保持する状態: トークナイザーの未完了バッファー、現在のテキストスタイル（style）、ハイパーリンク中かどうか（inLink / linkUrl）。
+// 1 つの入力ストリームごとに 1 インスタンスを使う（Ansi.tsx は parseToSpans() のたびに新しく生成する）。
 export class Parser {
   private tokenizer: Tokenizer = createTokenizer();
 
@@ -333,6 +358,8 @@ export class Parser {
     }
   }
 
+  // 【補足】BEL（\x07、ベル音）を区切りにテキストを分割し、text アクションと bell アクションを出現順に並べる。
+  // style は `{ ...this.style }` でコピーして渡すので、後のスタイル変更が既に返したアクションに影響しない。
   private processText(text: string): Action[] {
     // Handle BEL characters embedded in text
     // テキスト内に含まれる BEL 文字を処理する。
@@ -390,6 +417,7 @@ export class Parser {
           content = content.slice(0, -2);
         }
 
+        // 【補足】OSC 8（ハイパーリンク）の開始/終了を追跡し、Parser の inLink / linkUrl 状態に反映する。
         const action = parseOSC(content);
         if (action) {
           if (action.type === 'link') {

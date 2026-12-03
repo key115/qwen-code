@@ -25,9 +25,26 @@ import { systemReminder } from '../message-helpers.js';
 import { userMessage } from '../message-helpers.js';
 import { getAskUserPlanPreferenceNote } from '../../tools/definitions/tool-prompts/ask-user.js';
 
+// 【補足】このファイルの役割:
+// - プランモード（コードを変更せず、調査と計画作成だけを行う作業状態）に関する添付クラスと、
+//   そのプロンプト文面を組み立てるヘルパーを定義する。
+//   - PlanFileReferenceAttachment: コンパクション後に承認済みプランの内容を再提示
+//   - PlanModeAttachment: プランモード中の指示（full = 5 フェーズの詳細手順、sparse = 簡易版、
+//     サブエージェント向け、インタビュー形式の各バリエーション）
+//   - PlanModeReentryAttachment / PlanModeExitAttachment: 再突入・終了の通知
+//   - VerifyPlanReminderAttachment: 実装中にプランの検証を促す
+// - 生成元: generators/plan-generators.ts（getPlanModeAttachments() など）と
+//   get-attachments.ts の inter-turn 経路（PlanModeExitAttachment を直接生成）。
+// - 注意: toUserMessages() の大部分はテンプレートリテラル（バッククォート文字列）による
+//   プロンプト本文で、モデルの振る舞いを直接左右する。
+
 /**
  * Compact-restored plan file reference.
  * Sent after compact to tell the model the plan file content.
+ *
+ * 日本語
+ * コンパクション後に復元されるプランファイルへの参照。
+ * コンパクションの後に送り、プランファイルの内容をモデルに伝える。
  */
 export class PlanFileReferenceAttachment extends BaseAttachment {
   readonly type = 'plan_file_reference' as const;
@@ -56,34 +73,62 @@ export class PlanFileReferenceAttachment extends BaseAttachment {
  * - isSubAgent=true      : sub-agent variant with simplified instructions
  * - interviewPhase=true  : iterative pair-planning workflow instead of 5-phase workflow
  * - phase4Variant        : controls Phase 4 instruction conciseness (control/trim/cut/cap)
+ *
+ * 日本語
+ * 現在のプランモード状態 — 最初のターンと、人間のターン 5 回ごとに注入される。
+ * ターン数による間引き（throttle）と full/sparse の循環を使う。
+ *
+ * - reminderType='full'  : 完全な指示（1、6、11 … 番目の添付）
+ * - reminderType='sparse': 短いリマインダー（それ以外の添付すべて）
+ * - isSubAgent=true      : 指示を簡略化したサブエージェント版
+ * - interviewPhase=true  : 5 フェーズのワークフローの代わりに、反復的なペアプランニングの流れを使う
+ * - phase4Variant        : フェーズ 4 の指示の簡潔さを制御する（control/trim/cut/cap）
+ * 【補足】間隔の値は generators/plan-generators.ts の PLAN_MODE_ATTACHMENT_CONFIG
+ * （TURNS_BETWEEN_ATTACHMENTS = 5、FULL_REMINDER_EVERY_N_ATTACHMENTS = 5）で決まる。
  */
 export class PlanModeAttachment extends BaseAttachment {
   readonly type = 'plan_mode' as const;
-  /** 'full' = complete instructions; 'sparse' = brief reminder. */
+  /** 'full' = complete instructions; 'sparse' = brief reminder. （'full' = 完全な指示、'sparse' = 短いリマインダー） */
   declare reminderType: 'full' | 'sparse';
   declare isActive: boolean;
   declare isSubAgent?: boolean;
+  // 【補足】非同期のユーザー対話（質問を投げて回答を待たずに作業を続けられる仕組み）が
+  // 有効かどうか。true なら質問の出し方・ターン終了ルールの例外文が追加される。
   declare asyncUserInteraction?: boolean;
-  /** Absolute path of the plan file for this session. */
+  /** Absolute path of the plan file for this session. （このセッションのプランファイルの絶対パス） */
   declare planFilePath: string;
-  /** Whether a plan file already exists on disk. */
+  /** Whether a plan file already exists on disk. （プランファイルがすでにディスク上に存在するか） */
   declare planExists: boolean;
   /**
    * When true, the full reminder uses the iterative interview-phase workflow
    * (explore → update plan → ask user → repeat) instead of the 5-phase workflow.
    * Enabled via ENV_PLAN_MODE_INTERVIEW_PHASE=true environment variable.
+   *
+   * 日本語
+   * true のとき、full リマインダーは 5 フェーズのワークフローではなく、反復的な
+   * インタビューフェーズの流れ（調査 → プラン更新 → ユーザーに質問 → 繰り返し）を使う。
+   * 環境変数 ENV_PLAN_MODE_INTERVIEW_PHASE=true で有効になる。
    */
   declare interviewPhase?: boolean;
   /**
    * Policy-filtered Agent types available when this reminder was generated.
    * Undefined preserves compatibility with older persisted attachments whose
    * runtime availability was not captured.
+   *
+   * 日本語
+   * このリマインダー生成時に利用可能だった、ポリシーで絞り込み済みのエージェント種別。
+   * undefined は、実行時の利用可否が記録されていない古い保存済み添付との互換性を保つための値
+   * （その場合はすべて利用可能として扱う）。
    */
   declare availableAgentTypes?: string[];
   /**
    * Controls how the Phase 4 (Final Plan) instructions are rendered in the
    * full reminder. Defaults to 'control' (full instructions).
    * Configurable via ENV_PLAN_PHASE4_VARIANT environment variable.
+   *
+   * 日本語
+   * full リマインダー内でフェーズ 4（最終プラン）の指示をどう描画するかを制御する。
+   * 既定値は 'control'（完全な指示）。環境変数 ENV_PLAN_PHASE4_VARIANT で設定できる。
    */
   declare phase4Variant?: 'control' | 'trim' | 'cut' | 'cap';
 
@@ -91,9 +136,16 @@ export class PlanModeAttachment extends BaseAttachment {
     super(data);
   }
 
+  // 【補足】出力の分岐（上から順に判定）:
+  //   1. isActive でない → []
+  //   2. isSubAgent → サブエージェント向けの読み取り専用指示
+  //   3. reminderType === 'sparse' → 短いリマインダー
+  //   4. full かつ interviewPhase → インタビュー形式の詳細指示
+  //   5. それ以外（full）→ 5 フェーズのワークフローの詳細指示
   override toUserMessages(): ModelStreamUserMessage[] {
     if (!this.isActive) {
       // Not in plan mode — no injection needed.
+      // プランモードではない — 注入は不要。
       return [];
     }
 
@@ -105,6 +157,9 @@ export class PlanModeAttachment extends BaseAttachment {
       : undefined;
 
     // Shared banner inserted into both sub-agent and full-reminder blocks.
+    // サブエージェント用と full リマインダー用の両方に挿入する共通のバナー。
+    // 【注意: 実装との差異】直下のコメントのとおり、実際にはサブエージェント用には挿入されず、
+    // full（インタビュー形式・5 フェーズ形式）の 2 つでだけ使われる。
     const planFileBanner = planFileInfo
       ? `## Plan File Info:\n${planFileInfo}\n` +
         `You should build your plan incrementally by writing to or editing this file. ` +
@@ -116,6 +171,12 @@ export class PlanModeAttachment extends BaseAttachment {
     // Write and Edit in its disallowedTools, so it genuinely cannot
     // edit the plan file. Including the banner ("you are allowed to edit
     // this file") would produce contradictory instructions.
+    //
+    // 日本語
+    // サブエージェント: 簡略化した読み取り専用の指示。
+    // 注意: planFileBanner は意図的にここから除外している — PlanAgent は disallowedTools に
+    // Write と Edit を持つので、実際にプランファイルを編集できない。バナー（「このファイルは
+    // 編集してよい」）を含めると矛盾した指示になってしまう。
     if (this.isSubAgent) {
       return [
         systemReminder(
@@ -128,6 +189,8 @@ export class PlanModeAttachment extends BaseAttachment {
       ];
     }
 
+    // 【補足】非同期ユーザー対話が有効なときだけ、質問方法の好みと、ターン終了ルールの例外
+    // （公開済みの非同期質問の回答待ち）を文面に加える。無効なら空文字。
     const questionPreference = this.asyncUserInteraction
       ? getAskUserPlanPreferenceNote()
       : '';
@@ -137,6 +200,7 @@ export class PlanModeAttachment extends BaseAttachment {
       : '';
 
     // Sparse reminder: brief (all attachments except the 1st, 6th, 11th …)
+    // sparse リマインダー: 短い版（1、6、11 … 番目以外のすべての添付）
     if (this.reminderType === 'sparse') {
       return [
         systemReminder(
@@ -161,6 +225,13 @@ export class PlanModeAttachment extends BaseAttachment {
 
     // 只压制「推荐」，不影响 dispatch——与 prompts/render-inputs.ts 的
     // exploreAgentGuidance 是同一条不变式。
+    //
+    // （中国語コメントの訳）
+    // 抑止するのは「推奨（プロンプト上で Explore/Plan エージェントの利用を勧めること）」だけで、
+    // 実際のディスパッチ（エージェントの呼び出し可否）には影響しない —
+    // prompts/render-inputs.ts の exploreAgentGuidance と同じ不変条件である。
+    // 【補足】エージェントが利用可能とみなされるのは、環境設定で Explore/Plan エージェントが
+    // 無効化されておらず、かつ availableAgentTypes が未記録（古いデータ）か名前を含むとき。
     const disableAgents = areExplorePlanAgentsDisabled();
     const isAgentAvailable = (name: string) =>
       !disableAgents &&
@@ -170,6 +241,7 @@ export class PlanModeAttachment extends BaseAttachment {
     const planAgentAvailable = isAgentAvailable(PLAN_AGENT_NAME);
 
     // Interview-phase full reminder: iterative pair-planning workflow
+    // インタビューフェーズの full リマインダー: 反復的なペアプランニングの流れ
     if (this.reminderType === 'full' && this.interviewPhase) {
       const exploreInstruction = exploreAgentAvailable
         ? `1. **Explore** — use the \`${EXPLORE_AGENT_NAME}\` agent or ${READ_FILE_TOOL_NAME}/${GLOB_TOOL_NAME}/${GREP_TOOL_NAME} to gather evidence`
@@ -204,6 +276,7 @@ export class PlanModeAttachment extends BaseAttachment {
     }
 
     // Full reminder: complete 5-phase workflow instructions (1st, 6th, 11th … attachment)
+    // full リマインダー: 5 フェーズのワークフローの完全な指示（1、6、11 … 番目の添付）
     return [
       systemReminder(
         questionPreference +
@@ -251,6 +324,10 @@ export class PlanModeAttachment extends BaseAttachment {
 /**
  * Plan mode reentry notification.
  * Emitted when the user re-enters plan mode (e.g. approved plan changes).
+ *
+ * 日本語
+ * プランモード再突入の通知。
+ * ユーザーがプランモードに再び入ったとき（例: 承認済みプランを変更する場合）に出力される。
  */
 export class PlanModeReentryAttachment extends BaseAttachment {
   readonly type = 'plan_mode_reentry' as const;
@@ -281,6 +358,11 @@ export class PlanModeReentryAttachment extends BaseAttachment {
 
 /**
  * Plan mode exit notification.
+ *
+ * 日本語
+ * プランモード終了の通知。
+ * 【補足】get-attachments.ts の inter-turn 経路では、ファイル存在確認を省いて planExists を
+ * 「パスがあれば true」として生成する。
  */
 export class PlanModeExitAttachment extends BaseAttachment {
   readonly type = 'plan_mode_exit' as const;
@@ -307,6 +389,10 @@ export class PlanModeExitAttachment extends BaseAttachment {
 /**
  * Reminder to verify the plan before taking action.
  * Normalized as <system-reminder>.
+ *
+ * 日本語
+ * 行動に移る前にプランを検証するよう促すリマインダー。
+ * <system-reminder> として正規化される。
  */
 export class VerifyPlanReminderAttachment extends BaseAttachment {
   readonly type = 'verify_plan_reminder' as const;
@@ -325,6 +411,8 @@ export class VerifyPlanReminderAttachment extends BaseAttachment {
   }
 }
 
+// 【補足】「記憶して／忘れて」のようなメモリ操作だけの依頼はプランの承認・完了ではない、
+// という注記を返す（プランファイルを更新せず、ExitPlanMode も呼ばず、プランモードに留まる）。
 function getPlanModeMemoryOnlyNote(): string {
   return (
     `## Memory-only Requests\n` +
@@ -336,11 +424,14 @@ function getPlanModeMemoryOnlyNote(): string {
   );
 }
 
+// 【補足】「ターンは AskUser か ExitPlanMode で終える」というルールの、メモリ操作のみの依頼に
+// 対する例外文を返す。
 function getPlanModeMemoryOnlyEndingException(): string {
   return `Memory-only requests are exempt from this ${ASK_USER_TOOL_NAME}/${EXIT_PLAN_MODE_TOOL_NAME} ending rule: briefly acknowledge and remain in plan mode without calling either tool.`;
 }
 
 // ── Plan Phase 4 variant helper ───────────────────────────────────────────────
+// ── プランのフェーズ 4 のバリエーション用ヘルパー ──
 
 /**
  * Returns the Phase 4 (Final Plan) instructions block for the given variant.
@@ -349,6 +440,15 @@ function getPlanModeMemoryOnlyEndingException(): string {
  *   trim    — one-line context + file list + reusable functions + single command
  *   cut     — no context, one line per file change, single verification command (<40 lines)
  *   cap     — no context/prose, one bullet per file (file:line), hard 40-line limit
+ *
+ * 日本語
+ * 指定したバリエーションに対応する、フェーズ 4（最終プラン）の指示ブロックを返す。
+ *
+ *   control — 背景の全文 ＋ 方針 ＋ 重要ファイル ＋ 再利用する関数 ＋ 検証方法（既定）
+ *   trim    — 1 行の背景 ＋ ファイル一覧 ＋ 再利用できる関数 ＋ 単一のコマンド
+ *   cut     — 背景なし、ファイル変更ごとに 1 行、検証コマンド 1 つ（40 行未満）
+ *   cap     — 背景も説明文もなし、ファイルごとに箇条書き 1 つ（file:line）、40 行の厳格な上限
+ * 【補足】プランの冗長さを抑える実験用の切り替えと思われる【推測】。
  */
 function getPlanPhase4Instructions(
   variant: 'control' | 'trim' | 'cut' | 'cap',
@@ -381,6 +481,7 @@ function getPlanPhase4Instructions(
       );
     default:
       // 'control' — full instructions
+      // 'control' — 完全な指示
       return (
         `### Phase 4: Final Plan\n` +
         `Goal: Write your final plan to the plan file (the only file you can edit).\n` +
@@ -397,6 +498,10 @@ function getPlanPhase4Instructions(
 /**
  * Phase 1 instructions. Without an available Explore agent the model explores
  * the codebase itself; otherwise it fans out to parallel subagents.
+ *
+ * 日本語
+ * フェーズ 1 の指示。Explore エージェントが使えなければモデル自身がコードベースを調査し、
+ * 使えるなら並列のサブエージェントに分散させる。
  */
 function getPlanPhase1Instructions(exploreAgentAvailable: boolean): string {
   const exploreStep = exploreAgentAvailable
@@ -422,10 +527,19 @@ Goal: Gain a comprehensive understanding of the user's request by reading throug
 /**
  * Phase 2 instructions. Without an available Plan agent the model designs the
  * approach itself; otherwise it delegates to parallel subagents.
+ *
+ * 日本語
+ * フェーズ 2 の指示。Plan エージェントが使えなければモデル自身が方針を設計し、
+ * 使えるなら並列のサブエージェントに委ねる。
  */
 function getPlanPhase2Instructions(planAgentAvailable: boolean): string {
   // Both variants must describe the same design inputs — the only difference is
   // whether they are addressed to a Plan agent or to the model itself.
+  //
+  // 日本語
+  // どちらのバリエーションも同じ設計の入力を記述しなければならない — 違いは、それが
+  // Plan エージェント宛てか、モデル自身宛てかだけである。
+  // 【補足】そのため動詞だけ（'Produce' / 'Request'）を差し替える関数にしている。
   const designInputs = (verb: string) =>
     `- Provide comprehensive background context from Phase 1 exploration including filenames and code path traces
 - Describe requirements and constraints
@@ -473,6 +587,13 @@ ${designInputs('Request')}`;
 /**
  * Maximum number of Plan agents that may run in parallel during Phase 2.
  * Configurable via ENV_PLAN_MODE_AGENT_COUNT env var (default: 1).
+ *
+ * 日本語
+ * フェーズ 2 で並列に実行してよい Plan エージェントの最大数。
+ * ENV_PLAN_MODE_AGENT_COUNT が示す環境変数で設定できる（既定値: 1）。
+ * 【補足】モジュール読み込み時に 1 回だけ評価される即時実行関数（IIFE）。不正値や 0 以下は
+ * 既定値にフォールバックする。上の関数群より後に定義されているが、関数が呼ばれるのは
+ * モジュール評価完了後なので TDZ（宣言前アクセス）エラーにはならない。
  */
 const PLAN_MODE_AGENT_COUNT: number = (() => {
   const n = parseInt(process.env[ENV_PLAN_MODE_AGENT_COUNT] ?? '', 10);
@@ -482,6 +603,10 @@ const PLAN_MODE_AGENT_COUNT: number = (() => {
 /**
  * Maximum number of Explore agents that may run in parallel during Phase 1.
  * Configurable via ENV_PLAN_MODE_EXPLORE_AGENT_COUNT env var (default: 3).
+ *
+ * 日本語
+ * フェーズ 1 で並列に実行してよい Explore エージェントの最大数。
+ * ENV_PLAN_MODE_EXPLORE_AGENT_COUNT が示す環境変数で設定できる（既定値: 3）。
  */
 const PLAN_MODE_EXPLORE_AGENT_COUNT: number = (() => {
   const n = parseInt(process.env[ENV_PLAN_MODE_EXPLORE_AGENT_COUNT] ?? '', 10);

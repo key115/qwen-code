@@ -22,6 +22,8 @@ let _measured = 0;
 let _cacheHits = 0;
 let _liveNodes = 0;
 
+// 【補足】戻り値のオブジェクト型をインラインで書いている（Java なら専用クラスを作るところを、構造的型付けで済ませる TypeScript の書き方）。
+// visited=走査ノード数、measured=測定関数の呼び出し数、cacheHits=キャッシュ命中数、live=生存ノード数。ここでは常に 0。
 export function getYogaCounters(): {
   visited: number;
   measured: number;
@@ -36,6 +38,8 @@ export function getYogaCounters(): {
   };
 }
 
+// 【補足】レイアウト計算にかかった時間を記録する関数の代替。引数は受け取るだけで何もしない。
+// ink.tsx は同名の関数を reconciler.ts から import しており、このスタブ版は現時点では使われていない。
 export function recordYogaMs(_ms: number): void {
   // No-op: npm yoga-layout doesn't expose per-layout timing
   // npm の yoga-layout はレイアウトごとの計測時間を公開しないので何もしない。

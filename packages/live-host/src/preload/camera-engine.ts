@@ -1,3 +1,10 @@
+// 【補足】このファイルの役割: オーバーレイウィンドウの preload で動くカメラエンジン HostCameraEngine。
+// getUserMedia でカメラ映像を取得し、<video> 要素でプレビュー表示しつつ、<canvas> で JPEG（base64）に
+// エンコードしてメインプロセスへ渡す。2 つのモードがある。
+// - 'live-feed': 指定 fps で定期的にフレームを送る（IPC 'live:camera:frame'）→ リアルタイム音声モデルへの映像入力
+// - 'on-demand': メインからの 'live:camera:capture-once' 要求で 1 枚撮影し、'live:camera:snapshot-result' で返す
+//   （高解像度の保存用画像 assetImage と、モデル送信用の縮小フレームの 2 種類を作る）
+// 生成と IPC 配線は src/preload/index.ts、メイン側の受信は src/main/index.ts（型 CameraSnapshot 等も import している）。
 import {
   MAX_INPUT_IMAGE_FRAME_BYTES,
   MAX_CAPTURE_ASSET_BYTES,
@@ -9,6 +16,11 @@ import {
   type VisualMode,
 } from '../shared/protocol.ts';
 
+// 【補足】モデル送信用フレームの JPEG エンコード試行リスト（縮小率と画質）。上から順に試し、
+// MAX_INPUT_IMAGE_FRAME_BYTES 以下に収まった最初の結果を採用する。`as const` で配列を読み取り専用の
+// リテラル型にしている（Java の不変リストに近いが、型レベルで値まで固定される）。
+// SNAPSHOT_JPEG_QUALITIES: 保存用スナップショットの画質候補（解像度は維持して画質だけ下げる）。
+// HAVE_CURRENT_DATA: HTMLMediaElement.readyState の値 2（現在フレームのデータがある）。
 const LIVE_JPEG_ATTEMPTS = [
   { scale: 1, quality: 0.65 },
   { scale: 1, quality: 0.45 },
@@ -27,6 +39,8 @@ type CameraDiagnosticDetails = Readonly<
   Record<string, string | number | boolean | undefined>
 >;
 
+// 【補足】メインから 'live:camera:set-capture' で渡されるキャプチャ設定。epoch は接続/会話の世代、
+// cameraWidth/Height はカメラに要求する解像度、liveWidth/Height は送信フレームの上限サイズ。
 export interface CameraCaptureSettings {
   epoch: number;
   mode: VisualMode;
@@ -37,12 +51,15 @@ export interface CameraCaptureSettings {
   liveHeight: number;
 }
 
+// 【補足】スナップショットのオプション。persistAsset=false なら保存用画像を作らず現在フレームだけ返す。
+// snapshotWidth/Height を省略するとカメラのネイティブ最大解像度で撮影する。
 export interface CameraSnapshotOptions {
   persistAsset?: boolean;
   snapshotWidth?: number;
   snapshotHeight?: number;
 }
 
+// 【補足】image は JPEG の base64 文字列（data URL の "data:image/jpeg;base64," 部分を除いたもの）。
 export interface CameraFrame {
   epoch: number;
   image: string;
@@ -54,6 +71,9 @@ export interface CameraSnapshot extends CameraFrame {
   assetImage?: string;
 }
 
+// 【補足】エラーを IPC で送れる短いコード文字列に変換する。DOMException は name、
+// 自前の Error（'camera_track_ended' のような英数字＋アンダースコアのみ）はメッセージ、それ以外は汎用コード。
+// 任意のメッセージ文字列をそのまま外に出さないための正規化。
 function cameraErrorCode(error: unknown): string {
   if (error instanceof DOMException && error.name) return error.name;
   if (error instanceof Error && /^[a-z0-9_]+$/i.test(error.message)) {
@@ -62,6 +82,8 @@ function cameraErrorCode(error: unknown): string {
   return 'camera_unavailable';
 }
 
+// 【補足】Blob を FileReader で data URL に読み込み、カンマ以降の base64 部分だけを返す。
+// コールバック型 API（onload/onerror）を new Promise で包んで async/await で使えるようにしている。
 function blobBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -88,6 +110,9 @@ function cameraFrameReady(video: HTMLVideoElement): boolean {
   );
 }
 
+// 【補足】<video> が最初の映像フレームを表示できる状態になるまで待つ。複数のメディアイベントで
+// 準備完了を確認し、エラー・トラック終了・タイムアウト（10 秒）のいずれかで reject する。
+// settled フラグで resolve/reject を 1 回だけにし、cleanup で全リスナーとタイマーを外す。
 function waitForCameraFrame(
   video: HTMLVideoElement,
   stream: MediaStream,
@@ -133,6 +158,9 @@ function waitForCameraFrame(
   });
 }
 
+// 【補足】applyConstraints() で解像度を変えた後、新しい設定のフレームが実際に <video> に描画されるまで待つ。
+// requestVideoFrameCallback（フレーム描画ごとのコールバック）で、映像サイズがトラック設定と一致するまで
+// 繰り返し確認する。2 秒でタイムアウト。
 function waitForFreshCameraFrame(
   video: HTMLVideoElement,
   stream: MediaStream,
@@ -171,6 +199,7 @@ function waitForFreshCameraFrame(
   });
 }
 
+// 【補足】縦横比を保ったまま snapshotWidth/Height に収まる縮小サイズを計算する（拡大はしない: scale ≤ 1）。
 function fitSnapshotDimensions(
   width: number,
   height: number,
@@ -187,6 +216,7 @@ function fitSnapshotDimensions(
   };
 }
 
+// 【補足】撮影画像が要求したネイティブ解像度か（回転で縦横が入れ替わったケースも許容）を判定する。
 function matchesNativeDimensions(
   image: ImageBitmap,
   width: number,
@@ -198,6 +228,9 @@ function matchesNativeDimensions(
   );
 }
 
+// 【補足】カメラエンジン本体。generation は setCapture/dispose のたびに進む世代番号で、
+// await 後に世代が変わっていたら（停止・設定変更された）処理を中断する。captureInFlight は
+// エンコード／撮影の多重実行を防ぐフラグ（live-feed のタイマーとスナップショットが重ならないように）。
 export class HostCameraEngine {
   private stream: MediaStream | undefined;
   private video: HTMLVideoElement | undefined;
@@ -217,12 +250,21 @@ export class HostCameraEngine {
     ) => void = () => {},
   ) {}
 
+  // 【補足】UI 側のプレビュー枠（[data-live-camera-preview]）に <video> 要素を差し込む。
+  // レンダラー（src/renderer/live-view.ts）が枠を描画し直したときに api.attachCameraPreview() 経由で呼ばれる。
   attachPreview(): void {
     const slot = document.querySelector<HTMLElement>(CAMERA_PREVIEW_SELECTOR);
     if (!slot || !this.video) return;
     if (this.video.parentElement !== slot) slot.replaceChildren(this.video);
   }
 
+  // 【補足】カメラキャプチャの開始/停止。手順:
+  // 1. 無効化なら dispose して終了。設定が不正なら例外、前回と同一設定なら何もしない
+  // 2. 一旦 dispose して世代を進め、getUserMedia でカメラを開く（解像度は ideal 指定＝努力目標）
+  // 3. <video> を作ってプレビュー枠に差し込み、再生して最初のフレームが来るまで待つ
+  // 4. onReady(epoch)（→ 'live:camera:ready'）を通知し、トラック終了で fail するよう監視
+  // 5. live-feed モードなら即時 1 枚＋ setInterval で fps ごとにエンコード・送信
+  // 各 await 後に世代を確認し、途中で停止・再設定されたら取得したストリームを閉じて黙って終わる。
   async setCapture(
     enabled: boolean,
     settings?: CameraCaptureSettings,
@@ -316,6 +358,13 @@ export class HostCameraEngine {
     }
   }
 
+  // 【補足】on-demand モードでの 1 枚撮影（モデルのツール呼び出し等でメインから要求される）。
+  // persistAsset=false なら現在フレームを送信用サイズでエンコードするだけ。それ以外は:
+  // 1. captureStill() で高解像度の静止画を取得
+  // 2. 保存用 JPEG（最大 MAX_CAPTURE_ASSET_BYTES、画質を段階的に下げる）を作成
+  // 3. モデル送信用の縮小 JPEG（最大 MAX_INPUT_IMAGE_FRAME_BYTES）を作成
+  // finally で ImageBitmap を解放（close）し、同じ世代なら captureInFlight を戻す。
+  // 診断の bytes は base64 長 × 3/4 で元のバイト数を概算している。
   async captureSnapshot(
     options: CameraSnapshotOptions = {},
   ): Promise<CameraSnapshot> {
@@ -373,6 +422,8 @@ export class HostCameraEngine {
     }
   }
 
+  // 【補足】カメラを完全に停止する。世代を進めて進行中の非同期処理を無効化し、タイマー停止・
+  // トラック停止（カメラのランプが消える）・<video> 除去・状態リセットを行う。
   dispose(): void {
     this.generation += 1;
     if (this.timer !== undefined) clearInterval(this.timer);
@@ -389,6 +440,8 @@ export class HostCameraEngine {
     this.settings = undefined;
   }
 
+  // 【補足】<video> の現在フレームを送信用サイズ（fitRealtimeVisualDimensions で上限内に縮小）で JPEG 化する。
+  // 準備未完了・エンコード中・世代不一致なら undefined を返してそのフレームはスキップ（live-feed の間引き）。
   private async encodeFrame(
     generation: number,
     liveFeed: boolean,
@@ -439,6 +492,9 @@ export class HostCameraEngine {
     }
   }
 
+  // 【補足】canvas に描画して JPEG Blob を作り、maximumBytes 以下になるまで attempts の
+  // （縮小率, 画質）を順に試す。どれも収まらなければ 'camera_frame_too_large'。
+  // canvas.toBlob はコールバック型 API なので Promise で包んでいる。
   private async encodeJpeg(
     generation: number,
     source: CanvasImageSource,
@@ -469,6 +525,9 @@ export class HostCameraEngine {
     throw new Error('camera_frame_too_large');
   }
 
+  // 【補足】高解像度の静止画を取得する。ImageCapture API（Chromium で利用可）があれば takePhoto() で
+  // カメラの最大写真解像度で撮影し、失敗したら診断を残して captureVideoStill()（映像フレームから切り出し）に
+  // フォールバックする。サイズ指定なしでネイティブ解像度にならなかった場合も失敗扱いにしてフォールバックする。
   private async captureStill(
     generation: number,
     options: CameraSnapshotOptions,
@@ -519,6 +578,12 @@ export class HostCameraEngine {
     return this.captureVideoStill(generation, track, options);
   }
 
+  // 【補足】ImageCapture が使えない場合の静止画取得。手順:
+  // 1. トラックの制約を一時的に高解像度（可能なら resizeMode:'none' でスケーリング無し）に変更
+  // 2. 新解像度のフレームが届くのを待って <video> から ImageBitmap を作る
+  // 3. finally で元のプレビュー用制約に戻し、戻せなければカメラを fail（エラー通知）させる
+  // `track.getCapabilities() as ... & { resizeMode?: string[] }` は型定義に無いプロパティを
+  // 交差型（&）で足して参照できるようにする型アサーション（実行時の変換はしない）。
   private async captureVideoStill(
     generation: number,
     track: MediaStreamTrack,
@@ -582,6 +647,7 @@ export class HostCameraEngine {
     if (generation !== this.generation) throw new Error('camera_not_ready');
   }
 
+  // 【補足】スナップショットサイズの検証。両方省略か、両方とも整数で MIN〜MAX_VISUAL_* の範囲内のみ許可。
   private isValidSnapshotSize(options: CameraSnapshotOptions): boolean {
     return (
       (options.snapshotWidth === undefined &&
@@ -595,6 +661,8 @@ export class HostCameraEngine {
     );
   }
 
+  // 【補足】IPC で届く設定値の検証（fps 0.1〜10、解像度は最大 3840x2160 など）。preload は信頼境界の
+  // 内側だが、メインから届く値でも不正値でカメラを開かないよう防御的に確認している。
   private isValidSettings(settings: CameraCaptureSettings): boolean {
     return (
       Number.isSafeInteger(settings.epoch) &&
@@ -632,6 +700,7 @@ export class HostCameraEngine {
     );
   }
 
+  // 【補足】現在世代のエラーならカメラを停止し、onError（→ 'live:camera:capture-error'）でメインへ通知する。
   private fail(generation: number, code: string): void {
     if (generation !== this.generation) return;
     this.dispose();

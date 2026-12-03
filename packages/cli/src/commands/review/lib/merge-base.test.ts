@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: merge-base.ts の resolveMergeBase() の単体テスト。
+// resolveMergeBase() は ../fetch-pr.ts から呼ばれ、PR の head と base ブランチの共通祖先（merge-base）を
+// 求めてレビュー差分の「左側」を決める。Git 操作は GitProbe インターフェースとして注入されるので、
+// ここでは実際の Git の代わりに fakeGit() を渡し、候補 ref を試す順序・フォールバック・フェッチ失敗の報告・
+// 例外の伝播を検証する。
 import { describe, it, expect } from 'vitest';
 import { resolveMergeBase, type GitProbe } from './merge-base.js';
 
@@ -14,6 +19,9 @@ function fakeGit(opts: {
   refs?: string[];
   bases?: Record<string, string>;
 }): GitProbe & { calls: string[] } {
+  // 【補足】calls には呼ばれた操作を順に記録し、テスト側で「どの ref をどの順で調べたか」を検証する。
+  // 戻り値の型 `GitProbe & { calls: string[] }` は交差型（intersection type）で、
+  // GitProbe の全メンバーに calls を加えた型を表す（Java の「インターフェース実装 + 追加フィールド」に近い）。
   const calls: string[] = [];
   return {
     calls,
@@ -27,12 +35,14 @@ function fakeGit(opts: {
     },
     mergeBase(a, b) {
       calls.push(`mergeBase ${a} ${b}`);
+      // 【補足】bases は "a..b" をキーとした共通祖先の表。未登録なら null（共通の履歴なし）を返す。
       return opts.bases?.[`${a}..${b}`] ?? null;
     },
   };
 }
 
 describe('resolveMergeBase', () => {
+  // 【補足】CI のチェックアウトにはローカルの base ブランチがないので、リモート追跡 ref を最優先することを確認する。
   it('prefers the remote-tracking ref, which is all a CI checkout has', () => {
     const git = fakeGit({
       refs: ['refs/remotes/origin/main', 'origin/main', 'main'],
@@ -45,6 +55,7 @@ describe('resolveMergeBase', () => {
     expect(git.calls).not.toContain('mergeBase main pr-head');
   });
 
+  // 【補足】追跡 ref がない（オフラインの開発者など）場合、ローカルの base ブランチにフォールバックすることを確認する。
   it('falls back to the local base branch when there is no tracking ref', () => {
     const git = fakeGit({
       refs: ['main'],
@@ -84,6 +95,7 @@ describe('resolveMergeBase', () => {
     });
   });
 
+  // 【補足】候補 ref がどれも存在しなければ sha=null。呼び出し側は差分なしのレポートに劣化させる。
   it('returns null when no candidate ref resolves', () => {
     const git = fakeGit({ refs: [] });
     expect(resolveMergeBase('origin', 'main', 'pr-head', git)).toEqual({
@@ -92,6 +104,7 @@ describe('resolveMergeBase', () => {
     });
   });
 
+  // 【補足】ref は存在するが共通祖先がない（無関係な履歴）場合も sha=null になる。
   it('returns null when a ref resolves but shares no history', () => {
     const git = fakeGit({
       refs: ['refs/remotes/origin/main', 'origin/main', 'main'],
@@ -99,6 +112,7 @@ describe('resolveMergeBase', () => {
     expect(resolveMergeBase('origin', 'main', 'pr-head', git).sha).toBeNull();
   });
 
+  // 【補足】ref を調べる前に必ずフェッチすることを確認する（古い ref で merge-base を求めないため）。
   it('fetches the base branch before probing any ref', () => {
     const git = fakeGit({ refs: ['refs/remotes/upstream/develop'], bases: {} });
     resolveMergeBase('upstream', 'develop', 'head', git);
@@ -126,6 +140,12 @@ describe('resolveMergeBase', () => {
     // refname a plain clone auto-carries — resolves FIRST for the
     // unqualified name (refs/tags before refs/remotes). The qualified
     // candidate must win so the base is the tracking ref, not the shadow.
+    //
+    // 日本語
+    // `origin/main` という名前そのもののタグ（プッシュ可能でサーバー側が制御でき、通常の clone で自動的に
+    // 付いてくる ref 名）は、修飾なしの名前に対して最初に解決される（refs/remotes より refs/tags が先）。
+    // base が影のタグではなく追跡 ref になるよう、完全修飾の候補が優先されなければならない。
+    // 【補足】fakeGit では 'origin/main' に偽の共通祖先を登録し、それが一度も使われないことを calls で確認する。
     const git = fakeGit({
       refs: ['origin/main', 'refs/remotes/origin/main'],
       bases: {

@@ -12,6 +12,14 @@
 // レビュー範囲の拡張では、誤って対象に含めてもレビューが 1 回増えるだけで、見逃した場合も拡張前の確認範囲は保たれる。
 // 候補集合の外まで暗黙に解決すると計画外のファイルを追加してしまうため、ESM の .js から TS の .ts への対応、index 形式、ワークスペース名の解決と、解決できない場合に何も追加しない動作を確かめる。
 
+// 【補足】このファイルの役割: import-graph.ts のユニットテスト。import-graph.ts は増分レビューの範囲拡張
+// （incremental-scope.ts の widenScope()）が使う「軽量なインポート依存グラフ」で、次の 4 関数を提供する。
+//   - scanImportSpecifiers: ソース文字列から import/export/require/動的 import の指定子（specifier）を正規表現で抽出
+//   - resolveSpecifier: 指定子を、候補集合（membership）内の実ファイルパスに解決（.js→.ts 等の変換、index 形式、ワークスペース名）
+//   - dependentsOfChanged: 候補ファイルのうち、変更されたファイルをインポートしているものと、その依存先を列挙
+//   - discoverWorkspacePackages: 各ファイルに最も近い package.json を探し、パッケージ名とディレクトリの対応を作る
+// TypeScript の ESM ではソースが `.ts` でもインポートは出力後の `.js` 拡張子で書く慣習があるため、逆変換が必要になる。
+
 import { describe, it, expect } from 'vitest';
 import {
   scanImportSpecifiers,
@@ -20,6 +28,8 @@ import {
   discoverWorkspacePackages,
 } from './import-graph.js';
 
+// 【補足】指定子の抽出規則: 4 つの書き方を拾い重複を除くこと、テンプレートリテラルや改行を含むものは無視すること、
+// `import type`（型だけのインポート）も依存として数えることを検証する。
 describe('scanImportSpecifiers', () => {
   it('finds all four import shapes, deduplicated, order preserved', () => {
     const src = `
@@ -55,6 +65,8 @@ describe('scanImportSpecifiers', () => {
   });
 });
 
+// 【補足】指定子→実ファイルの解決規則を検証する。files は「解決先として認める候補集合」、pkgs はワークスペースの
+// パッケージ名とディレクトリの対応。候補集合の外や、リポジトリのルートより上に出るパスは null（追加しない）になる。
 describe('resolveSpecifier', () => {
   const files = new Set([
     'packages/cli/src/a.ts',
@@ -68,6 +80,7 @@ describe('resolveSpecifier', () => {
     { name: '@qwen/cli', dir: 'packages/cli' },
   ];
 
+  // 【補足】出力後の拡張子（.js / .jsx）で書かれた指定子が、ソースの .ts / .tsx に戻せることを確認する。
   it('maps the emitted-extension specifier back to its source', () => {
     expect(resolveSpecifier('packages/cli/src/z.ts', './a.js', files)).toBe(
       'packages/cli/src/a.ts',
@@ -139,6 +152,7 @@ describe('resolveSpecifier', () => {
     ).toBeNull();
   });
 
+  // 【補足】拡張子なしの指定子は拡張子を補って探し、ディレクトリ指定なら dir/index.ts を探すことを確認する。
   it('walks extensions and index forms for extensionless specifiers', () => {
     expect(resolveSpecifier('packages/cli/src/z.ts', './a', files)).toBe(
       'packages/cli/src/a.ts',
@@ -148,6 +162,7 @@ describe('resolveSpecifier', () => {
     );
   });
 
+  // 【補足】'@qwen/core' のようなパッケージ名は、そのパッケージのエントリ（src/index.ts）やサブパスに解決されることを確認する。
   it('resolves workspace-package specifiers, entry and subpath alike', () => {
     expect(
       resolveSpecifier('packages/cli/src/z.ts', '@qwen/core', files, pkgs),
@@ -289,6 +304,7 @@ describe('resolveSpecifier', () => {
     expect(resolveSpecifier('a.ts', './b.ts', new Set(['b.ts']))).toBe('b.ts');
   });
 
+  // 【補足】解決できない 3 パターン（候補集合にない、ルートより上、未知のパッケージ）はすべて null になることを確認する。
   it('returns null outside membership, above the root, and for unknown packages', () => {
     expect(
       resolveSpecifier('packages/cli/src/z.ts', './missing', files),
@@ -298,6 +314,8 @@ describe('resolveSpecifier', () => {
   });
 });
 
+// 【補足】「変更されたファイルをインポートしている候補」を探す処理を検証する。read はファイル内容を返す注入関数で、
+// null は読めなかった（削除済み等）ことを表す。戻り値は Map<候補パス, 依存している変更ファイルの配列>。
 describe('dependentsOfChanged', () => {
   const sources = new Map<string, string>([
     ['src/caller.ts', "import { f } from './changed.js';"],
@@ -344,6 +362,8 @@ describe('dependentsOfChanged', () => {
   });
 });
 
+// 【補足】各ファイルから親ディレクトリをたどって最も近い package.json を見つけ、より深い（具体的な）ディレクトリを
+// 先に並べることを検証する。不正な JSON や name のない package.json は例外にせず無視する（fail-quiet）。
 describe('discoverWorkspacePackages', () => {
   const manifests = new Map<string, string>([
     ['package.json', JSON.stringify({ name: 'root' })],
