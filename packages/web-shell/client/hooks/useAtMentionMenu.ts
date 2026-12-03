@@ -1,3 +1,14 @@
+// 【補足】このファイルの役割: 入力欄（CodeMirror エディタ）で `@` を打ったときに開く
+// 「@メンションメニュー」の状態管理フック useAtMentionMenu を提供する。
+// メニューは 2 階層: (1) categories = プロバイダー（ファイル／拡張機能／MCP リソース／ホスト独自）の一覧、
+// (2) items = 選んだプロバイダーの候補一覧（ファイルはディレクトリへ、MCP はサーバー → リソースへと潜れる）。
+// 主な流れ:
+// 1. refreshForView(): カーソル直前の `@query` を解析し、メニューの開閉・絞り込み・候補読み込みを決める
+// 2. scheduleLoadItems(): 150ms のデバウンス（キャッシュ済みなら即時）後に loadItems() でプロバイダーを検索
+// 3. moveSelection / select / accept / backToCategories: キーボード・マウス操作
+// 4. accept(): 選んだ項目の insertText をエディタに挿入し、必要なら入力欄タグ（インラインタグ）も付ける
+// 非同期の検索は AbortController と requestId（通し番号）で、古い要求の結果が新しい状態を上書きしないよう守る。
+// 呼び出し元: hooks/useComposerCore.ts。候補の供給元（プロバイダー）は hooks/useAtMentionSources.ts。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SetStateAction } from 'react';
 import type { RefObject, ReactNode } from 'react';
@@ -43,6 +54,7 @@ import type {
   McpStatus,
 } from './useAtMentionSources';
 
+// 【補足】利用側が useAtMentionMenu からまとめて import できるよう、一部を再エクスポートしている。
 export {
   FILE_PROVIDER_ID,
   MCP_RESOURCES_PROVIDER_ID,
@@ -54,6 +66,7 @@ export type {
   AtMentionWorkspaceActions,
 } from './useAtMentionSources';
 
+// 【補足】メニューに表示するためのプロバイダー情報（ラベル等はサニタイズ済み）。textValue は絞り込みに使う文字列。
 export interface AtMentionProviderView {
   id: string;
   provider: WebShellAtProvider;
@@ -65,6 +78,13 @@ export interface AtMentionProviderView {
   renderItem?: WebShellAtProvider['renderItem'];
 }
 
+// 【補足】メニューの状態（null ならメニューは閉じている）。
+// - from / to: エディタ文書内の `@query` の範囲（選択時にここを置き換える）
+// - level: 'categories'（プロバイダー一覧）か 'items'（候補一覧）
+// - itemMode: MCP の場合、'mcpServers'（サーバー一覧）か 'mcpResources'（あるサーバーのリソース一覧）
+// - fileDirectory: ファイルプロバイダーで現在閲覧中のディレクトリ
+// - inputMode: 'search' はパネルの検索欄が入力を持つ、'context' はエディタに打った文字を反映する
+// - validateMcpServer: 手入力された MCP サーバー名を、実在し有効か確認してからリソースを出すか
 export interface AtMentionMenuState {
   from: number;
   to: number;
@@ -79,6 +99,7 @@ export interface AtMentionMenuState {
   mcpServerName?: string;
   fileDirectory?: string;
   // search mode owns the panel input; context mode mirrors text typed in the editor.
+  // search モードではパネルの入力欄が検索語を持ち、context モードではエディタに打った文字をそのまま反映する。
   inputMode?: 'search' | 'context';
   validateMcpServer?: boolean;
   tabs?: readonly WebShellAtProviderTab[];
@@ -89,6 +110,9 @@ interface LoadMcpResourceOptions {
   validateServer?: boolean;
 }
 
+// 【補足】フックの引数。ref で受け取るもの（viewRef・disabledRef 等）は、値が変わってもコールバックを
+// 作り直さずに最新値を読めるようにするため。workspaceKey が変わると状態とキャッシュをリセットする。
+// createInlineTagEffect は、挿入した参照をチップ（インラインタグ）表示にする CodeMirror の効果を作る関数。
 export interface UseAtMentionMenuOptions {
   viewRef: RefObject<EditorView | null>;
   disabledRef: RefObject<boolean>;
@@ -108,14 +132,24 @@ export interface UseAtMentionMenuOptions {
    * callback that re-inserts the mention query removed before the picker
    * opened — call it when the picker closes without an upload so the typed
    * text is not lost. When absent (upload unsupported), the item is hidden.
+   *
+   * 日本語
+   * ユーザーがファイルプロバイダーの擬似項目「ファイルをアップロード」を選んだときに呼ばれる。
+   * 現在閲覧中のディレクトリと、ファイル選択ダイアログを開く前に削除したメンションのクエリを
+   * 再挿入するコールバックを受け取る。アップロードせずにダイアログが閉じた場合にそれを呼べば、
+   * 打った文字が失われない。未指定（アップロード非対応）の場合、その項目は表示されない。
    */
   onUploadRequest?: (targetDir: string, restoreQuery?: () => void) => void;
 }
 
+// 【補足】カーソル直前の `@query` を捉える正規表現。query は文字・数字・`_./:-` またはバックスラッシュで
+// エスケープした任意の 1 文字の並び。末尾 `$` でカーソル位置に接していることを要求する。
 const AT_PATTERN = /@((?:[\p{L}\p{N}_./:-]|\\.)*)$/u;
 const EMPTY_PROVIDERS: readonly WebShellAtProvider[] = [];
 const SEARCH_DEBOUNCE_MS = 150;
 
+// 【補足】メニュー状態の浅い比較。各プロパティを Object.is で比べ、配列は要素ごとに比べる。
+// setMenu で「実質同じ状態」への更新を捨て、不要な再描画を避けるために使う。
 function shallowEqualMenuState(
   current: AtMentionMenuState | null,
   next: AtMentionMenuState | null,
@@ -167,6 +201,9 @@ function isBuiltinProviderId(providerId: string): boolean {
   );
 }
 
+// 【補足】ホスト設定 builtinProviders で組み込みプロバイダーが有効かを判定する。設定は複数の形を取る:
+// undefined / true（全有効）、false（全無効）、ID の配列（列挙したものだけ有効）、
+// オブジェクト { enabled, include, exclude }（細かい指定）。
 function isBuiltinProviderEnabled(
   providerId: WebShellBuiltinAtProviderId,
   config: WebShellBuiltinAtProvidersConfig | undefined,
@@ -188,6 +225,7 @@ function isBuiltinProviderEnabled(
   return true;
 }
 
+// 【補足】ホスト独自プロバイダーのうち、組み込みや先に登録したものと ID が重複するものを除外する。
 function getRegisteredCustomProviders(
   customProviders: readonly WebShellAtProvider[],
 ): WebShellAtProvider[] {
@@ -219,6 +257,7 @@ function getProviderTextValue(provider: WebShellAtProvider): string {
   );
 }
 
+// 【補足】MCP リソース参照は `@<server>:<uri> ` の形で挿入する。
 function buildMcpResourceRef(serverName: string, uri: string): string {
   return `${serverName}:${uri}`;
 }
@@ -232,6 +271,9 @@ function mcpResourceInsertText(serverName: string, uri: string): string {
   )} `;
 }
 
+// 【補足】どのプロバイダー名にも一致しないクエリが、既に挿入済みの参照の形
+// （直前に選んだ MCP サーバーの `<server>:...`、`ext:...`、`mcp:...`）なら、該当プロバイダーと
+// その中での検索語に分解する。これにより参照を手入力・編集しても候補一覧へ直接入れる。
 function splitInsertedReferenceQuery(
   query: string,
   lastSelectedProviderId: string | null,
@@ -270,6 +312,8 @@ function splitInsertedReferenceQuery(
   return null;
 }
 
+// 【補足】context モードで、エディタ上の `@...` から選択中プロバイダーの検索語を取り出す
+// （`ext:` / `mcp:` / `<server>:` / `<独自プロバイダーID>:` の接頭辞を外す）。
 function getProviderQueryFromMention(
   providerId: string,
   parsedQuery: string,
@@ -301,6 +345,7 @@ function getProviderQueryFromMention(
   return parsedQuery;
 }
 
+// 【補足】MCP サーバーが存在し無効化されていないかを確認する。状態取得の失敗や中断は false（安全側）。
 async function isEnabledMcpServer(
   actions: AtMentionWorkspaceActions | undefined,
   serverName: string,
@@ -329,6 +374,9 @@ function parentDirectoryPath(path: string): string {
   return slashIndex < 0 ? '.' : normalized.slice(0, slashIndex);
 }
 
+// 【補足】エディタのカーソル位置から `@query` を解析する。範囲選択中なら対象外。
+// `@` の直前が行頭・空白・開き括弧・引用符のいずれかでなければメンションとみなさない
+// （例: メールアドレス `a@b` でメニューが開かないように）。
 function parseAtMention(view: EditorView | null) {
   if (!view) return null;
   const selection = view.state.selection.main;
@@ -351,6 +399,7 @@ function parseAtMention(view: EditorView | null) {
   };
 }
 
+// 【補足】上下キーでの次の選択位置。端を越える場合はループせず null を返す。
 function nextSelectionIndex(
   current: number,
   total: number,
@@ -373,6 +422,8 @@ export function useAtMentionMenu({
   onUploadRequest,
 }: UseAtMentionMenuOptions) {
   const { t } = useI18n();
+  // 【補足】state は描画用、stateRef はコールバック内で常に最新状態を同期的に読むための複製
+  // （setState は非同期に反映されるため）。両者は setMenu で同時に更新する。
   const [state, setState] = useState<AtMentionMenuState | null>(null);
   const stateRef = useRef<AtMentionMenuState | null>(null);
   const requestIdRef = useRef(0);
@@ -386,6 +437,8 @@ export function useAtMentionMenu({
   const lastSelectedMcpServerNameRef = useRef<string | null>(null);
   const preserveProviderSelectionRef = useRef(false);
 
+  // 【補足】組み込みプロバイダー（ホスト設定で有効なもの）とホスト独自プロバイダーを合わせ、order 順に並べる。
+  // 表示文言は i18n の t() で翻訳する。アップロード項目は onUploadRequest がある場合だけ作る。
   const allProviders = useMemo(() => {
     const builtinAtProviders = [
       createFileProvider(
@@ -454,6 +507,8 @@ export function useAtMentionMenu({
   const providerViewsRef = useRef(providerViews);
   providerViewsRef.current = providerViews;
 
+  // 【補足】メニュー状態の更新。React の setState と同様に値または更新関数を受け取り、
+  // 実質同じ状態なら何もしない。stateRef を先に更新するので、直後のコールバックも新しい状態を読める。
   const setMenu = useCallback(
     (next: SetStateAction<AtMentionMenuState | null>) => {
       const resolved =
@@ -465,6 +520,8 @@ export function useAtMentionMenu({
     [],
   );
 
+  // 【補足】ワークスペースが切り替わったら、進行中の検索を中断し、閲覧ディレクトリ・キャッシュ・メニューをリセットする
+  // （別ワークスペースのファイル候補が混ざらないように）。
   useEffect(() => {
     abortRef.current?.abort();
     abortRef.current = null;
@@ -487,6 +544,9 @@ export function useAtMentionMenu({
     }
   }, []);
 
+  // 【補足】メニューを閉じる。進行中の読み込みを止め、キャッシュを作り直す（次に開いたとき最新を取得するため）。
+  // preserveProviderSelection が true なら、直前に選んだプロバイダー／MCP サーバーを覚えておく
+  // （挿入した参照をそのまま編集し続けたときに、splitInsertedReferenceQuery で同じ一覧へ戻れるように）。
   const close = useCallback(
     (options: { preserveProviderSelection?: boolean } = {}) => {
       if (
@@ -514,6 +574,8 @@ export function useAtMentionMenu({
     [clearPendingLoad, setMenu],
   );
 
+  // 【補足】Esc キー等で呼ばれる段階的な閉じ方: items 階層なら categories 階層へ戻り、
+  // categories 階層ならメニューを閉じる。戻り値でどちらになったかを伝える（メニューが無ければ false）。
   const closeIfOpen = useCallback(() => {
     const current = stateRef.current;
     if (!current) return false;
@@ -553,6 +615,8 @@ export function useAtMentionMenu({
     [],
   );
 
+  // 【補足】読み込み中に表示し続ける「前回の候補」を返す。同じプロバイダー・タブ・モード・ディレクトリの
+  // 場合だけ使い回し（ちらつき防止）、条件が変わったら空にする。独自プロバイダーは検索語が変われば空にする。
   const getPreviousProviderItems = useCallback(
     (
       providerId: string,
@@ -585,6 +649,8 @@ export function useAtMentionMenu({
     [],
   );
 
+  // 【補足】組み込みプロバイダーの結果がキャッシュ済みか。済みならデバウンス待ちせず即座に読み込む。
+  // 判定は createFileProvider の分岐（glob / ディレクトリ一覧）と対応させている。
   const hasCachedProviderData = useCallback(
     (providerId: string, query: string) => {
       const actions = workspaceActionsRef.current;
@@ -616,6 +682,14 @@ export function useAtMentionMenu({
     [workspaceActionsRef],
   );
 
+  // 【補足】プロバイダーの search() を呼んで候補を読み込む。手順:
+  // 1. 前の要求を abort し、新しい AbortController と requestId を発行
+  // 2. 読み込み中状態にする（呼び出し元で設定済みなら省略）
+  // 3. 結果が届いたら、中断されておらず最新の要求であり、まだ items 階層にいる場合だけ反映する。
+  //    件数上限で切り、独自プロバイダーの項目はより厳しくサニタイズする
+  // 4. 失敗時は検索語を伏せて（<redacted>）警告ログを出し、空の一覧にする
+  // `Promise.resolve().then(...)` で包むのは、search() が同期的に例外を投げても catch で拾えるようにするため。
+  // `Omit<T, K>` は型 T からプロパティ K を除いた型（items と loading はここで決めるので不要）。
   const loadItems = useCallback(
     (
       providerId: string,
@@ -663,6 +737,8 @@ export function useAtMentionMenu({
             // The file provider prepends prefix items whenever its entry
             // query is empty (e.g. `@src/`), not only for `query === ''`;
             // filtered queries are already capped inside the provider.
+            // ファイルプロバイダーは、`query === ''` のときだけでなく、エントリの検索語が空のとき（例: `@src/`）は
+            // 常に先頭に前置項目を付ける。絞り込みのあるクエリは、プロバイダー内で既に上限が適用されている。
             const maxItems =
               providerId === FILE_PROVIDER_ID
                 ? FILE_ROOT_ITEM_LIMIT
@@ -701,6 +777,9 @@ export function useAtMentionMenu({
     [getPreviousProviderItems, setMenu],
   );
 
+  // 【補足】デバウンス付きの読み込み予約。前の予約と進行中の要求を取り消し、まず読み込み中表示にする。
+  // キャッシュ済みなら即座に、そうでなければ 150ms 入力が止まってから loadItems を呼ぶ
+  // （1 文字ごとにデーモンへ問い合わせないため）。
   const scheduleLoadItems = useCallback(
     (
       providerId: string,
@@ -730,6 +809,9 @@ export function useAtMentionMenu({
     [getPreviousProviderItems, hasCachedProviderData, loadItems, setMenu],
   );
 
+  // 【補足】指定 MCP サーバーのリソース一覧を読み込む（loadItems の MCP リソース版）。
+  // validateServer が true なら、まずサーバーが有効かを確認する（手入力されたサーバー名の場合）。
+  // リソースは `@<server>:<uri>` を挿入する項目に変換し、タイトル・名前・説明・URI で絞り込んで名前順に並べる。
   const loadMcpResourceItems = useCallback(
     (
       serverName: string,
@@ -856,6 +938,7 @@ export function useAtMentionMenu({
     [setMenu, workspaceActionsRef],
   );
 
+  // 【補足】MCP リソース読み込みのデバウンス予約（scheduleLoadItems と同じ考え方）。
   const scheduleLoadMcpResourceItems = useCallback(
     (
       serverName: string,
@@ -894,6 +977,16 @@ export function useAtMentionMenu({
     [loadMcpResourceItems, setMenu],
   );
 
+  // 【補足】エディタの内容・カーソルが変わるたびに呼ばれ、メニューの状態を決める中心的な関数。
+  // 戻り値はメニューが開いているか。判定の順序:
+  // 1. 入力無効・シェルモード、または `@query` が無ければ閉じる
+  // 2. 既に items 階層で同じ `@` の位置にいるなら、その階層を維持して検索語だけ更新する
+  // 3. プロバイダー一覧をクエリで絞り込む（結果が変わらなければ何もしない）
+  // 4. 一致するプロバイダーが無くクエリがある場合、次の順に候補一覧へ直接入る:
+  //    a. 挿入済み参照の形（splitInsertedReferenceQuery） b. `<独自プロバイダーID>:` 接頭辞
+  //    c. claimsTypedQuery() で「このクエリは自分のもの」と名乗る独自プロバイダー
+  //    d. ファイルプロバイダー（`@src/App` のような直接入力をファイル検索として扱う）
+  // 5. どれでもなければ categories 階層（プロバイダー一覧）を表示
   const refreshForView = useCallback(
     (view: EditorView | null) => {
       if (disabledRef.current || shellModeRef.current) {
@@ -1143,6 +1236,8 @@ export function useAtMentionMenu({
       );
       // Keep arrow keys owned by the @ panel while it is open. Returning false
       // at the boundary would fall through to the editor history navigation.
+      // @ パネルが開いている間は矢印キーをパネル側で握っておく。端で false を返すと、
+      // エディタの入力履歴ナビゲーションへ処理が流れてしまう。
       if (nextIndex === null) return true;
       setMenu({ ...current, selectedIndex: nextIndex });
       return true;
@@ -1165,6 +1260,8 @@ export function useAtMentionMenu({
     [setMenu],
   );
 
+  // 【補足】プロバイダー一覧から 1 つを選び、その候補一覧（items 階層）へ入る。
+  // タブを持つプロバイダーなら最初の無効でないタブを選ぶ。MCP なら最初はサーバー一覧モード。
   const enterCategory = useCallback(
     (index?: number) => {
       const current = stateRef.current;
@@ -1197,6 +1294,7 @@ export function useAtMentionMenu({
     [scheduleLoadItems],
   );
 
+  // 【補足】パネルの検索欄に入力されたとき（search モード）に候補を読み直す。
   const updateSearch = useCallback(
     (query: string) => {
       const current = stateRef.current;
@@ -1253,6 +1351,8 @@ export function useAtMentionMenu({
     [scheduleLoadItems],
   );
 
+  // 【補足】1 階層戻る（Backspace 等）。MCP リソース一覧 → サーバー一覧、ファイルのサブディレクトリ → 親ディレクトリ、
+  // それ以外 → プロバイダー一覧。戻り値は戻った先の階層（items のまま／categories）、戻れなければ false。
   const backToCategories = useCallback((): false | 'items' | 'categories' => {
     const current = stateRef.current;
     if (!current || current.level !== 'items') return false;
@@ -1307,6 +1407,16 @@ export function useAtMentionMenu({
     return 'categories';
   }, [clearPendingLoad, scheduleLoadItems, setMenu]);
 
+  // 【補足】Enter／クリックで項目を確定する。項目の種類で動作が変わる:
+  // - categories 階層 → enterCategory
+  // - 読み込み中 → 何もしない（true を返してキーを消費）
+  // - 'upload' → `@query` を消してアップロード要求（キャンセル時に元に戻すコールバック付き）
+  // - onSelect を持つ項目 → `@query` を消して onSelect を実行
+  // - ディレクトリ／MCP サーバー → その中へ潜る
+  // - それ以外 → `@query` の範囲を insertText で置き換え、タグがあればインラインタグ効果も適用
+  //   ファイル参照で prepareFileReference があれば、非同期の前処理後に挿入する
+  //   （その間に文書が変わっていたら挿入せず onFileReferenceDiscarded を通知）
+  // 挿入前には範囲が文書内にあり `@` で始まるかを確認し、古い範囲への誤挿入を防ぐ。
   const accept = useCallback(
     (index?: number) => {
       const current = stateRef.current;
@@ -1326,6 +1436,8 @@ export function useAtMentionMenu({
         // Menu items are not recomputed when upload availability changes,
         // so a stale item can be accepted after the handler disappears;
         // dropping the typed query in that case would silently eat it.
+        // メニュー項目はアップロードの可否が変わっても再計算されないので、ハンドラが無くなった後に古い項目が
+        // 確定されることがある。その場合に打ったクエリを消してしまうと、黙って入力を食べることになる。
         if (disabledRef.current || !onUploadRequest) {
           close();
           return true;
@@ -1339,6 +1451,8 @@ export function useAtMentionMenu({
         // Typed queries (`@src/`) browse a directory derived from the query
         // text without syncing fileDirectoryRef, so re-derive the same
         // directory the panel is displaying.
+        // 打ち込んだクエリ（`@src/`）は、fileDirectoryRef を更新せずにクエリ文字列から導いたディレクトリを
+        // 閲覧している。そのため、パネルが表示しているのと同じディレクトリをここで導き直す。
         const { dirPath } = splitFileQuery(
           current.query,
           fileDirectoryRef.current,
@@ -1349,6 +1463,10 @@ export function useAtMentionMenu({
           // `@file` tags land there while the picker is open and never move
           // the insertion point. Whole-doc session swaps flush this callback
           // before the swap, so a foreign doc never reaches here.
+          // 末尾への純粋な追記だけは許容する。ファイル選択ダイアログが開いている間に、アップロード処理自身が
+          // 完了した `@file` タグを末尾に置くが、それは挿入位置を動かさない。文書全体を差し替えるセッション切り替えは
+          // 差し替え前にこのコールバックを実行するので、別の文書がここに来ることはない。
+          // 【補足】つまり「削除直後の文書」が現在の文書の先頭部分と一致する場合だけ、削除したクエリを元の位置に戻す。
           if (
             current.from > doc.length ||
             doc.length < docAfterRemoval.length ||

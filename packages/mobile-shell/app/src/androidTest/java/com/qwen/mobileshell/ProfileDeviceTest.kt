@@ -18,18 +18,26 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
+// 【補足】このファイルの役割: 接続プロファイルの保存（AndroidProfileStore + 実際の Android Keystore）と、
+// WebView の MULTI_PROFILE によるブラウザーデータ分離を、本物の端末 API で検証するテスト。
+// JVM 上の単体テスト（test/.../ProfileVaultTest.kt 等）では偽の暗号・ストレージを使うため、ここでは実機能でしか確かめられない点
+// （Keystore 鍵の消失・改ざん検出、旧 SharedPreferences からの移行、WebView プロファイル間の Cookie/Storage 分離）を扱う。
+// 本番データと衝突しないよう、ファイル名・鍵エイリアス・SharedPreferences 名にランダムな prefix を付けた AndroidProfileStore を使う。
 @RunWith(AndroidJUnit4::class)
 class ProfileDeviceTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext
     private val prefix = "test-${UUID.randomUUID()}."
 
+    // 【補足】旧形式（平文 SharedPreferences）のトークンが暗号化保管庫へ移行され、ファイル内に平文で残らず、
+    // 旧データは削除され、別インスタンスで開き直しても同じ内容が読めること。さらに Keystore の鍵を消すと
+    // 読み込みが例外になる（新しい鍵で黙って空扱いにしない）こと。
     @Test fun realKeystoreMigrationSurvivesReopenAndRejectsKeyLoss() {
         val store = AndroidProfileStore(context, prefix)
         store.reset()
         try {
             assertTrue(context.getSharedPreferences("${prefix}qwen_profiles", Context.MODE_PRIVATE).edit()
-                .putString("daemon_url", "https://example.com")
+                .putString("daemon_url", "https://example.com") // 【補足】旧バージョンが保存していた形式を再現
                 .putString("daemon_token", "instrumentation-only-token").commit())
             val migrated = store.vault.load()
             assertEquals("instrumentation-only-token", migrated.profiles.single().token)
@@ -43,11 +51,12 @@ class ProfileDeviceTest {
         } finally { store.reset() }
     }
 
+    // 【補足】保存ファイルの最後の 1 ビットを反転（改ざん）すると、AES-GCM の認証タグ検証で読み込みが失敗すること。
     @Test fun realKeystoreRejectsTamperedSavedCredential() {
         val store = AndroidProfileStore(context, prefix)
         store.reset()
         try {
-            store.vault.save(ProfileState(listOf(ConnectionProfile.create("A", "https://example.com", "synthetic"))))
+            store.vault.save(ProfileState(listOf(ConnectionProfile.create("A", "https://example.com", "synthetic")))) // 【補足】正常に保存してから改ざんする
             val file = File(context.noBackupFilesDir, "${prefix}connection-profiles.v1")
             val bytes = file.readBytes()
             bytes[bytes.lastIndex] = (bytes.last().toInt() xor 1).toByte()
@@ -56,10 +65,12 @@ class ProfileDeviceTest {
         } finally { store.reset() }
     }
 
+    // 【補足】旧形式データが有効（https の URL）なら移行され、不正（URL でない）なら読み込みが例外になる。
+    // どちらの場合も reset() 後は空になり、旧データから復活しないこと。
     @Test fun resetDoesNotResurrectMigratedOrInvalidLegacyCredentials() {
         val store = AndroidProfileStore(context, prefix)
         try {
-            for (origin in listOf("https://example.com/", "not a daemon")) {
+            for (origin in listOf("https://example.com/", "not a daemon")) { // 【補足】有効な旧データ / 不正な旧データ
                 val preferences = context.getSharedPreferences("${prefix}qwen_profiles", Context.MODE_PRIVATE)
                 assertTrue(preferences.edit().putString("daemon_url", origin).putString("daemon_token", "synthetic").commit())
                 if (origin.startsWith("https")) assertEquals(1, store.vault.load().profiles.size)
@@ -70,6 +81,9 @@ class ProfileDeviceTest {
         } finally { store.reset() }
     }
 
+    // 【補足】同じオリジンのページでも、WebView プロファイル名が違えば localStorage・sessionStorage・Cookie が共有されないこと。
+    // 非対応の WebView ではスキップ（requireProfileIsolation=true の受け入れテスト環境では失敗扱い）。
+    // loadDataWithBaseURL で HTML 文字列を https://profile-test.example/ のオリジンとして読み込み、ネットワークを使わずに検証する。
     @Test fun namedBrowserProfilesSeparateCookiesAndLocalStorageAtSameOrigin() {
         val supported = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) &&
             WebViewFeature.isFeatureSupported(WebViewFeature.DELETE_BROWSING_DATA)
@@ -96,7 +110,7 @@ class ProfileDeviceTest {
                     view.webViewClient = object : android.webkit.WebViewClient() {
                         override fun onPageFinished(view: WebView, url: String) { ready.countDown() }
                     }
-                    view.loadDataWithBaseURL("https://profile-test.example/", "<html><body>Profile fixture</body></html>", "text/html", "UTF-8", null)
+                    view.loadDataWithBaseURL("https://profile-test.example/", "<html><body>Profile fixture</body></html>", "text/html", "UTF-8", null) // 【補足】両 WebView で同じオリジン
                 }
                 assertTrue("Fixture did not load", ready.await(15, TimeUnit.SECONDS))
             }
@@ -118,6 +132,8 @@ class ProfileDeviceTest {
         }
     }
 
+    // 【補足】プロファイル A の閲覧データ削除（deleteBrowsingData）が完了すると、A を開き直しても localStorage / Cookie が空で、
+    // 同じオリジンのプロファイル B のデータは残っていること（接続削除時に他の接続を巻き込まないことの確認）。
     @Test fun completedProfileClearRemovesOldDataWithoutClearingOtherProfile() {
         assumeTrue(WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) &&
             WebViewFeature.isFeatureSupported(WebViewFeature.DELETE_BROWSING_DATA))
@@ -134,7 +150,7 @@ class ProfileDeviceTest {
                     webViewClient = object : android.webkit.WebViewClient() {
                         override fun onPageFinished(view: WebView, url: String) { ready.countDown() }
                     }
-                    loadDataWithBaseURL("https://profile-test.example/", "<html>Clear fixture</html>", "text/html", "UTF-8", null)
+                    loadDataWithBaseURL("https://profile-test.example/", "<html>Clear fixture</html>", "text/html", "UTF-8", null) // 【補足】同一オリジンで読み込む
                 }
                 views.add(view)
             }
@@ -161,6 +177,7 @@ class ProfileDeviceTest {
         }
     }
 
+    // 【補足】指定名の WebView プロファイルを取得（無ければ作成）し、閲覧データを削除して完了コールバックを最大 15 秒待つ。
     private fun clearProfile(name: String) {
         val cleared = CountDownLatch(1)
         instrumentation.runOnMainSync {
@@ -169,6 +186,7 @@ class ProfileDeviceTest {
         assertTrue("Browser storage clear did not complete", cleared.await(15, TimeUnit.SECONDS))
     }
 
+    // 【補足】JavaScript を実行し、結果の JSON 表現（文字列は "\"A\"" のように引用符付き）を返す。
     private fun evaluate(view: WebView, script: String): String {
         val done = CountDownLatch(1)
         var result = ""

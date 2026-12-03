@@ -16,6 +16,15 @@
 // このセッションのソケットをバインドしてレジストリに公開し、
 // 受信判定を CLI の設定と権限モードにつなぐ。ここでの失敗は致命的ではなく、
 // バインドできないセッションはピアを使えないだけ。
+//
+// 【補足】このファイルの役割: 同じマシン上で動く複数の CLI セッション同士がメッセージを
+// 送り合う「セッション間メッセージング」を、起動時に開始し終了時に停止する配線処理。
+// 通信路は UDS（Unix Domain Socket、ローカル専用のソケット）で、各セッションは
+// (1) 自分のソケットをバインドし、(2) セッションレジストリ（他セッションから見えるアドレス帳
+// ファイル）に自分の情報を書き込み、(3) 受信メッセージの受け入れ可否を判定する「ゲート」を
+// 設定と権限モードにつなぐ。実際の通信・判定ロジックは @qwen-code/core 側にある。
+// 呼び出し元: packages/harness/cli/src/startup/rootCommandHandler.ts（対話モード起動時と、
+// rebuildProject によるプロジェクト切替時）。
 
 import {
   CoreEvent,
@@ -103,6 +112,14 @@ function warnIfInboundRefusesEverything(
   );
 }
 
+// 【補足】処理手順:
+// 1. 機能が無効、または短命セッションなら何もしない（undefined を返す）。
+// 2. 受信ゲート（設定解決関数・権限モード取得関数・承認 UI の有無）をプロセス共通の状態に登録。
+// 3. 明示ソケットパスが既に稼働中なら衝突としてエラーにし、ゲートを戻して終了。
+// 4. UDS をバインド。失敗したらゲートを戻して終了。
+// 5. レジストリに自分のエントリーを書き込み、権限モード/設定/タイトルの変更イベントを購読。
+// 6. 停止用関数（購読解除 → 保留メッセージの決着 → ゲート解除 → ソケットを閉じる →
+//    レジストリ削除）を返す。呼び出し側は registerCleanup() で終了時に実行する。
 export async function startCrossSessionMessaging(
   params: StartCrossSessionMessagingParams,
 ): Promise<StopCrossSessionMessaging | undefined> {
@@ -118,6 +135,7 @@ export async function startCrossSessionMessaging(
   // against real settings rather than defaults.
   // 起動中に届いたメッセージも実際の設定で判定できるよう、
   // バインド前にゲートを接続する。
+  // 【補足】ゲートの判定は「関数」として登録するので、毎回その時点の settings を読み直す。
   setCrossSessionInboundResolver(() => {
     const resolved = resolveCrossSessionInbound(settings);
     return resolved
@@ -151,6 +169,7 @@ export async function startCrossSessionMessaging(
   const startedAt = Date.now();
   const socketPath = explicitSocketPath ?? getDefaultUdsSocketPath();
 
+  // 【補足】明示指定のパスに既に応答するソケットがある＝別プロセスが使用中。上書きしない。
   if (explicitSocketPath !== undefined && (await probeSocket(socketPath))) {
     runLogger.error(
       `[uds-messaging] --messaging-socket-path points at a live socket: ${socketPath}`,
@@ -174,6 +193,8 @@ export async function startCrossSessionMessaging(
     return undefined;
   }
 
+  // 【補足】レジストリ（ピアのアドレス帳）へ自分の情報を登録する。pid と procStart の組で、
+  // PID が再利用された別プロセスと区別できる【推測】。kind は対話 or バックグラウンド。
   const topic = config.topicState?.getTopic();
   await writeSessionRegistryEntry({
     pid: process.pid,
@@ -220,6 +241,7 @@ export async function startCrossSessionMessaging(
     refreshSessionRegistryEntry({ name: title });
   coreEvents.on(CoreEvent.SessionTitleChanged, onSessionTitleChanged);
 
+  // 【補足】ここで返すクロージャ（closure）が停止関数。handle などの変数を捕捉している。
   return async () => {
     coreEvents.off(CoreEvent.PermissionModeChanged, onPermissionModeChanged);
     coreEvents.off(CoreEvent.SettingsChanged, onSettingsChanged);

@@ -1718,6 +1718,7 @@ export function clearComposerDraftIfMatches(
   }
 }
 
+// 【補足】入力履歴のインクリメンタル検索 UI（Ctrl+R 相当【推測】）の状態と操作関数。
 export interface SearchState {
   searchMode: boolean;
   searchQuery: string;
@@ -1740,6 +1741,8 @@ export interface SlashMenuState extends SlashCommandCompletionResult {
   selectedIndex: number;
 }
 
+// 【補足】スラッシュメニュー状態の浅い比較。items 配列は要素ごとにキーを比較する。
+// 同値なら setState しないことで不要な再描画を避けるために使う。
 function shallowEqualSlashMenu(
   current: SlashMenuState | null,
   next: SlashMenuState | null,
@@ -1772,6 +1775,10 @@ function shallowEqualSlashMenu(
 type MultilineHistoryBoundary = 'editor' | 'handled' | 'history';
 
 // Arrow paging needs both the browse flag (cleared on edits) and an armed index.
+// 矢印キーによる履歴送りには、閲覧中フラグ（編集でクリアされる）と有効な履歴インデックスの両方が必要。
+// 【補足】複数行入力で上下キーが押されたとき、どこが処理すべきかを返す。
+// 'editor' = CodeMirror に任せて行移動 / 'handled' = ここでカーソルを先頭・末尾に寄せて処理済み /
+// 'history' = 入力履歴をたどる。先頭行で↑を押すとまず文頭へ、もう一度押すと履歴へ進む。
 function handleMultilineHistoryBoundary(
   view: EditorView,
   direction: 'up' | 'down',
@@ -1785,6 +1792,7 @@ function handleMultilineHistoryBoundary(
   const head = selection.head;
   const caret = view.coordsAtPos(head, selection.assoc < 0 ? -1 : 1);
   // Bidi visual sides may lie inside the logical line; compare vertical rows.
+  // 双方向テキスト（Bidi）では視覚上の端が論理行の内側にあり得るので、縦方向の行（座標）で比較する。
   const sharesRowWith = (edge: number) => {
     if (!caret) return doc.lineAt(head).number === doc.lineAt(edge).number;
     const bounds = view.coordsAtPos(edge);
@@ -1799,6 +1807,9 @@ function handleMultilineHistoryBoundary(
   // Let CodeMirror move between visual rows, including soft wraps. Once the
   // cursor is on the edge row, one more arrow key snaps to the true edge;
   // the next press can browse prompt history instead of feeling stuck.
+  // 視覚上の行（ソフト折り返しを含む）間の移動は CodeMirror に任せる。カーソルが端の行に来たら、
+  // もう一度矢印キーを押すと本当の端（文頭・文末）へ移動し、その次の押下でプロンプト履歴をたどれる。
+  // こうすることで「キーが効かない」ように感じさせない。
   if (direction === 'up') {
     if (!onFirstRow) return 'editor';
     if (head > 0) {
@@ -1828,6 +1839,12 @@ function handleMultilineHistoryBoundary(
  * Mobile virtual keyboards and IMEs interact poorly with CodeMirror's
  * contenteditable (see #5958), while a native textarea gets the platform's
  * full input stack for free. Null on desktop.
+ *
+ * 日本語
+ * タッチ端末向けのエディタバックエンド。CodeMirror の EditorView の代わりに、コンポーザーは
+ * これらのフィールドに接続した素の制御された（controlled）`<textarea>` を描画する。
+ * モバイルの仮想キーボードや IME は CodeMirror の contenteditable と相性が悪い（#5958 参照）が、
+ * ネイティブの textarea ならプラットフォームの入力機能一式をそのまま使える。デスクトップでは null。
  */
 export interface MobileComposerBackend {
   textareaRef: React.RefObject<HTMLTextAreaElement | null>;
@@ -1851,6 +1868,9 @@ export interface ComposerImageTransferHandlers {
   onDropCapture: DragEventHandler<HTMLDivElement>;
 }
 
+// 【補足】画像・ファイル取り込みの「レーン」。貼り付け/ドロップごとのバッチを tail の Promise に
+// 直列に連結して順番通りに処理する。generation は世代番号で、セッション切り替え等でレーンを
+// 作り直したとき古いバッチの結果を捨てるために使う。activeReaders は中断用に保持する FileReader。
 interface ImageIngestionLane {
   generation: number;
   tail: Promise<void>;
@@ -1867,6 +1887,8 @@ function createImageIngestionLane(generation: number): ImageIngestionLane {
   };
 }
 
+// 【補足】モバイル textarea 用の ref を作る。要素が差し替わるとき、前の要素に付けていた
+// キャレット計測用のミラー要素（touchCaret.ts の discardMirror）を破棄する。
 function createComposerMirrorRef(
   textareaRef: React.MutableRefObject<HTMLTextAreaElement | null>,
   hosts: React.MutableRefObject<Set<HTMLTextAreaElement>>,
@@ -1882,11 +1904,16 @@ function createComposerMirrorRef(
     textareaRef.current = el;
   };
   // Expose the live node for imperative focus/blur/selection consumers.
+  // 命令的に focus/blur/選択範囲を操作する利用側のために、現在のノードを current として公開する。
+  // 【補足】React の ref はコールバック関数か { current } オブジェクトのどちらかだが、ここでは
+  // 関数に current の getter を生やして両方として使えるようにしている。
   return Object.defineProperty(callback, 'current', {
     get: () => textareaRef.current,
   }) as typeof callback & React.RefObject<HTMLTextAreaElement | null>;
 }
 
+// 【補足】useComposerCore() の戻り値。ChatEditor.tsx はこれを使って CodeMirror のコンテナ、
+// モバイル textarea、添付プレビュー、スラッシュ/@ メニュー、履歴検索 UI などを描画する。
 export interface UseComposerCoreReturn {
   containerRef: React.RefObject<HTMLDivElement | null>;
   viewRef: React.RefObject<EditorView | null>;
@@ -1905,9 +1932,14 @@ export interface UseComposerCoreReturn {
    * restore, pending attachment batches, workspace upload). `canSubmit` is
    * `!submitBlocked && hasContent`; render sites that relax the content term
    * must keep these guards.
+   *
+   * 日本語
+   * 内容に依存しない送信ガード（disabled、submitDisabled、下書き復元中、保留中の添付バッチ、
+   * ワークスペースへのアップロード）。`canSubmit` は `!submitBlocked && hasContent`。
+   * 内容の条件を緩める描画箇所でも、これらのガードは維持しなければならない。
    */
   submitBlocked: boolean;
-  /** True while `prepareSubmit` is running ahead of a user-initiated submit. */
+  /** True while `prepareSubmit` is running ahead of a user-initiated submit. （ユーザー操作の送信に先立ち `prepareSubmit` を実行している間 true） */
   submitPreparing: boolean;
   pendingImageBatchCount: number;
   imageDragActive: boolean;
@@ -1962,6 +1994,14 @@ export interface UseComposerCoreReturn {
   selectAtTab: (tabId: string) => boolean;
 }
 
+// 【補足】コンポーザーの本体フック。大まかな構成:
+// 1. オプションの分割代入と、最新値を参照するための各種 ref（xxxRef.current = xxx）の用意。
+//    【補足】コールバックや CodeMirror の拡張は一度しか作らないため、古い props を掴まないよう ref 経由で読む。
+// 2. 下書き（localStorage + 共有下書きセッション）の読み込み・保存・セッション間移行。
+// 3. 入力履歴（ローカル/ワークスペース）、履歴検索、矢印キー操作。
+// 4. 画像・ファイル添付の取り込みレーン、大きな貼り付けの折りたたみ。
+// 5. CodeMirror EditorView の生成（デスクトップ）またはモバイル textarea バックエンド。
+// 6. スラッシュメニュー・@ メニュー・フォローアップ提案の制御、送信処理（submitText）。
 export function useComposerCore(
   options: UseComposerCoreOptions,
 ): UseComposerCoreReturn {
@@ -2057,6 +2097,10 @@ export function useComposerCore(
   // created: ChatEditor renders a plain controlled <textarea> instead, and
   // the imperative methods below branch on `isTouchComposer`. The draft is
   // mirrored into a ref so submit/getText read synchronously.
+  // モバイル用 textarea バックエンド（#5958）。有効な場合 EditorView は一切作らず、ChatEditor は
+  // 素の制御された <textarea> を描画し、以下の命令的メソッドは `isTouchComposer` で分岐する。
+  // 下書きは ref にも複製しているので、submit/getText は同期的に読める。
+  // 【補足】React の state は次の描画まで更新が見えないため、即時に読みたい値は ref にも持つ。
   const isTouchComposer = useIsTouchComposer();
   const mobileTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const expandedTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -2090,6 +2134,10 @@ export function useComposerCore(
   const applyingSharedDraftRef = useRef(false);
   const publishDraftContentRef = useRef<() => void>(() => undefined);
   const publishDraftIngestionRef = useRef<() => void>(() => undefined);
+  // 【補足】入力履歴をデーモンのワークスペースに保存・読み込みする場合の対象を決める。
+  // ワークスペース機能 'workspace_input_history' が無い、対象ワークスペースが一意に決まらない、
+  // 信頼されていない（trusted === false）などの場合は undefined にしてローカル履歴のみを使う。
+  // プライマリワークスペースは targetKey '<primary>'、それ以外は 'workspace:<id>' で識別する。
   const inputHistoryTarget = useMemo(() => {
     if (!workspace || !workspaceFeaturesEnabled) return undefined;
     const features = workspace.capabilities?.features ?? [];
@@ -2169,13 +2217,24 @@ export function useComposerCore(
   // Native textareas hold the desired column for a whole vertical run; keep it
   // across consecutive up/down presses until a horizontal move, edit or
   // selection jump resets it.
+  //
+  // 日本語
+  // CodeMirror の updateListener と同じ契約に合わせる: 入力でもプログラムからの変更（setText、clear、
+  // 履歴の復元、送信後のクリア）でも、下書きの変更はすべて onInputTextChange に通知するので、
+  // 親側の追跡が古くならない。
+  // ネイティブの textarea は縦移動が続く間、目標の列を保持する。横移動・編集・選択範囲のジャンプで
+  // リセットされるまで、連続した上下キー押下の間この列を保つ。
   const verticalColumnRef = useRef<number | null>(null);
   // The displayed line the last vertical move actually landed on. At a
   // wrap boundary the next press must use this line, not the line of the
   // character after the caret — otherwise Up re-selects the same offset.
+  // 直前の縦移動で実際に着地した表示行。折り返し境界では、キャレット直後の文字の行ではなく
+  // この行を使って次の押下を処理する必要がある。そうしないと↑で同じ位置が再選択されてしまう。
   const verticalLineStartRef = useRef<number | null>(null);
   // Cache the layout that packed the anchor: reflow can change visual lines
   // without a selection event, so an offset alone is not a stable identity.
+  // アンカーを配置したレイアウトをキャッシュする。リフロー（再レイアウト）は選択イベント無しに
+  // 表示行を変え得るので、オフセットだけでは安定した識別子にならない。
   const verticalLayoutKeyRef = useRef<string | null>(null);
   const mirrorHostsRef = useRef<Set<HTMLTextAreaElement>>(new Set());
   const mobileTextareaCallbackRef = useMemo(
@@ -2189,7 +2248,11 @@ export function useComposerCore(
   // selectionchange (React onSelect) also fires for our own setSelectionRange
   // calls; without this exemption the reset would erase the column we just
   // remembered and the vertical run would crawl like the pre-fix behavior.
+  // selectionchange（React の onSelect）は自分で呼んだ setSelectionRange でも発火する。この例外扱いが
+  // 無いと、覚えたばかりの列がリセットで消え、縦移動が修正前のようにじわじわ進む挙動になる。
   const programmaticSelectionRef = useRef<[number, number] | null>(null);
+  // 【補足】モバイル textarea の本文を更新する唯一の入口。編集回数の記録、入力注釈の位置追従、
+  // 縦移動状態のリセット、下書き保存のスケジュール、親への通知、共有下書きへの公開をまとめて行う。
   const setMobileText = useCallback((text: string) => {
     if (!applyingSharedDraftRef.current && mobileTextRef.current !== text) {
       markComposerDraftEdited(draftIdentityRef.current.storageKey);
@@ -2236,6 +2299,8 @@ export function useComposerCore(
       hosts.clear();
     };
   }, []);
+  // 【補足】以下は「最新の props を ref に写す」定型パターン。CodeMirror のキーマップや
+  // useCallback([]) で一度だけ作った関数から、常に最新のコールバック・設定値を読むために使う。
   const onCycleModeRef = useRef(onCycleMode);
   onCycleModeRef.current = onCycleMode;
   const cycleModeOnTabRef = useRef(cycleModeOnTab);
@@ -2283,6 +2348,12 @@ export function useComposerCore(
   const workspaceActionsRef = useRef<AtMentionWorkspaceActions | undefined>(
     undefined,
   );
+  // 【補足】@ メンションのファイル検索に使うワークスペース操作を決める。優先順位:
+  // 1. 呼び出し側が明示した fileReferenceActions
+  // 2. ワークスペース機能が無効なら undefined（ファイル候補を出さない）
+  // 3. atWorkspaceCwd 指定時は、その cwd のワークスペースクライアントで glob / dirList を行う
+  //    （AbortSignal で中断されたら空結果を返す）
+  // 4. それ以外はコンテキストの既定アクション
   if (fileReferenceActions) {
     workspaceActionsRef.current = fileReferenceActions;
   } else if (!workspaceFeaturesEnabled) {
@@ -2340,6 +2411,9 @@ export function useComposerCore(
   onComposerTagClickRef.current = onComposerTagClick;
   const onFileTagClickRef = useRef(onFileTagClick);
   onFileTagClickRef.current = onFileTagClick;
+  // 【補足】公開タグに表示用の情報（アイコン URL、カスタム描画、ツールチップ、クリックハンドラ）を
+  // 付け足して InlineComposerTag にする。プレビュー可能なファイルタグは onFileTagClick を優先する。
+  // ホスト提供のツールチップ描画が例外を投げても、警告を出してツールチップ無しで続行する。
   const resolveComposerTagIcon = useCallback(
     (tag: WebShellComposerTag): InlineComposerTag => {
       const iconUrl =
@@ -2379,6 +2453,8 @@ export function useComposerCore(
     },
     [],
   );
+  // 【補足】シェルモード（入力をシェルコマンドとして送るモード【推測】）。shellModeEnabled が false の間は
+  // どんな値を設定しようとしても false に固定する。
   const [shellMode, setShellModeState] = useState(false);
   const shellModeEnabledRef = useRef(shellModeEnabled);
   shellModeEnabledRef.current = shellModeEnabled;
@@ -2398,6 +2474,8 @@ export function useComposerCore(
   }, [shellModeEnabled]);
   const shellModeRef = useRef(shellMode);
   shellModeRef.current = shellMode;
+  // 【補足】@ メンションメニューの状態と操作は ./useAtMentionMenu.ts に分離されている。
+  // 候補確定時はインラインタグとして挿入するため、addInlineTagEffect を生成する関数を渡す。
   const atMenu = useAtMentionMenu({
     viewRef,
     disabledRef,
@@ -2416,6 +2494,8 @@ export function useComposerCore(
   const closeAtMenuState = atMenu.close;
   const refreshAtMenuForView = atMenu.refreshForView;
 
+  // 【補足】タグのアイコン・描画・クリック系の props が変わったら、既存のインラインタグを
+  // いったん全消去して同じ位置に再追加し、新しい表示設定でチップを作り直す。
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
@@ -2468,9 +2548,14 @@ export function useComposerCore(
   const pastedFilesRef = useRef<PromptFile[]>([]);
   // The text draft lives in localStorage; attachments need the roomier origin
   // quota, so they get their own store keyed by the same draft key.
+  // テキストの下書きは localStorage に置くが、添付はより大きなオリジン容量が必要なので、
+  // 同じ下書きキーで引く専用ストアを使う。
+  // 【補足】専用ストアの実装は ./composer-draft-attachments.ts（【推測】IndexedDB ベース）。
   const [draftAttachmentStore] = useState(() =>
     createComposerDraftAttachmentStore(),
   );
+  // 【補足】共有下書きセッション（同じ下書きキーを使う複数のコンポーザー間で内容を同期する仕組み）
+  // への購読情報。session.subscribe() で変更通知を受け、applySharedDraftRef で自分の表示へ反映する。
   const sharedDraftRef = useRef<{
     session: ComposerDraftSession;
     unsubscribe: () => void;
@@ -2498,6 +2583,8 @@ export function useComposerCore(
     window.cancelAnimationFrame(draftReferenceFrameRef.current);
     draftReferenceFrameRef.current = undefined;
   }, []);
+  // 【補足】大きな下書き（64KiB 以上）では、カスタムタグの解析を描画後まで遅らせる。その遅延分を
+  // ここで解析し、解析待ちの間の編集に合わせて位置を写し替え、既存タグと重ならないものを確定する。
   const restoreDeferredDraftReferences = useCallback(() => {
     const session = sharedDraftRef.current?.session;
     const pending = session?.content.pendingCustomReferences;
@@ -2528,6 +2615,8 @@ export function useComposerCore(
     imageDragDepthRef.current = 0;
     setImageDragActive(false);
   }, []);
+  // 【補足】取り込みレーンを新しい世代で作り直し、読み込み中の FileReader を abort して
+  // 添付をすべて破棄する。古い世代のバッチは完了しても結果が反映されなくなる。
   const resetImageIngestion = useCallback((updateState = true) => {
     const previousLane = imageIngestionLaneRef.current;
     imageIngestionLaneRef.current = createImageIngestionLane(
@@ -2548,6 +2637,12 @@ export function useComposerCore(
     }
     publishDraftIngestionRef.current();
   }, []);
+  // 【補足】下書きキー key の共有下書きセッションへ接続し、本文・タグ・添付を復元する。
+  // 1. キーが変わっていれば前のセッションの購読を解除する。
+  // 2. 既存セッションが無ければ localStorage（または切り替え元の下書き switchedDraft）から内容を作る。
+  //    カスタムタグは 64KiB 以上なら pendingCustomReferences として後回しにする。
+  // 3. セッションを購読し、内容を表示へ反映。後回し分は requestAnimationFrame 2 回後（描画後）に解析する。
+  // 4. 添付が有効なら添付ストアから添付を復元する。
   const restoreDraftAttachments = useCallback(
     (
       key: string | undefined,
@@ -2613,6 +2708,7 @@ export function useComposerCore(
         applySharedDraftRef.current(session, 'content', Boolean(switchedDraft));
         if (!isTouchComposer && session.content.pendingCustomReferences) {
           // Let the browser paint the draft text before running the host parser.
+          // ホストのパーサーを実行する前に、ブラウザに下書きテキストを描画させる。
           draftReferenceFrameRef.current = window.requestAnimationFrame(() => {
             draftReferenceFrameRef.current = window.requestAnimationFrame(
               () => {
@@ -2633,6 +2729,9 @@ export function useComposerCore(
       restoreDeferredDraftReferences,
     ],
   );
+  // 【補足】添付の永続化: commit は添付ストアへ直接保存/削除（空なら削除）、enqueue は共有セッションが
+  // あればそちら経由（セッションが保存を担う）、sync は現在の添付から値を作り、新規追加があれば
+  // 編集回数を増やしてから enqueue する。
   const commitDraftAttachments = useCallback(
     (key: string, value: ComposerDraftAttachments | null): void => {
       if (!draftAttachmentStore) return;
@@ -2692,6 +2791,8 @@ export function useComposerCore(
     },
     [commitDraftAttachments],
   );
+  // 【補足】添付取り込みの警告・エラーをホストへ通知する。ハンドラ未指定ならコンソールに出す。
+  // ホストのハンドラが例外を投げてもコンポーザーは止めない。
   const emitImageIngestionNotice = useCallback(
     (tone: 'warning' | 'error', message: string) => {
       const handler = onImageIngestionNoticeRef.current;
@@ -2725,6 +2826,7 @@ export function useComposerCore(
     if (attachmentsEnabled) {
       // Re-enabled after a disabled stretch: the guard below left the archive
       // intact, so resume reading it now.
+      // 無効期間の後に再び有効になった場合: 下のガードで保存済み添付は残してあるので、ここで読み込みを再開する。
       if (!wasEnabled && previous.key === composerDraftStorageKey) {
         restoreDraftAttachments(draftIdentityRef.current.storageKey);
       }
@@ -2735,6 +2837,10 @@ export function useComposerCore(
     // composer has not read yet, and nothing would ever restore it. Only an
     // actual enabled→disabled flip drops the stored draft.
     // A destination's capability must not clear the departing draft.
+    // 最初のフレームは、デーモンが `session_attachments` を通知する前に来ることがある。ここで削除すると
+    // このコンポーザーがまだ読んでいない保存済み添付を消してしまい、二度と復元されない。
+    // 保存済み下書きを捨てるのは、実際に有効→無効へ切り替わったときだけ。
+    // 切り替え先（別の下書きキー/スコープ）の機能有無で、離れていく下書きを消してはならない。
     if (
       !wasEnabled ||
       previous.key !== composerDraftStorageKey ||
@@ -2758,6 +2864,15 @@ export function useComposerCore(
     restoreDraftAttachments,
     t,
   ]);
+  // 【補足】貼り付け/ドロップで抽出したファイル群を取り込みレーンに積む。戻り値 true は
+  // 「このイベントはコンポーザーが引き受けた（ブラウザ既定動作を止めてよい）」の意味。
+  // 処理の流れ:
+  // 1. pendingBatches を増やし（送信をブロック）、lane.tail の Promise チェーンに非同期処理を連結する。
+  // 2. 画像→ファイルの順にサイズ上限付きで読み込む。各 await の後でレーンが入れ替わっていないか
+  //    （セッション切り替え等でキャンセルされていないか）を確認する。
+  // 3. 受理分を添付に追加（ファイル名は無害化と重複回避）し、下書きへ同期する。
+  // 4. 拒否理由ごとに件数を数えて警告・エラーを通知する。
+  // 5. 最後に pendingBatches を減らす（catch の後の then なので成功・失敗どちらでも実行される）。
   const enqueueExtractedTransfer = useCallback(
     (transfer: ExtractedFileTransfer) => {
       if (!transfer.claimed) return false;
@@ -2887,6 +3002,10 @@ export function useComposerCore(
   /**
    * Whether a paste landed in the composer's own editor rather than in one of
    * the other text controls that share the composer surface.
+   *
+   * 日本語
+   * 貼り付けが、コンポーザー面を共有する他のテキスト入力ではなく、コンポーザー自身のエディタに
+   * 行われたかどうか。
    */
   const pastedInEditor = useCallback((target: EventTarget | null): boolean => {
     if (!(target instanceof Node)) return false;
@@ -2898,12 +3017,21 @@ export function useComposerCore(
    * caller should stop the browser's own insertion: a short paste stays inline,
    * and a disabled composer, a shell command, or a host with attachments turned
    * off has no card to fold into, so each leaves today's behavior alone.
+   *
+   * 日本語
+   * サイズの大きい貼り付けを添付カードに折りたたむ。呼び出し側がブラウザ自身の挿入を止めるべきかを返す。
+   * 短い貼り付けはインラインのまま。無効化されたコンポーザー、シェルコマンド、添付を無効にしたホストでは
+   * 折りたたみ先のカードが無いので、いずれも従来どおりの挙動のままにする。
+   * 【補足】選択範囲がある場合や、貼り付け後の本文が `!`（シェル）や `/`（スラッシュコマンド）で
+   * 始まる場合も折りたたまない。折りたたむと pasted-text のファイル添付として扱われる（../utils/largePaste.ts）。
    */
   const foldPastedTextIntoCard = useCallback(
     (text: string, textarea = mobileTextareaRef.current): boolean => {
       // The exemptions are checked before the measurement: sizing a paste costs a
       // full UTF-8 encode, which a multi-megabyte paste in shell mode should not
       // pay for something that is about to be discarded.
+      // 除外条件はサイズ計測の前に判定する。貼り付けのサイズ計測は UTF-8 への全体エンコードを伴うので、
+      // シェルモードでの数 MB の貼り付けが、どうせ捨てる処理のためにそのコストを払うべきではない。
       if (
         disabledRef.current ||
         shellModeRef.current ||
@@ -2942,6 +3070,12 @@ export function useComposerCore(
     },
     [syncDraftAttachments],
   );
+  // 【補足】コンポーザー面に付けるキャプチャフェーズのイベントハンドラ群（貼り付け・ドラッグ・ドロップ）。
+  // 貼り付けの判定順:
+  // 1. テキストが URL 1 つだけで、クリップボードに画像 1 枚も含まれる（画像をコピーした場合）→ 画像として添付。
+  // 2. エディタへの大きな貼り付け → 添付カードに折りたたむ。
+  // 3. テキストが無い（画像・ファイルのみ）→ 取り込みレーンへ。
+  // ドラッグは enter/leave の入れ子回数（imageDragDepthRef）でハイライト表示を管理する。
   const imageTransferHandlers = useMemo<ComposerImageTransferHandlers>(
     () => ({
       onPasteCapture: (event) => {
@@ -2963,6 +3097,7 @@ export function useComposerCore(
             if (/^[!/]/.test(draft.trimStart())) return;
             const transfer = extractFileTransfer(event.clipboardData, 'paste');
             // A copied image can carry its source URL alongside the bitmap.
+            // コピーされた画像は、ビットマップと一緒に元の URL をテキストとして持っていることがある。
             if (
               transfer.imageCandidates.length === 1 &&
               transfer.fileCandidates.length === 0 &&
@@ -2977,6 +3112,8 @@ export function useComposerCore(
           // These handlers live on the composer surface, which also contains
           // controls that take text of their own (the history search box), so
           // only a paste aimed at the editor may be folded.
+          // これらのハンドラはコンポーザー面にあり、そこには独自にテキストを受け取る入力（履歴検索ボックス）
+          // も含まれる。そのため折りたたんでよいのはエディタに向けた貼り付けだけ。
           if (
             isEditorPaste &&
             foldPastedTextIntoCard(
@@ -3036,6 +3173,8 @@ export function useComposerCore(
           // File drags are inert, but still cancel the drop so the browser
           // cannot navigate to the file. Capture-phase preventDefault does
           // not stop propagation, so a host handler can still react.
+          // ファイルのドラッグは無効だが、ブラウザがそのファイルへ遷移しないようドロップ自体は取り消す。
+          // キャプチャフェーズの preventDefault は伝播を止めないので、ホスト側のハンドラは引き続き反応できる。
           event.preventDefault();
           return;
         }
@@ -3076,8 +3215,12 @@ export function useComposerCore(
     // Disabling attachment drags mid-drag gates the
     // leave handler, so a depth already counted would never drain; clear
     // the highlight explicitly instead of waiting for dragend/blur.
+    // ドラッグ途中で添付ドラッグを無効にすると leave ハンドラが働かなくなり、数え済みの深さが
+    // 減らなくなる。dragend/blur を待たずにハイライトを明示的に消す。
     if (fileDragEnabled === false) clearImageDragState();
   }, [clearImageDragState, fileDragEnabled]);
+  // 【補足】アンマウント時のクリーンアップ: 現在の下書きを即時保存し、共有下書きの購読を解除し、
+  // 取り込み中の添付処理を中断する（state 更新はしない: アンマウント後の setState を避ける）。
   useEffect(() => {
     composerMountedRef.current = true;
     return () => {
@@ -3106,6 +3249,8 @@ export function useComposerCore(
     setComposerTagsState(next);
     publishDraftContentRef.current();
   }, []);
+  // 【補足】下書き保存用のタグ参照情報を作る。file 参照の永続化が有効なら file のインライン/上部タグ、
+  // カスタムパーサーがあればカスタムタグの範囲（customInlineRanges）を含める。どちらも無ければ undefined。
   function referenceDraft(
     view: EditorView | null,
   ): Omit<StoredComposerReferenceDraft, 'text'> | undefined {
@@ -3160,6 +3305,8 @@ export function useComposerCore(
   );
   const [hasInlineTags, setHasInlineTags] = useState(false);
   const hasInlineTagsRef = useRef(false);
+  // 【補足】履歴をたどり始める前の上部タグを、prompt/shell の履歴種別ごとに退避しておく。
+  // 履歴閲覧をやめて下書きに戻るとき restoreHistoryDraftTags() で元に戻す（null は「退避なし」）。
   const historyDraftComposerTagsRef = useRef<
     Record<DaemonInputHistoryKind, WebShellComposerTag[] | null>
   >({ prompt: null, shell: null });
@@ -3192,6 +3339,9 @@ export function useComposerCore(
     },
     [clearRestoredComposerTags],
   );
+  // 【補足】プロンプト履歴の 1 件をエディタに復元する。ホストのパーサーで本文を解析し、タグ部分を
+  // インラインタグ（チップ）として再構成する。解析できない・タグが無い場合は素のテキストで復元する。
+  // シェル履歴は常に素のテキスト（restoreHistoryEntry で分岐）。
   const restorePromptHistoryEntry = useCallback(
     (view: EditorView, text: string) => {
       const parts = parseUserMessageContentSafely(
@@ -3256,6 +3406,10 @@ export function useComposerCore(
       // migration keep skipping the restored text; the next edit clears the
       // flag and re-arms persistence (handleMobileChange or a programmatic
       // write on touch, the CodeMirror update listener on desktop).
+      // パネルからの呼び戻しはどちらのバックエンドでも履歴閲覧とみなす。そのためデバウンスされた下書き保存や、
+      // セッション/ワークスペース切り替え時の下書き移行は、復元したテキストを引き続きスキップする。
+      // 次の編集でフラグが消えて永続化が再開される（タッチ端末では handleMobileChange かプログラムからの書き込み、
+      // デスクトップでは CodeMirror の updateListener）。
       historyBrowseActiveRef.current = true;
       const kind = shellModeRef.current ? 'shell' : 'prompt';
       const history =
@@ -3268,6 +3422,7 @@ export function useComposerCore(
         if (isTouchComposer) {
           // Plain-text restore: inline tag chips are not recreated on the
           // textarea backend.
+          // 素のテキストとして復元する。textarea バックエンドではインラインタグのチップは再作成しない。
           setMobileText(text);
         }
         return;
@@ -3297,6 +3452,8 @@ export function useComposerCore(
   const [submitPreparing, setSubmitPreparing] = useState(false);
   // Runs the host's pre-submit finalization once at a time; a second user
   // submit while it is in flight is dropped, not queued.
+  // ホストの送信前確定処理を一度に 1 つだけ実行する。実行中に来た 2 回目のユーザー送信はキューに積まず捨てる。
+  // 【補足】戻り値 true なら送信を続行してよい。ref（即時）と state（再描画用）の両方でフラグを持つ。
   const prepareForSubmit = useCallback(async (): Promise<boolean> => {
     if (submitPreparingRef.current) return false;
     const prepare = prepareSubmitRef.current;
@@ -3308,6 +3465,8 @@ export function useComposerCore(
     } catch {
       // A failed finalization cancels the submit, like a session switch or
       // unmount would; the fire-and-forget callers must not see a rejection.
+      // 確定処理の失敗は、セッション切り替えやアンマウントと同様に送信を取り消す。
+      // 結果を待たずに呼ぶ（fire-and-forget）呼び出し側に reject を見せてはならない。
       return false;
     } finally {
       submitPreparingRef.current = false;
@@ -3317,6 +3476,8 @@ export function useComposerCore(
   }, []);
   // The draft read after the await must still belong to the composer the
   // user submitted from: a session switch during finalization swaps the doc.
+  // await の後に読む下書きは、ユーザーが送信したときと同じコンポーザーのものでなければならない。
+  // 確定処理の最中にセッションが切り替わると文書が入れ替わるため、識別情報を比較して確認する。
   const submitIdentityMatches = useCallback(
     (identity: typeof composerIdentityRef.current) => {
       const current = composerIdentityRef.current;
@@ -3332,6 +3493,10 @@ export function useComposerCore(
   // entrances can refuse BEFORE arming the finalizer — a refused submit must
   // not tear down a live capture — and so render sites can relax only the
   // content term of canSubmit without discarding these guards.
+  // submitComposerText が課すのと同じ判定条件。送信の入口が確定処理を起動する「前に」拒否できるよう
+  // 公開している（拒否される送信が進行中の音声キャプチャ等を壊してはならない）。また描画箇所が
+  // canSubmit の内容条件だけを緩め、これらのガードは捨てずに済むようにするためでもある。
+  // 【補足】ブロック条件: 無効化中、送信無効、添付復元中、添付取り込み中のバッチあり、アップロード中。
   const submitGuardsBlock = useCallback(
     () =>
       disabledRef.current ||
@@ -3354,8 +3519,17 @@ export function useComposerCore(
   // recalled slash command like "/theme" keeps the slash menu closed while a
   // freshly typed "/" lets arrows drive the menu. See the ArrowUp/ArrowDown
   // keymap handlers.
+  // ユーザーが矢印キーで入力履歴をたどっていて、その後まだ入力していない間 true。
+  // history.isNavigating()（送信まで立ったまま）と異なり、テキストを編集した瞬間にリセットされる。
+  // そのため呼び戻した "/theme" のようなスラッシュコマンドではスラッシュメニューが閉じたままになり、
+  // 新たに "/" を入力した場合は矢印キーでメニューを操作できる。ArrowUp/ArrowDown のキーマップ処理を参照。
   const historyBrowseActiveRef = useRef(false);
 
+  // 【補足】下書きの自動保存（デバウンス）を設定する effect（マウント時に一度だけ）。
+  // - scheduleDraftSave: 最後の編集から 2 秒後に保存。タイマーは 1 つだけ使い、期限（deadline）を
+  //   延ばすことで、キー入力ごとに clearTimeout/setTimeout し直すコストを避けている。
+  // - flushCurrentDraft: 即時保存。タブが非表示になったとき・pagehide・アンマウント時に呼ぶ。
+  // - 履歴閲覧中・履歴検索中は、表示中の履歴テキストを下書きとして保存しない。
   useEffect(() => {
     let draftSaveTimer: number | undefined;
     let draftSaveDeadline = 0;
@@ -3435,6 +3609,8 @@ export function useComposerCore(
     setSlashMenuState(next);
   }, []);
 
+  // 【補足】@ メニューを自動で開くためにコンポーザーが挿入したトリガー文字列（例: "@"）が、
+  // 末尾にそのまま残っていれば取り除く。ユーザーが続けて入力していれば触らない。
   const clearAutoAtTriggerIfIntact = useCallback(() => {
     const trigger = autoTriggerRef.current;
     const view = viewRef.current;
@@ -3477,6 +3653,9 @@ export function useComposerCore(
     [],
   );
 
+  // 【補足】カーソルのある行が "/" で始まっていれば、スラッシュコマンド補完の候補を計算してメニューを開く。
+  // 候補の範囲（from/to）は行内の相対位置なので、行頭位置 lineFrom を足して文書内の絶対位置に直す。
+  // スラッシュメニューを開くときは @ メニューを閉じる（同時に 2 つ開かない）。
   const refreshSlashMenuForLine = useCallback(
     (
       lineText: string,
@@ -3491,6 +3670,9 @@ export function useComposerCore(
       // While browsing history, a recalled slash command (e.g. "/theme")
       // should not pop its argument menu — the user is browsing, not composing.
       // Editing the line re-arms it (historyBrowseActiveRef clears on edit).
+      // 履歴閲覧中は、呼び戻したスラッシュコマンド（例: "/theme"）の引数メニューを出さない。
+      // ユーザーは閲覧しているのであって入力しているわけではない。行を編集すると再び有効になる
+      // （historyBrowseActiveRef は編集でクリアされる）。
       if (historyBrowseActiveRef.current) {
         setSlashMenu(null);
         return;
@@ -3563,6 +3745,8 @@ export function useComposerCore(
     [refreshSlashMenuForLine, setSlashMenu],
   );
 
+  // 【補足】スラッシュメニューを明示的に開く（例: タッチ端末の "/" キーやボタンから）。
+  // 入力が空なら "/" を自動挿入してから開く。既に "/" 以外の入力があれば開かずに false を返す。
   const openSlashMenu = useCallback(() => {
     const view = viewRef.current;
     if (
@@ -3694,6 +3878,9 @@ export function useComposerCore(
 
   // New argument data (a workspace's sessions arrived): recompute the menu
   // for a command being typed.
+  // 引数データが新しく届いた（ワークスペースのセッション一覧が到着した等）場合、入力中のコマンドの
+  // メニューを再計算する。
+  // 【補足】ただしエディタにフォーカスがあり、ユーザーがメニューを閉じていない（dismissed でない）場合に限る。
   useEffect(() => {
     if (!slashArgumentCompleter) return;
     const view = viewRef.current;
@@ -3733,6 +3920,8 @@ export function useComposerCore(
     slashArgumentCompleter,
   ]);
 
+  // 【補足】メニューを閉じた時点の文書（イミュータブルな doc オブジェクト）またはモバイル本文の版番号を
+  // 覚えておき、同じ内容のままならメニューを自動で再表示しない。編集すると doc が変わり再び開けるようになる。
   const closeSlashMenu = useCallback(() => {
     dismissedSlashMenuRef.current = viewRef.current?.state.doc ?? null;
     dismissedMobileSlashVersionRef.current = isTouchComposer
@@ -3770,6 +3959,9 @@ export function useComposerCore(
     [setSlashMenu],
   );
 
+  // 【補足】スラッシュメニューの候補を確定し、範囲 [from, to) を候補の apply 文字列で置き換える。
+  // submit が true で、自動送信が有効、候補が autoSubmit 指定、かつコマンドが下書き全体を置き換える
+  // （他に入力が無い）場合は、そのまま送信する。
   const acceptSlashCompletion = useCallback(
     (index?: number, submit = false) => {
       const view = viewRef.current;
@@ -3835,6 +4027,7 @@ export function useComposerCore(
   );
 
   // Track whether editor has content for send button state
+  // 送信ボタンの状態のため、エディタに内容があるかを追跡する
   const [hasContent, setHasContent] = useState(false);
   const hasContentRef = useRef(false);
   const updateHasContent = useCallback((next: boolean) => {
@@ -3843,6 +4036,14 @@ export function useComposerCore(
     setHasContent(next);
   }, []);
 
+  // 【補足】共有下書きセッションとの橋渡し関数群（毎描画で ref に最新の実装を代入している）。
+  // - readDraftContent: 現在のエディタ（またはモバイル本文）から下書き内容を読み取る。
+  // - publishDraftContent: 自分の変更を共有セッションへ公開する（共有反映中・履歴閲覧中・キー不一致なら公開しない）。
+  // - publishDraftIngestion: 取り込み中バッチ数を共有セッションへ通知する。
+  // - applySharedDraft: 他のコンポーザーからの変更を自分へ反映する。change の種類:
+  //   オブジェクト = 遅延解析したカスタム参照の追加 / 'content' = 本文・タグの置き換え /
+  //   それ以外（'attachments' / 'clear'）= 添付の反映。反映中は applyingSharedDraftRef で再公開を防ぐ。
+  //   Transaction.addToHistory.of(false) で、同期による変更を Undo 履歴に積まない。
   readDraftContentRef.current = () => ({
     text: viewRef.current?.state.doc.toString() ?? mobileTextRef.current,
     inlineTags: viewRef.current
@@ -3983,6 +4184,8 @@ export function useComposerCore(
   };
 
   // Update hasContent when tags or images change
+  // タグや画像が変わったら hasContent を更新する
+  // 【補足】フォローアップ提案が表示されていれば、本文が空でも「内容あり」（提案をそのまま送れる）とする。
   useEffect(() => {
     const view = viewRef.current;
     const text = view ? view.state.doc.toString() : mobileText;
@@ -4007,6 +4210,9 @@ export function useComposerCore(
     updateHasContent,
   ]);
 
+  // 【補足】入力履歴をデーモン側（リモート）とも同期するかどうか。対象ワークスペースが決まっていて、
+  // かつローカル履歴のストレージキーがそのワークスペースのキーと一致する場合に有効。
+  // 履歴本体（ローカル保存・上下移動・逆方向検索）は ../hooks/useInputHistory.ts が担う。
   const remoteHistoryEnabled =
     inputHistoryTarget !== undefined &&
     ((defaultPrimaryScopeRef.current &&
@@ -4084,6 +4290,9 @@ export function useComposerCore(
       // The touch backend has no slash completion menu, so the history panel
       // is the only touch path that can recall a submitted slash command;
       // the desktop panel keeps hiding them (its slash menu re-offers them).
+      // タッチ端末のバックエンドにはスラッシュ補完メニューが無いので、送信済みのスラッシュコマンドを
+      // 呼び戻せるタッチ端末の経路は履歴パネルだけ。デスクトップのパネルでは引き続き隠す
+      // （スラッシュメニューが再び候補として出すため）。
       return isShellMode || isTouchComposer
         ? matches
         : matches.filter((item) => !item.trimStart().startsWith('/'));
@@ -4098,6 +4307,11 @@ export function useComposerCore(
   const inputHistoryTargetRef = useRef(inputHistoryTarget);
   inputHistoryTargetRef.current = inputHistoryTarget;
   const inputHistoryTargetKey = inputHistoryTarget?.targetKey;
+  // 【補足】リモート履歴同期の状態:
+  // - remoteHistoryEtagRef: 種別ごとの ETag（If-None-Match 用）。対象が変わったらリセット。
+  // - remoteHistoryTargetVersionRef: 対象ワークスペースが変わるたびに増える版番号（古い応答の判別用）。
+  // - remoteHistoryInFlightRef / PendingRef: 種別ごとの実行中リクエストと「実行中に再要求があった」フラグ。
+  // - remoteHistoryFocusAtRef: フォーカス復帰時の同期を 1.5 秒間隔に間引くための時刻。
   const remoteHistoryEtagRef = useRef<{
     targetKey?: string;
     workspaceCwd?: string;
@@ -4130,6 +4344,13 @@ export function useComposerCore(
   }>({});
   const remoteHistoryFocusAtRef = useRef(0);
 
+  // 【補足】デーモンからワークスペースの入力履歴を取得してローカル履歴にマージする（ベストエフォート）。
+  // 1. 対象ワークスペースとローカルのストレージキーが一致しなければ何もしない。
+  // 2. 同じ種別・同じ対象のリクエストが実行中なら「保留」フラグだけ立てて戻る（多重リクエスト防止）。
+  // 3. ETag 付きで取得し、未変更（notModified）なら何もしない。
+  // 4. 取得中にローカルで push があった（mutationVersion が変化）なら適用しない（新しい入力を上書きしないため）。
+  // 5. 適用して変化があり履歴検索中なら、検索結果も更新する。
+  // 6. finally で、保留フラグが立っていればもう一度同期する。
   const syncRemoteHistory = useCallback(
     async (kind: DaemonInputHistoryKind) => {
       const target = inputHistoryTargetRef.current;
@@ -4176,6 +4397,8 @@ export function useComposerCore(
       const ifNoneMatch = remoteHistoryEtagRef.current[kind];
       // A key can repeat after an A → B → A switch, so route completion by
       // the immutable request identity, not just by its workspace key.
+      // A → B → A と切り替えると同じキーが再び現れ得るので、完了処理の振り分けはワークスペースキー
+      // だけでなく、変更されないリクエストの同一性（オブジェクト参照）で行う。
       const request = {
         targetKey: target.targetKey,
         targetVersion,
@@ -4198,6 +4421,8 @@ export function useComposerCore(
         if (history.getMutationVersion() !== mutationVersion) {
           // A local push occurred while this GET was in flight; skip applying
           // and leave the cached ETag unset so the next refresh sees the update.
+          // この GET の実行中にローカルで push が起きた。適用はせず、キャッシュ済み ETag も更新しないことで、
+          // 次回の更新でその変更が見えるようにする。
           return;
         }
         if (result.revision) {
@@ -4225,6 +4450,7 @@ export function useComposerCore(
         }
       } catch {
         // Best-effort sync; keep localStorage history working offline.
+        // ベストエフォートの同期。オフラインでも localStorage の履歴は動き続けるようにする。
       } finally {
         if (remoteHistoryInFlightRef.current[kind] === request) {
           remoteHistoryInFlightRef.current[kind] = undefined;
@@ -4245,6 +4471,9 @@ export function useComposerCore(
   const syncRemoteHistoryRef = useRef(syncRemoteHistory);
   syncRemoteHistoryRef.current = syncRemoteHistory;
 
+  // 【補足】リモート履歴を同期するタイミング: 対象が決まったとき（prompt）、シェルモードに入ったとき（shell）、
+  // ウィンドウが前面に戻ったとき（focus / visibilitychange）、別経路（sidechannel）で同じセッションに
+  // プロンプトが送られたとき。void は Promise を意図的に待たないことを示す。
   useEffect(() => {
     if (!inputHistoryTargetKey) return;
     void syncRemoteHistory('prompt');
@@ -4307,6 +4536,8 @@ export function useComposerCore(
     syncRemoteHistory,
   ]);
 
+  // 【補足】履歴検索 UI を開く。現在の入力を searchDraftRef に退避し（キャンセル時に戻す）、
+  // 空クエリでの一致一覧を表示し、ついでにリモート履歴も同期する。
   const openHistorySearch = useCallback(() => {
     if (disabledRef.current) return;
     const view = viewRef.current;
@@ -4340,6 +4571,8 @@ export function useComposerCore(
       // Mirror the CodeMirror updateListener: a genuine edit ends history
       // browsing so the draft starts persisting again. Programmatic restores
       // go through setMobileText, never this handler.
+      // CodeMirror の updateListener と同じく、本当の編集で履歴閲覧を終了し、下書きの永続化を再開する。
+      // プログラムによる復元は setMobileText を通り、このハンドラは通らない。
       historyBrowseActiveRef.current = false;
       dismissedMobileSlashVersionRef.current = null;
       pendingMobileCaretRef.current = null;
@@ -4372,6 +4605,9 @@ export function useComposerCore(
     [refreshSlashMenuForMobile],
   );
 
+  // 【補足】モバイル textarea のキー処理（スラッシュメニューが開いているときだけ介入する）。
+  // IME 変換中（isComposing / keyCode 229）は何もしない。Esc で閉じる、↑↓で選択、Tab で確定、
+  // Enter で確定（＋条件を満たせば自動送信）。候補 0 件の Enter は改行を挿入させない。
   const handleMobileKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
       if (event.currentTarget === expandedTextareaRef.current) return;
@@ -4435,6 +4671,8 @@ export function useComposerCore(
     [closeSlashMenu],
   );
 
+  // 【補足】setMobileText で本文を変えた後、DOM に反映された直後（描画前）に予約しておいたキャレット位置を
+  // 適用する。useLayoutEffect は useEffect と違い、ブラウザの描画前に同期的に実行される。
   useLayoutEffect(() => {
     if (!isTouchComposer) return;
     const caret = pendingMobileCaretRef.current;
@@ -4448,6 +4686,9 @@ export function useComposerCore(
   // Grow to the content's height and let CSS max-height apply the cap,
   // including percentage bounds and host overrides. Parsing a CSS percentage
   // as pixels would incorrectly constrain the textarea.
+  // 内容の高さまで伸ばし、上限は CSS の max-height に任せる（パーセント指定やホストの上書きも含む）。
+  // CSS のパーセント値をピクセルとして解釈すると、textarea を誤って制限してしまう。
+  // 【補足】CSS の field-sizing: content に対応したブラウザでは、JS での高さ計算を行わない。
   useEffect(() => {
     if (!isTouchComposer) return;
     const el = mobileTextareaRef.current;
@@ -4465,6 +4706,7 @@ export function useComposerCore(
     }
   }, [isTouchComposer, mobileText]);
 
+  // 【補足】送信時に使うフォローアップ提案。提案が表示中で、添付が無い場合のみ有効。
   const getFollowupCompletionForSubmit = (text: string) => {
     const followup = followupStateRef.current;
     return followup?.isVisible &&
@@ -4477,6 +4719,15 @@ export function useComposerCore(
   // Lives in the render scope (not the editor-creation effect) so the mobile
   // textarea backend, which never instantiates an EditorView, can reuse the
   // exact same submit pipeline with `view === null`.
+  // エディタ生成の effect ではなく描画スコープに置いている。EditorView を一切作らないモバイル textarea
+  // バックエンドでも、`view === null` としてまったく同じ送信パイプラインを再利用できるようにするため。
+  // 【補足】送信の中核処理。戻り値 true は「送信処理を引き受けた（ブロック・拒否含む）」の意味【推測】。
+  // 大まかな流れ:
+  // 1. 確定処理中・送信ガードに引っかかる場合は何もしない。
+  // 2. 本文（またはフォローアップ提案や上書きテキスト）を前後の空白を除いて取り出し、
+  //    インラインタグの位置を先頭空白の分だけずらす。
+  // 3. 添付が無効なのに添付がある場合は、添付を破棄して警告する。
+  // 4. 以降（下の続き）で、空入力の判定、履歴への追加、onSubmit 呼び出し、下書きのクリアなどを行う。
   const submitComposerText = (
     view: EditorView | null,
     textOverride?: string,
@@ -4486,6 +4737,8 @@ export function useComposerCore(
     // A programmatic submit landing inside the finalization window is
     // dropped like any other reentrant submit; otherwise the flush
     // continuation would submit a second time after it.
+    // 確定処理の実行中に来たプログラムからの送信は、他の再入送信と同様に捨てる。そうしないと、
+    // 確定処理の後続（flush の続き）がその後にもう一度送信してしまう。
     if (submitPreparingRef.current) {
       return true;
     }
@@ -4508,6 +4761,8 @@ export function useComposerCore(
         : null;
     const sourceText = textOverride ?? followupCompletion ?? editorText;
     // Slash-command completions stay editable on touch before a deliberate submit.
+    // タッチ端末では、スラッシュコマンドの提案は意図的に送信される前まで編集可能なままにする。
+    // 【補足】つまり送信操作では送らず、提案をテキストとして入力欄に取り込むだけにする。
     if (
       view === null &&
       followupCompletion &&
@@ -4516,6 +4771,7 @@ export function useComposerCore(
     ) {
       const editor = expandedTextareaRef.current ?? mobileTextareaRef.current;
       // Accepting a prefix uses the host's insertion semantics.
+      // 接頭辞（入力済み部分）からの受け入れには、ホスト側の挿入の仕方をそのまま使う。
       editor?.setSelectionRange(0, editorText.length);
       onAcceptFollowupRef.current?.('tab');
       return true;
@@ -4572,6 +4828,10 @@ export function useComposerCore(
     // prefix (top tags plus the blank separator, and the shell-mode `!`) so
     // annotations land on the chips instead of earlier plain text spelled
     // the same (#12980).
+    // インラインチップの配置は、置換前のエディタ文書内のオフセット。置換で長さが変わらない限り `text` に
+    // 対しても有効で、それ以外は注釈生成側が各範囲を検証する（一意に一致する箇所へのフォールバックあり）。
+    // これをプロンプトの接頭辞（上部タグと空行の区切り、シェルモードの `!`）の分だけ後ろへずらし、
+    // 注釈が同じ綴りの手前の普通のテキストではなく、チップの位置に付くようにする（#12980）。
     const promptPrefixLength = promptText.length - text.length;
     const generatedInputAnnotations = createInputAnnotationsFromComposerTags(
       promptText,
@@ -4582,6 +4842,8 @@ export function useComposerCore(
         tag: placement.tag,
       })),
     );
+    // 【補足】生成した注釈に、復元済みの注釈（履歴や下書きから戻したもの）のうち位置と文字列が
+    // 現在のプロンプトと一致するものを、重複を除いて加え、開始位置順に並べる。
     const inputAnnotations = [...generatedInputAnnotations];
     const annotationKeys = new Set(
       generatedInputAnnotations.map(
@@ -4603,6 +4865,9 @@ export function useComposerCore(
       inputAnnotations.push(annotation);
     }
     inputAnnotations.sort((left, right) => left.start - right.start);
+    // 【補足】送信時点のスナップショット。onSubmit は非同期に受理（commitAccepted）されることがあるため、
+    // 受理時点でコンポーザーが送信時と同じ状態か（isComposerUnchanged / isCurrentDraft）を判定できるよう
+    // 送信時の参照（イミュータブルな doc、配列参照、版番号）を保存しておく。
     const submissionIdentity = {
       ...composerIdentityRef.current,
       inputHistoryTargetKey: inputHistoryTargetRef.current?.targetKey,
@@ -4625,6 +4890,8 @@ export function useComposerCore(
       composerTagsRef.current === composerTagsAtSubmit &&
       // Removing submitted attachments must not leave their siblings staged.
       // Any newly added object still identifies a different draft.
+      // 送信済みの添付を取り除いても、その兄弟（同時に送った他の添付）が残ったままにしてはならない。
+      // 新たに追加されたオブジェクトがあれば、それは別の下書きとみなす。
       pastedImagesRef.current.every((image) =>
         pastedImagesAtSubmit.includes(image),
       ) &&
@@ -4655,6 +4922,9 @@ export function useComposerCore(
         : undefined,
       canMigrate: isComposerUnchanged,
     };
+    // 【補足】セッション未作成（新規タスク）の状態で送信した場合、ホストがセッションを作る処理 operation を
+    // このラッパー経由で実行する。セッション ID が割り当てられたら draftAssignment に記録し、
+    // 下書きを新しいセッションのキーへ移行できるようにする（draftSessionAssignmentRef 経由）。
     const retainDraftDuringSessionCreation = async (
       operation: (
         onSessionAllocated: (sessionId: string) => void,
@@ -4674,6 +4944,11 @@ export function useComposerCore(
           draftSessionAssignmentRef.current = undefined;
       }
     };
+    // 【補足】送信が受理されたときの確定処理（一度だけ実行）。
+    // - スラッシュコマンドはワークスペースの入力履歴にも記録する（recordSlashHistory）。
+    // - 送信元が変わっていた（アンマウント・別セッションへ切り替え等）場合: 履歴へ追加し、送信時と同じ
+    //   下書きが残っていれば消して終わる（現在表示中の別の下書きには触れない）。
+    // - 送信元が同じ場合: 履歴へ追加し、送信後に編集されていなければ入力欄・タグ・添付・下書きをクリアする。
     let committed = false;
     const commitAccepted = () => {
       if (committed) return;
@@ -4773,6 +5048,8 @@ export function useComposerCore(
         pendingMobileCaretRef.current = null;
       }
     };
+    // 【補足】ホストへ送信を依頼する。false が返れば拒否（入力を保持）。それ以外なら即確定する。
+    // ホストが非同期に受理したい場合は commitAccepted を保持して後で呼ぶこともできる【推測】。
     const accepted = onSubmitRef.current(
       promptText,
       images.length > 0 ? [...images] : undefined,
@@ -4791,6 +5068,12 @@ export function useComposerCore(
   submitTextRef.current = submitComposerText;
 
   // ---- Create CodeMirror EditorView ----
+  // ---- CodeMirror の EditorView を生成する ----
+  // 【補足】デスクトップ用エディタの生成 effect。主な処理:
+  // 1. 補完ツールチップ用のポータル要素を作り、コンテナの CSS 変数とテーマクラスを写す
+  //    （MutationObserver でクラス・style の変化を監視して追従）。
+  // 2. キーマップ（Backspace/Delete でのタグ・添付削除、Enter で送信、Shift-Enter/Ctrl-j で改行など）を定義。
+  // 3. EditorState と EditorView を生成し、クリーンアップで破棄する。
   useEffect(() => {
     if (!containerRef.current) return;
 
@@ -4871,6 +5154,7 @@ export function useComposerCore(
       return true;
     };
 
+    // 【補足】フォローアップ提案を入力欄に取り込む（送信はしない）。Tab / → キーから呼ばれる。
     const acceptFollowupIntoEditor = (
       view: EditorView,
       method: 'tab' | 'right',
@@ -4894,6 +5178,9 @@ export function useComposerCore(
       return true;
     };
 
+    // 【補足】attachmentKeyRepeat: キー長押しの自動リピートで添付やタグを連続削除しないためのフラグ
+    // （下の EditorState.create 内の domEventHandlers.keydown で event.repeat から設定される）。
+    // removeLastAttachment: 入力が空のとき、最後の添付（ファイル優先、次に画像）を 1 つ削除する。
     let attachmentKeyRepeat = false;
     const removeLastAttachment = (view: EditorView): boolean => {
       if (imageIngestionLaneRef.current.pendingBatches > 0) return false;
@@ -4915,6 +5202,11 @@ export function useComposerCore(
       return false;
     };
 
+    // 【補足】送信関連のキーマップ。run が true を返すとキーを消費し、false なら次のハンドラ
+    // （CodeMirror の既定動作など）に任せる。
+    // - Backspace/Delete: カーソルが先頭で選択が空なら、上部タグ（無ければ添付）を削除する。
+    // - Enter: @ メニュー確定 → スラッシュメニュー確定 → サブコマンドを持つコマンドなら空白を足して
+    //   サブコマンド候補へ → それ以外は送信（prepareSubmit があれば非同期に確定処理してから送信）。
     const submitKeymap = keymap.of([
       {
         key: 'Backspace',
@@ -5008,10 +5300,15 @@ export function useComposerCore(
           // Refuse before arming the finalizer: a submit the guards would
           // reject must leave a live capture recording, as it did before
           // finalization existed.
+          // 確定処理を起動する前に拒否する。ガードで拒否される送信は、確定処理が導入される前と同じく、
+          // 進行中のキャプチャ（音声録音など）を録音中のまま残さなければならない。
           if (submitGuardsBlock()) return true;
           const identity = composerIdentityRef.current;
           // CodeMirror commands are synchronous; the finalization runs in the
           // background and the key is consumed so no newline is inserted.
+          // CodeMirror のコマンドは同期的なので、確定処理はバックグラウンドで実行し、
+          // キーは消費して改行が挿入されないようにする。
+          // 【補足】async の即時実行関数（IIFE）を void で呼び、結果の Promise を待たない。
           void (async () => {
             if (!(await prepareForSubmit())) return;
             const currentView = viewRef.current;
@@ -5024,6 +5321,8 @@ export function useComposerCore(
             }
             // Finalization may have inserted text (e.g. a voice transcript),
             // so the follow-up completion is recomputed from the new draft.
+            // 確定処理がテキストを挿入している可能性がある（例: 音声の書き起こし）ので、
+            // フォローアップ提案の補完は新しい下書きから計算し直す。
             submitDraft(currentView);
           })();
           return true;
@@ -5062,9 +5361,13 @@ export function useComposerCore(
           // Don't clear the queue on Escape — let it fall through to the
           // window handler, where Escape cancels the in-flight turn (queued
           // prompts are preserved and drain once it settles).
+          // Escape でキューは消さない。window のハンドラへ素通りさせ、そこで Escape が実行中のターンを
+          // キャンセルする（キューに積まれたプロンプトは保持され、ターンが落ち着いたら順に送られる）。
           return false;
         },
       },
+      // 【補足】Ctrl-o / Ctrl-l / Ctrl-y は何もせず消費する（エディタ既定動作やブラウザ動作を抑止。
+      // 【推測】これらは外側のグローバルショートカットとして使われる）。
       {
         key: 'Ctrl-o',
         run: () => true,
@@ -5091,10 +5394,17 @@ export function useComposerCore(
           // completion. While browsing → arrows keep walking history and any
           // auto-opened menu is closed. (Gate uses historyBrowseActiveRef, not
           // the sticky history.isNavigating — see its declaration.)
+          // 履歴閲覧中でない → 矢印キーはスラッシュメニュー/ネイティブ補完を操作する。閲覧中 → 矢印キーは
+          // 履歴をたどり続け、自動で開いたメニューは閉じる。（判定には、立ったままになる history.isNavigating
+          // ではなく historyBrowseActiveRef を使う。宣言箇所を参照。）
+          // 【補足】この後の処理順: 複数行入力なら行移動優先 → シェルモードならシェル履歴 →
+          // キュー済みメッセージがあれば取り出して編集 → プロンプト履歴を 1 つ遡る。
           if (!isBrowsingHistory) {
             if (atMenu.moveSelection('up')) return true;
             // An open slash menu owns the arrows even with zero items, so
             // they never reach history recall behind the visible popover.
+            // 開いているスラッシュメニューは候補が 0 件でも矢印キーを占有し、表示中のポップオーバーの
+            // 裏で履歴の呼び戻しが起きないようにする。
             if (slashMenuRef.current) {
               moveSlashCompletionSelection('up');
               return true;
@@ -5160,10 +5470,15 @@ export function useComposerCore(
           // Symmetric with ArrowUp: history navigation wins while browsing;
           // the slash menu and native completion only capture arrows once the
           // user is no longer paging through history.
+          // ArrowUp と対称: 閲覧中は履歴の移動が優先され、スラッシュメニューとネイティブ補完が矢印キーを
+          // 受け取るのは、ユーザーが履歴をたどるのをやめてからだけ。
+          // 【補足】履歴の末尾を越えて下書きに戻ったときは、退避しておいた上部タグを復元する。
+          // 履歴閲覧中でなく下に何も無ければ、フッターへフォーカスを移す（onFocusFooter）。
           if (!isBrowsingHistory) {
             if (atMenu.moveSelection('down')) return true;
             // Symmetric with ArrowUp: an open slash menu owns the key even
             // when it has no items to move through.
+            // ArrowUp と対称: 開いているスラッシュメニューは、移動できる候補が無くてもキーを占有する。
             if (slashMenuRef.current) {
               moveSlashCompletionSelection('down');
               return true;
@@ -5215,6 +5530,9 @@ export function useComposerCore(
           return true;
         },
       },
+      // 【補足】Tab の優先順位: @ メニュー確定 → フォローアップ提案の取り込み → スラッシュメニュー確定 →
+      // CodeMirror 補完の確定 → 暗黙の補完（コマンド名の一意な補完）→ 先頭の "/" 抜けの補完 →
+      // （設定されていれば）モード切り替え。
       {
         key: 'Tab',
         run: (view) => {
@@ -5229,6 +5547,8 @@ export function useComposerCore(
             if (acceptSlashCompletion()) return true;
             // An open-but-empty menu still owns Tab so the key cannot fall
             // through to the cycle-mode fallback beneath the popover.
+            // 開いているが空のメニューでも Tab を占有し、ポップオーバーの裏でモード切り替えの
+            // フォールバックへキーが落ちないようにする。
             if (slashMenu.items.length === 0) return true;
             if (!cycleModeOnTabRef.current) return false;
           }
@@ -5295,6 +5615,7 @@ export function useComposerCore(
       },
     ]);
 
+    // 【補足】doc.toString() は文書全体を連結するので、同じ doc オブジェクトなら結果をキャッシュして再利用する。
     let cachedDoc: EditorState['doc'] | null = null;
     let cachedDocText = '';
     const getDocText = (state: EditorState) => {
@@ -5309,6 +5630,8 @@ export function useComposerCore(
       // A genuine edit (typing/deleting/pasting) ends history-browse mode, so
       // arrows go back to driving any open menu. Programmatic history recall
       // dispatches carry no user event, so they do not clear the flag.
+      // 本当の編集（入力・削除・貼り付け）で履歴閲覧モードを終了し、矢印キーが開いているメニューの操作に戻る。
+      // プログラムによる履歴の呼び戻しの dispatch にはユーザーイベントが付かないので、フラグはクリアされない。
       const userEdited = update.transactions.some(
         (tr) => tr.isUserEvent('input') || tr.isUserEvent('delete'),
       );
@@ -5319,6 +5642,8 @@ export function useComposerCore(
         refreshSlashMenuForView(update.view);
         // Match slash command behavior: history-recalled text like "@foo"
         // should stay as plain recalled input until the user edits it.
+        // スラッシュコマンドと同じ挙動にする: 履歴から呼び戻した "@foo" のようなテキストは、ユーザーが
+        // 編集するまで単なる呼び戻し入力のまま（@ メニューを開かない）にする。
         if (historyBrowseActiveRef.current) {
           closeAtMenu();
         } else {
@@ -5329,6 +5654,9 @@ export function useComposerCore(
       }
     });
 
+    // 【補足】自動挿入したトリガー文字列（autoTriggerRef）の後始末。ユーザーが編集してトリガーが崩れたら
+    // 追跡をやめ、補完ポップアップが閉じた時点でトリガーがそのまま末尾に残っていれば削除する
+    // （setTimeout 0 で、現在の更新サイクルの外で dispatch する）。
     let prevCompletionActive = false;
     const triggerCleanupListener = EditorView.updateListener.of((update) => {
       const trigger = autoTriggerRef.current;
@@ -5372,6 +5700,9 @@ export function useComposerCore(
       draftIdentityRef.current.storageKey,
     );
     const initialDraft = initialReferenceDraft?.text ?? '';
+    // 【補足】エディタの初期状態と拡張機能の組み立て。Prec.highest は優先度を最高にし、既定のキーマップ
+    // （defaultKeymap 等）より先に submitKeymap が処理されるようにする。autocompletion の override: [] は
+    // CodeMirror 標準の補完ソースを使わず、補完候補はスラッシュ/@ メニュー側で独自に出すことを意味する【推測】。
     const state = EditorState.create({
       doc: initialDraft,
       selection: { anchor: initialDraft.length },
@@ -5441,6 +5772,9 @@ export function useComposerCore(
         composerUpdateListener,
         triggerCleanupListener,
         // Update hasContent state when document changes
+        // 文書が変わったら hasContent の状態を更新する
+        // 【補足】このリスナーは他にも、インラインタグ有無の追跡、編集回数の記録、遅延中カスタム参照の
+        // 位置追従（ChangeDesc の合成 composeDesc）、入力注釈の位置追従、下書き保存の予約、親への通知を行う。
         EditorView.updateListener.of((update) => {
           const inlineTagsChanged =
             update.docChanged ||
@@ -5512,6 +5846,8 @@ export function useComposerCore(
           }
           if (inlineTagsChanged) publishDraftContentRef.current();
         }),
+        // 【補足】空の入力欄で "!" を打つとシェルモードへ切り替え、"?" を打つとショートカット一覧を
+        // 切り替える（文字自体は挿入しない）。補完ポップアップ表示中は通常入力として扱う。
         EditorView.inputHandler.of((view, from, to, insert) => {
           if (
             insert === '!' &&
@@ -5533,6 +5869,8 @@ export function useComposerCore(
           }
           return false;
         }),
+        // 【補足】フォーカスが外れたらスラッシュメニューを閉じる。@ メニューは、フォーカス先が @ パネル内
+        // でなければ次のタスク（setTimeout 0）で閉じる（パネル操作中に閉じてしまわないため）。
         EditorView.domEventHandlers({
           blur(event) {
             closeSlashMenu();
@@ -5575,11 +5913,16 @@ export function useComposerCore(
     // when CodeMirror is forced via ?composer=codemirror: on iOS it claims
     // document.activeElement without opening the keyboard, and later taps may
     // then never fire the focus event that would (#5958).
+    // タッチ端末では、?composer=codemirror で CodeMirror を強制した場合でも、プログラムによる
+    // （ジェスチャーを伴わない）フォーカスを抑止する。iOS ではキーボードを開かないまま
+    // document.activeElement を奪い、その後のタップでキーボードを開くはずの focus イベントが
+    // 発火しなくなることがあるため（#5958）。
     if (!isCoarsePointerDevice()) {
       view.focus();
     }
 
     // Initial check
+    // 初期状態のチェック
     const initialTextValue = view.state.doc.toString();
     const initialText = initialTextValue.trim();
     if (initialTextValue) {
@@ -5604,6 +5947,14 @@ export function useComposerCore(
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // 【補足】セッションまたはワークスペースが切り替わったときの下書き移行処理。
+  // ケース A: 新規タスクとして送信 → セッションが割り当てられた（assignment 一致）場合は、
+  //   現在の下書きと添付をそのまま新セッションのキーへ移し、旧キーの下書きを消す。
+  // ケース B: それ以外の切り替えでは、
+  //   1. 履歴・検索・入力注釈の状態をリセットする。
+  //   2. 旧キーへ現在の下書きを保存する（履歴閲覧・検索中を除く）。
+  //   3. 新キーの下書きを読み込んで表示する。ただし「キー未確定 → ワークスペース確定」の場合
+  //      （resolvingUnscopedDraft）は、メモリ上で編集済みの下書きを新キーへ引き継ぐ。
   useEffect(() => {
     const previousDraftIdentity = draftIdentityRef.current;
     const view = viewRef.current;
@@ -5650,6 +6001,7 @@ export function useComposerCore(
       );
       // The draft just materialized into a session: move its attachments with
       // the text and drop the draft-scoped record.
+      // 下書きがたった今セッションとして実体化した。添付もテキストと一緒に移し、下書き単位の記録は削除する。
       restoreDraftAttachments(composerDraftStorageKey);
       if (composerDraftStorageKey)
         enqueueDraftAttachments(composerDraftStorageKey, previousAttachments);
@@ -5757,6 +6109,7 @@ export function useComposerCore(
     }
     if (resolvingUnscopedDraft) {
       // Read first so in-memory additions merge with an attachment-only archive.
+      // 先に読み込んでおくことで、メモリ上で追加した添付が、添付だけの保存データとマージされる。
       if (
         previousAttachments.images.length > 0 ||
         previousAttachments.files.length > 0
@@ -5788,6 +6141,8 @@ export function useComposerCore(
   ]);
 
   // Connect before the host can restore attachments through its ready callback.
+  // ホストが ready コールバック経由で添付を復元できるようになる前に、共有下書きへ接続しておく。
+  // 【補足】useLayoutEffect は描画前・useEffect より先に実行されるため、この順序保証に使っている。
   useLayoutEffect(() => {
     restoreDraftAttachments(composerDraftStorageKey);
     return cancelDeferredDraftReferences;
@@ -5802,7 +6157,9 @@ export function useComposerCore(
   }, [portalRoot]);
 
   // ---- Reactions to prop changes ----
+  // ---- props の変化への反応 ----
 
+  // 【補足】矢印キーでの履歴呼び出しが設定で無効化されたとき、履歴閲覧中なら閲覧を終えて元の下書きに戻す。
   useEffect(() => {
     const view = viewRef.current;
     if (
@@ -5851,6 +6208,9 @@ export function useComposerCore(
   // placeholder the CodeMirror path shows. Touch diverges on purpose: the
   // suggestion bar is the single surface for the suggestion there, so the
   // textarea keeps its ordinary placeholder instead of repeating the text.
+  // 描画スコープで計算することで、モバイル textarea バックエンドも CodeMirror 経路と同じプレースホルダーを
+  // 共有できる。タッチ端末では意図的に挙動を変えている: そこでは提案バーが提案を表示する唯一の場所なので、
+  // textarea は提案文を繰り返さず通常のプレースホルダーのままにする。
   const followupSuggestion =
     !disabled && followupState?.isVisible && followupState.suggestion
       ? followupState.suggestion
@@ -5872,6 +6232,7 @@ export function useComposerCore(
     });
   }, [composerPlaceholder, followupSuggestion]);
 
+  // 【補足】表示言語が変わったら、開いている補完を閉じて開き直し、候補の説明文を新しい言語で再表示する。
   useEffect(() => {
     const view = viewRef.current;
     if (!view || completionStatus(view.state) !== 'active') return;
@@ -5883,6 +6244,9 @@ export function useComposerCore(
     }, 0);
   }, [language]);
 
+  // 【補足】コマンド・スキル・カテゴリ順の内容を 1 本の文字列キーに畳み込む（区切りに制御文字
+  // \u0000〜\u0002 を使い、通常の文字列と衝突しないようにする）。配列の参照が毎描画変わっても、
+  // 内容が同じなら下の effect が再実行されないようにするための工夫。
   const slashMenuDataKey = [
     commands
       .map((command) =>
@@ -5952,6 +6316,8 @@ export function useComposerCore(
   }, [closeAtMenu, dialogOpen, closeSlashMenu]);
 
   // Global keydown handler for focus-stealing
+  // フォーカスを奪うためのグローバルな keydown ハンドラ
+  // 【補足】ページのどこでキーを打っても入力欄に入力できる（"type anywhere"）ようにする仕組み。
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
       if (disabledRef.current || searchMode || dialogOpen) return;
@@ -5961,6 +6327,10 @@ export function useComposerCore(
       // marked focus region (the managed page's non-interactive tabindex=-1
       // wrapper) parks focus without intent to interact, so it counts as
       // body focus too — otherwise clicking the pane silences "type anywhere".
+      // キー入力を拾うのは、対象が web-shell のコンテナ内にある場合か、特定の要素にフォーカスが無い
+      // （document.body がアクティブな）場合だけ。印の付いたフォーカス領域（managed ページの操作対象でない
+      // tabindex=-1 のラッパー）は操作の意図なくフォーカスを置いているだけなので、これも body フォーカス
+      // とみなす。そうしないとペインをクリックしただけで「どこでも入力」が効かなくなる。
       const target = event.target as Node;
       const isWithinContainer = containerRef.current?.contains(target);
       // The focused element must be read from the container's own root: in a
@@ -5970,6 +6340,11 @@ export function useComposerCore(
       // composer: two managed shells can share one shadow root, and their
       // parked wrappers are then siblings, so the attribute alone would let
       // one shell capture the keystrokes aimed at the other.
+      // フォーカス中の要素はコンテナ自身のルートから読む必要がある。Shadow Root 内にマウントされている場合、
+      // `document.activeElement` も `event.target` もホスト要素にリターゲットされるため、置かれたフォーカス
+      // 領域がフォーカスされていないように見え、「どこでも入力」が効かなくなる。またその領域はこの
+      // コンポーザーを包んでいなければならない。2 つの managed シェルが 1 つの Shadow Root を共有することがあり、
+      // そのときラッパー同士は兄弟になるので、属性だけで判定すると一方のシェルが他方宛てのキー入力を奪ってしまう。
       const activeRegion = getShadowAwareActiveElement(containerRef.current);
       const isBodyFocused =
         document.activeElement === document.body ||
@@ -6034,6 +6409,9 @@ export function useComposerCore(
           return;
         }
       }
+      // 【補足】ここからが「どこでも入力」の本体: 修飾キー無しの 1 文字キーで、他の入力要素が対象でなく、
+      // エディタにフォーカスが無いとき、その文字をエディタに挿入してフォーカスを移す。
+      // "/" ならスラッシュメニュー、"@" なら @ メニューを次のタスクで開く。
       if (event.metaKey || event.ctrlKey || event.altKey) return;
       if (event.key.length !== 1) return;
       if (isEditableTarget(event.target)) return;
@@ -6083,6 +6461,9 @@ export function useComposerCore(
   ]);
 
   // ---- Imperative methods ----
+  // ---- 命令的メソッド ----
+  // 【補足】EditorHandle / 公開 API（WebShellComposerApi）として外部から呼ばれる操作群。
+  // 各メソッドはタッチ端末（textarea）とデスクトップ（CodeMirror）で分岐する。
 
   const focus = useCallback(() => {
     if (isTouchComposer) {
@@ -6092,6 +6473,10 @@ export function useComposerCore(
     viewRef.current?.focus();
   }, [isTouchComposer]);
 
+  // 【補足】テキストを挿入する（mode: 'replace' なら全置換）。特別扱い:
+  // - "/" : 行頭が既に "/" なら挿入せずメニューだけ開く。他に入力があれば何もしない（メニューも開かない）。
+  // - "@" : 直後が "@" ならカーソルを進めるだけ、直前が "@" なら挿入しない、直前が空白以外なら " @" を
+  //   挿入する。挿入した "@" は autoTriggerRef に記録し、@ メニューを閉じたとき残っていれば消す。
   const insertText = useCallback(
     (text: string, options?: WebShellComposerTextOptions) => {
       if (isTouchComposer) {
@@ -6115,6 +6500,8 @@ export function useComposerCore(
             // A controlled textarea resets the caret to the end when its
             // value changes; put it back after React re-renders, matching
             // the CodeMirror path's explicit selection anchor.
+            // 制御された textarea は値が変わるとキャレットを末尾に戻してしまう。CodeMirror 経路で
+            // 選択位置を明示しているのに合わせ、React の再描画後に元の位置へ戻す。
             const restoreCaret = () => {
               el?.setSelectionRange(caret, caret);
             };
@@ -6234,6 +6621,9 @@ export function useComposerCore(
   // desktop ArrowUp/ArrowDown for prompt/shell history recall at single-line
   // or document-edge boundaries, and Right doubles as the desktop ArrowRight
   // follow-up accept.
+  // タッチ端末の編集行キー。方向キーは提案が無くても有効（ソフトキーボードに無いキャレット移動を補う）。
+  // Up/Down は、1 行入力時や文書の端の境界ではデスクトップの ArrowUp/ArrowDown と同様にプロンプト/シェル
+  // 履歴を呼び戻し、Right はデスクトップの ArrowRight と同じくフォローアップ提案の受け入れも兼ねる。
   const pressEditingKey = useCallback(
     (key: 'up' | 'down' | 'right' | 'slash') => {
       if (!isTouchComposer || composingRef.current) return;
@@ -6252,6 +6642,8 @@ export function useComposerCore(
         // Only accept when there is an actual remainder: with the draft already
         // equal to the suggestion, Right must move the caret, not re-set the
         // same text and consume the suggestion.
+        // 実際に残り部分があるときだけ受け入れる。下書きが既に提案と同じなら、Right は同じテキストを
+        // 設定し直して提案を消費するのではなく、キャレットを動かさなければならない。
         if (completion && completion.length > text.length) {
           historyBrowseActiveRef.current = false;
           setMobileText(completion);
@@ -6283,6 +6675,8 @@ export function useComposerCore(
       if (key === 'right') {
         // A grapheme step skips visual-line enumeration. Only the bounded
         // viewport reveal below may measure (and cache) the current layout.
+        // 書記素 1 つ分の移動では表示行の列挙を行わない。現在のレイアウトを計測（およびキャッシュ）して
+        // よいのは、下の範囲を限ったビューポート表示処理（revealCaret）だけ。
         const target = computeCaretTarget(text, start, end, 'right');
         programmaticSelectionRef.current = [target, target];
         el.focus();
@@ -6309,6 +6703,11 @@ export function useComposerCore(
       // move clears it above and must not write the pre-move column back.
       // At a wrap boundary the anchor is the line the last vertical move
       // landed on, not the line of the character after the caret.
+      // 上下移動: 計測するのはキャレット周辺の表示行だけで、希望列（preferred column）を書き込むのはここだけ。
+      // 横移動やスラッシュ操作は上で列をクリアしており、移動前の列を書き戻してはならない。
+      // 折り返し境界では、アンカーはキャレット直後の文字の行ではなく、直前の縦移動が着地した行になる。
+      // 【補足】atHistoryBoundary（1 行だけ、または先頭行で文頭/最終行で文末にいる）なら履歴を呼び戻し、
+      // そうでなければ computeCaretTarget() で隣の表示行へキャレットを移す。
       const caret = el.selectionDirection === 'backward' ? start : end;
       const anchor =
         verticalLayoutKeyRef.current === touchLayoutFingerprint(el)
@@ -6415,12 +6814,15 @@ export function useComposerCore(
       verticalColumnRef.current = column;
       // A soft-wrap clamp can equal the next line's start; lineIndexAt(target)
       // would then remember that next line instead of the actual destination.
+      // ソフト折り返しで丸めた結果が次の行の先頭と等しくなることがあり、その場合 lineIndexAt(target) は
+      // 実際の移動先ではなく次の行を覚えてしまう。そのため移動先の行は targetIndex から直接決める。
       verticalLineStartRef.current = lineStarts[targetIndex];
       verticalLayoutKeyRef.current = touchLayoutFingerprint(el);
       programmaticSelectionRef.current = [target, target];
       el.focus();
       el.setSelectionRange(target, target);
       // Reveal after focus: focus-linked styles can change the layout.
+      // フォーカスの後に表示位置を調整する。フォーカスに連動するスタイルがレイアウトを変え得るため。
       revealCaret(el, text, target);
     },
     [
@@ -6435,6 +6837,8 @@ export function useComposerCore(
     ],
   );
 
+  // 【補足】ユーザー操作で選択位置が変わったとき（onSelect 等から）縦移動の希望列をリセットする。
+  // 自分で setSelectionRange した位置と一致する場合はリセットしない（programmaticSelectionRef の例外）。
   const resetVerticalColumn = useCallback(() => {
     const el = expandedTextareaRef.current ?? mobileTextareaRef.current;
     const programmatic = programmaticSelectionRef.current;
@@ -6456,6 +6860,9 @@ export function useComposerCore(
     return viewRef.current?.state.doc.toString() ?? '';
   }, [isTouchComposer]);
 
+  // 【補足】現在の入力を送信せずに入力履歴へ保存する（ローカル + 可能ならワークスペースのリモート履歴）。
+  // handle（EditorHandle / WebShellComposerApi）の saveCurrentDraftToHistory としてホストに公開される。
+  // シェルモード中は保存しない。リモート保存は履歴 1 件の最大文字数（MAX_INPUT_HISTORY_ENTRY_CHARS）以下の場合のみ。
   const saveCurrentDraftToHistory = useCallback(() => {
     if (!composerMountedRef.current || shellModeRef.current) return;
     const text = getText().trim();
@@ -6484,6 +6891,8 @@ export function useComposerCore(
       if (isTouchComposer) {
         // Unlike the CodeMirror path, no focus: on touch devices a
         // programmatic focus would pop the virtual keyboard unexpectedly.
+        // CodeMirror 経路と違いフォーカスはしない。タッチ端末でプログラムからフォーカスすると、
+        // 仮想キーボードが予期せず出てきてしまうため。
         historyBrowseActiveRef.current = false;
         dismissedMobileSlashVersionRef.current = null;
         mobileSelectionRef.current = [text.length, text.length];
@@ -6541,6 +6950,8 @@ export function useComposerCore(
     [restoreDeferredDraftReferences],
   );
 
+  // 【補足】入力欄のクリア。text（既定 true）で本文・入力注釈・添付を、tags（既定 true）で上部タグを消す。
+  // 本文を残してタグだけ消す場合は、インラインタグも個別に削除する。
   const clear = useCallback(
     (options?: { text?: boolean; tags?: boolean }) => {
       const clearTextOpt = options?.text ?? true;
@@ -6596,6 +7007,10 @@ export function useComposerCore(
       if (tags.length === 0) return;
       // The textarea backend has no inline tag chips; inline requests fall
       // through to the top placement below.
+      // textarea バックエンドにはインラインタグのチップが無いので、インライン指定は下の上部配置にフォールスルーする。
+      // 【補足】インライン配置: タグをシリアライズ文字列として空白区切りで挿入し、各範囲にタグを付ける。
+      // position: 'end' は末尾に追記（アップロード完了など非同期の追加向け）、それ以外は選択範囲を置き換える。
+      // 上部配置: 同じ id のタグは置き換え、無ければ追加する。
       if (tagOptions?.placement === 'inline' && !isTouchComposer) {
         const view = viewRef.current;
         if (!view) return;
@@ -6605,6 +7020,8 @@ export function useComposerCore(
         const replaceTo = appendToEnd ? view.state.doc.length : selection.to;
         // The mention parser needs a boundary before `@`, so separate an
         // appended reference from preceding non-whitespace text.
+        // メンションのパーサーは `@` の前に区切りを必要とするので、末尾に追記する参照は直前の
+        // 空白以外のテキストから空白で切り離す。
         const separator =
           appendToEnd &&
           view.state.doc.length > 0 &&
@@ -6635,6 +7052,8 @@ export function useComposerCore(
               : undefined,
           // End placement serves async completions (uploads): never move the
           // caret or scroll the viewport while the user types elsewhere.
+          // 末尾配置は非同期の完了（アップロード）向け。ユーザーが別の場所で入力している間に、
+          // キャレットを動かしたりビューポートをスクロールしたりしてはならない。
           selection: appendToEnd
             ? undefined
             : { anchor: insertAt + text.length },
@@ -6642,6 +7061,7 @@ export function useComposerCore(
         });
         // An asynchronous completion (upload) must not steal focus from
         // whatever control the user moved to while it was in flight.
+        // 非同期の完了（アップロード）は、その処理中にユーザーが移動した先の入力からフォーカスを奪ってはならない。
         if (!appendToEnd || view.hasFocus) view.focus();
         return;
       }
@@ -6699,6 +7119,11 @@ export function useComposerCore(
     );
   }, [restoreDeferredDraftReferences]);
 
+  // 【補足】公開 API の submit。input の内容で送信内容を切り替える:
+  // - 引数なし: 現在の入力欄の内容をそのまま送信（フォローアップ提案も対象）。
+  // - tagPlacement 'inline': input.text と（指定が無ければ現在の）インラインタグで送信。
+  // - text のみ指定で入力欄にインラインタグがある: そのタグを引き継いで送信。
+  // - それ以外: input.text と input.tags（無ければ空）で送信。
   const submit = useCallback(
     (input?: WebShellComposerInput) => {
       const view = viewRef.current;
@@ -6732,6 +7157,8 @@ export function useComposerCore(
     [isTouchComposer, restoreDeferredDraftReferences],
   );
 
+  // 【補足】直前のプロンプト（スラッシュコマンド・シェルコマンドを除く最後の履歴）を再送信する。
+  // 送信ガード条件は submitGuardsBlock と同じ内容をここで個別に判定している。
   const retryLast = useCallback(() => {
     if (
       disabledRef.current ||
@@ -6778,7 +7205,12 @@ export function useComposerCore(
   );
 
   // ---- composerInput sync ----
+  // ---- composerInput の同期 ----
 
+  // 【補足】ホストが props の composerInput（と版番号 composerInputVersion）で入力欄の内容を
+  // 外から設定する仕組み。版番号が変わるたびに実行され、テキスト・タグ・添付クリアを反映し、
+  // submit 指定があれば次のタスクで送信する。送信前に添付の復元完了を await し、その間に
+  // 下書きや本文が変わっていたら（cancelled や doc 不一致）送信しない。
   useEffect(() => {
     const input = composerInputRef.current;
     if (!input) return;
@@ -6819,6 +7251,9 @@ export function useComposerCore(
       // inline tags fall back to the top placement and only the plain text
       // is seeded. No programmatic focus — that would pop the virtual
       // keyboard outside a user gesture.
+      // モバイル textarea バックエンド: インラインタグのチップに対応していないので、インラインタグは上部配置に
+      // フォールバックし、素のテキストだけを設定する。プログラムによるフォーカスはしない（ユーザー操作外で
+      // 仮想キーボードが出てしまうため）。
       if (input.tags !== undefined && tagPlacement === 'inline') {
         setComposerTags([...input.tags]);
       }
@@ -6906,7 +7341,10 @@ export function useComposerCore(
   ]);
 
   // ---- Search state ----
+  // ---- 履歴検索の状態 ----
 
+  // 【補足】履歴検索を閉じる。restoreDraft が true なら検索開始前の入力（searchDraftRef）に戻す。
+  // 検索中はパネル外を左クリック/タッチすると、元の入力に戻して閉じる（下の effect）。
   const closeSearch = useCallback(
     (restoreDraft: boolean, keepFocus = true) => {
       if (restoreDraft) {
@@ -6944,6 +7382,8 @@ export function useComposerCore(
     };
   }, [searchMode, closeSearch]);
 
+  // 【補足】検索結果の 1 件を送信する。プロンプトモードでは入力欄に復元してから通常の送信経路
+  // （submitTextRef）を使う。シェルモードでは "!" を付けて onSubmit を直接呼び、拒否されたら入力欄に戻す。
   const submitSearchMatch = useCallback(
     (match: string) => {
       if (
@@ -6978,6 +7418,8 @@ export function useComposerCore(
         // The restore armed the browse flag (and so skipped scheduling a
         // save), but a rejected submit leaves the entry as the live draft:
         // re-arm persistence and schedule the save explicitly.
+        // 復元処理で閲覧中フラグが立った（そのため保存の予約がスキップされた）が、送信が拒否されたので
+        // そのエントリが現在の下書きとして残る。永続化を再開し、保存を明示的に予約する。
         historyBrowseActiveRef.current = false;
         scheduleDraftSaveRef.current();
         return;
@@ -7006,6 +7448,9 @@ export function useComposerCore(
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     // While an IME is composing, keys belong to the IME. For example, Enter
     // commits the candidate instead of submitting the history search.
+    // IME で変換中のキーは IME のもの。例えば Enter は履歴検索の送信ではなく候補の確定になる。
+    // 【補足】Esc: 元の入力に戻して閉じる / Tab: 選択中の結果を入力欄へ戻すだけ / Enter: 送信 /
+    // Ctrl+R: 次の一致へ移動（末尾から先頭へ循環）。
     if (e.nativeEvent.isComposing) return;
     if (e.key === 'Escape') {
       e.preventDefault();
@@ -7042,6 +7487,7 @@ export function useComposerCore(
     history.resetSearch();
   };
 
+  // 【補足】IME 変換中は検索を実行せず、変換確定（compositionend）時に検索する。
   const handleSearchInput = (e: React.ChangeEvent<HTMLInputElement>) => {
     const q = e.target.value;
     setSearchQuery(q);
@@ -7081,6 +7527,11 @@ export function useComposerCore(
    * Moves a folded paste into the editor: the card disappears and the text
    * lands at the caret as one undoable edit. There is no way back, so this is
    * the user's explicit choice rather than a toggle.
+   *
+   * 日本語
+   * 折りたたんだ貼り付けをエディタへ戻す: カードが消え、テキストはキャレット位置に 1 回で取り消せる
+   * 編集として挿入される。元に戻す手段は無いので、切り替えではなくユーザーの明示的な選択とする。
+   * 【補足】isolateHistory.of('full') で、この挿入を前後の編集とまとめず単独の Undo 単位にする。
    */
   const expandPastedText = useCallback(
     (index: number) => {
@@ -7104,11 +7555,15 @@ export function useComposerCore(
   );
 
   // ---- Computed ----
+  // ---- 算出される値 ----
 
   // The content-independent submit guards, mirroring submitGuardsBlock (the
   // ref-based predicate the submit path enforces). Render sites use this to
   // relax only the content term of canSubmit — e.g. an active dictation —
   // without discarding the guards themselves.
+  // 内容に依存しない送信ガード。submitGuardsBlock（送信経路が課す ref ベースの判定）と対応している。
+  // 描画箇所はこれを使い、canSubmit の内容条件だけを緩める（例: 音声入力中）が、ガード自体は捨てない。
+  // 【補足】submitGuardsBlock は ref（即時値）、こちらは state（再描画用）から計算する点が異なる。
   const submitBlocked =
     disabled ||
     submitDisabled ||
@@ -7124,6 +7579,9 @@ export function useComposerCore(
     !dialogOpen;
 
   // ---- Imperative handle ----
+  // ---- 命令的ハンドル ----
+  // 【補足】restoreImages / restoreFiles / restoreInputAnnotations は、送信失敗時などにホストが
+  // 添付や注釈を入力欄へ戻すための API。handle（useMemo で安定化した EditorHandle）にまとめて返す。
 
   const restoreImages = useCallback(
     (images: readonly PromptImage[]) => {
@@ -7211,6 +7669,9 @@ export function useComposerCore(
     submit,
   ]);
 
+  // 【補足】フックの戻り値（UseComposerCoreReturn）。mobileComposer はタッチ端末のときだけ値を持つ。
+  // submitText は送信ボタン用で、prepareSubmit があれば Enter キーと同様に非同期で確定処理してから送信する。
+  // （オブジェクトリテラル内で useCallback を呼んでいるが、毎回同じ順序で呼ばれるのでフックの規則には反しない）
   return {
     containerRef,
     viewRef,

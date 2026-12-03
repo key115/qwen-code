@@ -1,3 +1,7 @@
+// 【補足】このファイルの役割: OS/ブラウザの「視差効果を減らす」設定
+// （CSS メディアクエリ prefers-reduced-motion）を React の状態として返すフック。
+// 主な利用側: client/App.tsx（アニメーションの有無の切り替え）。
+// 設定が変わると change イベントで追従する。
 import { useEffect, useState } from 'react';
 
 const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)';

@@ -47,6 +47,17 @@
 // 開き直さずに停止する。
 // 仲介型（ゲートウェイ）のサーバーは、セッションの
 // 認可コーディネーターが処理する。
+//
+// 【補足】このファイルの役割: デーモン（常駐ホスト）が、セッションを介さずに MCP サーバーの
+// OAuth 認可を行うクラス DaemonMcpAuthorization を提供する。Java でいう「状態を持つサービス
+// クラス」で、サーバーごとに進行中のフロー（AuthorizationFlow）を Map で管理する。
+// 処理の流れ（具体例）:
+//  1. ホストが authenticate('user:github', { redirectUri }) を呼ぶ
+//  2. core の MCPOAuthProvider.authenticate() が PKCE 等を準備し、ブラウザーを開く代わりに
+//     ここで登録した opener（openFor）を呼ぶ → 認可 URL をホストへ返す
+//  3. ホストがブラウザーで認可を受け、リダイレクト URL を submitCallback() で渡す
+//  4. core がコードをトークンに交換して保存 → プールのサーバーに再接続
+// 呼び出し元: 同ディレクトリの daemonMcpService.ts。
 
 import { randomUUID } from 'node:crypto';
 import {
@@ -93,6 +104,8 @@ export const MCP_AUTHORIZATION_SETTLE_WAIT_MS = 10_000;
 
 /** Makes core's provider end a flow with an error instead of a browser. */
 // ブラウザーを開く代わりに、コアのプロバイダーにエラーでフローを終了させる。
+// 【補足】フローを中断したいときは、この「OAuth エラー付きのコールバック URL」を core に渡す。
+// core はこれを認可拒否として扱い、フローを失敗で終わらせる。
 const ABORT_CALLBACK_URL =
   'http://127.0.0.1/?error=access_denied&error_description=';
 
@@ -122,6 +135,10 @@ export interface McpClearAuthResult {
 
 /** One OAuth flow this process runs for a server, from start to token. */
 // このプロセスが１つのサーバーに対して開始し、トークンを得るまでの OAuth フロー。
+// 【補足】フロー 1 件の状態を持つ。authUrl と openerResult は「外部から resolve する Promise」
+// （Java の CompletableFuture に相当）で、constructor で resolve 関数を取り出して保持する。
+// フィールドの `!`（completion! など）は「constructor 外で必ず代入する」と型チェッカーに伝える
+// 明確な代入アサーション（definite assignment assertion）。
 class AuthorizationFlow {
   readonly flowId = randomUUID();
   /** Core reached the browser step and is waiting on {@link openerResult}. */
@@ -192,6 +209,9 @@ export interface DaemonMcpAuthorizationOptions {
   readonly settleWaitMs?: number;
 }
 
+// 【補足】flows はプールキー ID → 進行中フロー。openerKey は core の OAuth ブラウザー起動
+// レジストリに登録した opener の識別子（フローが 1 件以上ある間だけ登録する）。
+// options の createProvider / now / ttlMs / settleWaitMs はテストで差し替えるための依存注入。
 export class DaemonMcpAuthorization {
   private readonly flows = new Map<string, AuthorizationFlow>();
   private openerKey: symbol | undefined;
@@ -256,6 +276,8 @@ export class DaemonMcpAuthorization {
 
   /** Completes a flow with the redirect URL the host received. */
   // ホストが受信したリダイレクト URL でフローを完了する。
+  // 【補足】ブラウザー段階に達した（claimed）フローが無ければ NOT_IN_PROGRESS。finish() が
+  // false（既に別の結果を渡し済み）なら完了処理中として拒否。成功したら再接続して最新の概要を返す。
   async submitCallback(
     serverId: string,
     callbackUrl: string,
@@ -333,6 +355,9 @@ export class DaemonMcpAuthorization {
 
   /** Ends every flow; used when the daemon shuts down. */
   // 全フローを終了する。デーモンの終了時に使う。
+  // 【注意: 実装との差異】上のコメントは「全フローを終了」と書かれているが、invalidate() は
+  // 引数 key の 1 フローだけを終了する（サーバー設定が変わったとき用）。全フローを終了して
+  // デーモン終了時に使われるのは直後の dispose() のほう。
   invalidate(key: McpServerKey): void {
     const flow = this.flows.get(mcpServerKeyId(key));
     if (!flow) return;
@@ -350,6 +375,7 @@ export class DaemonMcpAuthorization {
 
   // ── internals ──────────────────────────────────────────────────────────────
   // ── 内部実装 ──────────────────────────────────────────────────────────────
+  // （ここから下はこのクラス内部だけで使う private メソッド）
 
   /**
    * Makes sure no flow for `key` can leave a token behind: a flow waiting for
@@ -380,6 +406,8 @@ export class DaemonMcpAuthorization {
     );
   }
 
+  // 【補足】認可方式が 'oauth' のサーバーだけを対象にする。'brokered'（ゲートウェイ経由）や
+  // 'none'（stdio 等）は UNSUPPORTED。
   private resolveOAuthServer(
     serverId: string,
     options: { readonly allowDisabled?: boolean } = {},
@@ -422,6 +450,12 @@ export class DaemonMcpAuthorization {
       `[daemon-mcp-auth] authorization started server=${target.name}`,
     );
 
+    // 【補足】core の認可処理を開始する。オプションの意味:
+    // - skipConsent: 同意確認を省く（ホスト側の UI で既に同意済み）
+    // - flowId: openFor() でこのフローを特定するための ID
+    // - beforeTokenCommit: トークン保存直前のフック。フローが無効化済みなら例外で保存を止める
+    // - hostDeliversCallback: コールバックはローカルサーバーでなくホストから届く
+    // then で「交換中に消去/削除された」場合のトークン取り消し、finally で後片付けを行う。
     flow.completion = this.createProvider(target.name, target.config)
       .authenticate(target.name, oauthConfig, serverUrl, {
         skipConsent: true,
@@ -473,6 +507,9 @@ export class DaemonMcpAuthorization {
 
   /** Resolves with the URL, or with "nothing to do" when it finished silently. */
   // URL が得られればそれを返す。操作なしで完了した場合は「処理不要」に相当する値で解決する。
+  // 【補足】「認可 URL ができる」か「フローが終わる」かの早い方を Promise.race で待つ。
+  // URL が先ならユーザー操作が必要、成功で終われば保存済み認証情報で足りた（再接続のみ）、
+  // 失敗なら AUTH_FAILED。`as const` は kind をリテラル型にして判別可能ユニオンにするため。
   private async awaitStart(
     flow: AuthorizationFlow,
     target: ResolvedMcpServer,
@@ -507,6 +544,7 @@ export class DaemonMcpAuthorization {
     });
   }
 
+  // 【補足】core のプロセス共通レジストリに「ブラウザーを開く代わりの関数」を登録・解除する。
   private ensureOpener(): void {
     if (this.openerKey !== undefined) return;
     this.openerKey = registerMcpOAuthOpener((authUrl, meta) =>
@@ -540,6 +578,8 @@ export class DaemonMcpAuthorization {
     return flow.claim(authUrl);
   }
 
+  // 【補足】トークン保存後、プールに接続があれば再接続して新しい認証情報を使わせる。
+  // 対象が古くなっていた（assertCurrent が例外）場合や再接続失敗は、例外にせず静かに終える。
   private async reconnectPooled(target: ResolvedMcpServer): Promise<void> {
     try {
       target.assertCurrent?.();

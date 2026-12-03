@@ -11,6 +11,19 @@
  *
  * 入参是宿主解析好的产品语义值，结果用返回值交回，失败抛 `ThreadCapabilityError`。
  * 两个 `daemon_worker.*` 能力的 request_id 前缀门禁由宿主在派发前完成（handler 不碰 request_id）。
+ *
+ * 日本語
+ * タイトル、識別情報、脇道の質問の機能: `generate_session_title` / `side_question` /
+ * `daemon_worker.set_session_title` / `daemon_worker.get_session_identity`。
+ *
+ * 引数はホストが解析済みのプロダクト上の値で、結果は戻り値で返し、失敗時は `ThreadCapabilityError` を投げる。
+ * 2 つの `daemon_worker.*` 機能の request_id 接頭辞によるゲートは、ホストがディスパッチ前に行う
+ * （handler は request_id に触れない）。
+ *
+ * 【補足】このファイルの役割: ThreadSession（threadSession.ts）から委譲される雑多な機能群。
+ * - generateSessionTitle: 補助 LLM（utility LLM）を 1 回呼んで会話タイトルを生成
+ * - setSessionTitle / getSessionIdentity: daemon（常駐ホスト）専用の制御
+ * - sideQuestion: 会話履歴に残さない「脇道の質問」を 1 回だけモデルに投げる
  */
 
 import { randomUUID } from 'node:crypto';
@@ -41,6 +54,18 @@ import {
  * utility LLM。带 sourceUserMessageId 时区分 TITLE_BUSINESS_NOT_FOUND 与
  * TITLE_GENERATION_FAILED 供宿主重试；`title: null` 不得折叠成空串。
  * runner 懒建到首个 prompt，缺 runner 时经 ensureQueryRunner() 装配一次（memoized）。
+ *
+ * 日本語
+ * `generate_session_title`: セッション自身にタイトルを生成させ、topicState に書き込む。
+ *
+ * `daemon_worker.set_session_title` との分担: あちらは実行時のタイトル表示だけを書き換え、こちらは
+ * セッション内で utility LLM を 1 回実行する。sourceUserMessageId がある場合は、ホストが再試行
+ * できるよう TITLE_BUSINESS_NOT_FOUND と TITLE_GENERATION_FAILED を区別する。`title: null` を空文字列に
+ * 畳み込んではならない。runner は最初の prompt まで遅延生成されるので、無ければ ensureQueryRunner() で
+ * 1 回組み立てる（メモ化）。
+ * 【補足】「business」はタイトルの元になる会話上の話題（ユーザーメッセージ）を指す【推測】。
+ * sessionIdContext.run() は非同期処理の間だけ「現在のセッション id」を暗黙に引き回す仕組み
+ * （Node.js の AsyncLocalStorage 系。Java の ThreadLocal に近い）。
  */
 export async function generateSessionTitle(
   session: ThreadSessionInternals,
@@ -123,6 +148,15 @@ export async function generateSessionTitle(
  * `daemon_worker.set_session_title is reserved for daemon control`、code `SESSION_TITLE_RESERVED`。
  * 该能力 initialize 之后即时可用，不必等 turn 结束；title 为空抛 `missing title`
  * （code `SESSION_TITLE_INVALID_REQUEST`）。
+ *
+ * 日本語
+ * `daemon_worker.set_session_title`: このセッションの実行時タイトル表示（config.topicState）だけを変更し、
+ * ディスク上の記録には書き込まない。
+ *
+ * ホストはディスパッチ前に request_id 接頭辞のゲートを済ませ、エラーをそのまま再現しなければならない:
+ * 文言 `daemon_worker.set_session_title is reserved for daemon control`、code `SESSION_TITLE_RESERVED`。
+ * この機能は initialize 後すぐに使え、ターン終了を待つ必要は無い。title が空なら `missing title`
+ * （code `SESSION_TITLE_INVALID_REQUEST`）を投げる。
  */
 // エラー文 `daemon_worker.set_session_title is reserved for daemon control`、エラーコード `SESSION_TITLE_RESERVED`。
 // （エラーコード `SESSION_TITLE_INVALID_REQUEST`）。
@@ -146,6 +180,14 @@ export async function setSessionTitle(
  * 前缀门禁同样由宿主在派发前完成，拒绝文本
  * `daemon_worker.get_session_identity is reserved for daemon control`、code
  * `SESSION_IDENTITY_RESERVED`。Config 由会话以自己的 sessionId 装配，故直接读 `session.sessionId`。
+ *
+ * 日本語
+ * `daemon_worker.get_session_identity`: daemon 名前空間に対してだけ sessionId を返す。
+ *
+ * 接頭辞のゲートも同様にホストがディスパッチ前に行い、拒否時の文言は
+ * `daemon_worker.get_session_identity is reserved for daemon control`、code は
+ * `SESSION_IDENTITY_RESERVED`。Config はセッションが自分の sessionId で組み立てるので、
+ * `session.sessionId` を直接読む。
  */
 // エラー文 `daemon_worker.get_session_identity is reserved for daemon control`、エラーコード
 export async function getSessionIdentity(
@@ -153,9 +195,14 @@ export async function getSessionIdentity(
   _ctx: ThreadCallContext,
 ): Promise<Record<string, unknown>> {
   // session_id 是 wire 键名，保留原拼写，避免宿主透传时协议分叉。
+  // session_id は wire のキー名なので元の綴りのまま残し、ホストが素通しするときにプロトコルが分岐しないようにする。
   return { session_id: session.sessionId };
 }
 
+// 【補足】side_question の history 要素の型ガード。question / response が文字列で、
+// fallback_notice は省略可または文字列であることを確認する。
+// parseSideQuestionHistory() は配列全体を検証し、1 件でも不正なら undefined（= 不正入力）を返す。
+// `{ ...entry }` はシャローコピーで、呼び出し元の配列要素を共有しないようにしている。
 function isSideQuestionHistoryEntry(
   value: unknown,
 ): value is SideQuestionHistoryEntry {
@@ -191,6 +238,22 @@ function parseSideQuestionHistory(
  * 本函数按本地调用 id 登记 `session.sideQuestionControllers`，会话关闭时统一 abort。
  * 进度帧经 `ctx.progress` 交回宿主：注册后发 `started`，API 重试时发 `api_retry`。
  * 取消抛 `'Side question cancelled'`；返回 `response`（可为 null）与 `synthetic` 兜底标记。
+ *
+ * 日本語
+ * `side_question`: 脇道の質問 — 現在のコンテキストのスナップショット上で 1 回だけ別に質問し、
+ * セッション履歴には入れず、メインのキューやターンも占有しない。
+ *
+ * 同じ id の並行実行の重複排除はホストがディスパッチ前に行う（拒否文言
+ * `side question request is already running`）。本関数はローカルな呼び出し id で
+ * `session.sideQuestionControllers` に登録し、セッションを閉じるときにまとめて abort する。
+ * 進捗フレームは `ctx.progress` でホストへ返す: 登録後に `started`、API 再試行時に `api_retry`。
+ * 取消時は `'Side question cancelled'` を投げる。`response`（null もあり得る）と、代替応答かを示す
+ * `synthetic` フラグを返す。
+ *
+ * 【補足】AbortSignal.any([...]) は「どれか 1 つが abort されたら abort される」合成シグナル。
+ * ここでは個別取消（controller）とセッション終了（session.signal）の両方で止まるようにしている。
+ * cacheSafeQuerySnapshot があればそれ（プロンプトキャッシュを壊さないスナップショット【推測】）を使い、
+ * 無ければツールスキーマと会話メッセージを直接渡す。
  */
 export async function sideQuestion(
   session: ThreadSessionInternals,
@@ -217,6 +280,7 @@ export async function sideQuestion(
   session.sideQuestionControllers.set(callId, controller);
   const signal = AbortSignal.any([controller.signal, session.signal]);
   // 控制器注册之后、执行开始之前发 started；信封字段由宿主补齐。
+  // コントローラ登録後、実行開始前に started を送る。エンベロープのフィールドはホストが補う。
   ctx.progress?.('started');
 
   try {
@@ -239,6 +303,7 @@ export async function sideQuestion(
         signal,
         onEvent: (event) => {
           // 只把 system/api_retry 投影成进度，重试四字段原样带出。
+          // system/api_retry だけを進捗に投影し、再試行の 4 フィールドはそのまま渡す。
           if (event.type !== 'system' || event.subtype !== 'api_retry') {
             return;
           }
@@ -271,6 +336,7 @@ export async function sideQuestion(
           : 'side_question failed',
     );
   } finally {
+    // 【補足】自分が登録したコントローラのときだけ削除する（別呼び出しの登録を消さないため）。
     if (session.sideQuestionControllers.get(callId) === controller) {
       session.sideQuestionControllers.delete(callId);
     }

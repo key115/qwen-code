@@ -21,6 +21,13 @@ import { serverIdOf } from './serverIds.js';
 import { requireReadable } from './userSettings.js';
 import { waitAtMost } from './waitAtMost.js';
 
+// 【補足】このファイルの役割: デーモンのプロセス共通 MCP 接続プール（McpManager）のうち、
+// 「ユーザーレベル」の集合（ユーザー設定の mcpServers ＋ ユーザープラグインの MCP ＋ 企業管理
+// サーバー）を、設定ファイルの内容に追従させる同期クラス UserPoolSync を提供する。
+// 設定の書き込み（writes.ts）や再読み込み要求の後に呼ばれ、差分（追加/削除/変更/不変）を
+// 計算してプールに再登録し、必要な接続だけを一定時間（waitMs）待つ。
+// 生成・利用元: 同ディレクトリの daemonMcpService.ts。
+
 /** Server ids by what a reload changed in the pool's user-level set. */
 // 再読み込みでプールのユーザースコープの集合にどんな変更が生じたかで分類したサーバー ID。
 export interface McpPoolDiff {
@@ -56,6 +63,9 @@ export interface UserPoolSyncDeps {
 // 変更したものは再接続する。削除・無効化したものはどのセッションも
 // 使わなくなった時点で解放し、変更のないものは維持する。同期は順番に
 // 実行する。
+// 【補足】queue は「前回の同期が終わってから次を始める」ための Promise チェーン
+// （非同期処理の直列化。Java の単一スレッド Executor に近い役割）。
+// enterprise は直近に渡された企業管理サーバー、applied は最後にプールへ渡した登録一覧。
 export class UserPoolSync {
   private queue: Promise<unknown> = Promise.resolve();
   private enterprise: readonly McpServerRegistration[] = [];
@@ -69,6 +79,9 @@ export class UserPoolSync {
     return this.applied ?? this.deps.startupServers();
   }
 
+  // 【補足】企業管理サーバー一覧を差し替えてプールに反映する。キーの source が
+  // 'managed-admin:' で始まるもの（enterprise.ts の registration() が付ける）を古い企業分として除き、
+  // 通常分と新しい企業分を合わせて送る。connectOnly は接続（待機）対象のキー ID。
   submitEnterprise(
     servers: readonly McpServerRegistration[],
     connectOnly: ReadonlySet<string>,
@@ -80,6 +93,7 @@ export class UserPoolSync {
     return this.submit([...ordinary, ...servers], connectOnly);
   }
 
+  // 【補足】プールへ登録一覧を渡す。失敗は警告ログに残しつつ、同じ Promise を呼び出し側にも返す。
   private submit(
     servers: readonly McpServerRegistration[],
     connectOnly: ReadonlySet<string>,
@@ -140,6 +154,8 @@ export class UserPoolSync {
     fresh: boolean,
     targets?: ReadonlySet<string>,
   ): Promise<{ diff: McpPoolDiff; applying: Promise<void> }> {
+    // 【補足】手順: (1) MCP 稼働確認 (2) fresh ならプラグインキャッシュを破棄 (3) 設定を読む
+    // (4) 次の登録一覧を収集 (5) 前回との差分を計算 (6) 接続を待つ対象を決めてプールへ反映。
     const run = this.queue.then(async () => {
       requireManager(this.deps);
       if (fresh) clearAllPluginCaches();
@@ -208,12 +224,16 @@ export class UserPoolSync {
       );
       return { diff, applying };
     });
+    // 【補足】キューには失敗を握りつぶした Promise を入れ、1 回の失敗で後続の同期が
+    // 止まらないようにする。呼び出し側には失敗を含む run をそのまま返す。
     this.queue = run.catch((error: unknown) => {
       runLogger.warn('[daemon-mcp] pool preparation failed', error);
     });
     return run;
   }
 
+  // 【補足】接続処理を最大 waitMs だけ待つ。成功でも失敗でも待ち終わり扱い（then の両方で
+  // true）で、時間切れなら待つのをやめてログだけ残す（例外にはしない）。
   async waitForConnections(work: Promise<void>): Promise<void> {
     const startedAt = Date.now();
     const done = await waitAtMost(
@@ -270,6 +290,8 @@ function diffRegistrations(
   return diff;
 }
 
+// 【補足】分割代入の残余（rest）構文 `{ scope: _left, ...leftConfig }` で scope だけを除いた
+// 残りを取り出し、rootsDir と残りの設定が深く等しいかで「同じ登録」かを判定する。
 function sameRegistration(
   left: McpServerRegistration,
   right: McpServerRegistration,

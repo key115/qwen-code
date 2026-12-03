@@ -25,6 +25,14 @@
 // 書かれたままの設定を返す。ホストは同じユーザー権限でファイルを読める。
 // - プラグインスコープは、プール内のうちプラグインが宣言したサーバー。読み取り専用で、
 // 設定は公開しない。プラグイン設定には変数展開後のユーザーの秘密情報が含まれる場合がある。
+//
+// 【補足】このファイルの役割: デーモンの MCP 管理 API のうち「読み取り系」の操作
+// （サーバー一覧、ツール一覧、initialize 情報、ツール呼び出し、リソース一覧/読み取り、再接続）
+// と、serverId から操作対象を解決する resolveServer() を提供する。
+// 呼び出し元: 同ディレクトリの daemonMcpService.ts（DaemonMcpService の各メソッド）。
+// 【注意: 実装との差異】上の説明は「2 種類（user / plugin）」としているが、実装には
+// 3 種類目の企業管理サーバー（source: 'enterprise'、enterprise.ts）もある。一覧には
+// listMcpServers() ではなく daemonMcpService.ts の一覧処理で合流させている。
 
 import {
   getErrorMessage,
@@ -59,6 +67,8 @@ export type McpTransport = 'stdio' | 'sse' | 'http' | 'ws' | 'unknown';
 // ゲートウェイで認可する方式、`none` は認可不要のローカル通信を表す。
 export type McpAuthMethod = 'none' | 'oauth' | 'brokered';
 
+// 【補足】ホストに返すサーバー 1 件分の概要。`readonly` は再代入不可のプロパティ（Java の final
+// フィールドに近いが、コンパイル時チェックのみ）。
 export interface McpServerSummary {
   readonly serverId: string;
   /** The `mcpServers` key for user-level servers; the server name otherwise. */
@@ -160,6 +170,8 @@ export interface ResolvedMcpServer {
   describe(): Promise<McpServerSummary>;
 }
 
+// 【補足】ユーザー設定のサーバーとプラグインのサーバーの概要を Promise.all で並行に作り、
+// 設定ファイルのパス・バージョン（楽観的ロック用ハッシュ）・読み込めない項目と一緒に返す。
 export async function listMcpServers(
   context: DaemonMcpContext,
 ): Promise<McpServerList> {
@@ -183,6 +195,8 @@ export async function listMcpServers(
   };
 }
 
+// 【補足】`target = resolveServer(context, serverId)` はデフォルト引数。呼び出し側が解決済みの
+// target を渡せばそれを使い、省略時だけここで解決する（二重解決を避けるため）。
 export function getMcpServerTools(
   context: DaemonMcpContext,
   serverId: string,
@@ -242,6 +256,8 @@ export async function callMcpServerTool(
   toolName: string,
   args: Record<string, unknown>,
 ): Promise<McpServerToolCall> {
+  // 【補足】企業管理サーバーのツール/リソースはセッション経由でのみ実行させる（ここでは拒否）。
+  // 【推測】セッション側の権限確認やポリシー適用を必ず通すため。
   if (parseServerId(serverId)?.kind === 'enterprise')
     throw new DaemonMcpError(
       'UNSUPPORTED',
@@ -255,6 +271,8 @@ export async function callMcpServerTool(
       `MCP server "${target.name}" is not connected.`,
     );
   }
+  // 【補足】ツール名はサーバー上の元の名前（serverToolName）と、CLI 内での表示名（name）の
+  // どちらでも指定できる。見つかってもアプリ向けに公開されていないツールは拒否する。
   const tool = client
     .getDiscoveredTools()
     .find(
@@ -346,10 +364,15 @@ export async function reconnectMcpServer(
       `MCP server "${target.name}" has no connection to restart yet.`,
     );
   }
+  // 【補足】第 2 引数 allowAuthentication=false で、対話的な認可（ブラウザでの OAuth 等）を開始しない。
   await manager.reconnect(target.key, false);
   return target.describe();
 }
 
+// 【補足】serverId の種類ごとに解決する:
+// - enterprise: 製品が提供する resolveEnterprise() に委譲（無ければ UNSUPPORTED）
+// - plugin: デーモン所有のプラグインサーバーのプール接続から探す（無ければ NOT_FOUND）
+// - user: ユーザー設定の項目を探す。無効化されていれば、allowDisabled 指定時以外は DISABLED
 export function resolveServer(
   context: DaemonMcpContext,
   serverId: string,
@@ -426,6 +449,7 @@ export async function describeUserMcpServer(
 
 // ── internals ──────────────────────────────────────────────────────────────
 // ── 内部実装 ──────────────────────────────────────────────────────────────
+// （ここから下はこのファイル内だけで使う内部関数）
 
 interface UserServerEntry {
   readonly key: McpServerKey;
@@ -437,6 +461,9 @@ interface UserServerEntry {
   readonly resolved: MCPServerConfig;
 }
 
+// 【補足】ユーザー設定から mcpServers を読み、書かれたままの値（raw）と変数展開済みの値
+// （resolved）を対応付ける。展開済み側に無い項目は設定ローダーが不正として除外したもので、
+// configIssues() で理由を調べて invalidEntries に入れる。
 function readUserServers(context: DaemonMcpContext): {
   readonly configVersion: string;
   readonly entries: ReadonlyMap<string, UserServerEntry>;
@@ -537,6 +564,8 @@ async function describePluginServer(
   };
 }
 
+// 【補足】未接続のときだけ直近の接続エラーを `{ error }` として返す。呼び出し側は
+// スプレッド構文 `...connectError(...)` で、エラーがある場合だけプロパティを追加する。
 function connectError(
   client: McpClient | undefined,
   status: MCPServerStatus,

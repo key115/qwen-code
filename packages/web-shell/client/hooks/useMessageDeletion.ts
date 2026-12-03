@@ -1,3 +1,10 @@
+// 【補足】このファイルの役割: 会話トランスクリプトからメッセージを選択削除する
+// 「削除モード」の状態と操作（開始・選択切替・確定・キャンセル）を提供するフック。
+// 削除対象には 2 種類ある:
+//   - 永続化済みグループ: daemon の getMessageGroups()/deleteMessageGroups() で履歴ファイルから削除
+//   - ローカルグループ: クライアント内だけのローカルコマンド出力（localCommandId を持つメッセージ）
+// - 呼び出し元: client/components/DaemonTranscriptViewport.tsx
+// - グループ化・ブロック除去の実処理: client/utils/message-deletion.ts
 import { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { DaemonHttpError } from '@qwen-code/sdk/daemon';
 import {
@@ -19,6 +26,8 @@ import {
   type MessageDeletionGroup,
 } from '../utils/message-deletion';
 
+// 【補足】UI に渡す操作一式。active=削除モード中、busy=通信中、selected=選択中のグループ ID、
+// allowed=選択可能なグループ ID、groupByMessage=メッセージ ID→グループ ID の対応表。
 export interface MessageDeletionControls {
   active: boolean;
   busy: boolean;
@@ -50,6 +59,8 @@ export function useMessageDeletion(
   const { client } = useWorkspace();
   const { t } = useI18n();
   const registerBlocker = useInteractionBlocker();
+  // 【補足】key はワークスペース+セッションの識別子。currentKey と operation（操作の世代番号）を
+  // 非同期処理の後で比較し、途中でセッション切替や別操作があれば結果を捨てる。
   const key = `${connection.workspaceCwd}:${connection.sessionId}`;
   const currentKey = useRef(key);
   currentKey.current = key;
@@ -81,6 +92,7 @@ export function useMessageDeletion(
     [messages, active, selection, localGroups],
   );
 
+  // 【補足】セッション切替や履歴表示モードの変化で削除モードを完全にリセットする。
   useEffect(() => {
     operation.current += 1;
     setSelection(undefined);
@@ -88,10 +100,14 @@ export function useMessageDeletion(
     setError(undefined);
     setConfirming(false);
   }, [key, historical]);
+  // 【補足】削除モード中/通信中は他の操作をブロックする。registerBlocker() は解除関数を返し、
+  // それが effect のクリーンアップとして呼ばれる。
   useEffect(
     () => (active || busy ? registerBlocker() : undefined),
     [active, busy, registerBlocker],
   );
+  // 【補足】選択中にトランスクリプトの再読み込みが始まったら、選択内容が古くなるので
+  // 削除モードを抜けて「競合」エラーを表示する。
   useEffect(() => {
     if (!active || busy || !connection.loadingTranscript) return;
     operation.current += 1;
@@ -100,7 +116,10 @@ export function useMessageDeletion(
     setError(t('messageDelete.conflict'));
   }, [active, busy, connection.loadingTranscript, t]);
 
+  // 【補足】daemon が削除機能に非対応で、ローカルグループも無いなら機能自体を提供しない。
+  // （フックの呼び出しはすべてこの早期 return より前にあるので、React のフック規則は守られている）
   if (!supported && localGroups.length === 0) return undefined;
+  // 【補足】DaemonHttpError のレスポンス本文の code を i18n メッセージキーに変換する。
   const failureMessage = (cause: unknown) => {
     const code =
       cause instanceof DaemonHttpError
@@ -124,6 +143,9 @@ export function useMessageDeletion(
     setError(undefined);
     setConfirming(false);
   };
+  // 【補足】削除モード開始: daemon から削除可能グループの一覧（とスナップショット ID）を取得し、
+  // 押されたメッセージが属するグループを初期選択にする。ローカルコマンドのメッセージなら
+  // 取得失敗を無視してローカルグループだけで続行する。
   const start = async (message: Message) => {
     if (blocked || hasPendingLocalCommands(store) || busy || active) return;
     const token = ++operation.current;
@@ -161,6 +183,15 @@ export function useMessageDeletion(
         setBusy(false);
     }
   };
+  // 【補足】削除の確定手順:
+  // 1) 選択を永続化グループ（persisted）とローカルのみのブロック ID（localIds）に分ける
+  // 2) 永続化グループを daemon で削除（snapshot で一覧取得時からの変更を検出）。
+  //    「永続化は済んだがコンテキスト再構築不可」のエラーは reopenRequired として続行
+  // 3) MCP App が生成した UI の所有者に削除を通知して無効化
+  // 4) ローカルブロックをストアから除去し、削除モードを終了
+  // 5) 永続化グループのブロックを除去後、セッションを再読み込みし、
+  //    ローカルブロック（リロードで消える）を復元する
+  // message_groups_conflict は他で履歴が変わった場合で、選択を破棄して競合を表示する。
   const submit = async () => {
     if (
       !active ||
@@ -310,4 +341,6 @@ export function useMessageDeletion(
       void submit();
     },
   } satisfies MessageDeletionControls;
+  // 【補足】`satisfies` は「型に適合するか検査するが、推論された型はそのまま保つ」TypeScript の構文。
+  // Java の明示的な型宣言と違い、戻り値の型を MessageDeletionControls に広げない。
 }

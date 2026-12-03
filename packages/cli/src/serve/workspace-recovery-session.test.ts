@@ -1430,6 +1430,7 @@ describe('verifyRecoverySession', () => {
     );
   });
 
+  // 【補足】退役しているのに公開セッションが DELETED（墓標）でない場合、および書き手（writerId）が残っている場合を拒否すること。
   it('rejects retirement without the public tombstone or with a remaining writer', async () => {
     const f = retiredFixture();
     Object.assign(f.source.publicSession, { status: 'CLOSED' });
@@ -1443,6 +1444,8 @@ describe('verifyRecoverySession', () => {
     );
   });
 
+  // 【補足】退役済みでも通常の検証は緩めないこと: ターン実行中のチェックポイント（未完了作業）や、
+  // 改ざんされたチェックポイントのバイト列は拒否する。
   it('still rejects unfinished work and corrupt checkpoint bytes after retirement', async () => {
     const pending = retiredFixture('pending-turn');
     await expect(
@@ -1455,6 +1458,7 @@ describe('verifyRecoverySession', () => {
     ).rejects.toThrow('resource bytes conflict');
   });
 
+  // 【補足】head の journalRevision（どこまで記録済みかを示す水位＝watermark）がジャーナル実体と食い違えば、退役済みでも拒否すること。
   it('still rejects a changed watermark after retirement', async () => {
     const f = retiredFixture();
     f.source.head = {
@@ -1465,6 +1469,8 @@ describe('verifyRecoverySession', () => {
       'pinned private head',
     );
   });
+  // 【補足】本物のマネージドセッションで実行したモデル呼び出し（フック無し）が残すルート（route）と使用量（usage）の
+  // リソースを、リカバリー検証が受け入れること。model.attempt は started → output_committed の 2 イベントになる。
   it('verifies route and usage resources written by an actual Hosted model turn without Hooks', async () => {
     const f = await hostedModelFixture();
     expect(f.attempts.map((event) => event.payload['state'])).toEqual([
@@ -1482,6 +1488,7 @@ describe('verifyRecoverySession', () => {
     }
   });
 
+  // 【補足】すべての診断（モデル統計）リソース種別について、コミット済みの診断リソースが読まれ、完了扱いになること。
   it.each(Object.values(MANAGED_MODEL_STATISTICS_KINDS))(
     'verifies committed diagnostic resource %s',
     async (kind) => {
@@ -1495,6 +1502,8 @@ describe('verifyRecoverySession', () => {
     },
   );
 
+  // 【補足】診断リソースが欠落していれば missing_resource、1 ビット反転（`^= 1`）で改ざんされていれば
+  // resource bytes conflict で拒否すること。
   it.each(Object.values(MANAGED_MODEL_STATISTICS_KINDS))(
     'refuses missing and corrupted diagnostic resource bytes for %s',
     async (kind) => {
@@ -1515,6 +1524,8 @@ describe('verifyRecoverySession', () => {
     },
   );
 
+  // 【補足】モデル呼び出しのルート/使用量リソースについても、欠落・1 ビット改ざんを拒否すること。
+  // `as const` で配列要素をリテラル型（'routeRef' | 'usageRef'）に固定し、missing[field] の型付けを可能にしている。
   it.each(['routeRef', 'usageRef'] as const)(
     'refuses a missing or corrupted Hosted model %s',
     async (field) => {
@@ -1535,6 +1546,7 @@ describe('verifyRecoverySession', () => {
     },
   );
 
+  // 【補足】ターン完了（turn_result）を書かずに終わったセッションは、未完了の Harness 作業として拒否すること。
   it('still refuses an actual Hosted model turn without its settlement', async () => {
     const f = await hostedModelFixture(false);
     await expect(verifyRecoverySession(f.source, f.io)).rejects.toThrow(
@@ -1542,6 +1554,12 @@ describe('verifyRecoverySession', () => {
     );
   });
 
+  // 【補足】インライン上限を超える巨大なアシスタント応答（7 万文字）が、チャンク分割
+  // （managed-message-chunks マニフェスト＋ managed-message-part の各部分）で保存されるケースの検証。
+  // 1. verifyRecoverySession が成功し、マニフェストと各部分が参照閉包に入り、連結すると元のテキストに戻ること。
+  // 2. 実際の RPC 経路（createRecoveryRpc ＋ PassThrough）で runRecoveryWorker の capture → verify を通し、
+  //    両者のマニフェストダイジェストと結果が一致すること。authority 関数が親（Java）側の RPC 応答を模倣する。
+  // 3. 部分リソースの欠落・改ざんを拒否すること。
   it('verifies a settled turn whose assistant message is chunked past the inline limit', async () => {
     const text = '长'.repeat(70_000);
     const f = await hostedModelFixture(true, async (session) => {
@@ -1560,6 +1578,7 @@ describe('verifyRecoverySession', () => {
       fileHistory: 'not_captured',
     });
     // Manifest and parts were read and pinned through the reference closure.
+    // マニフェストと各部分が、参照閉包を通じて読み込まれ固定（pin）されたこと。
     const kinds = [...f.refs.values()].map((ref) => ref.kind);
     expect(kinds).toContain('managed-message-chunks');
     expect(kinds).toContain('managed-message-part');
@@ -1609,6 +1628,9 @@ describe('verifyRecoverySession', () => {
       sessionCount: 1,
       capture: null as null | { operationId: string; manifestDigest: string },
     };
+    // 【補足】親（マネージドエージェントサーバー）側の RPC 応答を模倣する関数。transaction / resource /
+    // enqueueRef / nextRef / completeRef は fixture の io に委譲する。output に書かれた要求を読み取り、
+    // 結果（またはエラーコード）を input に 1 行 JSON で書き戻すことで、標準入出力経由の RPC を再現する。
     const assets = new Map<string, unknown>();
     const authority: RecoveryRpc = async (method, value) => {
       const params = value as Record<string, unknown>;
@@ -1709,6 +1731,8 @@ describe('verifyRecoverySession', () => {
     );
   });
 
+  // 【補足】ジャーナルが空の場合の区別: 書き手が作った head（ACTIVE・リース付き）なのに最初のトランザクション
+  // （genesis）が無いものは不整合として拒否し、head 自体が無い（null）セッションはリソースを読まずに受け入れること。
   it('distinguishes an absent head from a writer-created head without genesis', async () => {
     const f = fixture();
     f.transactions.length = 0;
@@ -1729,6 +1753,8 @@ describe('verifyRecoverySession', () => {
     expect(f.io.read).not.toHaveBeenCalled();
   });
 
+  // 【補足】記録内に `resourceId` という名前のフィールドがあっても、kind・digest 等を伴う完全な参照形式でなければ
+  // 永続リソース参照（DurableRef）とは見なさず、参照キューに入れないこと（業務データの誤検出防止）。
   it('does not mistake a business resourceId argument for a durable reference', async () => {
     const f = fixture();
     f.append([
@@ -1748,6 +1774,8 @@ describe('verifyRecoverySession', () => {
     expect(f.refs.has('business-id')).toBe(false);
   });
 
+  // 【補足】許可リストに無い種別（managed-unknown-protocol）のリソース参照が含まれていれば拒否すること
+  // （何を意味するか分からないリソースを持つセッションは安全に復元できないため）。
   it('refuses an unexplained referenced resource protocol', async () => {
     const f = fixture();
     const unknown = f.resource('managed-unknown-protocol', {});
@@ -1767,6 +1795,10 @@ describe('verifyRecoverySession', () => {
     );
   });
 
+  // 【補足】150 件のトランザクションを持つジャーナルで、トランザクションを 1 件ずつストリーム処理し、
+  // 次へ進む（ジェネレーターの yield から戻る）前にそのトランザクションが参照するリソースを読み終えていることを検証する。
+  // ＝ 全件をメモリに溜めず、逐次的に検証していることの確認。io.transactions を独自の async ジェネレーターに差し替え、
+  // yield の直後（＝検証側が次の要素を要求した時点）に read の呼び出しを確認している。
   it('streams transactions while verifying their resource closure before advancing', async () => {
     const f = fixture();
     let previousRecordRef: ManagedSessionDurableRef | null = null;
@@ -1811,6 +1843,8 @@ describe('verifyRecoverySession', () => {
       fileHistory: 'not_captured',
     });
   });
+  // 【補足】ローカルにキャプチャされた Shell のバイナリ出力と、空の stderr の封印（seal）リソースが検証されること。
+  // 空ストリームでも封印リソースは必須で、欠落すれば missing_resource で拒否する。
   it('verifies local binary output and the original empty stderr seal', async () => {
     const f = await shellFixture();
     await expect(verifyRecoverySession(f.source, f.io)).resolves.toEqual({
@@ -1826,6 +1860,7 @@ describe('verifyRecoverySession', () => {
     ).rejects.toThrow('missing_resource');
   });
 
+  // 【補足】プレビュー（'preview'）は同じでも、実際の出力セグメントのバイト列が改ざんされていれば拒否すること。
   it('refuses corrupt local output bytes beyond the preview', async () => {
     const f = await shellFixture();
     f.resources.set(f.localSegmentId, Buffer.from([0xff, 0, 0xa1, 0x42]));
@@ -1834,6 +1869,8 @@ describe('verifyRecoverySession', () => {
     );
   });
 
+  // 【補足】リモート公開（publication）された Shell 出力では、公開オブジェクト（segment:stdout:0）のバイト列を取得して
+  // 検証すること。公開受領証の封印が stdout/stderr の 2 つ揃っていなければ（1 つに減らすと）拒否すること。
   it('verifies remote original publication bytes and requires both original seals', async () => {
     const f = await shellFixture(true);
     await expect(verifyRecoverySession(f.source, f.io)).resolves.toEqual({
@@ -1861,6 +1898,8 @@ describe('verifyRecoverySession', () => {
     ).rejects.toThrow('seal ownership conflicts');
   });
 
+  // 【補足】出力本体を直接リソース参照（body.ref）で持つ形式（O2）では、2MiB を超える出力でも受け入れ、
+  // SQL 側の封印（seals）を要求せず、公開オブジェクトも取得しないこと。stdout/stderr 両方の本体リソースを読む。
   it('accepts original O2 body.ref content above 2 MiB without SQL seals', async () => {
     const f = await shellFixture(true, 'both');
     await expect(verifyRecoverySession(f.source, f.io)).resolves.toEqual({
@@ -1878,6 +1917,7 @@ describe('verifyRecoverySession', () => {
     expect(f.io.publicationObject).not.toHaveBeenCalled();
   });
 
+  // 【補足】body.ref の本体バイト列の末尾 1 ビットを改ざんすると拒否すること。
   it('refuses corrupted original O2 body.ref bytes', async () => {
     const f = await shellFixture(true, 'both');
     const bytes = Buffer.from(f.binary);
@@ -1888,6 +1928,8 @@ describe('verifyRecoverySession', () => {
     );
   });
 
+  // 【補足】stdout だけが body.ref 形式で、stderr はページ（セグメント）形式という混在ケース。
+  // stderr 側は空でも封印が必要で、封印が 1 つも無ければ拒否すること。
   it('requires the empty paged stderr seal when stdout uses body.ref', async () => {
     const f = await shellFixture(true, 'stdout');
     await expect(verifyRecoverySession(f.source, f.io)).resolves.toEqual({
@@ -1910,6 +1952,9 @@ describe('verifyRecoverySession', () => {
     ).rejects.toThrow('seal ownership conflicts');
   });
 
+  // 【補足】封印の整合性チェック 2 種:
+  // 1. 本体が body.ref（直接参照）なのに、そのストリームの封印が受領証にある → 説明のつかない封印として拒否。
+  // 2. ページ形式のストリームの封印ダイジェストが実データと食い違う → original Shell seal conflicts で拒否。
   it('refuses unexplained seals for direct content and conflicting paged seals', async () => {
     const direct = await shellFixture(true, 'both');
     const receipt = await direct.io.publicationReceipt({
@@ -1950,6 +1995,8 @@ describe('verifyRecoverySession', () => {
     );
   });
 
+  // 【補足】公開受領証の receiptRevision（受領を記録したジャーナルリビジョン）がジャーナル実体（4）と
+  // 異なる（5）場合は、別の時点の受領証として拒否すること。
   it('refuses a remote receipt at a different original journal revision', async () => {
     const f = await shellFixture(true);
     const receipt = await f.io.publicationReceipt({
@@ -1968,6 +2015,8 @@ describe('verifyRecoverySession', () => {
     );
   });
 
+  // 【補足】バックグラウンド起動（detached）の Shell 結果は、出力キャプチャを持たない「未開始」系と同様に扱い、
+  // 公開受領証や公開オブジェクトを問い合わせずに検証が通ること。全参照が完了扱いになる。
   it('replays a detached background start handle like the not-started family', async () => {
     const f = await detachedShellFixture();
     await expect(verifyRecoverySession(f.source, f.io)).resolves.toEqual({
@@ -1978,6 +2027,8 @@ describe('verifyRecoverySession', () => {
     expect(f.complete.size).toBe(f.refs.size);
   });
 
+  // 【補足】一方で、blocked かつ部分キャプチャ（partial）の結果や、結果リソース（outcome）が欠落した受領は
+  // 引き続き拒否すること（detached の受け入れが他のケースまで緩めていないことの確認）。
   it('keeps refusing a blocked partial or committed-free receipt', async () => {
     const partial = await detachedShellFixture({ partial: true });
     await expect(
@@ -1992,6 +2043,8 @@ describe('verifyRecoverySession', () => {
     ).rejects.toThrow();
   });
 
+  // 【補足】プロデューサー喪失によりキャンセル扱いで回復された（キャプチャ無しの）結果も、
+  // キャプチャ無しとして受け入れること。公開系の問い合わせは行わない。
   it('replays a recovered cancellation without capture as not captured', async () => {
     const f = await detachedShellFixture({ recoveredCancellation: true });
     await expect(verifyRecoverySession(f.source, f.io)).resolves.toEqual({
@@ -2001,6 +2054,8 @@ describe('verifyRecoverySession', () => {
     expect(f.io.publicationObject).not.toHaveBeenCalled();
     expect(f.complete.size).toBe(f.refs.size);
   });
+  // 【補足】ヘッダーだけの初期ジャーナルが、公開 workspaceId ではなく内部の private workspace キー（KEY）で
+  // 検証され、成功すること。全参照が完了し、公開受領証は問い合わせない。
   it('uses the actual private workspace key and verifies an initial journal', async () => {
     const f = fixture();
     expect(await verifyRecoverySession(f.source, f.io)).toEqual({
@@ -2022,9 +2077,15 @@ describe('verifyRecoverySession', () => {
     { toolProfile: 'hosted-workspace-team-lead/1', captureBytes: 1024 },
     { toolProfile: 'hosted-workspace-team-lead/2', captureBytes: 1024 },
     { toolProfile: 'hosted-workspace-read/1' },
+    // 【補足】セッション作成時に保存され得るすべてのツールプロファイル（ファイル系・外部ファイル・Shell・
+    // チームリード・読み取り専用の各バージョン）を、通常のリカバリー（移行ではない）では受け入れること。
   ])('recovers every saved Workspace profile (%j)', async (definition) => {
     // One refused profile would abort recovery for the whole Workspace,
     // so recovery reads the same profile vocabulary creation persists.
+    //
+    // 日本語
+    // 1 つでも拒否されるプロファイルがあるとワークスペース全体のリカバリーが中断してしまうため、
+    // リカバリーはセッション作成時に永続化されるのと同じプロファイルの語彙（一覧）を読み取れる必要がある。
     const f = fixture(definition);
     await expect(verifyRecoverySession(f.source, f.io)).resolves.toEqual({
       fileHistory: 'not_captured',
@@ -2035,6 +2096,8 @@ describe('verifyRecoverySession', () => {
     { toolProfile: 'hosted-workspace-shell/2', captureBytes: 1024 },
     { toolProfile: 'hosted-workspace-files/2', captureBytes: 1024 },
     { toolProfile: 'hosted-workspace-read/1', captureBytes: 1024 },
+    // 【補足】作成時に存在し得ない組み合わせ（未知のバージョンや、captureBytes を持たないはずのプロファイルへの指定）は
+    // 引き続き拒否すること。
   ])('still refuses an unknown Hosted definition (%j)', async (definition) => {
     const f = fixture(definition);
     await expect(verifyRecoverySession(f.source, f.io)).rejects.toThrow(
@@ -2049,6 +2112,8 @@ describe('verifyRecoverySession', () => {
     { lineage: {} },
     { childWorkspaces: true },
     { planMode: true },
+    // 【補足】外部ファイルプロファイルでは、フックカタログ・エージェント定義・初期選択・系譜（lineage）・
+    // 子ワークスペース・プランモードといったオプションはリカバリー対象外として拒否すること。
   ])('refuses excluded external file recovery options: %j', async (extra) => {
     const f = fixture({
       toolProfile: 'hosted-workspace-external-files/1',
@@ -2059,6 +2124,8 @@ describe('verifyRecoverySession', () => {
     );
   });
 
+  // 【補足】セッション単位で追加された Skills（sessionSkillsRef）の正しい参照は、どのホスト型プロファイルでも
+  // 受け入れ、参照先リソースを検証して完了扱いにすること。
   it.each(HOSTED_PROFILES)(
     'admits a well-formed Session Skills ref on a %s definition',
     async (toolProfile) => {
@@ -2081,6 +2148,8 @@ describe('verifyRecoverySession', () => {
     },
   );
 
+  // 【補足】形式の不完全な sessionSkillsRef（空オブジェクト、サイズ・ダイジェスト欠落）は、
+  // プロファイルごとに unsupported Hosted profile として拒否すること。
   it.each(
     HOSTED_PROFILES.flatMap((toolProfile) =>
       [{}, { resourceId: 'session-skills', kind: 'managed-agent-skills' }].map(
@@ -2097,6 +2166,8 @@ describe('verifyRecoverySession', () => {
     },
   );
 
+  // 【補足】外部ファイルプロファイルは通常リカバリーでは可だが、移行（migration）では拒否すること
+  // （ワークスペース外のファイルは移行先へ持っていけないため）。
   it('does not admit external files into migration', async () => {
     const f = fixture({ toolProfile: 'hosted-workspace-external-files/1' });
     await expect(
@@ -2104,6 +2175,7 @@ describe('verifyRecoverySession', () => {
     ).rejects.toThrow('unsupported migration profile');
   });
 
+  // 【補足】トランザクションのメタデータ（ダイジェスト・長さ）はそのままで、記録本体のバイト列だけを差し替えた場合を拒否すること。
   it('rejects changed bytes even when the stored transaction metadata was not changed', async () => {
     const f = fixture();
     f.transactions[0] = {
@@ -2115,6 +2187,8 @@ describe('verifyRecoverySession', () => {
     );
   });
 
+  // 【補足】ジャーナルリビジョンの飛び（1 ではなく 2 から始まる）と、head が宣言するリビジョン（2）まで
+  // ジャーナルが届いていない（切り詰められた）場合の両方を拒否すること。
   it('rejects a skipped journal revision and a truncated fixed cut', async () => {
     const f = fixture();
     f.transactions[0] = { ...f.transactions[0], journalRevision: 2 };
@@ -2128,6 +2202,8 @@ describe('verifyRecoverySession', () => {
     );
   });
 
+  // 【補足】リソースのダイジェスト不一致（中身の差し替え）と、同じ resourceId で異なるメタデータの参照が
+  // 既に作業キューに登録されている場合（reference_conflict）の両方を拒否すること。
   it('rejects a resource digest mismatch and conflicting same-ID metadata', async () => {
     const f = fixture();
     f.resources.set('resource-0', Buffer.from('{}'));
@@ -2147,6 +2223,8 @@ describe('verifyRecoverySession', () => {
     );
   });
 
+  // 【補足】入力を受理（input.accepted）したのにターンが始まっていない（モデル呼び出し前＝before_model の）
+  // チェックポイントで止まっているセッションは、処理待ちの入力が残っている＝未完了作業として拒否すること。
   it('refuses a runnable before_model checkpoint with an unresolved accepted input', async () => {
     const f = fixture();
     const inputRef = f.resource('managed-input', 'prompt');
@@ -2186,6 +2264,8 @@ describe('verifyRecoverySession', () => {
     );
   });
 
+  // 【補足】上と対になるケース: 入力ではなくタイトル記録だけを持つ before_model チェックポイントは、
+  // 処理待ちの作業が無いので受け入れること。
   it('accepts an initial before_model checkpoint without pending work', async () => {
     const f = fixture();
     f.append([
@@ -2227,6 +2307,9 @@ describe('verifyRecoverySession', () => {
     });
   });
 
+  // 【補足】ファイル履歴のスナップショットのうち、バックアップファイルを持つもの（existing.txt）だけ
+  // verifyBackup で存在確認し、「元々存在しなかった」ことを示す null（new.txt）は確認対象にしないこと。
+  // verifyBackup が失敗（missing_backup）すれば検証全体が失敗することも確認する。
   it('verifies every retained backup and preserves original-absence nulls', async () => {
     const f = fixture();
     const snapshots = [
@@ -2282,6 +2365,8 @@ describe('verifyRecoverySession', () => {
     );
   });
 
+  // 【補足】未対応のドメイン（mcp_configuration）の記録と、リビジョン 2 なのに直前の記録（previousRecordRef）が
+  // 無い＝前後関係の壊れたドメイン記録を拒否すること。
   it('rejects unsupported committed domains and broken domain predecessors', async () => {
     const f = fixture();
     f.append([
@@ -2314,6 +2399,8 @@ describe('verifyRecoverySession', () => {
     );
   });
 
+  // 【補足】処理中の undo（pendingUndo）が残るファイル履歴は未完了作業として拒否し、
+  // 別セッション ID を持つ読み手向け記録（メッセージ）も不正な記録として拒否すること。
   it('rejects a pending Hosted history undo and a foreign reader record', async () => {
     const f = fixture();
     f.append([
@@ -2354,7 +2441,10 @@ describe('verifyRecoverySession', () => {
   });
 });
 
+// 【補足】移行対象としての適格性のテスト。
 describe('migration profile eligibility', () => {
+  // 【補足】落ち着いた状態のファイル系セッションは移行可能。一方、head が無い（一度も初期化されていない）
+  // セッションは、通常リカバリーでは許容されるが、移行では uninitialized migration member として拒否すること。
   it('accepts settled files and refuses an uninitialized retained member', async () => {
     const f = fixture();
     await expect(
@@ -2366,6 +2456,9 @@ describe('migration profile eligibility', () => {
   });
 });
 
+// 【補足】実行診断（execution diagnostics）を有効にしたモデルターンで記録された診断リソース
+// （managed-execution-diagnostics）が、リカバリー検証で参照閉包に含まれ、ちょうど 1 件復元対象になること。
+// 診断モジュールは動的 import（await import(...)）で読み込んでいる。
 it('restores committed execution diagnostic source resources', async () => {
   const { enableManagedExecutionDiagnostics } = await import(
     '@qwen-code/qwen-code-core/managed-runtime/managed-execution-diagnostics.js'

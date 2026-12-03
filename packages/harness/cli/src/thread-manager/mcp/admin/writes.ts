@@ -28,6 +28,14 @@
 // 書き込み後は呼び出しから戻る前にプールを同期し、ホストが追加直後からサーバーの
 // ツールを問い合わせられるようにする。待ち時間には上限があり、接続が終わらなければ
 // `connecting` と表示する。
+//
+// 【補足】このファイルの役割: デーモンの MCP 管理 API のうち「書き込み系」の操作
+// （検証・一括作成・更新・削除・有効/無効切替）を提供する。ユーザー設定ファイルの
+// mcpServers を、楽観的ロック（expectedVersion とハッシュの比較）と確認トークン
+// （HMAC 署名）で安全に書き換える。
+// 呼び出し元: 同ディレクトリの daemonMcpService.ts（DaemonMcpService の各書き込みメソッド）。
+// 典型的な流れ: validateUserMcpServers() で検証＋必要なら confirmToken を取得 →
+// createUserMcpServers() に expectedVersion と confirmToken を付けて書き込む。
 
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { isRecord } from '@qwen-code/core';
@@ -44,6 +52,8 @@ import {
   requireReadable,
 } from './userSettings.js';
 
+// 【補足】1 回に書ける項目数の上限、設定キーの最大長、確認トークンの有効期間（5 分）。
+// CONFIRM_TOKEN_SECRET はプロセス起動時に生成するランダムな HMAC 鍵。
 export const MAX_MCP_WRITE_ITEMS = 100;
 const MAX_CONFIG_KEY_LENGTH = 200;
 const CONFIRM_TOKEN_TTL_MS = 5 * 60 * 1000;
@@ -53,6 +63,8 @@ const CONFIRM_TOKEN_SECRET = randomBytes(32);
 
 /** A user-level entry: by `serverId`, or by `configKey` for one that does not load. */
 // ユーザースコープの１項目。`serverId` で指定し、読み込めない項目には `configKey` を使う。
+// 【補足】「serverId か configKey のどちらか一方だけ」を型で表すユニオン。もう一方を
+// `?: never` にすることで、両方同時に指定するとコンパイルエラーになる（排他的な引数の定石）。
 export type UserServerTarget =
   | { readonly serverId: string; readonly configKey?: never }
   | { readonly configKey: string; readonly serverId?: never };
@@ -114,6 +126,9 @@ export interface McpSetEnabledResult {
 // 確認トークンの有効期限を判定する時計。テストでは時刻を固定する。
 export type Clock = () => number;
 
+// 【補足】書き込まずに検証だけ行う。各項目について問題点と、書き込んだ場合の動作
+// （create＝新規 / replace＝既存を置換 / update＝更新）を返す。全項目が有効で、かつ既存項目の
+// 置換を含む場合だけ、現在のバージョンと create 項目に結び付いた confirmToken を発行する。
 export function validateUserMcpServers(
   context: DaemonMcpContext,
   items: readonly McpValidateItem[],
@@ -158,6 +173,9 @@ export function validateUserMcpServers(
   };
 }
 
+// 【補足】一括作成。手順: (1) 全項目を検証し 1 件でも不正なら何も書かない (2) 置換
+// （onConflict: 'replace'）を含むなら確認トークンを検証 (3) ロック内でバージョン確認後、
+// 置換指定の無い既存キーがあれば ALREADY_EXISTS、無ければ全件を書き込む。
 export async function createUserMcpServers(
   context: DaemonMcpContext,
   request: {
@@ -292,6 +310,10 @@ export async function deleteUserMcpServer(
 
 /** Writes only `disabled`; config and credentials are kept. */
 // `disabled` だけを書き換え、他の設定や認証情報は維持する。
+// 【補足】expectedVersion が省略可能なのはこの操作だけで、省略時はバージョン確認を
+// 行わない（writeUserMcpServers() の expectedVersion !== undefined の条件）。
+// 【注意: 実装との差異】ファイル冒頭の「すべての書き込みで expectedVersion を比較する」という
+// 説明は、expectedVersion 省略時のこの操作には当てはまらない。
 export async function setUserMcpServerEnabled(
   context: DaemonMcpContext,
   request: {
@@ -322,6 +344,7 @@ export async function setUserMcpServerEnabled(
 
 // ── internals ──────────────────────────────────────────────────────────────
 // ── 内部実装 ──────────────────────────────────────────────────────────────
+// （ここから下はこのファイル内だけで使う内部関数）
 
 /**
  * Runs `apply` inside the settings lock against the `mcpServers` on disk.
@@ -339,6 +362,9 @@ async function writeUserMcpServers(
     editor: SettingsMutationEditor,
   ) => DaemonMcpError | undefined,
 ): Promise<string> {
+  // 【補足】settings.mutateScope() はユーザー設定ファイルをロックしてコールバック内の編集を
+  // 書き込み、成否を返す。コールバックは例外を投げずに failure 変数へエラーを記録し、
+  // ロックの外で投げる（apply がエラーを返した場合は編集しないのでファイルは変わらない）。
   const settings = requireReadable(context.readUserSettings());
   let failure: DaemonMcpError | undefined;
   const written = settings.mutateScope('user', (editor) => {
@@ -370,6 +396,8 @@ async function writeUserMcpServers(
 
 /** The config key a write targets; plugin servers are read-only. */
 // 書き込み対象の設定キー。プラグインサーバーは読み取り専用。
+// 【補足】enterprise の serverId も NOT_WRITABLE になるが、エラーメッセージは「プラグイン由来」
+// の文言を共用している。
 function configKeyOf(target: UserServerTarget): string {
   if (target.configKey !== undefined) return target.configKey;
   const parsed = parseServerId(target.serverId);
@@ -398,6 +426,8 @@ function itemIssues(
   ];
 }
 
+// 【補足】設定キーの検証: 空でない、前後に空白が無い、長さ上限以内、同じバッチ内で重複しない。
+// seen はバッチ全体で共有され、ここで登録していく（副作用あり）。
 function configKeyIssues(configKey: string, seen: Set<string>): string[] {
   if (typeof configKey !== 'string' || configKey.length === 0) {
     return ['config_key must be a non-empty string.'];
@@ -444,6 +474,10 @@ function invalidConfig(configKey: string, issues: string[]): DaemonMcpError {
 
 // ── confirm token ──────────────────────────────────────────────────────────
 // ── 確認トークン ──────────────────────────────────────────────────────────
+// 【補足】トークン形式は `<有効期限(ms)>.<HMAC-SHA256 署名(base64url)>`。署名対象は
+// 「設定バージョン＋キー順に並べた項目の正規化 JSON＋有効期限」なので、validate 後に
+// 設定や項目の内容が変わるとトークンが一致しなくなる。サーバー側に状態を持たない
+// （ステートレス）確認の仕組み。
 
 type TokenItems = ReadonlyArray<{ configKey: string; config: unknown }>;
 
@@ -481,6 +515,8 @@ function verifyConfirmToken(
       'Replacing an existing MCP server needs the confirm_token from validate.',
     );
   }
+  // 【補足】timingSafeEqual は比較時間が内容に依存しない比較で、署名を 1 文字ずつ推測する
+  // タイミング攻撃を防ぐ。長さが違うと例外になるため、先に長さを確認している。
   const [expiresAtText, signature] = token.split('.');
   const expiresAt = Number(expiresAtText);
   const expected = sign(tokenSubject(version, items, expiresAt));

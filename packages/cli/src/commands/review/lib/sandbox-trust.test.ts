@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: sandbox-trust.ts（レビュー対象コードを実行する前の信頼度分類）のテスト。
+//   - forceHardwareRequested / externalContentContainerRequested: 運用者の環境変数スイッチの解釈（.env 由来は無視）
+//   - detectReviewMandatoryEscalations: 変更ファイルのパス・モードから「ハードウェア隔離が必須」になる理由を列挙
+//   - classifyReviewTrust: PR の信頼度（prTrust）と実行クラス（executionClass）の決定
+//   - trustInputFromPlan: fetch-pr が書いた計画ファイル（JSON）から分類の入力を作る
+//   - 外部 PR でもドキュメントだけの変更なら、運用者の明示的な許可でコンテナ実行へ格下げできる仕組み
+// 方針は一貫して fail-closed（判断できない・不完全・不正な入力は hardware-isolated）。
+// 本体は lib/sandboxed-exec.ts の sandboxVerdict() から使われ、結果が sandbox-backends.ts のバックエンド選択に渡る。
 import { describe, it, expect, afterEach } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -19,6 +27,8 @@ import {
 import { buildDiffPlan } from './diff-plan.js';
 import { buildPlanReport, stringifyPlanReport } from './report.js';
 
+// 【補足】QWEN_REVIEW_FORCE_HARDWARE の真偽値の解釈。前後の空白（ノーブレークスペース \u00A0 を含む）は許すが、
+// 途中の空白や綴り違いは認めない。第 2 引数でその変数が .env 由来と判定されたら無視されることも確認する。
 describe('forceHardwareRequested', () => {
   it('accepts operator env truthy values and ignores file-sourced repo values', () => {
     for (const val of ['1', 'true', 'YES', ' on ', '\u00A01\u00A0']) {
@@ -31,6 +41,7 @@ describe('forceHardwareRequested', () => {
     }
     // `.trim()` strips only leading/trailing whitespace: interior whitespace
     // stays unrecognized, matching the CI preflight (round-10 verify #1).
+    // `.trim()` が除くのは前後の空白だけで、途中の空白を含む値は認識しない。CI の事前チェックと同じ挙動（第 10 ラウンド検証の指摘 #1）。
     for (const val of ['o n', 'y es', 't rue', 'ture', '0']) {
       expect(
         forceHardwareRequested(
@@ -48,6 +59,10 @@ describe('forceHardwareRequested', () => {
   });
 });
 
+// 【補足】昇格理由は「種別:パス」形式の文字列（例: 'dependency-manifest:package.json'）。
+// 依存マニフェスト・ロックファイル・パッチ、CI やエージェント設定（.github/、.qwen/、.claude/）、ビルドやサンドボックスの
+// ツール、実行可能な拡張子、git のファイルモード（100755 = 実行可能、120000 = シンボリックリンク、160000 = サブモジュール）、
+// バイナリ、高リスクなパスからのリネームを検出することを it.each の表で網羅的に確認する。
 describe('detectReviewMandatoryEscalations', () => {
   it('stays empty for plain source and test files', () => {
     expect(
@@ -102,6 +117,9 @@ describe('detectReviewMandatoryEscalations', () => {
   });
 });
 
+// 【補足】classifyReviewTrust(入力, 環境変数, fileSourced) の分類。ローカル差分と協力者（OWNER/MEMBER/COLLABORATOR）の
+// 低リスク変更だけが trusted-shared-kernel になり、それ以外（フォーク、外部作者、ファイル一覧の欠落、信頼度不明、
+// 高リスクパス、運用者の強制）はすべて hardware-isolated になることを検証する。
 describe('classifyReviewTrust', () => {
   it('classifies low-risk local and collaborator reviews as trusted-shared-kernel', () => {
     expect(
@@ -214,6 +232,9 @@ describe('classifyReviewTrust', () => {
   });
 });
 
+// 【補足】計画ファイルの読み取り。prNumber（文字列）があれば PR、なければローカルとみなす。
+// 読めないファイル・不正な形の JSON・数値の prNumber・増分レビューやファイル数の不一致（diffStat.files と files の件数差）
+// による「一覧が不完全」な計画は、いずれも隔離側に倒れることを確認する。
 describe('trustInputFromPlan', () => {
   const dirs: string[] = [];
   afterEach(() => {
@@ -329,6 +350,9 @@ describe('trustInputFromPlan', () => {
     });
   });
 
+  // 【補足】結合テスト的な検証。unified diff の `new file mode` / `index ... <mode>` 行から buildDiffPlan → buildPlanReport →
+  // stringifyPlanReport で書いた計画ファイルを経由して、ファイルモードが分類まで伝わることを確認する。
+  // src/plain.ts の差分本文に含まれる '+new file mode 100755' は追加行の内容であり、ヘッダーとして誤認しないこと（mode が undefined）も確認している。
   it('propagates 100755, 120000, and 160000 git modes from unified diffs through buildPlanReport into trustInputFromPlan', () => {
     const dir = mkdtempSync(join(tmpdir(), 'sandbox-trust-mode-'));
     dirs.push(dir);
@@ -401,6 +425,9 @@ describe('trustInputFromPlan', () => {
     );
   });
 
+  // 【補足】攻撃的・不正な計画の形（配列、空オブジェクト、数値の prNumber、prNumber なしのフォーク、不正な項目）と、
+  // `./` や `//` の正規化、`..` を含むパス（suspicious-path-traversal）などの追加の昇格理由を検証する。
+  // `as const` は配列リテラルをタプル型・リテラル型のまま扱わせる指定で、for...of の分割代入 [name, payload] の型を保つ。
   it('fails closed on adversarial plan shapes, numeric prNumber, traversal, and config files', () => {
     const dir = mkdtempSync(join(tmpdir(), 'sandbox-trust-adv-'));
     dirs.push(dir);
@@ -456,6 +483,11 @@ describe('trustInputFromPlan', () => {
   });
 });
 
+// 【補足】外部 PR の「ドキュメントのみ」変更を、運用者の opt-in（QWEN_REVIEW_ALLOW_EXTERNAL_CONTENT_CONTAINER）で
+// コンテナ実行（trusted-shared-kernel）に格下げする仕組みのテスト。許可リストは docs/ 配下の Markdown とルートの
+// README.md / CHANGELOG.md / CONTRIBUTING.md / LICENSE（.md 付きも可）に限られる。格下げした場合は
+// downgradeReasons に 'external-content-allowlist' を記録して開示する。
+// 少しでも条件を外れる（実行可能なモード、リネーム、空の一覧、不完全な一覧、.env 由来の opt-in、強制スイッチ）と格下げしない。
 describe('external content-allowlist downgrade (operator opt-in)', () => {
   const OPT_IN = { QWEN_REVIEW_ALLOW_EXTERNAL_CONTENT_CONTAINER: '1' };
   const noFileSource = () => false;
@@ -520,10 +552,12 @@ describe('external content-allowlist downgrade (operator opt-in)', () => {
       'readme.md.bak',
       // R4-1: only LICENSE is accepted extensionless; the other three root
       // prose files require .md (docs and docblock promise exactly this).
+      // R4-1: 拡張子なしで認めるのは LICENSE だけ。ほかの 3 つのルートの文章ファイルは .md が必要（ドキュメントと docblock の約束どおり）。
       'README',
       'CHANGELOG',
       'CONTRIBUTING',
       // round-9 #4: the traversal guard must reject .md paths escaping docs/.
+      // 第 9 ラウンドの指摘 #4: docs/ の外へ出る .md パスはパス移動（traversal）の検査で拒否しなければならない。
       'docs/../guide.md',
       'docs/../../guide.md',
       '',
@@ -577,6 +611,7 @@ describe('external content-allowlist downgrade (operator opt-in)', () => {
 
   it('downgrades a same-repo non-collaborator (external-author) docs-only diff', () => {
     // Exercises the `external-author` splice branch, not just cross-repository.
+    // フォーク（cross-repository）だけでなく、昇格理由から `external-author` を取り除く（splice）分岐も通す。
     const res = classifyReviewTrust(
       {
         isCrossRepository: false,
@@ -666,6 +701,9 @@ describe('external content-allowlist downgrade (operator opt-in)', () => {
     expect(res.downgradeReasons).toBeUndefined();
   });
 
+  // 【補足】QWEN_REVIEW_FORCE_HARDWARE_CAUSE=container-unavailable（CI でコンテナが使えないため強制した場合）は、
+  // 運用者の意図的な強制（operator-force-hardware）と区別して container-tier-unavailable として記録される。
+  // ただし CAUSE が .env 由来なら信用せず、通常の operator-force-hardware 扱いに戻る。
   it('a CI container-outage cause is recorded distinctly from an operator switch (R1-6)', () => {
     const outage = classifyReviewTrust(
       externalDocs([{ path: 'docs/guide.md' }]),

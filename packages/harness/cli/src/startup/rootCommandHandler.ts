@@ -108,6 +108,20 @@ import {
   getSessionIdUsageError,
 } from '../utils/sessionIdFlag.js';
 
+// 【補足】このファイルの役割: CLI のルートコマンド（サブコマンドなしの `qwen ...`）の起動本体
+// handleRootCommand() と、その補助関数群。argv 確定後に次を順に行う:
+//  1. ワークスペース（resourceRoot）の確定と settings の読み込み
+//  2. 起動モード判定（determineStartupMode.ts）と起動方針（startupPolicy.ts）の構築
+//  3. FrameworkMode を決めて Framework を起動（frameworkFactory.ts）し、共有リソースを借りる
+//  4. loadCliConfig() で Config を生成、ストレージ初期化、終了時処理の登録
+//  5. daemon / acp / 一覧系オプション / headless の各経路へ振り分け（startup/options/*.ts）
+//  6. 残りは対話モード: raw モード設定、プロファイラー、セッション間メッセージング、
+//     --continue / --resume / リモートセッションの準備、worktree 要求の組み立てを経て
+//     route/interactiveRouteRunner.ts の runInteractiveRoute() で TUI を開始する。
+// 呼び出し元: packages/harness/cli/src/commands/index.ts のルートコマンドの action。
+
+// 【補足】settings の advanced.dnsResolutionOrder を検証する。不正値なら警告して既定値
+// 'ipv4first'（IPv4 を優先して名前解決）を使う。
 export function validateDnsResolutionOrder(
   order: string | undefined,
 ): DnsResolutionOrder {
@@ -124,6 +138,8 @@ export function validateDnsResolutionOrder(
   return defaultValue;
 }
 
+// 【補足】環境変数 ENV_PROFILING（プロファイル起動モード）で「無効」とみなす値の集合と、
+// 起動時には開始せず軽量ログだけにする重いプロファイルモードの集合。
 const PROFILE_STARTUP_DISABLED_VALUES = new Set([
   '0',
   'false',
@@ -141,6 +157,8 @@ function normalizeProfileStartupMode(value: string | undefined): string | null {
   return normalized;
 }
 
+// 【補足】V8 の旧世代ヒープ上限（--max-old-space-size）の既定値 8GB と、利用者が
+// 既に明示指定しているかを判定する正規表現（`-` と `_` の両表記に対応）。
 const DEFAULT_MAX_OLD_SPACE_SIZE_MB = 8192;
 const MAX_OLD_SPACE_SIZE_FLAG = /--max[-_]old[-_]space[-_]size(?:=|\s|$)/;
 
@@ -171,6 +189,8 @@ function hasExplicitMaxOldSpaceSize(): boolean {
   );
 }
 
+// 【補足】Node のヒープ上限を広げるための起動引数を返す。execArgv や NODE_OPTIONS で
+// 利用者が既に指定していれば空配列（上書きしない）。
 export function getNodeMemoryArgs(isDebugMode: boolean): string[] {
   const heapStats = v8.getHeapStatistics();
   const currentMaxOldSpaceSizeMb = Math.floor(
@@ -196,6 +216,9 @@ export function getNodeMemoryArgs(isDebugMode: boolean): string[] {
   return [`--max-old-space-size=${DEFAULT_MAX_OLD_SPACE_SIZE_MB}`];
 }
 
+// 【補足】端末機能（色数・キーボードプロトコル等）の検出モジュールを先読みする条件:
+// 方針で有効、標準入出力がともに TTY、スクリーンリーダー用設定がオフ。
+// `!(!a || !b || ...)` は「すべて満たす」の否定の否定で、a && b && ... と同じ意味。
 function shouldPreloadTerminalCapabilities(
   startupPolicy: StartupPolicy,
   settings: LoadedSettings,
@@ -265,6 +288,8 @@ function startTerminalCapabilitiesDetectionForInteractive(
     });
 }
 
+// 【補足】起動時に表示する警告（事前に収集済みのものと、ユーザー設定由来のもの）を
+// まとめる。事前収集分はメッセージの SHA-256 ハッシュ先頭 16 文字を ID にして重複を防ぐ。
 async function buildStartupWarnings(
   settings: LoadedSettings,
   config: Config,
@@ -314,6 +339,9 @@ export async function handleRootCommand(
   settingsService: SettingsService,
   startFramework: StartFramework,
 ): Promise<void> {
+  // 【補足】(1) ワークスペースと settings の確定。マルチセッションホスト（--sdk/--acp）は
+  // 事前解決したワークスペースを使わずに解決し直し、settings もユーザースコープだけを読む。
+  // beginStartupStep() は起動トレース用に各段階の計測を開始し、戻り値の関数で終了を記録する。
   const sessionBootstrap = createSessionBootstrap(argv);
   const host = isMultiSessionHost(argv);
   const workspaceResolveDone = beginStartupStep('workspace_resolve');
@@ -374,6 +402,7 @@ export async function handleRootCommand(
     });
   }
 
+  // 【補足】-i（--prompt-interactive）は対話 UI を開くため、パイプ入力とは両立しない。
   if (argv.promptInteractive && !process.stdin.isTTY) {
     writeToStderr(
       'Error: The --prompt-interactive flag cannot be used when input is piped from stdin.\n',
@@ -389,6 +418,7 @@ export async function handleRootCommand(
     process.exit(ExitCodes.FATAL_INPUT_ERROR);
   }
 
+  // 【補足】(2) 起動モードの判定。以降のログ・方針・振り分けはすべてこの結果に基づく。
   const startupMode = determineStartupMode(argv);
 
   const logStartupPhase = (
@@ -426,6 +456,8 @@ export async function handleRootCommand(
     startupPolicy,
     settings.merged,
   );
+  // 【補足】方針上は先読み対象でも、引数次第（一覧系オプション等）で実際には先読みしない
+  // 場合があるため、実効値（effectivePreload）を作り直してログに残す。
   const shouldPreloadInteractiveUI = shouldEagerPreloadInteractiveUI(
     startupMode,
     argv,
@@ -477,6 +509,7 @@ export async function handleRootCommand(
     isDebugMode,
     nodeMemoryArgs,
   };
+  // 【補足】console.log 等を横取りして coreEvents 経由で UI に流す（TUI の画面を乱さないため）。
   const consolePatcher = new ConsolePatcher({
     stderr: true,
     interactive: !isHeadlessMode(),
@@ -533,6 +566,9 @@ export async function handleRootCommand(
     process.exit(ExitCodes.FATAL_INPUT_ERROR);
   }
 
+  // 【補足】(3) Framework の起動。一覧・削除系の短命コマンド（shortCommand）は 'command'
+  // モード、対話は 'tui'、それ以外は起動モード名をそのまま FrameworkMode として使う。
+  // 'command' モードでは必要なリソースの種類（resources/client/local）も指定する。
   const frameworkInput = {
     argv,
     settings,
@@ -559,6 +595,10 @@ export async function handleRootCommand(
           : argv.listModels
             ? // 清单要向推理端点发签名请求，仅有登录态不够：客户端不启动就
               // 没有端点选举，请求会落到静态兜底域名而签名不匹配。
+              // （上の中国語コメントの訳）モデル一覧は推論エンドポイントへ署名付き
+              // リクエストを送るため、ログイン状態だけでは足りない。クライアントを起動
+              // しないとエンドポイントの選定が行われず、リクエストが静的な予備ドメインに
+              // 送られて署名が一致しなくなる。
               ('client' as const)
             : ('local' as const),
       }
@@ -581,6 +621,14 @@ export async function handleRootCommand(
   // 共享成员在入口解析后逐字段交给 Config；Config 不认识 Framework，也不接管生命周期。
   // daemon 只取“已创建”的句柄，不在这里等插件/MCP 初始化；Config 在会话 initialize
   // 时再 await 它们，握手因此可以先完成。
+  //
+  // 日本語
+  // 共有メンバーは入口の解析後に 1 フィールドずつ Config に渡す。Config は Framework を
+  // 知らず、そのライフサイクルも引き受けない。daemon は「生成済み」のハンドルだけを受け取り、
+  // ここではプラグイン/MCP の初期化を待たない。Config がセッションの initialize 時に改めて
+  // await するため、ハンドシェイクを先に完了できる。
+  // 【補足】共有ランタイムを使わない場合（--bare や短命コマンド）は、既に初期化済みの
+  // MCP マネージャーがあればそれを使い、無ければ undefined（Config 側で必要に応じて扱う）。
   const borrowedPluginsInitialization = sharedRuntime
     ? framework.appPlugins!.whenReady()
     : undefined;
@@ -599,6 +647,8 @@ export async function handleRootCommand(
     ? framework.permissionManager.get()
     : undefined;
 
+  // 【補足】(4) Config の生成。Framework が持つ共有サービス（リソース、設定、MCP、
+  // モデルプロバイダー、権限マネージャー等）を依存として注入する（DI の手動版）。
   const loadConfigStartedAt = Date.now();
   const loadConfigHandle = startupProfiler.start('load_cli_config');
   const config = await diagnostics.phase('startup.config_load', async () =>
@@ -686,6 +736,9 @@ export async function handleRootCommand(
   });
 
   // daemon / acp 自带会话生命周期与身份来源，先于入口的 resume/终端启动流程分派。
+  // （上の中国語コメントの訳）daemon / acp は自前のセッションライフサイクルと識別情報の
+  // 出どころを持つので、入口側の resume や端末起動の処理より先に振り分ける。
+  // 【補足】(5) ここから各起動経路への振り分け。各経路は処理後に return する。
   if (startupMode.kind === 'daemon') {
     const { runSdkOption } = await import('./options/sdk.js');
     await runSdkOption(configuredContext, startupCoordinator);
@@ -762,6 +815,8 @@ export async function handleRootCommand(
     });
   }
 
+  // 【補足】(6) ここからは対話モードのみ。まずランタイムプロファイラー（CPU/ヒープ計測）の
+  // 出力先と、シグナルによる計測開始/停止のハンドラーを設定する。
   let profileOutputDir = process.env[ENV_PROFILE_DIR]?.trim() || undefined;
   const profilingMode = normalizeProfileStartupMode(process.env[ENV_PROFILING]);
 
@@ -792,6 +847,8 @@ export async function handleRootCommand(
     const { startCrossSessionMessaging } = await import(
       './crossSessionMessaging.js'
     );
+    // 【補足】`...(cond && {...})` は条件が true のときだけプロパティを展開する書き方
+    // （false を展開しても何も追加されない）。
     stopCrossSessionMessaging = await startCrossSessionMessaging({
       config,
       settings,
@@ -864,6 +921,10 @@ export async function handleRootCommand(
   let initialSessionBrowserOptions: SessionBrowserOpenOptions | undefined =
     undefined;
   let resumedWorktreeStartupRequest: WorktreeStartupRequest | undefined;
+  // 【補足】--continue: 同じリポジトリの最新セッションを再開。--resume <id>: 指定セッションを
+  // 再開（対話モードで事前解決できていなければ、セッション選択画面を開くオプションを作る）。
+  // 事前解決（startupWorkspace.ts の resumeSelection）の結果があれば再利用し、失敗していれば
+  // その例外を投げ直してここでまとめてエラー表示・終了する。
   if (argv.continue) {
     try {
       if (startupResumeSelection?.status === 'rejected')
@@ -885,6 +946,8 @@ export async function handleRootCommand(
       );
       if (resumedSessionData) {
         // 本地恢复由挂载后的 useSessionResume 完成；首屏前不能等待认证驱动的模型目录。
+        // （上の中国語コメントの訳）ローカルでの復元は、UI のマウント後に useSessionResume が
+        // 行う。最初の画面表示の前に、認証に依存するモデル一覧を待ってはならない。
         if (argv.remoteSession) {
           await restoreRuntimeConfigFromResumeData(config, resumedSessionData);
         }
@@ -972,6 +1035,8 @@ export async function handleRootCommand(
       }
       if (resumedSessionData) {
         // 本地恢复由挂载后的 useSessionResume 完成；首屏前不能等待认证驱动的模型目录。
+        // （上の中国語コメントの訳）ローカルでの復元は、UI のマウント後に useSessionResume が
+        // 行う。最初の画面表示の前に、認証に依存するモデル一覧を待ってはならない。
         if (argv.remoteSession) {
           await restoreRuntimeConfigFromResumeData(config, resumedSessionData);
         }
@@ -999,6 +1064,15 @@ export async function handleRootCommand(
     // 远端交接同样发生在首屏之前，此时不能读取需要登录态的模型目录：解析器会等待
     // 认证，而认证要等交接返回后才发起，两者互相等待。偏好由挂载后的 UI 在模型目录
     // 就绪时补齐。
+    //
+    // 日本語
+    // prepareSession はリモートへの引き継ぎ（handoff）だけを担当する。
+    // リモートへの引き継ぎも最初の画面表示より前に起こるため、この時点ではログイン状態が
+    // 必要なモデル一覧を読めない。解決処理は認証を待ち、認証は引き継ぎが戻ってから始まる
+    // ので、互いに待ち合うデッドロックになる。設定上の好み（モデル等）は、マウント後の UI が
+    // モデル一覧の準備完了時に補う。
+    // 【補足】session（SessionHandle）が得られたら UI との結び付け（sessionUi）を作り、
+    // 失敗時は session.release() で解放してから例外を再送出する。
     if (argv.remoteSession) {
       session = await framework?.prepareSession({
         model: config.getModel() ?? '',
@@ -1043,6 +1117,10 @@ export async function handleRootCommand(
   }
 
   // 配置加载只确定项目归属；Worktree 请求在分发给 Session 前组装。
+  // （上の中国語コメントの訳）設定の読み込みはプロジェクトの帰属を決めるだけ。Worktree
+  // 要求は Session に渡す前にここで組み立てる。
+  // 【補足】優先順位: 引き継ぎ済み worktree 要求 → --worktree <name> による新規作成要求。
+  // マルチセッションホストでは worktree を扱わない。
   const unifiedWorktreeRequest: WorktreeStartupRequest | undefined =
     isMultiSessionHost(argv)
       ? undefined
@@ -1058,6 +1136,9 @@ export async function handleRootCommand(
     if (resumedSessionData) {
       // 已选中的历史 Session 必须先建立 Writer 并恢复旧状态，再立即写入
       // 显式 Worktree 请求，避免资源发现与 transcript 归属提前切到 checkout。
+      // （上の中国語コメントの訳）選択済みの過去 Session は、まず Writer を作成して古い状態を
+      // 復元し、その直後に明示的な Worktree 要求を書き込む必要がある。こうしないとリソースの
+      // 検出や transcript（会話記録）の帰属が早まって checkout 側に切り替わってしまう。
       resumedWorktreeStartupRequest = unifiedWorktreeRequest;
     } else if (initialSessionBrowserOptions) {
       initialSessionBrowserOptions = {
@@ -1068,6 +1149,9 @@ export async function handleRootCommand(
       // 新的 TUI 与 Headless Session 同样在 Writer 可用后处理请求；完整
       // Config 初始化始终基于 originalCwd，Agent/Skill/MCP 不会被 Worktree
       // 运行根重新发现。
+      // （上の中国語コメントの訳）新しい TUI と Headless の Session も同様に、Writer が使える
+      // ようになってから要求を処理する。Config の完全な初期化は常に originalCwd を基準にし、
+      // Agent/Skill/MCP が Worktree の実行ルートから再検出されることはない。
       resumedWorktreeStartupRequest = unifiedWorktreeRequest;
     }
   }
@@ -1082,6 +1166,8 @@ export async function handleRootCommand(
     worktreeStartupRequest: resumedWorktreeStartupRequest,
     initialSessionTitle,
     sessionUi,
+    // 【補足】対話中に別プロジェクトのセッションへ切り替えるときの再構築処理。
+    // セッション間メッセージングを一度止め、新しい Config で作り直してから再開する。
     rebuildProject: async (current, data) => {
       await stopCrossSessionMessaging?.();
       stopCrossSessionMessaging = undefined;

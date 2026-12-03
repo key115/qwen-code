@@ -27,10 +27,22 @@ import { DaemonMcpError } from './errors.js';
 import type { McpServerSummary } from './queries.js';
 import type { McpPoolDiff } from './poolSync.js';
 
+// 【補足】このファイルの役割: 組織（エンタープライズ）が管理・配布する MCP サーバー
+// （ManagedMcpResource。製品側の ManagedResourcesProvider から取得）を、デーモンの MCP 管理
+// 機能に組み込むためのクラス EnterpriseMcpAdmin と補助関数。主な責務:
+// - 組織の MCP 一覧の読み取りと、利用者ポリシー（mcp.allowed / mcp.excluded）による許可判定
+// - プールへ渡す登録情報（McpServerRegistration）への変換と、接続し直すべきサーバーの算出
+// - 「識別情報の世代（identity generation）」による整合性確認。ログインユーザーや組織が
+//   変わったら IDENTITY_CHANGED エラーにして古い情報で操作しないようにする
+// 生成元: 同ディレクトリの daemonMcpService.ts（new EnterpriseMcpAdmin(...)）。
+
+// 【補足】企業管理サーバーの serverId は `enterprise:<sourceId>:<name>`（serverIds.ts が解析）。
 export function enterpriseServerId(resource: ManagedMcpResource): string {
   return `enterprise:${resource.sourceId}:${resource.name}`;
 }
 
+// 【補足】ある時点で取得した「プロバイダーと識別情報の世代」のスナップショット。
+// assertCurrent() は、現在の世代が取得時と違えば IDENTITY_CHANGED を投げる。
 export interface EnterpriseIdentity {
   readonly provider: ManagedResourcesProvider | undefined;
   readonly generation: string | undefined;
@@ -39,6 +51,9 @@ export interface EnterpriseIdentity {
 
 /** Cache snapshots describe coordinated changes, never the last list request. */
 // キャッシュのスナップショットが示すのは調整済みの変更内容であり、直近の一覧要求ではない。
+// 【補足】主なフィールド: view＝現在把握している全リソース（serverId → リソース）、
+// active＝有効かつ許可されていてプールに登録すべきもの、gate＝McpManager が作る管理用
+// ゲート（ポリシー評価と変更通知）、baseline＝select() で差分を出すための前回確定値。
 export class EnterpriseMcpAdmin {
   private generation: string | undefined;
   private identity: EnterpriseIdentity | undefined;
@@ -53,6 +68,9 @@ export class EnterpriseMcpAdmin {
     return this.identity !== undefined;
   }
 
+  // 【補足】初回だけ McpManager の準備を待って管理ゲートを作成・初期化し、変更通知を開始する
+  // （gateReady に Promise を保持して並行呼び出しでも 1 回だけ実行）。プロバイダーが
+  // 変わったら変更通知の購読を張り替える。dispose 済みなら MCP_UNAVAILABLE。
   async initialize(
     context: DaemonMcpContext,
     identity: EnterpriseIdentity,
@@ -94,6 +112,9 @@ export class EnterpriseMcpAdmin {
     return [...this.active.values()];
   }
 
+  // 【補足】取得したリソース一覧を内部状態に反映し、（再）接続が必要なサーバーのプールキー ID の
+  // 集合を返す。targets 指定時はその名前のものだけを差し替える（部分更新）。識別情報の世代が
+  // 変わった場合は全件を入れ替え、全件を再接続対象にする。
   apply(
     context: DaemonMcpContext,
     identity: EnterpriseIdentity,
@@ -154,6 +175,8 @@ export class EnterpriseMcpAdmin {
     }
   }
 
+  // 【補足】serverId から操作対象を解決して ResolvedMcpServer を返す。返す assertCurrent() は
+  // 後で実際に操作する直前に呼ばれ、世代・登録・ポリシーが解決時から変わっていないかを確かめる。
   resolve(
     context: DaemonMcpContext,
     id: string,
@@ -215,6 +238,8 @@ export class EnterpriseMcpAdmin {
     this.identity = undefined;
   }
 
+  // 【補足】ユーザー設定の許可/除外リストと管理ゲートのポリシーで利用可否を評価する。
+  // ゲートが無ければ許可（`?? true`）。
   private allowed(
     context: DaemonMcpContext,
     resource: ManagedMcpResource,
@@ -231,6 +256,9 @@ export class EnterpriseMcpAdmin {
     );
   }
 
+  // 【補足】リソースをプール登録用の形に変換する。command / url / httpUrl 内の環境変数を展開し、
+  // 出どころを示す印（MCP_ENTERPRISE_SOURCE）を付ける。キーの source に設定内容の
+  // SHA-256 指紋（fingerprint）を含めるので、設定が変わると別キー＝別接続になる。
   private registration(resource: ManagedMcpResource): McpServerRegistration {
     const rootsDir = resource.rootsDir ?? Storage.getGlobalConfigDir();
     const config = {
@@ -270,6 +298,7 @@ export class EnterpriseMcpAdmin {
     >,
   ) {}
 
+  // 【補足】現在のプロバイダーと世代を取得して EnterpriseIdentity を作る。各操作の最初に呼ばれる。
   async capture(): Promise<EnterpriseIdentity> {
     const provider = await this.getProvider?.();
     const generation = provider?.getIdentityGeneration?.();
@@ -286,6 +315,8 @@ export class EnterpriseMcpAdmin {
     };
   }
 
+  // 【補足】世代が無い（未ログイン等）なら空配列。読み取りの前後で世代を確認し、途中で
+  // 識別情報が変わっていたら結果を使わない。
   async read(
     identity: EnterpriseIdentity,
   ): Promise<readonly ManagedMcpResource[]> {
@@ -315,6 +346,9 @@ export class EnterpriseMcpAdmin {
     return resource;
   }
 
+  // 【補足】ホストに返す 1 サーバー分の概要（McpServerSummary）を組み立てる。状態は
+  // 無効 → DISABLED、ポリシーで禁止 → BLOCKED、それ以外は接続クライアントの状態。
+  // 企業管理の設定内容は返さず（config: {}）、書き込み不可（writable: false）とする。
   async describe(
     context: DaemonMcpContext,
     resource: ManagedMcpResource,
@@ -365,6 +399,8 @@ export class EnterpriseMcpAdmin {
     };
   }
 
+  // 【補足】利用者による有効/無効の切り替え。組織が無効化しているものや、利用者に切り替えを
+  // 許していないものは NOT_WRITABLE。
   async setEnabled(
     identity: EnterpriseIdentity,
     resource: ManagedMcpResource,
@@ -384,6 +420,9 @@ export class EnterpriseMcpAdmin {
     identity.assertCurrent();
   }
 
+  // 【補足】再読み込み（reload）用に、対象サーバーとその追加/削除/変更/不変の差分を計算する。
+  // 返す commit() を呼ぶと baseline を更新して差分を確定する（呼ばなければ次回も同じ差分）。
+  // 存在しない id を指定すると NOT_FOUND。
   select(
     identity: EnterpriseIdentity,
     resources: readonly ManagedMcpResource[],
@@ -472,6 +511,8 @@ export class EnterpriseMcpAdmin {
   }
 }
 
+// 【補足】プロバイダーのエラーを DaemonMcpError に変換して投げ直す。コードが既知のもの
+// はそのまま、ファイルロック（ELOCKED）は BUSY、それ以外は元の例外をそのまま投げる。
 function rethrowEnterpriseError(error: unknown): never {
   const code = (error as { code?: string }).code;
   if (

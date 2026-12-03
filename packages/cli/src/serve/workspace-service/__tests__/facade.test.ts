@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ../index.ts の createDaemonWorkspaceService（`qwen serve` デーモンの
+// ワークスペース操作ファサード）の単体テスト。HTTP 層は介さず、依存オブジェクト
+// DaemonWorkspaceServiceDeps（../types.ts）をモックで組み立ててサービスを直接呼ぶ。
+// 本番では packages/cli/src/serve/run-qwen-serve.ts がワークスペースランタイムごとに依存を組み立てて
+// このファクトリを呼び、routes/*.ts の各ルートが生成されたサービスを使う。
+// 検証範囲（describe 単位）:
+// - 音声設定・権限ルール・フック承認・フォルダー信頼（trust）の読み書き
+// - MCP / スキル / プロバイダー / 環境 / プリフライトの各ステータス照会と、ACP 子プロセス
+//   （エージェント本体を動かす子プロセス）が無いとき・失敗したときのフォールバック、スキル状態のキャッシュ
+// - ツール/スキルの有効化切り替え、MCP 再起動、設定リロード、ACP 子プロセスの事前起動（preheat）、
+//   QWEN.md の作成（initWorkspace）
+// HTTP ルートとの配線は同ディレクトリの integration.test.ts が担当する。
+
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { promises as fs, writeFileSync } from 'node:fs';
 import { atomicWriteFileSync } from '@qwen-code/qwen-code-core';
@@ -14,6 +27,17 @@ import * as os from 'node:os';
 // Mock @qwen-code/qwen-code-core to avoid the undici dependency chain.
 // This is required so @qwen-code/acp-bridge/status can load (it imports
 // SkillError from core).
+//
+// 日本語
+// undici（HTTP クライアント）への依存の連鎖を避けるため @qwen-code/qwen-code-core をモックする。
+// これは @qwen-code/acp-bridge/status を読み込めるようにするために必要
+// （同モジュールが core から SkillError を import しているため）。
+//
+// 【補足】vi.mock はファイル先頭へ巻き上げ（hoist）られ、どの import より先に適用される。
+// ここでは core パッケージのルートを、サービスが使う最小限のクラス・定数・関数だけを持つ
+// 偽物に置き換える。clampReasoningEffort だけは importOriginal で本物を取り出して使う。
+// atomicWriteFileSync は既定で何もしない vi.fn() で、実ファイルを書くテストでは
+// 下の withIsolatedWorkspace が一時的に本物の実装へ差し替える。
 vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
   class SkillError extends Error {
     code: string;
@@ -103,6 +127,8 @@ vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
   };
 });
 
+// 【補足】vi.hoisted() で作った値は vi.mock のファクトリ（巻き上げ後に実行される）から参照できる。
+// サービスが標準エラーへ出す警告ログ（部分保存エラー、preheat 失敗など）をこのモックで捕捉して検証する。
 const mockWriteStderrLine = vi.hoisted(() => vi.fn());
 
 vi.mock('../../../utils/stdioHelpers.js', () => ({
@@ -110,6 +136,8 @@ vi.mock('../../../utils/stdioHelpers.js', () => ({
   writeStderrLineSafe: mockWriteStderrLine,
 }));
 
+// 【補足】テスト対象はモック適用後に動的 import（トップレベル await）で読み込む。
+// ESM ではモジュールのトップレベルで await が使える（Java には無い仕組み）。
 const { createDaemonWorkspaceService } = await import('../index.js');
 import { SessionNotFoundError } from '@qwen-code/acp-bridge/bridgeErrors';
 import {
@@ -148,7 +176,15 @@ import type {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+// （日本語: ヘルパー関数）
 
+// 【補足】サービスの依存（DaemonWorkspaceServiceDeps）の既定モックを作る。
+// - boundWorkspace: デーモンが束縛されたワークスペース（既定 '/workspace'、実在しなくてよい）
+// - queryWorkspaceStatus: ACP 子プロセスへステータスを問い合わせる関数。既定実装は
+//   「チャネルがアイドル（子プロセス無し）」を模して、第 2 引数の idle() プレースホルダーを返す。
+// - invokeWorkspaceCommand: ACP 子プロセスへ制御コマンドを送る関数
+// - publishWorkspaceEvent: SSE 等でクライアントへ配信されるワークスペースイベントの発行関数
+// 各テストは overrides で必要な依存だけ差し替える。
 function makeDeps(
   overrides: Partial<DaemonWorkspaceServiceDeps> = {},
 ): DaemonWorkspaceServiceDeps {
@@ -180,6 +216,8 @@ function makeDeps(
   };
 }
 
+// 【補足】各メソッドの第 1 引数となるリクエストコンテキスト。originatorClientId は
+// 発行イベントの originatorClientId に引き継がれるので、イベント検証で 'client-1' が期待値になる。
 function makeCtx(
   overrides: Partial<WorkspaceRequestContext> = {},
 ): WorkspaceRequestContext {
@@ -191,6 +229,9 @@ function makeCtx(
   };
 }
 
+// 【補足】スキル有効/無効の切り替え時に発行される settings_changed イベントの期待値を組み立てる。
+// mutation.id は毎回生成される一意 ID なので expect.any(String) で型だけ照合する。
+// activation は実行中セッションへの反映状況（applied / partial / deferred 等）を表す。
 function skillToggleSettingsChanged(args: {
   key: 'skills.disabled' | 'skills.enabled';
   value: unknown;
@@ -228,6 +269,11 @@ async function writeJson(file: string, value: unknown): Promise<void> {
   await fs.writeFile(file, JSON.stringify(value, null, 2), 'utf8');
 }
 
+// 【補足】一時ディレクトリに偽のホーム（QWEN_HOME）とワークスペースを作り、fn を実行してから後始末する。
+// 手順: 1) mkdtemp で一時ディレクトリ作成 2) QWEN_HOME と信頼フォルダーファイルのパスを環境変数で差し替え
+// 3) settings / trustedFolders のモジュール内キャッシュをリセット 4) atomicWriteFileSync を本物に戻す
+// 5) finally で一時ディレクトリ削除・環境変数とキャッシュを元に戻す。
+// 実ユーザーの ~/.qwen を汚さず、テスト間で状態が漏れないようにするため。
 async function withIsolatedWorkspace<T>(
   fn: (paths: { home: string; workspace: string }) => Promise<T>,
 ): Promise<T> {
@@ -271,7 +317,11 @@ async function withIsolatedWorkspace<T>(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+// （日本語: テスト本体）
 
+// 【補足】外部から resolve/reject できる Promise を作る（いわゆる Deferred）。非同期処理を
+// 「途中で止めた状態」を作り、並行呼び出しや途中での無効化などのタイミングを検証するのに使う。
+// `let resolve!:` の `!` は確定代入アサーション（Promise コンストラクタ内で必ず代入されるとコンパイラに伝える）。
 function deferred<T>(): {
   promise: Promise<T>;
   resolve: (value: T | PromiseLike<T>) => void;
@@ -287,11 +337,18 @@ function deferred<T>(): {
 }
 
 describe('createDaemonWorkspaceService', () => {
+  // 【補足】stderr ログのモックはファイル全体で共有されるので、各テスト前に呼び出し履歴を消す。
   beforeEach(() => {
     mockWriteStderrLine.mockClear();
   });
 
+  // 【補足】音声入力設定（general.voice.*）の保存。index.ts の setWorkspaceVoiceSettings が対象。
+  // 一括保存（persistSettings）と 1 件ずつ保存（persistSetting）の 2 経路、検証エラー、
+  // 途中失敗時に「書けた分だけ通知する」部分保存の扱いを検証する。
   describe('workspace voice', () => {
+    // 【補足】保存関数（persistSettings / persistSetting）がどちらも注入されていない場合、
+    // 汎用 Error ではなく HTTP 501 / not_implemented を持つ WorkspaceVoiceError を投げること。
+    // ルート側はこの status/code をそのまま HTTP 応答に使う。
     it('reports missing voice settings persistence as a structured voice error', async () => {
       const svc = createDaemonWorkspaceService(makeDeps());
 
@@ -310,6 +367,9 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】一括保存経路: 3 つのキーが既定の User スコープで 1 回の persistSettings にまとめて渡り、
+    // キーごとに settings_changed イベントが 3 回発行（発信元クライアント ID 付き）されること。
+    // persistSettings の第 3 引数（世代チェック関数）は makeDeps で assertGenerationOpen 未指定のため undefined。
     it('persists voice settings through batch persistence and publishes events', async () => {
       await withIsolatedQwenHome(async () => {
         const persistSettings = vi.fn(async () => {});
@@ -358,6 +418,8 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】依存 voiceSettingsScope が Workspace に指定された構成では、すべての書き込みが
+    // User ではなく Workspace スコープ（.qwen/settings.json）へ強制されること。
     it('forces qualified ACP Voice writes into the workspace scope', async () => {
       await withIsolatedQwenHome(async () => {
         const persistSettings = vi.fn(async () => {});
@@ -399,6 +461,8 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】未設定の音声モデル指定（unknown_voice_model）や空の更新（invalid_voice_update）は
+    // 保存前の検証で弾かれ、ファイル書き込みもイベント発行も起きないこと。
     it('rejects invalid voice settings before persisting', async () => {
       await withIsolatedQwenHome(async () => {
         const persistSettings = vi.fn(async () => {});
@@ -421,6 +485,10 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】1 件ずつ保存する経路（persistSetting のみ注入）で 2 件目（language）が失敗した場合:
+    // 1 件目（mode）は既にディスクに書かれているので、その分だけイベントを発行し、
+    // committedWrites と cause を持つ WorkspaceSettingsPartialPersistError を投げ、stderr にも記録すること。
+    // クライアント側の表示とディスクの状態がずれないようにするための挙動。
     it('publishes committed fallback voice writes when a later write fails', async () => {
       await withIsolatedQwenHome(async () => {
         const persistSetting = vi.fn(
@@ -473,6 +541,8 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】一括保存経路で persistSettings 自身が部分保存エラーを投げた場合も、
+    // エラーに含まれる committedWrites（ここでは 1 件目）だけを通知してからエラーを再送出すること。
     it('publishes committed batch voice writes when batch persistence partially fails', async () => {
       const publishWorkspaceEvent = vi.fn();
       const persistSettings = vi.fn(async (_workspace, writes) => {
@@ -506,7 +576,12 @@ describe('createDaemonWorkspaceService', () => {
     });
   });
 
+  // 【補足】権限ルール（permissions.allow / ask / deny）の更新。setWorkspacePermissionRules は
+  // 稼働中の ACP セッションへ 'qwen/permissions/setRules' コマンドを送って更新させる設計で、
+  // デーモン側で直接ファイルへ書くフォールバックは持たない（実行中エージェントとの不整合を避けるため）。
   describe('workspace permissions', () => {
+    // 【補足】セッションが生きていれば ACP コマンドに cwd・scope・ruleType・rules が渡り、
+    // 'permissions.allow' の settings_changed が発行され、ACP の結果がそのまま返ること。
     it('sets permission rules through the ACP command when a session is live', async () => {
       const acpResult = {
         v: 1,
@@ -553,6 +628,8 @@ describe('createDaemonWorkspaceService', () => {
       expect(result).toBe(acpResult);
     });
 
+    // 【補足】ACP がセッション無し（SessionNotFoundError）なら、ファイルへ直接書く代替手段に逃げず
+    // WorkspacePermissionRulesSessionRequiredError（セッション必須）で拒否すること。
     it('rejects permission updates when ACP has no live session', async () => {
       await withIsolatedQwenHome(async () => {
         const invokeWorkspaceCommand = vi
@@ -580,6 +657,7 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】セッション不在以外のエラー（ブリッジ障害など）は変換せずそのまま再送出し、保存も通知もしないこと。
     it('rethrows non-session permission command errors without fallback persistence', async () => {
       const invokeWorkspaceCommand = vi
         .fn()
@@ -607,7 +685,12 @@ describe('createDaemonWorkspaceService', () => {
     });
   });
 
+  // 【補足】各種ステータス照会と、信頼（trust）・フック承認などの関連操作。
   describe('status methods', () => {
+    // 【補足】プロジェクトの .qwen/settings.json に書かれたフック（任意コマンドを実行できる）は、
+    // 未信頼ワークスペースではユーザーの承認が必要。承認状態はホームの hookApprovals.json に
+    // フックブロックのハッシュ（SHA-256、64 桁 16 進）付きで保存され、内容が変わると再承認が要る。
+    // ACP 子プロセスが起動していない（cold daemon）状態でも判定できることを検証する。
     describe('project hooks approval', () => {
       const hooksBlock = {
         SessionStart: [
@@ -622,6 +705,7 @@ describe('createDaemonWorkspaceService', () => {
         });
       }
 
+      // 【補足】未信頼ワークスペースでは pendingApproval=true、承認待ちコマンドの一覧、ハッシュが返ること。
       it('cold daemon reports the pending block with its hash', async () => {
         await withIsolatedWorkspace(async ({ workspace }) => {
           await setupWorkspaceHooks(workspace);
@@ -642,6 +726,7 @@ describe('createDaemonWorkspaceService', () => {
         });
       });
 
+      // 【補足】信頼済みワークスペースでは承認プロンプト自体を出さないこと。
       it('a trusted workspace shows no approval prompt on a cold daemon', async () => {
         await withIsolatedWorkspace(async ({ workspace }) => {
           await setupWorkspaceHooks(workspace);
@@ -658,6 +743,9 @@ describe('createDaemonWorkspaceService', () => {
         });
       });
 
+      // 【補足】クライアントが受け取ったハッシュをそのまま返して承認すると、hookApprovals.json に
+      // approved として保存され、以後は pendingApproval が消えること。ACP チャネルが無い
+      // （invokeWorkspaceCommand が失敗する）ので子プロセスへの再読み込みは行われず reloaded=false。
       it('persists the decision when the echoed hash matches, then stops prompting', async () => {
         await withIsolatedWorkspace(async ({ home, workspace }) => {
           await setupWorkspaceHooks(workspace);
@@ -691,6 +779,9 @@ describe('createDaemonWorkspaceService', () => {
         });
       });
 
+      // 【補足】セキュリティ上重要: ユーザーが見て承認したフックとは別の内容（node evil.mjs）に
+      // 書き換わった後で古いハッシュの承認が届いた場合、WorkspaceProjectHooksChangedError で拒否し、
+      // 承認ファイルを一切作らないこと（見ていないコマンドを承認させない TOCTOU 対策）。
       it('refuses a decision whose hash names a changed block and persists nothing', async () => {
         await withIsolatedWorkspace(async ({ home, workspace }) => {
           await setupWorkspaceHooks(workspace);
@@ -725,6 +816,7 @@ describe('createDaemonWorkspaceService', () => {
         });
       });
 
+      // 【補足】フックが定義されていないのに承認要求が来たら WorkspaceProjectHooksNotPendingError で拒否すること。
       it('rejects a decision when the workspace declares no hooks', async () => {
         await withIsolatedWorkspace(async ({ workspace }) => {
           const svc = createDaemonWorkspaceService(
@@ -743,6 +835,10 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】ここからフォルダー信頼（folder trust）関連。信頼ルールはホームの trustedFolders.json
+    // （TRUSTED_FOLDERS_FILENAME）に「パス → TRUST_FOLDER / TRUST_PARENT / DO_NOT_TRUST」で保存される。
+    // 信頼状態の照会が、キャッシュではなく現在の設定ファイルと信頼ファイルを読んで
+    // effective（実効状態: state と、その根拠 source）を返すことを確認する。
     it('getWorkspaceTrustStatus reads current settings and trusted folders', async () => {
       await withIsolatedWorkspace(async ({ home, workspace }) => {
         await writeJson(path.join(home, 'settings.json'), {
@@ -767,6 +863,9 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】it.each はパラメータ化テスト（JUnit の @ParameterizedTest 相当）。%s に値が入る。
+    // ルールが無い（unknown）場合も、既存の DO_NOT_TRUST がある（untrusted）場合も、
+    // 信頼付与で TRUST_FOLDER に上書き保存され、実効状態が trusted になることを確認する。
     it.each([false, true])(
       'grantWorkspaceTrust persists trust (existing rule: %s)',
       async (hasRule) => {
@@ -810,6 +909,9 @@ describe('createDaemonWorkspaceService', () => {
       },
     );
 
+    // 【補足】書き込み直後（変更通知コールバック onTrustedFoldersChanged の中）に別プロセスを模して
+    // DO_NOT_TRUST で上書きされた場合、成功を返さず WorkspaceTrustGrantIneffectiveError を投げること。
+    // 書き込み後に実効状態を再評価していることの検証。
     it('grantWorkspaceTrust refuses when the written rule changes on disk', async () => {
       await withIsolatedWorkspace(async ({ home, workspace }) => {
         await writeJson(path.join(home, 'settings.json'), {
@@ -843,6 +945,11 @@ describe('createDaemonWorkspaceService', () => {
       // directory through the symlink alias and the equal-depth untrusted
       // rule wins — answering success here would spin the panel to its
       // deadline on a workspace that stays untrusted.
+      //
+      // 日本語
+      // 信頼付与は自分のキーを書き込むが、評価器は同じディレクトリをシンボリックリンクの別名
+      // （alias）経由でも解決し、同じ深さの「信頼しない」ルールが優先される。ここで成功と答えると、
+      // 信頼されないままのワークスペースに対してパネルが期限まで待ち続けて（スピンして）しまう。
       await withIsolatedWorkspace(async ({ home, workspace }) => {
         await writeJson(path.join(home, 'settings.json'), {
           security: { folderTrust: { enabled: true } },
@@ -861,6 +968,8 @@ describe('createDaemonWorkspaceService', () => {
         );
         // The written key is durably recorded; the refusal is about the
         // grant not taking effect, and the effective view stays untrusted.
+        // 書き込んだキー自体は永続的に記録されている。拒否の理由は「付与が効かなかった」ことであり、
+        // 実効的な状態は untrusted のまま。
         await expect(
           svc.getWorkspaceTrustStatus(makeCtx()),
         ).resolves.toMatchObject({
@@ -869,6 +978,11 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】セキュリティ上の確認: ワークスペース側の .qwen/settings.json で folderTrust を有効化しようと
+    // しても無視される（信頼機能の ON/OFF はユーザー設定でしか決められない）。そのため機能は無効のまま
+    // （source: 'disabled'）で、別名の DO_NOT_TRUST があっても付与はエラーにならないこと。
+    // readDaemonTrustPolicySnapshot / evaluateDaemonWorkspaceTrust（config/daemon-trust-policy.ts）で
+    // 起動時の判定を本番同様に再現している。
     it('grantWorkspaceTrust ignores workspace settings that try to enable trust', async () => {
       await withIsolatedWorkspace(async ({ home, workspace }) => {
         await writeJson(path.join(workspace, '.qwen', 'settings.json'), {
@@ -893,6 +1007,11 @@ describe('createDaemonWorkspaceService', () => {
         // feature stays disabled and the grant reports the disabled state
         // instead of refusing an ineffective grant. If the restriction ever
         // regresses, the alias DO_NOT_TRUST wins again and the grant throws.
+        //
+        // 日本語
+        // マージ後の設定からはワークスペース側のフラグが取り除かれるため、機能は無効のままとなり、
+        // 付与は「効かなかった付与」として拒否するのではなく無効状態を報告する。もしこの制限が
+        // 退行（regress）すると、別名の DO_NOT_TRUST が再び優先され、付与は例外を投げるようになる。
         await expect(svc.grantWorkspaceTrust(makeCtx())).resolves.toMatchObject(
           {
             folderTrustEnabled: false,
@@ -902,6 +1021,9 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】一度読み込んで（キャッシュされて）から、運用者がコメント付き JSON（JSONC）を手で書き足した場合でも、
+    // 信頼付与がそれを受け入れ、コメント（// operator rule）を消さずに保存すること。
+    // キャッシュをリセットして読み直しても trusted のままであることも確認する。
     it('grantWorkspaceTrust accepts and preserves JSONC written after the cached load', async () => {
       await withIsolatedWorkspace(async ({ home, workspace }) => {
         await writeJson(path.join(home, 'settings.json'), {
@@ -934,6 +1056,9 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】ディスク上に TRUST_PARENT（親ディレクトリごと信頼。兄弟ディレクトリも信頼される）が
+    // あるとき、信頼付与がそれを狭い TRUST_FOLDER に書き換えて兄弟の信頼を奪わないこと。
+    // 別名の DO_NOT_TRUST（blocker）がある場合は付与が効かずエラーになるが、それでも TRUST_PARENT は保持される。
     it.each([false, true])(
       'grantWorkspaceTrust preserves a disk TRUST_PARENT rule (alias blocker: %s)',
       async (hasBlocker) => {
@@ -978,6 +1103,8 @@ describe('createDaemonWorkspaceService', () => {
       },
     );
 
+    // 【補足】キャッシュには古い TRUST_PARENT が残っていても、現在のディスクが DO_NOT_TRUST なら
+    // キャッシュではなくディスクを基準にして TRUST_FOLDER へ置き換えること。
     it('grantWorkspaceTrust replaces a current disk deny despite cached parent trust', async () => {
       await withIsolatedWorkspace(async ({ home, workspace }) => {
         await writeJson(path.join(home, 'settings.json'), {
@@ -1002,6 +1129,8 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】1 MiB の巨大キーで信頼ポリシーの読み込みをエラーにした場合、「別名ルールが優先された」等の
+    // 推測の原因をでっち上げず、汎用の案内文（状態とポリシーを確認して再試行）だけを返すこと。
     it('grantWorkspaceTrust does not invent a precedence cause for a policy load error', async () => {
       await withIsolatedWorkspace(async ({ home, workspace }) => {
         await writeJson(path.join(home, 'settings.json'), {
@@ -1021,6 +1150,8 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】権限ステータスがユーザー設定・ワークスペース設定それぞれのルールとファイルパス、
+    // および両者を連結したマージ結果（user → workspace の順）を返すこと。ACP 子プロセス不要で読める。
     it('getWorkspacePermissionsStatus reads scoped and merged settings', async () => {
       await withIsolatedWorkspace(async ({ home, workspace }) => {
         await writeJson(path.join(home, 'settings.json'), {
@@ -1071,6 +1202,8 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】音声ステータスはデーモン自身（ローカル）の設定ファイルから読むこと。core の ModelsConfig を
+    // モックで空にしているため、選択可能な音声モデル一覧は空配列になる。
     it('getWorkspaceVoiceStatus reads daemon-local voice settings', async () => {
       await withIsolatedWorkspace(async ({ home, workspace }) => {
         await writeJson(path.join(home, 'settings.json'), {
@@ -1101,6 +1234,9 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】ここから ACP 子プロセス経由のステータス照会。queryWorkspaceStatus(method, idle) は
+    // チャネルが生きていれば ACP の method を呼び、無ければ idle() の結果（未初期化プレースホルダー）を返す。
+    // MCP ステータスが正しいメソッド名で問い合わせられることを確認する。
     it('getWorkspaceMcpStatus delegates to queryWorkspaceStatus with correct method', async () => {
       const queryWorkspaceStatus = vi
         .fn()
@@ -1117,6 +1253,7 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】アイドル時のプレースホルダーが、束縛ワークスペースのパス・initialized=false・空の servers を持つこと。
     it('getWorkspaceMcpStatus idle fallback returns correct envelope', async () => {
       const queryWorkspaceStatus = vi
         .fn()
@@ -1137,6 +1274,9 @@ describe('createDaemonWorkspaceService', () => {
       expect(result.servers).toEqual([]);
     });
 
+    // 【補足】MCP はスキルと違い、子プロセスがアイドルに戻ったら前回の live 結果を再生（replay）せず
+    // 未初期化（not_started）を返すこと。MCP 接続状態は子プロセスが消えると無意味になるため。
+    // mockResolvedValueOnce / mockImplementationOnce は「1 回目だけ」「2 回目だけ」の戻り値を順に指定する。
     it('does not replay a stale MCP snapshot when the status provider is idle', async () => {
       const liveStatus = {
         v: 1 as const,
@@ -1173,6 +1313,9 @@ describe('createDaemonWorkspaceService', () => {
       expect(result.servers).toEqual([]);
     });
 
+    // 【補足】ここからスキル一覧ステータス（getWorkspaceSkillsStatus）。スキルはスラッシュコマンドの
+    // 補完にも使われるため、キャッシュ・前回値の再生・デーモン側フォールバックなど多段の工夫がある。
+    // まずは正しい ACP メソッド名で問い合わせることの確認。
     it('getWorkspaceSkillsStatus delegates with correct method', async () => {
       const queryWorkspaceStatus = vi
         .fn()
@@ -1189,6 +1332,7 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】一度も live の回答が無くアイドルなら、未初期化の空エンベロープを返すこと。
     it('getWorkspaceSkillsStatus idle fallback returns correct envelope', async () => {
       const queryWorkspaceStatus = vi
         .fn()
@@ -1209,6 +1353,8 @@ describe('createDaemonWorkspaceService', () => {
       expect(result.skills).toEqual([]);
     });
 
+    // 【補足】ACP チャネルが生きている間に取得したスキル一覧を覚えておき、子プロセスが回収（reap）されて
+    // アイドルになった後もその一覧を返し続けること（MCP の挙動とは逆）。
     it('getWorkspaceSkillsStatus replays the last live child status when the channel is idle', async () => {
       const liveStatus = {
         v: 1,
@@ -1236,6 +1382,7 @@ describe('createDaemonWorkspaceService', () => {
       );
 
       // Channel live: authoritative skills from the ACP child, cached.
+      // チャネルが生きている: ACP 子プロセスからの正式なスキル一覧を取得し、キャッシュする。
       const first = await svc.getWorkspaceSkillsStatus(makeCtx());
       expect(first.initialized).toBe(true);
       expect(first.skills.map((s) => s.name)).toEqual(['review']);
@@ -1243,12 +1390,20 @@ describe('createDaemonWorkspaceService', () => {
       // Channel reaped: queryWorkspaceStatus falls back to the empty idle
       // placeholder, but the facade replays the last live status so
       // skill-backed slash commands (e.g. /review) keep autocompleting.
+      //
+      // 日本語
+      // チャネルが回収された: queryWorkspaceStatus は空のアイドル用プレースホルダーに
+      // フォールバックするが、ファサードは最後の live ステータスを再生するので、
+      // スキルに基づくスラッシュコマンド（例: /review）の補完が引き続き効く。
       channelLive = false;
       const second = await svc.getWorkspaceSkillsStatus(makeCtx());
       expect(second.initialized).toBe(true);
       expect(second.skills.map((s) => s.name)).toEqual(['review']);
     });
 
+    // 【補足】スナップショット（キャッシュ）は invalidateWorkspaceSkillsStatus() で明示的に無効化されるまで
+    // 再利用され、問い合わせは 1 回だけ。無効化後は再取得して新しい一覧（review, plan）を返すこと。
+    // （フェイクタイマー未使用なので、1 秒経過による再検証はこのテストでは起きない）
     it('getWorkspaceSkillsStatus reuses the snapshot until it is invalidated', async () => {
       const statuses = [
         {
@@ -1286,7 +1441,14 @@ describe('createDaemonWorkspaceService', () => {
       expect(queryWorkspaceStatus).toHaveBeenCalledTimes(2);
     });
 
+    // 【補足】スキル一覧の「stale-while-revalidate（古い値を返しつつ裏で再検証）」方式の検証。
+    // index.ts と ../workspace-skills-refresh-policy.ts の定数:
+    // - 1,000ms 経過で stale 扱い・再検証の開始は最大で 1 秒に 1 回（REVALIDATE_INTERVAL_MS）
+    // - 裏の再検証の期限は 5,000ms（REVALIDATE_TIMEOUT_MS）。超えたら次の試行を許す
+    // 応答の snapshot フィールド: observedAt（観測時刻）、ageMs（経過時間）、stale、refreshing（再検証中か）。
+    // vi.useFakeTimers() で時計を 10,000ms に固定し、advanceTimersByTimeAsync で時間を進めて検証する。
     describe('background Skill snapshots', () => {
+      // 【補足】指定名のスキル 1 件だけを持つ live ステータスを作るヘルパー。どの回答が採用されたかを名前で判別する。
       const status = (name: string): ServeWorkspaceSkillsStatus => ({
         v: 1,
         workspaceCwd: '/ws',
@@ -1310,6 +1472,9 @@ describe('createDaemonWorkspaceService', () => {
 
       afterEach(() => vi.useRealTimers());
 
+      // 【補足】流れ: 0ms で 'old' を取得 → 999ms では再検証しない（stale 前）→ 1,000ms で stale になり
+      // 裏で再検証を開始しつつ 'old' を即返す → 再検証中は追加の問い合わせをしない → 'new' が届くと採用
+      // → さらに 1 秒経過で次の再検証が走り 'newest' に更新、という一連の時間制御を確認する。
       it('returns cached data immediately and throttles starts to one per second', async () => {
         const pending = deferred<ServeWorkspaceSkillsStatus>();
         const query = vi
@@ -1361,6 +1526,8 @@ describe('createDaemonWorkspaceService', () => {
         ).toBe('newest');
       });
 
+      // 【補足】再検証が遅い（4 秒たっても未完了）間、何度読んでも同じ再検証タスクを共有して
+      // 新規問い合わせを増やさず（合計 2 回）、前の値 'old' を refreshing=true で返し続けること。
       it('shares a slow task while continuing to return the previous snapshot', async () => {
         const pending = deferred<ServeWorkspaceSkillsStatus>();
         const query = vi
@@ -1385,6 +1552,9 @@ describe('createDaemonWorkspaceService', () => {
         ).toBe('new');
       });
 
+      // 【補足】5 秒の期限を超えた再検証（late）が後から成功/失敗しても、既に始まっている再試行（retry）が
+      // 打ち切られないこと。late が成功ならその値を一時的に採用するが refreshing は true のまま、
+      // 最終的に retry の 'new' が採用される。`as const` は配列をリテラル型の読み取り専用タプルにする指定。
       it.each(['resolve', 'reject'] as const)(
         'preserves a retry when a timed-out observation later %ss',
         async (outcome) => {
@@ -1428,6 +1598,9 @@ describe('createDaemonWorkspaceService', () => {
         },
       );
 
+      // 【補足】キャッシュが無い初回（cold read）は 5 秒の裏期限を使わず ACP 自身のタイムアウト（ここでは 10 秒）
+      // まで待つ。並行した 2 つの読み取りは同じ結果（エラー付きの未初期化）を受け取り、次の読み取りで再試行して
+      // 'new' を得る。その後に遅れて届いた古い回答（obsolete）は採用しないこと。
       it('uses the ACP timeout for cold reads and retries without accepting late results', async () => {
         const late = deferred<ServeWorkspaceSkillsStatus>();
         const query = vi
@@ -1468,6 +1641,8 @@ describe('createDaemonWorkspaceService', () => {
         expect(query).toHaveBeenCalledTimes(2);
       });
 
+      // 【補足】再検証の結果がアイドル（プレースホルダー）や失敗だった場合、observedAt を更新しないこと。
+      // 古いデータを「新しく観測した」と偽らず、ageMs が正しく増え続けるようにするため。
       it('does not renew observation time when ACP returns idle or rejects', async () => {
         const query = vi
           .fn()
@@ -1495,6 +1670,7 @@ describe('createDaemonWorkspaceService', () => {
         expect(query).toHaveBeenCalledTimes(3);
       });
 
+      // 【補足】キャッシュ無しで失敗が続く場合も、問い合わせは 1 秒に 1 回までに抑えること（ACP への連打防止）。
       it('throttles repeated cold failures', async () => {
         const query = vi.fn().mockRejectedValue(new Error('unavailable'));
         const svc = createDaemonWorkspaceService(
@@ -1511,6 +1687,8 @@ describe('createDaemonWorkspaceService', () => {
         expect(query).toHaveBeenCalledTimes(2);
       });
 
+      // 【補足】システム時刻だけを期限（開始 11,000 + 5,000）超えの 17,000 に飛ばし、期限タイマーが
+      // 発火する前に回答が届いた場合は、その回答を採用すること。observedAt は問い合わせ開始時刻 11,000 となる。
       it('publishes a slow observation even before the deadline timer can run', async () => {
         const pending = deferred<ServeWorkspaceSkillsStatus>();
         const query = vi
@@ -1536,6 +1714,8 @@ describe('createDaemonWorkspaceService', () => {
         });
       });
 
+      // 【補足】デーモン側でスキルを列挙するフォールバック（workspaceSkillsStatusProvider）は 5 秒の裏期限を
+      // 適用せず、遅くても完了まで待って結果を返すこと。
       it('waits for slow daemon-local fallback without applying the background deadline', async () => {
         const local = deferred<ServeWorkspaceSkillsStatus>();
         const svc = createDaemonWorkspaceService(
@@ -1556,6 +1736,9 @@ describe('createDaemonWorkspaceService', () => {
         });
       });
 
+      // 【補足】スキル削除のような破壊的操作では、キャッシュではなく最新の一覧を取り直してから判断すること。
+      // 最新一覧に 'review' が無いので WorkspaceSkillNotFoundError。ただし削除用の読み取り結果で
+      // 通常のキャッシュは上書きされない（次の読み取りは 'review' のまま、追加の問い合わせも無し）。
       it('waits for current inventory before deleting a Skill', async () => {
         const query = vi
           .fn()
@@ -1578,6 +1761,8 @@ describe('createDaemonWorkspaceService', () => {
         expect(query).toHaveBeenCalledTimes(2);
       });
 
+      // 【補足】無効化前に始まった古い裏読み取り（oldRead）が、無効化後の新しい読み取りより先に終わっても、
+      // 新世代の読み取りを壊したり古い値（obsolete）を返したりせず、新旧の読み取りがともに 'new' を受け取ること。
       it('keeps new-generation work alive when a superseded background read finishes', async () => {
         const oldRead = deferred<ServeWorkspaceSkillsStatus>();
         const newRead = deferred<ServeWorkspaceSkillsStatus>();
@@ -1603,6 +1788,9 @@ describe('createDaemonWorkspaceService', () => {
         expect(query).toHaveBeenCalledTimes(3);
       });
 
+      // 【補足】ワークスペースランタイムが退役（retire、assertGenerationOpen が例外）した後に届いた結果は
+      // キャッシュへ反映せず、以後の読み取りは退役エラーで失敗すること。
+      // 古いランタイムの状態が新しいランタイムへ漏れないようにする世代（generation）管理の検証。
       it('does not publish into a retired workspace runtime', async () => {
         let open = true;
         const pending = deferred<ServeWorkspaceSkillsStatus>();
@@ -1633,6 +1821,8 @@ describe('createDaemonWorkspaceService', () => {
         ).toBe('old');
       });
 
+      // 【補足】システム時計が巻き戻った（10,000 → 9,000）場合、ageMs を負にせず 0 に丸め、
+      // 経過時間が信用できないので直ちに再検証を始めること（index.ts の `elapsed < 0` 判定）。
       it('revalidates after clock rollback without returning a negative age', async () => {
         const query = vi.fn().mockResolvedValue(status('old'));
         const svc = createDaemonWorkspaceService(
@@ -1648,6 +1838,8 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】同時に来た 2 つの読み取りが 1 つの問い合わせを共有すること（in-flight の重複排除）。
+    // `async <T>() => ...` はジェネリックなアロー関数で、QueryWorkspaceStatusFn の型に合わせるための書き方。
     it('shares one workspace skills query between concurrent readers', async () => {
       const pending = deferred<ServeWorkspaceSkillsStatus>();
       const query = vi.fn(() => pending.promise);
@@ -1682,6 +1874,8 @@ describe('createDaemonWorkspaceService', () => {
       expect(query).toHaveBeenCalledOnce();
     });
 
+    // 【補足】問い合わせ中に無効化された場合、その古い問い合わせの結果（review）はキャッシュせず、
+    // 古い読み取りの呼び出し元にも新しい結果（plan）を返すこと。スキル追加直後に古い一覧へ戻るのを防ぐ。
     it('does not cache a workspace skills query invalidated while in flight', async () => {
       const stale = deferred<ServeWorkspaceSkillsStatus>();
       const freshStatus: ServeWorkspaceSkillsStatus = {
@@ -1736,6 +1930,9 @@ describe('createDaemonWorkspaceService', () => {
       expect(query).toHaveBeenCalledTimes(2);
     });
 
+    // 【補足】従来型のスキル削除は、稼働中ランタイム（ACP 子）の一覧を正とする。子プロセスが 'review' を
+    // 拡張機能（extension）由来と報告していれば、デーモン側一覧に同名のユーザースキルがあっても
+    // 管理対象外（skill_not_managed）として削除を拒否し、デーモン側プロバイダーは参照しないこと。
     it('keeps legacy Skill delete authoritative to the live runtime inventory', async () => {
       const queryWorkspaceStatus = vi.fn().mockResolvedValue({
         v: 1,
@@ -1782,6 +1979,10 @@ describe('createDaemonWorkspaceService', () => {
       expect(workspaceSkillsStatusProvider).not.toHaveBeenCalled();
     });
 
+    // 【補足】refreshRuntime: false（設定ファイル上の一覧で判断する経路）で、デーモン側のスキル列挙が
+    // エラーだった場合は「安全側に倒して（fail closed）」503 skills_config_unavailable で拒否し、
+    // 壊れた一覧を使い回さないようプロバイダーのキャッシュを invalidate すること。
+    // Object.assign で「関数でありつつ invalidate プロパティも持つ」オブジェクトを作っている。
     it('fails closed when config Skill enumeration is unavailable', async () => {
       const invalidate = vi.fn();
       const workspaceSkillsStatusProvider = Object.assign(
@@ -1812,6 +2013,9 @@ describe('createDaemonWorkspaceService', () => {
       expect(invalidate).toHaveBeenCalledWith('/ws');
     });
 
+    // 【補足】無効化すると子プロセスの古い回答（拡張機能 pdf-tools のスキル）は再生されなくなり、
+    // チャネルがアイドルならデーモン側プロバイダーの結果（空）に切り替わること。
+    // 拡張機能のアンインストール後に消えたスキルが残り続けないようにするため。
     it('invalidateWorkspaceSkillsStatus drops the cached child skills answer', async () => {
       const liveStatus = {
         v: 1,
@@ -1861,6 +2065,8 @@ describe('createDaemonWorkspaceService', () => {
       expect(workspaceSkillsStatusProvider).toHaveBeenCalledWith('/ws');
     });
 
+    // 【補足】設定ベースのスキル一覧（getWorkspaceSkillsConfigStatus）は、デーモン側プロバイダーの
+    // キャッシュを毎回捨てずに再利用すること（invalidate を呼ばない）。
     it('reuses the daemon-local config Skills inventory', async () => {
       const invalidate = vi.fn();
       const workspaceSkillsStatusProvider = Object.assign(
@@ -1882,6 +2088,8 @@ describe('createDaemonWorkspaceService', () => {
       expect(workspaceSkillsStatusProvider).toHaveBeenCalledWith('/ws');
     });
 
+    // 【補足】ランタイムのスキル一覧（getWorkspaceSkillsRuntimeStatus）は「実行中エージェントが実際に
+    // 持っているもの」を表すので、子プロセスが無ければ設定ベースで補わず未初期化を返すこと。
     it('does not use config fallback for runtime Skills', async () => {
       const queryWorkspaceStatus = vi
         .fn()
@@ -1897,6 +2105,8 @@ describe('createDaemonWorkspaceService', () => {
       expect(workspaceSkillsStatusProvider).not.toHaveBeenCalled();
     });
 
+    // 【補足】子プロセスが一度も回答していない（ずっとアイドル）場合はデーモン側プロバイダーで補い、
+    // その結果もキャッシュして 2 回目はプロバイダーを呼ばず同じ observedAt を返すこと。
     it('getWorkspaceSkillsStatus falls back to the daemon-local provider when the child never answered', async () => {
       const queryWorkspaceStatus = vi
         .fn()
@@ -1937,6 +2147,8 @@ describe('createDaemonWorkspaceService', () => {
       expect(cached.snapshot?.observedAt).toBe(result.snapshot?.observedAt);
     });
 
+    // 【補足】優先順位: 子プロセスのキャッシュ済み回答 > デーモン側プロバイダー。子プロセスの回答の方が
+    // 実際にロード済みのスキル（拡張機能など）を正確に反映するため。
     it('getWorkspaceSkillsStatus prefers the cached child answer over the daemon-local provider', async () => {
       const liveStatus = {
         v: 1,
@@ -1964,7 +2176,7 @@ describe('createDaemonWorkspaceService', () => {
         }),
       );
 
-      await svc.getWorkspaceSkillsStatus(makeCtx()); // warms cache (child live)
+      await svc.getWorkspaceSkillsStatus(makeCtx()); // warms cache (child live) （キャッシュを温める: 子プロセス稼働中）
       channelLive = false;
       const result = await svc.getWorkspaceSkillsStatus(makeCtx());
 
@@ -1972,6 +2184,7 @@ describe('createDaemonWorkspaceService', () => {
       expect(workspaceSkillsStatusProvider).not.toHaveBeenCalled();
     });
 
+    // 【補足】子プロセスが回答している間は、デーモン側プロバイダーを無駄に呼ばないこと。
     it('getWorkspaceSkillsStatus does not use the daemon-local provider while the child answers', async () => {
       const liveStatus = {
         v: 1,
@@ -1995,6 +2208,8 @@ describe('createDaemonWorkspaceService', () => {
       expect(workspaceSkillsStatusProvider).not.toHaveBeenCalled();
     });
 
+    // 【補足】キャッシュがある状態で問い合わせが途中失敗（チャネル切断など）しても、リクエストを失敗させず
+    // キャッシュを返すこと。
     it('getWorkspaceSkillsStatus replays the cache when the query throws mid-flight', async () => {
       const liveStatus = {
         v: 1,
@@ -2014,14 +2229,16 @@ describe('createDaemonWorkspaceService', () => {
         makeDeps({ queryWorkspaceStatus, boundWorkspace: '/ws' }),
       );
 
-      await svc.getWorkspaceSkillsStatus(makeCtx()); // warms cache (live)
+      await svc.getWorkspaceSkillsStatus(makeCtx()); // warms cache (live) （キャッシュを温める: live）
       shouldThrow = true;
       const result = await svc.getWorkspaceSkillsStatus(makeCtx());
 
       // Mid-flight failure resolves to the cached answer, not a rejection.
+      // 途中での失敗は reject ではなく、キャッシュ済みの回答で解決される。
       expect(result.skills.map((s) => s.name)).toEqual(['review']);
     });
 
+    // 【補足】キャッシュが無い状態で問い合わせが失敗した場合は、デーモン側プロバイダーで補うこと。
     it('getWorkspaceSkillsStatus falls back to daemon-local when the query throws with no cache', async () => {
       const queryWorkspaceStatus = vi
         .fn()
@@ -2046,6 +2263,8 @@ describe('createDaemonWorkspaceService', () => {
       expect(result.skills.map((s) => s.name)).toEqual(['review']);
     });
 
+    // 【補足】最後の砦: デーモン側プロバイダーまで失敗したら、stderr に記録したうえで
+    // 未初期化のプレースホルダーに縮退（degrade）し、リクエスト自体は成功させること。
     it('getWorkspaceSkillsStatus degrades to the idle placeholder when the daemon-local provider throws', async () => {
       const queryWorkspaceStatus = vi
         .fn()
@@ -2064,6 +2283,7 @@ describe('createDaemonWorkspaceService', () => {
       );
 
       // A throwing injected provider must not fail the request.
+      // 注入されたプロバイダーが例外を投げても、リクエストを失敗させてはならない。
       const result = await svc.getWorkspaceSkillsStatus(makeCtx());
 
       expect(workspaceSkillsStatusProvider).toHaveBeenCalledWith('/ws');
@@ -2072,6 +2292,9 @@ describe('createDaemonWorkspaceService', () => {
       expect(mockWriteStderrLine).toHaveBeenCalled();
     });
 
+    // 【補足】モデルプロバイダー（認証方式・現在のモデル）のステータスは、デーモン側プロバイダーが
+    // 注入されていればそれを使い（第 2 引数はチャネル稼働状況）、ACP への問い合わせはしないこと。
+    // 子プロセスを起動していなくても最新の設定（fresh-model）を返せるようにするため。
     it('getWorkspaceProvidersStatus uses daemon-local provider when present', async () => {
       const queryWorkspaceStatus = vi
         .fn()
@@ -2106,6 +2329,7 @@ describe('createDaemonWorkspaceService', () => {
       expect(queryWorkspaceStatus).not.toHaveBeenCalled();
     });
 
+    // 【補足】デーモン側プロバイダーが無い構成では、従来どおり ACP の providers メソッドへ問い合わせること。
     it('getWorkspaceProvidersStatus keeps ACP fallback without daemon-local provider', async () => {
       const queryWorkspaceStatus = vi
         .fn()
@@ -2122,6 +2346,9 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】環境ステータス（Node のバージョンなどの診断セル）はデーモン側の statusProvider で作り、
+    // ACP には問い合わせないこと。`DaemonWorkspaceServiceDeps['statusProvider']` はインデックスアクセス型で、
+    // インターフェースの特定プロパティの型だけを取り出す書き方。
     it('getWorkspaceEnvStatus uses statusProvider instead of queryWorkspaceStatus', async () => {
       const queryWorkspaceStatus = vi
         .fn()
@@ -2148,6 +2375,7 @@ describe('createDaemonWorkspaceService', () => {
       const result = await svc.getWorkspaceEnvStatus(makeCtx());
 
       // Env status is daemon-local — queryWorkspaceStatus must NOT be called.
+      // 環境ステータスはデーモンローカル — queryWorkspaceStatus を呼んではならない。
       expect(queryWorkspaceStatus).not.toHaveBeenCalled();
       expect(statusProvider.getEnvStatus).toHaveBeenCalledWith(
         '/workspace',
@@ -2156,6 +2384,8 @@ describe('createDaemonWorkspaceService', () => {
       expect(result.initialized).toBe(true);
     });
 
+    // 【補足】statusProvider が無い場合のフォールバックでも acpChannelLive=false・initialized=true の
+    // 形を保つこと。
     it('getWorkspaceEnvStatus fallback has acpChannelLive=false when no statusProvider', async () => {
       const queryWorkspaceStatus = vi
         .fn()
@@ -2175,6 +2405,8 @@ describe('createDaemonWorkspaceService', () => {
       expect(result.initialized).toBe(true);
     });
 
+    // 【補足】プリフライト（起動前診断）は、デーモン側のセル（locality: daemon）と ACP 側のセル（locality: acp）を
+    // 合成する。ACP 側はチャネルが生きているときだけ問い合わせる（子プロセスを無理に起動しない）こと。
     it('getWorkspacePreflightStatus queries ACP only when channel is live', async () => {
       const queryWorkspaceStatus = vi.fn().mockResolvedValue({
         cells: [{ kind: 'auth', status: 'ok', locality: 'acp' }],
@@ -2194,6 +2426,7 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】statusProvider が例外を投げても、リクエストを失敗させずフォールバックのエンベロープを返すこと。
     it('getWorkspaceEnvStatus falls back to idle envelope when statusProvider throws', async () => {
       const statusProvider: DaemonWorkspaceServiceDeps['statusProvider'] = {
         getEnvStatus: vi.fn().mockRejectedValue(new Error('provider boom')),
@@ -2214,6 +2447,8 @@ describe('createDaemonWorkspaceService', () => {
       expect(result.initialized).toBe(true);
     });
 
+    // 【補足】デーモン側セルの生成が失敗しても全体は失敗させず、デーモン側セルだけ空にして ACP 側の
+    // プレースホルダーセルは残すこと（部分的な失敗で診断画面全体が消えないようにする）。
     it('getWorkspacePreflightStatus falls back to empty daemon cells when getDaemonPreflightCells throws', async () => {
       const statusProvider: DaemonWorkspaceServiceDeps['statusProvider'] = {
         getEnvStatus: vi.fn().mockResolvedValue({ v: 1, cells: [] }),
@@ -2232,12 +2467,16 @@ describe('createDaemonWorkspaceService', () => {
       const result = await svc.getWorkspacePreflightStatus(makeCtx());
 
       // Daemon cells failed → no daemon-locality cells in the result.
+      // デーモン側セルが失敗 → 結果に locality が daemon のセルは含まれない。
       const daemonCells = result.cells.filter((c) => c.locality === 'daemon');
       expect(daemonCells).toHaveLength(0);
       // ACP idle cells should still be present (channel is not live).
+      // ACP のアイドル用セルは引き続き含まれるはず（チャネルが生きていないため）。
       expect(result.cells.length).toBeGreaterThan(0);
     });
 
+    // 【補足】ACP への問い合わせが失敗したら例外を投げず、errors 配列に kind: 'preflight' の
+    // エラー項目（元のメッセージ入り）を載せて返すこと。`!` は非 null アサーション（undefined でないと断言）。
     it('getWorkspacePreflightStatus builds error entry when ACP query throws', async () => {
       const queryWorkspaceStatus = vi
         .fn()
@@ -2258,6 +2497,8 @@ describe('createDaemonWorkspaceService', () => {
       expect(result.errors![0]!.error).toContain('acp channel down');
     });
 
+    // 【補足】チャネルが無いときは ACP に問い合わせず、ACP 側の 6 項目がすべて not_started の
+    // プレースホルダーセルとして返ること（UI が「未起動」と表示できるようにする）。
     it('getWorkspacePreflightStatus idle fallback includes ACP placeholder cells', async () => {
       const queryWorkspaceStatus = vi
         .fn()
@@ -2275,15 +2516,20 @@ describe('createDaemonWorkspaceService', () => {
 
       expect(result.acpChannelLive).toBe(false);
       // When no statusProvider is given, daemon cells are empty; only ACP idle cells.
+      // statusProvider が与えられていない場合、デーモン側セルは空で、ACP のアイドル用セルだけになる。
       const acpCells = result.cells.filter((c) => c.locality === 'acp');
       expect(acpCells.length).toBe(6);
       expect(acpCells.every((c) => c.status === 'not_started')).toBe(true);
       // queryWorkspaceStatus should NOT be called when channel is not live.
+      // チャネルが生きていないときは queryWorkspaceStatus を呼んではならない。
       expect(queryWorkspaceStatus).not.toHaveBeenCalled();
     });
   });
 
+  // 【補足】ツール（Bash, Read, WebSearch など）の有効/無効切り替え。設定への保存は注入された
+  // persistDisabledTools に任せ、成功後に 'tool_toggled' イベントを発行する。
   describe('setWorkspaceToolEnabled', () => {
+    // 【補足】保存関数に束縛ワークスペース・ツール名・有効フラグ・世代チェック関数（ここでは undefined）が渡ること。
     it('calls persistDisabledTools with workspace, toolName, and enabled', async () => {
       const persistDisabledTools = vi.fn().mockResolvedValue(undefined);
       const svc = createDaemonWorkspaceService(

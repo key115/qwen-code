@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: hosted-sse-observer.ts の projectEvents()（DB のイベント行を public/web 各面の
+// JSON 形に射影する関数）の vitest テスト。describe.each で public（snake_case・秒精度の created_at）と
+// web（camelCase・ミリ秒の createdAt）の 2 面を、it.each で is_terminal の値 false/0/true/1 の 4 通りを
+// 組み合わせて検証する。DB ドライバー（H2/MySQL）によって真偽値が boolean または 0/1 で返るため、
+// どちらでも terminal が正しい boolean になることを確認する必要がある。
+// また item_id / content_part_id が null の場合に出力から除かれることも期待値で確認している。
 import { describe, expect, it } from 'vitest';
 import { projectEvents } from './hosted-sse-observer.js';
 

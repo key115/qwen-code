@@ -4,6 +4,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Hosted 構成で各種プロセスがクラッシュ（SIGKILL / SIGSTOP）したときに、ツール実行が
+// 二重実行されず、再起動後のコールドロード（cold load）が安全に復旧ブロック状態になることを検証するドライバー。
+// - Java 側 packages/managed-agent-server/verification/.../HostedProcessCrashIT.java が
+//   `node <このファイル> <config.json>` で起動する（fault ごとに 1 プロセス）。
+// - fault（障害の種類）:
+//   * harness-prepare / harness-start / harness-unknown / harness-result: Harness（CLI）プロセスを
+//     prepare 直後 / ツール実行中 / ツール実行中（未決のまま）/ tool_result のコミット時に SIGKILL する。
+//   * spring-kill: managed-agent-server（Spring、Store と Broker を内包）を SIGKILL して再起動する。
+//   * worker-kill / worker-stop: ツールを実行するワーカープロセスを SIGKILL / SIGSTOP する。
+//   * recovery-settlement: Spring の公開 REST 経由でターンを流し、復旧ブロック中のキャンセルによる決着と
+//     後続ターンの正常完了を検証する（runRecoverySettlement()）。
+// - controlUrl の `/<operation>` は Java 側が提供し、障害注入（kill 等）と DB 上の実行状態（evidence）の確認を行う。
+// - 本ファイル内のプロキシが Store / Broker（と recovery-settlement では Harness API）への通信を中継し、
+//   障害注入のタイミング制御と、全 Broker 操作の記録（report.operations）を行う。
+// - ツール実行中の状態は hosted-file-read-gate.mjs の「読み取りゲート」（`proof.txt.read-gate` ファイル）で作り出す。
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -29,10 +44,20 @@ const config = JSON.parse(await readFile(configPath, 'utf8')) as {
   harnessProxyPort?: number;
 };
 const settlement = config.fault === 'recovery-settlement';
+// 【補足】Store のトランザクション。recordBytesBase64 は JSONL（1 行 1 レコード）を Base64 にしたもの。
 type Transaction = {
   transactionId: string;
   recordBytesBase64: string;
 };
+// 【補足】Java 側へ返す検証レポート（`<config>.results` に書き出す）。主なフィールド:
+// - operations: プロキシが観測した Broker 操作名（acquire / prepare / start / status / cancel など）の列。
+// - statusReads: status 読み取りごとの reconcile（Runtime への照会を伴うか）フラグ。
+// - signalEvidence: どのプロセスにどのシグナルを送ったかの証跡。
+// - restoreTransactions: 再起動後のロードで Store から読み戻したトランザクション。
+// - staleWriterConflicts / fencedWriterRenewals: 古い書き込み者（writer）が想定どおりフェンスで弾かれた回数。
+// - postFailureLoads / postFailureLoadOrigins: recovery-settlement で障害後に行われた load が
+//   「再開しない（non-resuming）」種類だったか、とその判定材料。
+// `[] as string[]` は空配列リテラルに要素型を付けるための型アサーション。
 const report = {
   fault: config.fault,
   promptId: randomUUID(),
@@ -54,10 +79,17 @@ const report = {
   // Record non-resuming recovery modes separately from their wire origins.
   // A targeted cancellation proves the replacement; a cleanup load only proves
   // that no resume ran, so the two are counted apart.
+  //
+  // 日本語
+  // 再開しない復旧モードを、通信上の発生元（どのフラグで呼ばれたか）とは別に記録する。
+  // 対象を絞ったキャンセル（targeted cancellation）は置き換えが行われたことを証明するが、クリーンアップ用の
+  // load は「再開が走らなかった」ことしか証明しないので、両者は分けて数える。
   postFailureLoadOrigins: [] as string[],
   lateCancelReplays: 0,
   originalCancelBody: '',
 };
+// 【補足】proof.txt: ツール（edit で 'x'→'xx'）の効果を確かめるファイル。'xx' なら 1 回実行済み、'x' なら未実行。
+// inFlight: ツール実行中に障害を入れるケースか（harness-prepare / harness-result 以外）。
 const proof = path.join(config.directory, 'proof.txt');
 const inFlight = !['harness-prepare', 'harness-result'].includes(config.fault);
 await writeFile(proof, 'x');
@@ -70,14 +102,19 @@ let proxyFailure: unknown;
 let originalCancel:
   | { path: string; headers: Record<string, string>; body: Buffer<ArrayBuffer> }
   | undefined;
+// 【補足】recovery-settlement で後続ターンのモデル応答を止めておくためのゲート。releaseFollowupModel() を呼ぶと
+// Promise が解決し、偽モデルが応答を返す。`!:` は「後で必ず代入される」ことを TypeScript に伝える確定代入アサーション。
 let releaseFollowupModel!: () => void;
 const followupModel = new Promise<void>((resolve) => {
   releaseFollowupModel = resolve;
 });
+// 【補足】sealedWriters: Store に封印（seal）された writer 権限（`writerId:writerGeneration`）の集合。
 const sealedWriters = new Set<string>();
 // Writer identities (bootIds) of Harness processes this driver has SIGKILLed.
+// このドライバーが SIGKILL した Harness プロセスの writer 識別子（bootId）。
 const killedWriters = new Set<string>();
 
+// 【補足】トランザクションのレコード（JSONL）を復号し、managed_session_event_v1 のイベント本体だけを取り出す。
 function events(transaction: Transaction) {
   return Buffer.from(transaction.recordBytesBase64, 'base64')
     .toString()
@@ -88,6 +125,7 @@ function events(transaction: Transaction) {
     .map((record) => record.managedSession);
 }
 
+// 【補足】Java 側の制御サーバーに操作（'evidence' で DB 上の実行状態取得、fault 名で障害注入など）を依頼する。
 async function control(operation: string) {
   const response = await fetch(`${config.controlUrl}/${operation}`, {
     method: 'POST',
@@ -98,6 +136,8 @@ async function control(operation: string) {
   return JSON.parse(text);
 }
 
+// 【補足】現在の Harness（CLI）プロセスを SIGKILL し、終了コード null・シグナル SIGKILL で終わったことを確認する。
+// 殺した writer の bootId は killedWriters に入れ、後でその writer からの遅延要求が 409 になっても許容する。
 async function killHarness() {
   assert(cli.child?.pid);
   const pid = cli.child.pid;
@@ -111,6 +151,8 @@ async function killHarness() {
   killedWriters.add(cli.bootId);
 }
 
+// 【補足】ツール（edit）がファイル読み取りゲートで止まった（`.read-entered` が作られた）ことを待ち、
+// その時点で proof.txt が未変更（'x'）かつ DB 上の実行が EXECUTING・dispatchGeneration=1 であることを確認する。
 async function enteredTool() {
   await waitUntil(() => existsSync(`${proof}.read-entered`));
   assert((await lstat(proof)).isFile());
@@ -120,6 +162,12 @@ async function enteredTool() {
   assert.equal(evidence.dispatchGeneration, 1);
 }
 
+// 【補足】中継プロキシ。経路は 3 種類:
+// A. recovery-settlement 時の Harness API（Spring → Harness）: 最初のイベント SSE 購読をツール実行中に 400 で拒否して
+//    障害を起こし、その後の prompt / continue / load / cancel を記録・分類する。
+// B. Store（/internal/managed-session-store/）: harness-result では tool_result のコミット時に Harness を殺す。
+// C. Broker（/internal/runtime-broker/）: 操作を記録し、prepare 直後・start 直後に各 fault の障害を注入する。
+// 応答ステータスは基本 200 を要求するが、殺した writer のフェンス 409 や正当な release-mount 応答などは許容する。
 const proxy = createServer(async (req, res) => {
   try {
     const store = req.url!.startsWith('/internal/managed-session-store/');
@@ -136,6 +184,7 @@ const proxy = createServer(async (req, res) => {
       !req.url!.startsWith('/internal/runtime-broker/')
     ) {
       const target = new URL(req.url!, cli.baseUrl);
+      // 【補足】最初のイベント購読: ツールが読み取りゲートで止まるのを待ってから 400 を返し、障害を発生させる。
       if (
         req.method === 'GET' &&
         target.pathname.endsWith('/events') &&
@@ -163,6 +212,8 @@ const proxy = createServer(async (req, res) => {
         report.continuationsAfterFailure++;
       let postFailureLoadIndex: number | undefined;
       let postFailureCancellationLoad = false;
+      // 【補足】障害後の load 要求を分類する。キャンセル専用の引き継ぎ（cancellationOnly）か、クリーンアップ専用
+      // （cleanupOnly）で、かつ復旧を駆動しない（nonDriving）なら「再開しない load」として true を記録する。
       if (injected && target.pathname.endsWith('/load')) {
         const cancellationOnly =
           fields.cancellationTakeover === true &&
@@ -173,6 +224,10 @@ const proxy = createServer(async (req, res) => {
         // Cleanup does not carry the client prompt id, and both cleanup
         // branches return before any resume, so a targeted cleanup load is
         // non-resuming whatever prompt it names.
+        //
+        // 日本語
+        // クリーンアップはクライアントの prompt id を運ばず、クリーンアップの両分岐とも再開の前に return するので、
+        // 対象を絞ったクリーンアップ load は、どの prompt を指定していても再開しない。
         const cleanupOnly =
           typeof fields.recoveryCleanupPromptId === 'string' &&
           fields.cancellationTakeover !== true &&
@@ -211,6 +266,7 @@ const proxy = createServer(async (req, res) => {
             Array.isArray(value) ? value.join(',') : value!,
           ]),
       );
+      // 【補足】最初のキャンセル要求を丸ごと保存しておき、後で「遅れて届いた古いキャンセル」として再送する。
       if (
         req.method === 'POST' &&
         target.pathname === `/session/${config.sessionId}/cancel` &&
@@ -230,6 +286,7 @@ const proxy = createServer(async (req, res) => {
         if (postFailureCancellationLoad && upstream.ok)
           report.postFailureCancellationLoads++;
       }
+      // 【補足】SSE はバッファせずにチャンク単位でそのまま流す。クライアント切断時は上流の読み取りも中止する。
       if (target.pathname.endsWith('/events') && upstream.body) {
         res.writeHead(upstream.status, relayedHeaders(upstream.headers));
         const reader = upstream.body.getReader();
@@ -251,6 +308,7 @@ const proxy = createServer(async (req, res) => {
         upstream.ok
       )
         clientId = JSON.parse(bytes.toString()).clientId;
+      // 【補足】最初のキャンセルが受理された時点で、まだプロンプトがアクティブなことを確認してから Spring を SIGKILL・再起動させる。
       if (target.pathname.endsWith('/cancel') && upstream.ok) {
         report.cancelAdmissions++;
         if (report.cancelAdmissions === 1) {
@@ -267,6 +325,8 @@ const proxy = createServer(async (req, res) => {
       relayUpstream(res, upstream, bytes);
       return;
     }
+    // 【補足】harness-result: tool_result メッセージを含むコミットが来たら（ツールは SETTLED/success 済み）、
+    // そのコミットを Store に届けずに Harness を殺す。結果の記録が永続化される直前のクラッシュを再現する。
     const commit = store && url.pathname.endsWith('/transactions:commit');
     if (
       commit &&
@@ -292,8 +352,12 @@ const proxy = createServer(async (req, res) => {
     for (const [name, value] of Object.entries(req.headers))
       if (value && !['host', 'connection', 'content-length'].includes(name))
         headers.set(name, Array.isArray(value) ? value.join(',') : value);
+    // 【補足】操作名は URL 末尾の `:xxx`（例: executions/<id>:start → 'start'）。GET は status とみなす。
     const operation =
       req.method === 'GET' ? 'status' : url.pathname.split(':').at(-1)!;
+    // 【補足】Broker 要求の共通検証: セッション ID の一致、runtimeSessionId（=promptId。Harness 単位の操作では無し）、
+    // 決着前の release 禁止（実行中の所有者を手放さない）、executionId の一致。
+    // start のときはツール実行中ケースなら読み取りゲートを作り、ツールを読み取り中で止める。
     if (!store) {
       const harnessScoped =
         req.method === 'POST' &&
@@ -336,6 +400,7 @@ const proxy = createServer(async (req, res) => {
       ?.includes('application/json')
       ? JSON.parse(bytes.toString())
       : undefined;
+    // 【補足】ここから応答ステータスの許容判定。Spring を殺した後（serviceKilled）は接続断などがあり得るため判定しない。
     const writerGrant = `${fields.writerId}:${fields.writerGeneration}`;
     if (
       store &&
@@ -356,6 +421,11 @@ const proxy = createServer(async (req, res) => {
         // sealed, or after the driver SIGKILLed the harness holding it. The
         // current boot's grant is never tolerated: catching that conflict is
         // the whole reason the fence exists.
+        //
+        // 日本語
+        // すでに送信中だったリース更新（renewal）は、その writer が封印された後、あるいはドライバーが
+        // それを保持する Harness を SIGKILL した後に Store へ届くことがある。現在の起動（boot）の権限については
+        // 決して許容しない。その競合を捕まえることこそがフェンス（fence）が存在する理由だからである。
         assert.equal(
           responseJson.error.code,
           'managed_session_writer_conflict',
@@ -370,6 +440,10 @@ const proxy = createServer(async (req, res) => {
         // A write the killed Harness sent before SIGKILL can be answered only
         // after the cold load's acquire bumped the writer generation; the
         // writer fence rejecting it is the designed outcome, not a failure.
+        //
+        // 日本語
+        // 殺された Harness が SIGKILL 前に送った書き込みは、コールドロードの acquire が writer 世代（generation）を
+        // 進めた後にようやく応答されることがある。writer フェンスがそれを拒否するのは設計どおりの結果で、失敗ではない。
         assert.equal(
           responseJson?.error?.code,
           'managed_session_writer_conflict',
@@ -382,6 +456,7 @@ const proxy = createServer(async (req, res) => {
           `${upstream.status} ${url}: ${bytes}`,
         );
       } else if (upstream.status === 409) {
+        // 【補足】worker-* ケースでは、障害後の status / cancel に対し Broker が「実行の状態が不明」と 409 を返すのが正しい。
         assert(
           injected &&
             !store &&
@@ -394,6 +469,8 @@ const proxy = createServer(async (req, res) => {
     }
     if (restoring && store && url.pathname.endsWith('/transactions'))
       report.restoreTransactions.push(...responseJson.transactions);
+    // 【補足】prepare の応答から executionCallId と冪等キーを記録する。harness-prepare ならこの時点
+    // （PREPARED、まだ dispatch されていない）で Harness を殺し、応答も返さない。
     if (!store && operation === 'prepare') {
       assert.equal(report.executionCallId, '');
       report.executionCallId = responseJson.executionCallId;
@@ -409,6 +486,9 @@ const proxy = createServer(async (req, res) => {
         return;
       }
     }
+    // 【補足】start の応答時点（ツールは読み取りゲートで停止中）で障害を注入する。
+    // harness-start / harness-unknown は Harness を殺す。それ以外（spring-kill / worker-kill / worker-stop）は
+    // Java 側に障害注入を依頼し、spring-kill では再起動後の新しい Store / Broker URL に切り替える。
     if (!store && operation === 'start' && inFlight && !settlement) {
       assert.equal(injected, false);
       assert.equal(responseJson.status.state, 'executing');
@@ -421,6 +501,10 @@ const proxy = createServer(async (req, res) => {
         // harness-start lets the tool settle before the takeover. The unknown
         // case keeps it in flight so the cancellation load must ask the
         // Runtime for evidence instead of re-dispatching it.
+        //
+        // 日本語
+        // harness-start では、引き継ぎ（takeover）の前にツールを決着させる。unknown のケースではツールを実行中のまま
+        // 保つので、キャンセル用の load は再ディスパッチするのではなく、Runtime に証拠（実行状態）を問い合わせる必要がある。
         if (config.fault === 'harness-start')
           await unlink(`${proof}.read-gate`);
         injected = true;
@@ -439,6 +523,7 @@ const proxy = createServer(async (req, res) => {
     }
     relayUpstream(res, upstream, bytes);
   } catch (cause) {
+    // 【補足】Spring 停止後の fetch 失敗（TypeError）は想定内なので記録しない。それ以外はテスト失敗として保持する。
     if (!serviceKilled || !(cause instanceof TypeError)) proxyFailure = cause;
     res.destroy();
   }
@@ -449,6 +534,8 @@ await new Promise<void>((resolve) =>
 const address = proxy.address();
 assert(address && typeof address !== 'string');
 const proxyUrl = `http://127.0.0.1:${address.port}`;
+// 【補足】偽モデル: 1 回目は edit ツール（proof.txt の 'x' を 'xx' に）を呼ばせる。2 回目以降は、recovery-settlement なら
+// 後続ターン用にゲート解除を待って 'FOLLOW_UP_OK'、それ以外は本来呼ばれてはならない継続なので目印の文字列を返す。
 const model = await startFakeOpenAIServer(async () => {
   report.modelCalls++;
   if (report.modelCalls > 1) {
@@ -487,6 +574,8 @@ async function json(route: string, body?: unknown, expected = 200) {
   return text ? JSON.parse(text) : undefined;
 }
 
+// 【補足】セッション作成・ロード時に渡す接続設定。Store はプロキシ経由、writer リースは 5 秒と短くして、
+// Harness 再起動後にリース切れを待てるようにしている。
 function connection() {
   return {
     managedSessionStore: {
@@ -500,6 +589,8 @@ function connection() {
   };
 }
 
+// 【補足】Harness を起動する。Broker URL はプロキシに向ける。Harness 側の作業ディレクトリにはおとりの proof.txt
+// （'decoy'）を置き、ツールが誤って Harness 側のファイルを編集しないことを確認できるようにする。
 async function start() {
   await cli.start(model.baseUrl, {
     extraArgs: [
@@ -512,6 +603,8 @@ async function start() {
   await writeFile(path.join(cli.root, 'proof.txt'), 'decoy');
 }
 
+// 【補足】ツールの効果を確認する。ツールが決着まで進むケース（harness-start / harness-result / harness-unknown）は
+// 'xx'、それ以外は 'x'（未実行のまま）。おとりは常に 'decoy' のまま。
 async function assertEffect() {
   assert((await lstat(proof)).isFile());
   assert.equal(
@@ -528,6 +621,17 @@ async function assertEffect() {
   );
 }
 
+// 【補足】recovery-settlement 以外の fault の本体。手順:
+// 1. セッション作成と prompt 送信。プロキシが障害を注入する（injected=true）まで待つ。
+// 2. Harness 以外の障害では、ターン終了後に recoveryBlocked=true でトランスクリプトに turn_* イベントが無いことを確認し、
+//    Harness を殺す（spring-kill では再起動直後のトランスクリプト取得が 503 になり得る）。
+// 3. モデル呼び出し 1 回・acquire / prepare / start が各 1 回（harness-prepare は start 0 回）であることを確認。
+// 4. writer リース（5 秒）切れを待ってから新しい Harness を起動し、コールドロードする。
+//    - harness-unknown: passiveManagedRuntimeRecovery で load し、Runtime から 'executing' の証拠を得る。
+//      ゲートを外してツールを決着させ、start が再送されていないことを確認する。
+//    - それ以外: load は 409 hosted_turn_recovery_required で拒否され、Store から読み戻した記録に
+//      input.accepted が 1 件、turn.settled と tool_result が 0 件であること、Broker 操作が増えていないことを確認する。
+// 5. モデルが再度呼ばれていないこと、ツール効果が期待どおりであることを確認してレポートを書き出す。
 async function runExistingCase() {
   const boot = cli.bootId;
   const route = `/session/${config.sessionId}`;
@@ -592,6 +696,10 @@ async function runExistingCase() {
   }
   // harness-unknown holds the tool at its read gate until the cancellation
   // load has asked the Runtime; its effect is asserted after that release.
+  //
+  // 日本語
+  // harness-unknown では、キャンセル用 load が Runtime に問い合わせるまでツールを読み取りゲートで止めておく。
+  // その効果は、ゲートを解放した後で確認する。
   if (config.fault !== 'harness-unknown') await assertEffect();
   assert.equal(report.modelCalls, 1);
   for (const [operation, count] of [
@@ -603,6 +711,8 @@ async function runExistingCase() {
       report.operations.filter((value) => value === operation).length,
       count,
     );
+  // 【補足】writer リース（leaseDurationMs: 5_000）が切れるまで待ってから新しい Harness を起動する。
+  // 新しいプロセスは別の bootId（＝別の writer）になる。
   await cli.close();
   const leaseDeadline = Date.now() + 5_100;
   await waitUntil(() => Date.now() >= leaseDeadline);
@@ -615,6 +725,10 @@ async function runExistingCase() {
   // A plain load refuses a Turn whose file history is still pending; the
   // takeover flag routes it through the cancellation recovery load, where
   // decision 9 asks the Broker for evidence.
+  //
+  // 日本語
+  // 通常の load は、ファイル履歴がまだ保留中のターンを拒否する。引き継ぎフラグを付けるとキャンセル用の
+  // 復旧 load を経由し、そこで「決定 9」（設計上の判断番号）に従って Broker に証拠を問い合わせる。
   const loaded = await json(
     `${route}/load`,
     unknown
@@ -656,6 +770,9 @@ async function runExistingCase() {
   if (unknown) {
     // Re-attaching and reading status are not dispatches; a parked tool must
     // never be started a second time.
+    //
+    // 日本語
+    // 再アタッチや status の読み取りはディスパッチではない。待機中（parked）のツールを 2 回目に start してはならない。
     assert.equal(
       report.operations.filter((value) => value === 'start').length,
       config.fault === 'harness-prepare' ? 0 : 1,
@@ -687,7 +804,18 @@ async function runExistingCase() {
   console.log('HOSTED_PROCESS_CRASH_OK');
 }
 
+// 【補足】recovery-settlement の本体。Spring の公開 REST（/v1/agents/sessions/...）を使う。手順:
+// 1. 入力メッセージを送ってターンを開始。プロキシが SSE 拒否で障害を起こし、キャンセル受理後に Spring を再起動させる。
+// 2. recovery/recheck を要求し、2 回目のキャンセル受理まで待つ。プロンプトはまだアクティブ（ツールはゲートで停止中）。
+// 3. 障害後の load がすべて「再開しない」種類で、少なくとも 1 回はキャンセル引き継ぎ load だったことを確認する。
+// 4. ゲートを外してツールを終わらせ、ターンが cancelled、次ターン許可（nextTurnAllowed）になるまで待つ。
+//    元のモデル会話が継続されていない（modelCalls=1）ことも確認する。
+// 5. 後続ターンを送り、モデル応答をゲートで止めている間に、保存しておいた元のキャンセルを遅れて再送する。
+//    204 が返っても後続ターンはキャンセルされず completed になることを確認する（古いキャンセルの誤適用防止）。
+// 6. start / prepare がそれぞれ 1 回だけ（ツールの二重実行なし）であることを確認する。
 async function runRecoverySettlement() {
+  // 【補足】Spring の公開 REST を呼ぶヘルパー。allowProjectionPending=true なら、メッセージ投影（projection）が
+  // まだ追いついていない 503 を null として返し、呼び出し側でポーリングを続けられるようにする。
   async function api(
     route: string,
     body?: object,
@@ -840,6 +968,7 @@ try {
 } finally {
   releaseFollowupModel();
   // The parent owns worker cleanup; do not unblock an uncertain Edit.
+  // ワーカーの後始末は親（Java 側）が担当する。状態が不確かな Edit のゲートをここで解除してはならない。
   await cli.close();
   await model.close();
   proxy.closeAllConnections();

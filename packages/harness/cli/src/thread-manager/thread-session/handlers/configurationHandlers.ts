@@ -10,6 +10,17 @@
  * `reload_skills` / `set_proxy`。
  *
  * 只产产品语义：入参已由宿主解析，结果用返回值交回，失败抛 `ThreadCapabilityError`，不读帧、不装帧。
+ *
+ * 日本語
+ * 設定系の機能: `get_settings` / `apply_flag_settings` / `reload_plugins` /
+ * `reload_skills` / `set_proxy`。
+ *
+ * プロダクト上の意味だけを扱う: 引数はホストが解析済みで、結果は戻り値で返し、失敗時は
+ * `ThreadCapabilityError` を投げる。フレームを読むことも組み立てることもしない。
+ *
+ * 【補足】このファイルの役割: ThreadSession（threadSession.ts）から委譲される設定関連の機能群。
+ * 設定（settings）は user / project(workspace) / local / flag の複数の出どころ（source）を
+ * マージしたもので、flag 層は SDK などから実行時に渡される上書き層。
  */
 
 import {
@@ -38,6 +49,8 @@ import {
   type ThreadSessionInternals,
 } from '../contract/handlerContract.js';
 
+// 【補足】セッションごとの apply_flag_settings の改訂番号。await 中に新しい apply が来たら古い方を
+// 取り消すために使う。WeakMap はキー（セッション）が GC されれば自動で消えるので、明示的な掃除が不要。
 const flagSettingsRevisions = new WeakMap<ThreadSessionInternals, number>();
 
 /**
@@ -45,6 +58,15 @@ const flagSettingsRevisions = new WeakMap<ThreadSessionInternals, number>();
  *
  * 快照读本会话的 LoadedSettings 与 Config（ultracode / effort 均为会话态），不触进程级状态；
  * `sources` / `effective` / `applied` 是 wire 键名，宿主按原样透出，不做键名改写。
+ *
+ * 日本語
+ * `get_settings`: 各出どころの設定、マージ結果、実際に効いている effort / ultracode を返す。
+ *
+ * スナップショットはこのセッションの LoadedSettings と Config を読み（ultracode / effort はいずれも
+ * セッション状態）、プロセス単位の状態には触れない。`sources` / `effective` / `applied` は wire の
+ * キー名で、ホストはキー名を書き換えずにそのまま出す。
+ * 【補足】await の後でセッション/モデルが変わっていたら、中国語メッセージ「会话目标已变化，设置查询已取消。」
+ * （セッションの対象が変わったため設定の照会を取り消した）で失敗させる。
  */
 export async function getSettings(
   session: ThreadSessionInternals,
@@ -67,6 +89,7 @@ export async function getSettings(
     sources: {
       user: snapshot.user.settings,
       // workspace 是 wire 键名，映射自 project 层。
+      // workspace は wire のキー名で、project 層から写像する。
       workspace: snapshot.project.settings,
       local: snapshot.local.settings,
       flag: snapshot.flag.settings,
@@ -83,12 +106,28 @@ export async function getSettings(
 }
 
 // 只替换本会话的 flag 层。
+// このセッションの flag 層だけを置き換える。
 
 /**
  * `apply_flag_settings`：用请求覆盖本会话的 flag 层设置；`ultracode` 属会话态，单独处理，不写回 flag 源。
  *
  * 错误文本即契约、均不带 code：settings 缺失或非对象抛 `'missing or invalid settings'`，
  * ultracode 非法抛 `'ultracode must be true, false, or null'`，其余取 `err.message`。
+ *
+ * 日本語
+ * `apply_flag_settings`: リクエストの内容でこのセッションの flag 層の設定を上書きする。`ultracode` は
+ * セッション状態なので別扱いにし、flag の出どころへは書き戻さない。
+ *
+ * エラー文言がそのまま契約で、いずれも code は付けない: settings が無い / オブジェクトでなければ
+ * `'missing or invalid settings'`、ultracode が不正なら `'ultracode must be true, false, or null'`、
+ * それ以外は `err.message` を使う。
+ *
+ * 【補足】処理手順:
+ * 1. 改訂番号を進め、stillCurrent() で「後から来た apply やモデル変更に追い越されていないか」を判定できるようにする。
+ * 2. ultracode 以外のキーを flag 層として検証・反映し、hooks と skills を再読み込み（失敗はログのみ）。
+ * 3. ultracode が指定されていれば true / false / null（上書き解除）に応じて設定し、true なら effort を 'xhigh' にする。
+ * 4. モデル設定が変わったら runner の実行時コンテキストを更新する。
+ * Promise.allSettled は全 Promise の成否を待つ（1 つが失敗しても他を待つ）点が Promise.all と異なる。
  */
 export async function applyFlagSettings(
   session: ThreadSessionInternals,
@@ -126,6 +165,7 @@ export async function applyFlagSettings(
     }
 
     // ultracode 是会话态：只处理超频请求，不改写 flag 源。
+    // ultracode はセッション状態: 高負荷モード（ultracode）の要求だけを処理し、flag の出どころは書き換えない。
     const remainingSettings = Object.fromEntries(
       Object.entries(settings).filter(([key]) => key !== 'ultracode'),
     );
@@ -183,6 +223,7 @@ export async function applyFlagSettings(
         previousPreference
       ) {
         // runner 是可替换绑定，必须经 getter 读当前值（handlerContract 纪律）。
+        // runner は差し替え可能な束縛なので、必ず getter で現在値を読む（handlerContract の規律）。
         session
           .peekQueryRunner()
           ?.refreshRuntimeContext({ resetModelRouting: true });
@@ -208,6 +249,17 @@ export async function applyFlagSettings(
  * `mcpServers` 恒为空数组，保留该键是为了不回退 SDK 侧的形状契约。reload 只替换本会话
  * Config 的插件快照，其它会话保持各自快照直到自己 reload；进程级插件缓存与排除表仍是模块单例，
  * 一次 reload 会作用到全进程。错误抛 `<err.message 或 'reload_plugins failed'>`，不带 code。
+ *
+ * 日本語
+ * `reload_plugins`: このセッションのプラグインを再読み込みし、コマンド、agent、プラグイン、MCP の
+ * スナップショットを返す。
+ *
+ * `mcpServers` は常に空配列だが、SDK 側の形の契約を後退させないためにキーを残している。reload は
+ * このセッションの Config のプラグインスナップショットだけを置き換え、他のセッションは自分で reload する
+ * まで各自のスナップショットを保つ。ただしプロセス単位のプラグインキャッシュと除外表は依然として
+ * モジュールのシングルトンなので、1 回の reload がプロセス全体に作用する。エラー時は
+ * `<err.message または 'reload_plugins failed'>` を投げ、code は付けない。
+ * 【補足】pluginIds は `name@source` 形式で、指定時は既知のプラグインかを先に検証する。
  */
 export async function reloadPlugins(
   session: ThreadSessionInternals,
@@ -250,6 +302,7 @@ export async function reloadPlugins(
     const agents =
       agentRegistry?.getAllAgentNames().map((name: string) => {
         // 与 initialize 回包一致：描述取生效定义，而不是可能被拒的发现定义。
+        // initialize の応答と揃える: 説明は、拒否され得る発見時の定義ではなく、有効になった定義から取る。
         const definition = agentRegistry.getDefinition(name);
         return {
           name,
@@ -284,6 +337,12 @@ export async function reloadPlugins(
  *
  * 失败经 `normalizeProtocolError` 归一后抛 `ThreadCapabilityError(error, code)`：错误可能带
  * `<code>: 正文` 形式，调用方按 code 分支，故 code 不可省略。
+ *
+ * 日本語
+ * `reload_skills`: skill を再発見してスナップショットを返す。
+ *
+ * 失敗時は `normalizeProtocolError` で正規化してから `ThreadCapabilityError(error, code)` を投げる:
+ * エラーは `<code>: 本文` 形式のことがあり、呼び出し側は code で分岐するので、code は省略できない。
  */
 export async function reloadSkills(
   session: ThreadSessionInternals,
@@ -301,12 +360,26 @@ export async function reloadSkills(
 
 // 代理是进程级事实：`prepareProxy` 切换整个进程的网络出口，同进程内任一会话 set_proxy
 // 都会影响所有会话；`config.setProxy` 只改本会话 Config。
+//
+// 日本語
+// プロキシはプロセス単位の事実: `prepareProxy` はプロセス全体のネットワーク出口を切り替えるので、
+// 同じプロセス内のどのセッションが set_proxy しても全セッションに影響する。`config.setProxy` は
+// このセッションの Config だけを変更する。
 
 /**
  * `set_proxy` / `set_http_proxy`：两个 wire method 共用实现；先交宿主写进程级代理，再写本会话 Config。
  *
  * 入参归一化由宿主完成（`proxy` → `httpProxy` → `http_proxy` 优先取第一个存在的键，null 视为 clear）；
  * 本函数只做 trim 与 `normalizeProxyUrl` 校验：缺失抛 `'missing proxy'`，其余错误取 `err.message`，均不带 code。
+ *
+ * 日本語
+ * `set_proxy` / `set_http_proxy`: 2 つの wire メソッドで実装を共有する。先にホストにプロセス単位の
+ * プロキシを書かせ、その後このセッションの Config に書く。
+ *
+ * 引数の正規化はホストが行う（`proxy` → `httpProxy` → `http_proxy` の順で最初に存在するキーを使い、
+ * null はクリアとみなす）。本関数は trim と `normalizeProxyUrl` による検証だけを行う: 無ければ
+ * `'missing proxy'`、それ以外のエラーは `err.message` を使い、いずれも code は付けない。
+ * 【補足】空文字列（trim 後）を渡すと normalized は undefined のままになり、プロキシ解除として扱われる。
  */
 export async function setProxy(
   session: ThreadSessionInternals,

@@ -17,6 +17,13 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 
+// 【補足】このファイルの役割: 接続プロファイル一覧・編集画面・保管庫エラー画面のアクセシビリティ（TalkBack などの支援技術向け情報）を
+// 端末上で検証するテスト。UiAutomation でアクティブウィンドウのアクセシビリティノード木（AccessibilityNodeInfo）を取得し、
+// 画面読み上げで見える情報（text / contentDescription / hintText / labeledBy / liveRegion / isPassword）を確認する。
+// 主な観点: 各ボタンがどのプロファイルに対する操作かを説明していること、入力欄が見えているラベルと結び付いていること、
+// トークンがどのノードにも露出しないこと、検証エラーや保管庫エラーが polite なライブリージョンとして読み上げられること。
+// 本物の MainActivity は既定の保管庫を使うため、EmptyProfileFixture で「空の保管庫」の場合だけ合成プロファイルを仕込み、
+// 後で元に戻す（下の KDoc のとおり、既存データを置き換える恐れがあればスキップ）。
 /**
  * MainActivity uses the default vault. Run only on an empty test installation;
  * existing, unreadable, legacy or interrupted connection data is never replaced.
@@ -33,9 +40,11 @@ class ProfileAccessibilityDeviceTest {
     private val context = instrumentation.targetContext
     private lateinit var store: AndroidProfileStore
     private val fixture = EmptyProfileFixture()
-    private val alpha = ConnectionProfile.create("Accessibility Alpha", "https://alpha.example", "synthetic-token")
-    private val beta = ConnectionProfile.create("Accessibility Beta", "https://beta.example", null)
+    private val alpha = ConnectionProfile.create("Accessibility Alpha", "https://alpha.example", "synthetic-token") // 【補足】トークンあり（露出しないことを検査）
+    private val beta = ConnectionProfile.create("Accessibility Beta", "https://beta.example", null) // 【補足】トークン無し
 
+    // 【補足】各テスト前の準備: 保管庫の書き込みが中断された痕跡（AtomicFile の .bak / .new）があればスキップし、
+    // 旧形式データの有無を EmptyProfileFixture に伝えて、空の保管庫にだけ alpha / beta を仕込む。
     @Before fun seedProfiles() {
         assumeTrue("Refusing to overwrite an interrupted connection-vault write",
             !File(vaultFile().path + ".bak").exists() && !File(vaultFile().path + ".new").exists())
@@ -46,6 +55,7 @@ class ProfileAccessibilityDeviceTest {
         }
     }
 
+    // 【補足】各テスト後の後片付け: 元々ファイルが無ければ削除し、あれば元の暗号文を AtomicFile で書き戻して一致を確認する。
     @After fun restoreProfiles() {
         fixture.restore { bytes ->
             val file = AtomicFile(vaultFile())
@@ -66,6 +76,9 @@ class ProfileAccessibilityDeviceTest {
         }
     }
 
+    // 【補足】一覧の「接続」「編集」「削除」ボタンが、見た目のラベルを保ったまま contentDescription で
+    // 「どのプロファイルに対する操作か」（例: "Connect to Accessibility Alpha"）を説明し、クリック可能であること。
+    // あわせて、一覧画面のどのノードにも保存済みトークンが現れないことを確認する。
     @Test fun profileActionsIdentifyTheirOwnConnection() {
         ActivityScenario.launch(MainActivity::class.java).use {
             for (profile in listOf(alpha, beta)) {
@@ -86,6 +99,8 @@ class ProfileAccessibilityDeviceTest {
         }
     }
 
+    // 【補足】編集画面の 3 つの入力欄（名前・アドレス・トークン）が labeledBy で見えているラベルと結び付いていること。
+    // トークン欄はパスワード欄で、ヒントを表示し、保存済みトークンを中身として持たない（再入力方式）こと。
     @Test fun editorFieldsExposeTheirVisibleLabelsAndKeepTheTokenMasked() {
         ActivityScenario.launch(MainActivity::class.java).use {
             openFirstEditor()
@@ -105,6 +120,9 @@ class ProfileAccessibilityDeviceTest {
         }
     }
 
+    // 【補足】横画面で、名前を変更しつつ不正なアドレスを保存 → 検証エラーが polite ライブリージョンで表示される →
+    // アドレスを元に直して保存すると、変更した名前で保存され、オリジン・トークン・browserId・初期化状態は維持されること。
+    // ACTION_SET_TEXT で入力欄の文字列を直接置き換えている（キーボード入力の代わり）。
     @Test fun validationIsPoliteAndTheUserCanCorrectTheAddress() {
         ActivityScenario.launch(MainActivity::class.java).use {
             it.onActivity { activity -> activity.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
@@ -128,6 +146,7 @@ class ProfileAccessibilityDeviceTest {
         }
     }
 
+    // 【補足】保管庫が壊れている（復号不能）場合のエラー説明が polite ライブリージョンであること。
     @Test fun storageFailureHasPoliteDescription() {
         corruptVault()
         ActivityScenario.launch(MainActivity::class.java).use {
@@ -136,6 +155,8 @@ class ProfileAccessibilityDeviceTest {
         }
     }
 
+    // 【補足】保管庫エラー画面がスクロール可能で、「リセット」の確認ダイアログでキャンセルすると画面が維持され、
+    // 壊れた保管庫のバイト列（1,2,3）が消されずに残ること（利用者の同意なくデータを消さない）。
     @Test fun storageRecoveryIsScrollableAndResetCancellationPreservesData() {
         corruptVault()
         ActivityScenario.launch(MainActivity::class.java).use {
@@ -155,6 +176,7 @@ class ProfileAccessibilityDeviceTest {
         clickText(R.string.edit)
     }
 
+    // 【補足】ラベル文字列が一致するクリック可能なノードを（必要ならスクロールして）探し、アクセシビリティ操作でクリックする。
     private fun clickText(resource: Int) {
         val label = context.getString(resource)
         assertTrue("Click must be accepted: $label", findWithScroll("Clickable button: $label") { it.isClickable && it.text?.toString()?.equals(label, true) == true }
@@ -167,9 +189,11 @@ class ProfileAccessibilityDeviceTest {
         }))
     }
 
+    // 【補足】MainActivity が使う既定の保管庫ファイル。corruptVault() は復号できない 3 バイトで上書きして保管庫エラーを再現する。
     private fun vaultFile() = File(context.noBackupFilesDir, "connection-profiles.v1")
     private fun corruptVault() { vaultFile().writeBytes(byteArrayOf(1, 2, 3)) }
 
+    // 【補足】最大 5 秒、50ms 間隔でアクセシビリティ木を探索し、自アプリのウィンドウで predicate に合うノードを返す。見つからなければ失敗。
     private fun find(what: String, predicate: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo {
         val deadline = SystemClock.uptimeMillis() + 5_000
         do {
@@ -181,6 +205,8 @@ class ProfileAccessibilityDeviceTest {
         throw AssertionError("Expected native accessibility node not found: $what")
     }
 
+    // 【補足】画面に見えているノードを探し、無ければスクロール可能なノードを前方へスクロールして最大 5 回再試行する。
+    // それでも無ければ find() で待つ。一覧が画面に収まらない端末（小画面・横画面）でも動くようにするため。
     private fun findWithScroll(what: String, predicate: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo {
         repeat(5) {
             instrumentation.waitForIdleSync()
@@ -194,6 +220,7 @@ class ProfileAccessibilityDeviceTest {
         return find(what) { it.isVisibleToUser && predicate(it) }
     }
 
+    // 【補足】アクセシビリティノード木を深さ優先でたどる遅延シーケンス。
     private fun walk(node: AccessibilityNodeInfo): Sequence<AccessibilityNodeInfo> = sequence {
         yield(node)
         for (index in 0 until node.childCount) node.getChild(index)?.let { yieldAll(walk(it)) }

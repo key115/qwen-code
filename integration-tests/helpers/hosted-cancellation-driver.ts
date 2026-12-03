@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Hosted のキャンセルのフォールト注入ドライバー（FG6D）。
+// Java 側の HostedWorkspaceToolTurnIT.java が `node --import tsx hosted-cancellation-driver.ts <config.json>`
+// として起動し、出力の `HOSTED_CANCELLATION_OK` と結果ファイル（<config>.results）を検査する。
+// 設計は docs/design/hosted-cancellation-fault-gates.md。4 つのケース:
+//   - prepared: 実行の予約（prepare）直後にキャンセル → start も実行もされず、キャンセル済みでターン完了
+//   - running: Edit ツールがファイル読み取りで止まっている最中にキャンセル → 操作が戻るまで保留のまま、
+//     その後キャンセル済みとして確定
+//   - status-unavailable: キャンセル後の状態確認を 503 で失敗させる → セッションは回復待ちでブロック
+//   - cancel-reply: 適用済みのキャンセル応答を捨てる → 同じくブロック
+// ワーカーは hosted-file-read-gate.mjs を読み込んでいて、`proof.txt.read-gate` がある間 Edit の読み取りを止める。
+// 各ケースの後、Harness を作り直してコールドロード（cold load）し、ブローカー操作もモデル呼び出しも
+// 発生しないことを確認する。
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -27,6 +39,11 @@ const config = JSON.parse(await readFile(configPath, 'utf8')) as {
     fault: string;
   }>;
 };
+// 【補足】reports は Java 側へ返すケースごとの結果。以下はケースごとにリセットされる状態:
+//   proof = ワークスペースの proof.txt のパス、executionCallId / idempotencyKey = prepare の応答と要求から記録、
+//   cancels = ブローカーへのキャンセル回数、injected = フォールトを注入済みか、
+//   statusHeld / resumeStatus = running ケースで状態応答を保留しているか / 保留を解く関数、
+//   operations = ブローカー操作の記録。blocked() はセッションが回復待ちでブロックされるべきケースか。
 const reports: Array<{
   fault: string;
   promptId: string;
@@ -50,6 +67,7 @@ let operations: string[] = [];
 let proxyFailure: unknown;
 const blocked = () => ['status-unavailable', 'cancel-reply'].includes(fault);
 
+// 【補足】Harness の HTTP API 呼び出し。前後でプロキシ内の失敗（proxyFailure）を確認し、あれば再送出する。
 async function json(route: string, body?: unknown, expected = 200) {
   if (proxyFailure) throw proxyFailure;
   const response = await cli.request(route, {
@@ -63,6 +81,8 @@ async function json(route: string, body?: unknown, expected = 200) {
   return text ? JSON.parse(text) : undefined;
 }
 
+// 【補足】Java 側のゲートサーバーに現在の段階（prepared / entered / pending / state / release / finished）を
+// 通知する。Java 側はその時点のデータベース（JDBC）の状態を独立に検査し、結果を JSON で返す。
 async function evidence(phase: string) {
   const url = new URL(
     `/cancellation/${sessionId}/${phase}`,
@@ -77,6 +97,8 @@ async function evidence(phase: string) {
   return JSON.parse(text);
 }
 
+// 【補足】Edit ツールがファイル読み取りのゲートに入った（read-entered が作られた）ことを待ち、
+// その時点で proof.txt がまだ通常ファイルで内容が 'x'（未変更）であることを確認して、Java 側へ通知する。
 async function enteredTool() {
   await waitUntil(() => existsSync(`${proof}.read-entered`));
   assert((await lstat(proof)).isFile());
@@ -84,6 +106,14 @@ async function enteredTool() {
   await evidence('entered');
 }
 
+// 【補足】Harness とブローカーの間の中継プロキシ。操作ごとの処理:
+//   - start: prepared ケースでは呼ばれてはならない。読み取りゲートを作ってから転送する
+//   - release: ブロックされるケースでは呼ばれてはならない（未確認のキャンセルは所有権を保持する）
+//   - prepare: executionCallId と冪等キーを記録し、prepared ケースならここで Harness にキャンセルを送る
+//   - start の応答後: ツールが読み取りゲートに入るのを待ってから Harness にキャンセルを送る
+//   - cancel: cancel-reply ケースの 1 回目は応答を捨てる（ブローカーには適用済み）
+//   - キャンセル後の最初の status: status-unavailable なら 503 を返し、running なら応答を保留する
+//     （resumeStatus が呼ばれるまで）
 const proxy = createServer(async (req, res) => {
   try {
     const url = new URL(req.url!, config.brokerUrl);
@@ -101,6 +131,8 @@ const proxy = createServer(async (req, res) => {
     ) {
       // An earlier case's owed handback (#13800) keeps retrying on its own
       // clock: forward it outside this case's ledger.
+      // 以前のケースの未返却のマウント返却（#13800）は、独自のタイミングで再試行され続ける:
+      // このケースの台帳（operations）の外で転送する。
       const upstream = await fetch(url, {
         method: 'POST',
         headers: {
@@ -227,6 +259,8 @@ await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
 const address = proxy.address();
 assert(address && typeof address !== 'string');
 const proxyUrl = `http://127.0.0.1:${address.port}`;
+// 【補足】フェイクモデル: proof.txt を 'x' → 'xx' にする edit ツール呼び出しを返す。キャンセルされたターンは
+// 推論を続けてはならないので、2 回目の呼び出しはアサーション失敗にする。
 const model = await startFakeOpenAIServer(() => {
   modelCalls++;
   assert.equal(modelCalls, 1, 'Cancellation must not continue inference');
@@ -246,6 +280,8 @@ const model = await startFakeOpenAIServer(() => {
   };
 });
 
+// 【補足】Harness をブローカー URL = このプロキシで起動し、Harness のルートに囮（decoy）の proof.txt を置く
+// （ワークスペース外のファイルが誤って編集されないことの確認用）。
 async function start() {
   await cli.start(model.baseUrl, {
     extraArgs: [
@@ -258,6 +294,8 @@ async function start() {
   await writeFile(path.join(cli.root, 'proof.txt'), 'decoy');
 }
 
+// 【補足】トランスクリプトを全ページ取得し、terminal なら終端イベントが 1 件（stopReason = 'cancelled' の
+// turn_complete）とツール結果 1 件、そうでなければどちらも 0 件であることを確認する。
 async function transcript(terminal: boolean) {
   const events: Array<{
     type: string;
@@ -289,6 +327,7 @@ async function transcript(terminal: boolean) {
   );
 }
 
+// 【補足】プロンプト送信ペイロード（新しい promptId と、プロンプト本体の SHA-256 ダイジェスト）を作る。
 function input(text: string) {
   const prompt = [{ type: 'text', text }];
   return {
@@ -298,6 +337,16 @@ function input(text: string) {
   };
 }
 
+// 【補足】メイン処理: ケースごとに Harness を起動 → セッション作成 → プロンプト送信 → フォールト注入の流れで、
+//   1. running: キャンセル後もアクティブなままで、状態応答が保留されるまで待つ
+//      ブロック系: アクティブでなくなり、recoveryBlocked になるまで待つ
+//   2. prepared 以外: この時点では終端イベントが無く、proof.txt も未変更であることを確認してから、
+//      読み取りゲートを外し、保留を解き、ブローカー側で実行が SETTLED になるのを待つ
+//   3. ターン終了後の状態、トランスクリプト、モデル呼び出し 1 回、キャンセル回数、各ブローカー操作の回数、
+//      proof.txt の最終内容、囮ファイルが無傷であることを確認する
+//   4. ブロック中は新しいプロンプトが 409 で拒否されること
+//   5. デタッチして Harness を作り直し（bootId が変わる）、コールドロードする: ブロック中は 409、
+//      それ以外は終端イベント付きで読み込める。いずれもブローカー操作とモデル呼び出しが増えないこと
 try {
   for (const session of config.sessions) {
     ({ sessionId, fault } = session);

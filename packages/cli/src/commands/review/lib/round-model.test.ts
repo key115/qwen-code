@@ -4,9 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: round-model.ts のユニットテスト。
+//   - roundModelIdFrom: 環境変数 QWEN_CODE_MODEL_IDENTITY（プロバイダー情報付き ID）と QWEN_CODE_MODEL（単体のモデル ID）から、
+//     レビューラウンドのモデル識別子を取り出す優先順位と、空・空白の扱い
+//   - certifierMatchesRound: 前回ラウンドのマーカーに記録された確認元モデルと、今回のモデルの完全一致判定
+// どちらも「同じモデルがレビュー済みの範囲は再レビューを省略できる」という増分レビューの安全性に直結する。
+// 本体の利用元: fetch-pr.ts、submit.ts、compose-review.ts、pr-context.ts、capture-local.ts。
 import { describe, it, expect } from 'vitest';
 import { certifierMatchesRound, roundModelIdFrom } from './round-model.js';
 
+// 【補足】roundModelIdFrom は env オブジェクト（NodeJS.ProcessEnv）を引数に取る純粋関数なので、
+// process.env を書き換えずにリテラルを渡して検証できる。
 describe('roundModelIdFrom', () => {
   it('prefers the provider-qualified identity over the bare model id', () => {
     // Two provider configurations can expose one model NAME; only the
@@ -69,6 +77,8 @@ describe('roundModelIdFrom', () => {
   });
 });
 
+// 【補足】certifierMatchesRound は「一致なら省略可、不明・不一致なら全面レビュー」という安全側の判定。
+// 拒否ケース（false）だけでなく、許可ケース（true）も必ず検証している点に注意（ミューテーションテスト対策）。
 describe('certifierMatchesRound', () => {
   it('holds only on whole-string equality', () => {
     expect(certifierMatchesRound('m@1a2b3c4d', 'm@1a2b3c4d')).toBe(true);

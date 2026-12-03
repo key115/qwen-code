@@ -361,6 +361,11 @@ describe('channel events journal', async () => {
     // window (so no per-file clipping), together they exceed the 4 MiB request
     // budget, and all 480 records together stay under the 500 record limit —
     // the budget is the only possible reason for a truncated result.
+    //
+    // 日本語
+    // 24 件ずつの 20 ジャーナル: 各ファイルは 256 KiB の末尾窓 1 つに丸ごと収まり（ファイル単位の切り捨てはない）、
+    // 合計では 1 リクエストあたり 4 MiB の予算を超え、480 件全部でも 500 件の limit 未満。
+    // したがって truncated になる理由は予算しかありえない。
     const line = JSON.stringify({
       at: new Date(2026, 0, 1).toISOString(),
       channel: 'bulk',
@@ -391,6 +396,13 @@ describe('channel events journal', async () => {
     // 4 MiB budget. The tiny one is the oldest, so it is read last, when less
     // than one 256 KiB window remains — it must still be read, because the
     // 16 KiB remainder covers its 200 bytes eighty times over.
+    //
+    // 日本語
+    // ちょうど 240 KiB のジャーナル 17 個と、ごく小さいジャーナル 1 個で、合計は 4 MiB の予算未満。小さいものが
+    // 最も古いので最後に読まれ、そのとき残り予算は 256 KiB の窓 1 つ分に満たない。それでも読まれなければならない。
+    // 残りの 16 KiB は、その 200 バイトを 80 倍もカバーしているからだ。
+    // 【補足】「残り予算 < 窓サイズなら読まない」という過剰な打ち切りを防ぐ回帰テスト。ファイルは更新時刻（mtime）の
+    // 新しい順に読まれるため、utimesSync で win-last を最古にしている。期待件数 171 = 17 × 10 + 1。
     const at = new Date(2026, 0, 1).toISOString();
     const sized = (channel: string, sizeBytes: number): string => {
       const shape = { at, channel, type: 'poll', outcome: 'ok' };
@@ -451,6 +463,19 @@ describe('channel events journal', async () => {
     // journal than a short one, so the tall read leads by 24 reads; the
     // bound below keeps half of that lead as margin. Reading those windows
     // synchronously, or each in a single piece, would erase the difference.
+    //
+    // 日本語
+    // デーモンはチャンクの合間にセッションを処理できなければならないので、1 つのジャーナルを読むのにかかる
+    // await 付きの読み込み回数は、ファイル数だけでなく読んだバイト数に応じて増えなければならない。
+    // 計測するのは読み込み中のイベントループのターン数ではなく、チャンク読み込みそのものの回数である:
+    // await した読み込みが I/O 待ちの間もループはアイドルのターンを刻み続けるので、負荷の高いホストでは
+    // ターン数はチャンク分割ではなく他プロセスの負荷を測ってしまう（CI の実行 42994647525 では 3 回の試行すべてで
+    // この比較が逆転し、1 回は tall の読み込みで 1701 ターン、上限 12691 と報告された）。読み込み回数は窓サイズと
+    // チャンクサイズで決まる。同じ 6 個のジャーナルを、短い状態（各 1 チャンク）と高い状態（256 KiB の窓いっぱいで
+    // 数回に分けて読む）で測る: 高い窓は短い窓よりジャーナルあたり 4 回多く読むので、tall は 24 回多くなる。
+    // 下の閾値はその差の半分を余裕として残している。窓を同期的に読んだり、窓を一度に丸ごと読んだりすると、差は消える。
+    // 【補足】FileHandle.prototype.read を vi.spyOn で包み、呼び出し回数と同時実行数を数える仕組み。
+    // プロトタイプは実際に 1 つファイルを開いて Object.getPrototypeOf で取得している（FileHandle クラスは直接 export されていないため）。
     const probePath = join(qwenHome, 'read-probe');
     writeFileSync(probePath, '');
     const probe = await open(probePath, 'r');
@@ -463,6 +488,8 @@ describe('channel events journal', async () => {
     // The read count proves the journal is still read in chunks; the in-flight
     // bound proves those chunks are awaited one at a time, which is what gives
     // the daemon a turn between them.
+    // 読み込み回数はジャーナルが今もチャンク単位で読まれていることを証明し、同時実行数の上限は、それらのチャンクが
+    // 1 つずつ await されている（＝デーモンにチャンク間でターンが回る）ことを証明する。
     let inFlight = 0;
     let maxInFlight = 0;
     const readSpy = vi
@@ -504,6 +531,8 @@ describe('channel events journal', async () => {
       expect(events.length).toBeGreaterThan(0);
       // Concurrent reads would also scale with the bytes while starving the
       // daemon of the turns between chunks the window's yield relies on.
+      // 並行読み込みでもバイト数に応じて回数は増えるが、窓の譲り（yield）が前提とするチャンク間のターンを
+      // デーモンから奪ってしまう。
       expect(maxInFlight).toBeLessThanOrEqual(1);
       return readSpy.mock.calls.length;
     };
@@ -520,6 +549,10 @@ describe('channel events journal', async () => {
   it('keeps every complete record when the window starts on a line boundary', async () => {
     // 300 records of exactly 1 KiB, so the 256 KiB window starts exactly at
     // record 44: the first line it reads is complete and must not be dropped.
+    // ちょうど 1 KiB のレコードが 300 件あるので、256 KiB の窓はちょうどレコード 44 の先頭から始まる: 窓が最初に読む
+    // 行は完全な行なので、捨ててはならない。
+    // 【補足】通常、窓の先頭は行の途中から始まるため最初の行（断片）を捨てる。窓の開始位置が行の境界と一致した場合に、
+    // 完全な行まで誤って捨てる off-by-one バグを防ぐテスト（256 件 = 44〜299 番が返るはず）。
     const at = new Date(2026, 0, 1).toISOString();
     const lines = Array.from({ length: 300 }, (_, index) => {
       const shape = {
@@ -552,6 +585,7 @@ describe('channel events journal', async () => {
     expect(events.at(-1)?.number).toBe(299);
   });
 
+  // 【補足】日時として解釈できない at を持つレコードは、絞り込みなしなら表示されるが、since 指定時には除外されることを検証。
   it('shows an undated record unfiltered but not under a since bound', async () => {
     appendChannelEvent('bot', cwd, {
       at: 'not-a-date',
@@ -577,6 +611,8 @@ describe('channel events journal', async () => {
     expect(bounded.events[0]?.at).not.toBe('not-a-date');
   });
 
+  // 【補足】ジャーナルファイルが権限不足で読めない場合は、空の結果を返して隠すのではなく例外で失敗することを検証。
+  // finally で権限を戻すのは、afterEach の rmSync による後片付けを確実に成功させるため。
   it('fails loudly when a journal file cannot be read', async () => {
     append(1);
     const path = channelEventFilePath('bot', cwd);
@@ -590,6 +626,7 @@ describe('channel events journal', async () => {
     }
   });
 
+  // 【補足】ディレクトリが読めない場合も同様に例外で失敗することを検証。
   it('fails loudly when the journal directory cannot be read', async () => {
     append(1);
     const dir = channelEventScopeDir(cwd);
@@ -601,6 +638,8 @@ describe('channel events journal', async () => {
     }
   });
 
+  // 【補足】チャネルを明示的に指定した場合は、他に 32 個以上の新しいチャネルファイルがあっても（ファイル数上限に
+  // 押し出されずに）指定チャネルが読まれることを検証。
   it('keeps an explicitly requested Channel reachable past the file cap', async () => {
     appendChannelEvent('requested', cwd, {
       at: new Date(2026, 0, 1, 0, 0, 0).toISOString(),
@@ -624,6 +663,7 @@ describe('channel events journal', async () => {
     expect(events[0]?.channel).toBe('requested');
   });
 
+  // 【補足】長い（100 文字の）チャネル名も切り詰めずに記録され、その名前で絞り込めることを検証。
   it('preserves a full legal Channel name for display and filtering', async () => {
     const longName = 'c'.repeat(100);
     appendChannelEvent(longName, cwd, { type: 'poll', outcome: 'ok' });
@@ -640,6 +680,8 @@ describe('channel events journal', async () => {
     expect(filtered.events).toHaveLength(1);
   });
 
+  // 【補足】長い共通接頭辞を持つ 2 つの名前が、ファイル名生成時に（接頭辞だけで切られて）同じファイルにならず、
+  // 区別されることを検証。ファイル名にはハッシュが含まれる。
   it('keeps names that share a long prefix distinguishable', async () => {
     const prefix = 'd'.repeat(90);
     appendChannelEvent(`${prefix}-alpha`, cwd, { type: 'poll', outcome: 'ok' });
@@ -654,6 +696,8 @@ describe('channel events journal', async () => {
     expect(events[0]?.channel).toBe(`${prefix}-alpha`);
   });
 
+  // 【補足】ファイルが 1 MiB の上限に達していると、次の追記の前に `.1` へローテーションし、新しい記録は
+  // 新ファイルに入ることを検証（旧ファイル側に poll の記録は無い）。
   it('rotates once the journal reaches its size cap', async () => {
     const path = channelEventFilePath('bot', cwd);
     mkdirSync(dirname(path), { recursive: true });
@@ -668,6 +712,7 @@ describe('channel events journal', async () => {
     expect(readFileSync(`${path}.1`, 'utf-8')).not.toContain('"type":"poll"');
   });
 
+  // 【補足】JSON として壊れた行や必須フィールドが欠けた行は無視し、読み出し全体は失敗させないことを検証。
   it('drops corrupt lines instead of failing the whole read', async () => {
     append(1);
     const path = channelEventFilePath('bot', cwd);
@@ -682,11 +727,14 @@ describe('channel events journal', async () => {
     expect(events).toHaveLength(1);
   });
 
+  // 【補足】書き込み失敗は例外を投げず、stderr に 1 行出すだけで握りつぶすことを検証。診断用ジャーナルの失敗で
+  // メッセージ処理本体（ChannelBase）を止めないため。
   it('swallows a write failure into one stderr line', async () => {
     const stderr = vi
       .spyOn(process.stderr, 'write')
       .mockImplementation(() => true);
     // A file where the scope directory belongs makes mkdir fail.
+    // スコープディレクトリがあるべき場所にファイルを置くと、mkdir が失敗する。
     mkdirSync(dirname(channelEventScopeDir(cwd)), { recursive: true });
     writeFileSync(channelEventScopeDir(cwd), 'blocked');
 
@@ -699,6 +747,8 @@ describe('channel events journal', async () => {
     stderr.mockRestore();
   });
 
+  // 【補足】必須フィールド欠落や未知の type は undefined（不採用）にし、detail はプリミティブ値だけ残して
+  // ネストしたオブジェクトは捨てることを検証。
   it('rejects records missing required fields or carrying unknown types', async () => {
     expect(normalizeChannelEventRecord({})).toBeUndefined();
     expect(

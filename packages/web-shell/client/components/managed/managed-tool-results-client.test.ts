@@ -14,7 +14,6 @@ import type { ManagedArtifactSave } from './managed-tool-result-types';
 
 // 【補足】206 Partial Content の応答を作るヘルパー。既定では成果物の sha256 を ETag に、
 // 'bytes 1-3/5'（5 バイト中の 1〜3 バイト目）を Content-Range に設定する。headers で個別に上書きできる。
-
 function rangeResponse(text: string, headers: HeadersInit = {}) {
   return new Response(text, {
     status: 206,

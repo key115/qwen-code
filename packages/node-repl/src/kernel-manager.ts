@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: JavaScript カーネル（src/runtime/kernel.mjs）を子プロセスとして起動・監視し、
+// セル（1 回の js ツール呼び出し）の実行、キャンセル/タイムアウト、リセット、破棄を管理する。
+// - 呼び出し元: mcp-server.ts の createNodeReplMcpServer()（exec / reset / addModuleRoot / dispose）。
+// - セルのソース変換: cell-transform.ts の prepareNodeReplCell()（バインディングの引き継ぎ用に書き換える）。
+// - 通信: protocol.ts の encodeFrame / FrameDecoder。子プロセスの fd 3 がカーネル→ホスト、
+//   fd 4 がホスト→カーネルのプロトコル用パイプ。stdout/stderr は生の出力として収集する。
+// 【補足】重要な概念:
+// - generation（世代）: カーネルを作り直すたびに増える番号。古い世代からのフレームや結果を無視するのに使う。
+// - bindingKinds: 前のセルまでに確定したトップレベル変数名と宣言種別。次のセルに引き継ぐ。
+// - operationChain: exec/reset/addModuleRoot を 1 本の Promise チェーンに直列化し、同時実行を防ぐ。
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -28,6 +38,8 @@ const debugLogger = createDebugLogger('NODE_REPL');
 const IS_WINDOWS = os.platform() === 'win32';
 const WINDOWS_TASKKILL = `${process.env['SystemRoot'] || 'C:\\Windows'}\\System32\\taskkill.exe`;
 
+// 【補足】各種タイムアウトと、カーネルから受け取る生データの上限（ホストのメモリ保護用）。
+// MAX_TIMER_DELAY_MS は setTimeout が扱える最大値（2^31-1 ms ≒ 24.8 日）。これを超えると即時発火してしまう。
 const READY_TIMEOUT_MS = 15_000;
 const ADD_ROOT_TIMEOUT_MS = 10_000;
 const CANCEL_GRACE_MS = 5_000;
@@ -40,9 +52,14 @@ const MAX_RAW_IMAGE_CHARS = 128 * 1024 * 1024;
 // A real image MIME type is a few dozen chars; bound it so a malformed or
 // forged frame cannot carry an unbounded string that bypasses the image byte
 // budget and is later interpolated into (and tokenized within) a notice.
+// 実際の画像 MIME タイプは数十文字程度。不正または偽造されたフレームが、画像のバイト予算を
+// すり抜け、後で通知文に埋め込まれて（トークン数計算の対象にもなる）無制限長の文字列を
+// 運べないよう上限を設ける。
 const MAX_IMAGE_MIME_CHARS = 255;
 const CONSOLE_LEVELS = new Set(['log', 'info', 'warn', 'error', 'debug']);
 
+// 【補足】セル実行中に収集される出力イベント。kind: write=nodeRepl.write()、console=console.*、
+// stdout/stderr=子プロセスの標準出力/標準エラーへの直接書き込み。
 export interface NodeReplTextEvent {
   type: 'text';
   kind: 'write' | 'console' | 'stdout' | 'stderr';
@@ -59,6 +76,7 @@ export interface NodeReplImageEvent {
 
 export type NodeReplOutputEvent = NodeReplTextEvent | NodeReplImageEvent;
 
+// 【補足】実行ステータス。crashed はカーネルプロセスの異常終了やプロトコル違反（ホスト側で判定）。
 export type NodeReplExecStatus =
   | 'ok'
   | 'error'
@@ -66,6 +84,8 @@ export type NodeReplExecStatus =
   | 'timeout'
   | 'crashed';
 
+// 【補足】exec() の戻り値。output-adapter.ts の convertOutcomeToMcpResult() で MCP 結果に変換される。
+// stats.kernelReplaced はカーネルが作り直された（＝全バインディングが失われた）ことを示す。
 export interface NodeReplExecOutcome {
   status: NodeReplExecStatus;
   events: NodeReplOutputEvent[];
@@ -104,6 +124,8 @@ export interface KernelManagerOptions {
   readableRoots: string[];
 }
 
+// 【補足】実行中セルの状態。出力イベントの蓄積、上限管理のカウンタ、このセルで宣言が許可された
+// バインディング（allowedBindingKinds）、終端結果を受け取る settle 関数を持つ。
 interface InflightExec {
   execId: string;
   generation: number;
@@ -125,6 +147,8 @@ interface InflightExec {
   ) => void;
 }
 
+// 【補足】起動中カーネルプロセスへのハンドル。toKernel は fd 4（ホスト→カーネル）。
+// stdout/stderr 用の StringDecoder はチャンク境界で UTF-8 文字が割れないようにするため。
 interface KernelHandle {
   child: ChildProcess;
   pid: number;
@@ -140,9 +164,12 @@ interface PendingReady {
   reject: (error: Error) => void;
 }
 
+// 【補足】カーネルスクリプト runtime/kernel.mjs の絶対パスを返す。
 function resolveKernelPath(): string {
   // Both dev (src/runtime) and built (dist/runtime) layouts put the kernel
   // beside this module; build.mjs is responsible for the dist copy.
+  // 開発時（src/runtime）とビルド後（dist/runtime）のどちらの配置でも、カーネルはこのモジュールの
+  // 隣にある。dist へのコピーは build.mjs が担当する。
   const candidate = new URL('./runtime/kernel.mjs', import.meta.url);
   const filePath = fileURLToPath(candidate);
   if (fs.existsSync(filePath)) return filePath;
@@ -151,6 +178,7 @@ function resolveKernelPath(): string {
   );
 }
 
+// 【補足】任意の値からエラーメッセージを安全に取り出す（getter が例外を投げるような異常値にも耐える）。
 function safeErrorMessage(error: unknown): string {
   try {
     if (error && typeof error === 'object') {
@@ -163,10 +191,13 @@ function safeErrorMessage(error: unknown): string {
   }
 }
 
+// 【補足】カーネルには親プロセスの環境変数をそのまま引き継ぐ（Windows では PATH/Path の表記揺れを正規化）。
 function createKernelEnv(): NodeJS.ProcessEnv {
   return normalizePathEnvForWindows({ ...process.env });
 }
 
+// 【補足】カーネルは遅延起動（最初の exec 時に ensureKernel() で起動）。
+// 公開メソッド exec/reset/addModuleRoot は operationChain に連結して順番に実行される。
 export class NodeReplKernelManager {
   private kernel: KernelHandle | null = null;
   private generation = 0;
@@ -184,6 +215,8 @@ export class NodeReplKernelManager {
     { resolve: () => void; reject: (error: Error) => void }
   >();
 
+  // 【補足】`private readonly options` はコンストラクタ引数をそのままフィールドにする TypeScript の
+  // パラメータプロパティ構文。readableRoots は cwd を含め realpath で正規化・重複除去しておく。
   constructor(private readonly options: KernelManagerOptions) {
     this.moduleRoots = [];
     this.readableRoots = [
@@ -219,6 +252,8 @@ export class NodeReplKernelManager {
     return this.disposed;
   }
 
+  // 【補足】前の操作が終わってから execInner を実行する。operationChain 側は catch で握りつぶし、
+  // 1 つの操作の失敗が後続の操作を巻き込まないようにする（呼び出し元には run 経由で失敗が伝わる）。
   async exec(request: NodeReplExecRequest): Promise<NodeReplExecOutcome> {
     this.assertNotDisposed();
     const run = this.operationChain.then(() => this.execInner(request));
@@ -233,6 +268,8 @@ export class NodeReplKernelManager {
     return run;
   }
 
+  // 【補足】bare import の解決に使う node_modules ルートを追加する。セキュリティポリシーで検証し、
+  // カーネル起動中なら addModuleRoot フレームで即時に通知する（未起動なら次回 init に含まれる）。
   async addModuleRoot(
     rawPath: string,
   ): Promise<{ path: string; added: boolean }> {
@@ -243,6 +280,8 @@ export class NodeReplKernelManager {
       this.assertNotDisposed();
       // Re-validate inside the serialized chain: the canonical target may have
       // been swapped while earlier queued work drained (TOCTOU).
+      // 直列化されたチェーンの中で再検証する: 先に積まれた処理を待つ間に、正規化後の実体
+      // （シンボリックリンクの先など）がすり替えられている可能性があるため（TOCTOU: 検査時と使用時の競合）。
       const current = this.options.policy.validateModuleRoot(rawPath);
       if (current !== canonical) {
         throw new Error(
@@ -267,6 +306,8 @@ export class NodeReplKernelManager {
     return run;
   }
 
+  // 【補足】破棄（冪等）。実行中セルを cancelled で決着させ、待機中の要求を reject し、
+  // カーネルを停止して一時ディレクトリを削除する。operationChain を待たずに即座に開始する。
   dispose(): Promise<void> {
     if (this.disposal) return this.disposal;
     this.disposed = true;
@@ -291,6 +332,12 @@ export class NodeReplKernelManager {
     return this.disposal;
   }
 
+  // 【補足】セル実行の本体。手順:
+  // 1. 破棄済み/中断済みなら即座に結果を返す
+  // 2. cell-transform でソースを変換（前セルのバインディングを引き継ぐ形に）
+  // 3. カーネルを確保（必要なら起動）し、exec フレームを組み立てる
+  // 4. タイムアウトと AbortSignal を監視しつつ exec フレームを送信し、終端結果（settled）を待つ
+  // 5. ok/error ならカーネルが報告したバインディングを確定し、NodeReplExecOutcome を組み立てる
   private async execInner(
     request: NodeReplExecRequest,
   ): Promise<NodeReplExecOutcome> {
@@ -404,12 +451,16 @@ export class NodeReplKernelManager {
     let stopStarted = false;
     let requestedStopStatus: 'timeout' | 'cancelled' | null = null;
     let cancelTimeout: NodeJS.Timeout | undefined;
+    // 【補足】タイムアウト/キャンセル時の停止処理。まずカーネルに cancel フレームを送り、
+    // CANCEL_GRACE_MS（5 秒）以内に終端結果が来なければカーネルごと作り直す（全バインディング喪失）。
     const stop = (status: 'timeout' | 'cancelled', message: string) => {
       if (stopStarted || inflight.settled) return;
       stopStarted = true;
       requestedStopStatus = status;
       // Native cancellation barriers and a blocked kernel event loop cannot
       // enforce their own deadline. Only the host can bound this wait.
+      // ネイティブ処理のキャンセル待ちや、ブロックしたカーネルのイベントループは、自分で期限を
+      // 守ることができない。この待ち時間に上限を設けられるのはホストだけ。
       cancelTimeout = setTimeout(() => {
         if (inflight.settled || this.kernel !== handle) return;
         void this.invalidateKernel(status)
@@ -455,6 +506,9 @@ export class NodeReplKernelManager {
       // Even when cancellation wins this narrow race, send the cell after its
       // cancel frame so the kernel can settle the pending ID without executing
       // the source. Otherwise the host would wait forever for a terminal frame.
+      // この狭い競合でキャンセルが先に起きた場合でも、セルは cancel フレームの後に送る。
+      // そうすればカーネルはソースを実行せずに保留中の ID を決着させられる。送らなければ、
+      // ホストは終端フレームを永遠に待つことになる。
       handle.toKernel.write(execFrame);
     } catch (error) {
       clearTimeout(timeout);
@@ -478,8 +532,12 @@ export class NodeReplKernelManager {
     if (this.inflight === inflight) this.inflight = null;
     // Flush any partial multi-byte sequence still held by the raw stream
     // decoders so it cannot leak a replacement char into the next cell.
+    // 生ストリームのデコーダに残っているマルチバイト文字の断片を捨て、次のセルに
+    // 置換文字（U+FFFD）が漏れ出さないようにする。
     this.flushRawStreamDecoders();
 
+    // 【補足】`'hostStatus' in terminal` で、ホスト側で決めた結果（強制終了など）かカーネルからの
+    // ExecResultMessage かを判別する（in 演算子による型の絞り込み）。
     if ('hostStatus' in terminal) {
       return this.outcomeFromInflight(
         inflight,
@@ -507,6 +565,8 @@ export class NodeReplKernelManager {
       );
     }
 
+    // 【補足】ok/error のときだけバインディングを更新する（error でも途中まで完了した宣言は残る）。
+    // cancelled/timeout では更新せず、セル開始時のバインディングを維持する。
     if (terminal.status === 'ok' || terminal.status === 'error') {
       this.bindingKinds.clear();
       for (const name of terminal.bindingNames) {
@@ -544,6 +604,7 @@ export class NodeReplKernelManager {
     return this.outcomeFromInflight(inflight, status, startedAt, error, false);
   }
 
+  // 【補足】リセット: バインディングを捨て、世代を進め、カーネルを停止する。次の exec で新カーネルが起動する。
   private async resetInner(): Promise<void> {
     this.assertNotDisposed();
     this.bindingKinds.clear();
@@ -556,6 +617,12 @@ export class NodeReplKernelManager {
     debugLogger.debug(`[node-repl] reset (generation=${this.generation})`);
   }
 
+  // 【補足】カーネルが無ければ起動する。手順:
+  // 1. セッション用一時ディレクトリを作成（初回のみ）
+  // 2. node を子プロセスとして起動（vm モジュール等の実験的機能を有効化。POSIX では detached にして
+  //    独立したプロセスグループにし、後でグループごと kill できるようにする）
+  // 3. fd 3 を FrameDecoder で読み、stdout/stderr を生出力として収集し、exit/error を監視
+  // 4. init フレームを送り、ready フレームを READY_TIMEOUT_MS（15 秒）まで待つ。失敗したら停止して例外
   private async ensureKernel(): Promise<void> {
     this.assertNotDisposed();
     if (this.kernel) return;
@@ -674,6 +741,9 @@ export class NodeReplKernelManager {
     }
   }
 
+  // 【補足】カーネルからのフレームを種類ごとに検証して処理する。現在のカーネル以外（古い世代）からの
+  // フレームは無視。形式が不正なフレームはプロトコルエラーとしてカーネルを作り直す
+  // （カーネル内のユーザーコードは信頼できないため、ホスト側で厳密に検証している）。
   private handleFrame(handle: KernelHandle, frame: unknown): void {
     if (this.kernel !== handle) return;
     const message = frame as Partial<KernelToHostMessage>;
@@ -769,6 +839,8 @@ export class NodeReplKernelManager {
     }
   }
 
+  // 【補足】execResult の検証。execId が実行中セルと一致しなければ「古いフレーム」として数えるだけ。
+  // bindingNames はこのセルで許可された名前のみ・重複なし・ok なら全件そろっていることを確認する。
   private handleExecResult(
     handle: KernelHandle,
     message: ExecResultMessage,
@@ -825,6 +897,8 @@ export class NodeReplKernelManager {
     inflight.settle(message);
   }
 
+  // 【補足】テキスト出力の蓄積。イベント数とバイト数の上限を超えた分は捨て、rawTextTruncated を立てる。
+  // バイト単位で切る場合は StringDecoder を通し、途中で割れた UTF-8 文字を出さないようにする。
   private collectText(
     execId: string,
     kind: NodeReplTextEvent['kind'],
@@ -863,6 +937,7 @@ export class NodeReplKernelManager {
     });
   }
 
+  // 【補足】画像出力の蓄積。枚数（64 枚）と base64 文字数合計の上限を超えた分は imagesDropped に数えて捨てる。
   private collectImage(
     execId: string,
     data: string,
@@ -895,6 +970,11 @@ export class NodeReplKernelManager {
    * Discards any partial multi-byte sequence buffered by the raw stdout/stderr
    * decoders. Called when an exec settles so a truncated sequence from one cell
    * cannot surface as a replacement character at the start of the next.
+   *
+   * 日本語
+   * 生の stdout/stderr デコーダにバッファされている、途中までのマルチバイト文字を破棄する。
+   * exec の決着時に呼ばれ、あるセルで途切れた文字が次のセルの先頭で置換文字として
+   * 現れないようにする。
    */
   private flushRawStreamDecoders(): void {
     const handle = this.kernel;
@@ -911,14 +991,19 @@ export class NodeReplKernelManager {
     if (this.kernel !== handle || !this.inflight) return;
     // Decode via a per-stream StringDecoder so a multi-byte UTF-8 sequence
     // split across pipe chunks is not corrupted into U+FFFD.
+    // ストリームごとの StringDecoder でデコードし、パイプのチャンク境界で分割された
+    // マルチバイト UTF-8 文字が U+FFFD（置換文字）に化けないようにする。
     const decoder =
       kind === 'stdout' ? handle.stdoutDecoder : handle.stderrDecoder;
     const text = decoder.write(chunk);
     if (text.length === 0) return;
     // `level` is for console levels only; raw pipes have none.
+    // `level` は console のレベル専用で、生のパイプ出力には無い。
     this.collectText(this.inflight.execId, kind, text);
   }
 
+  // 【補足】起動中のカーネルに addModuleRoot を送り、結果フレームを最大 10 秒待つ。
+  // 失敗やタイムアウトはカーネルの状態が不明になるため、カーネルを作り直してから例外を投げる。
   private async sendAddRoot(root: NodeReplModuleRoot): Promise<void> {
     const handle = this.kernel;
     if (!handle) return;
@@ -949,6 +1034,8 @@ export class NodeReplKernelManager {
     }
   }
 
+  // 【補足】プロトコル異常（不正フレーム、パイプエラー、fatal など）はカーネルを作り直し、
+  // 実行中セルを crashed で決着させる。
   private handleProtocolError(handle: KernelHandle, error: Error): void {
     if (this.kernel !== handle) return;
     debugLogger.warn(`[node-repl] protocol error: ${error.message}`);
@@ -968,6 +1055,8 @@ export class NodeReplKernelManager {
     this.handleProtocolError(handle, error);
   }
 
+  // 【補足】カーネルプロセスの予期しない終了。現在のカーネルであれば状態を破棄して世代を進め、
+  // 待機中の要求を reject、実行中セルを crashed で決着させる。
   private handleChildExit(
     handle: KernelHandle,
     code: number | null,
@@ -986,6 +1075,7 @@ export class NodeReplKernelManager {
     debugLogger.warn('[node-repl] kernel exited unexpectedly');
   }
 
+  // 【補足】現在のカーネルを無効化する（世代を進め、バインディングを捨て、プロセスを停止）。
   private async invalidateKernel(reason: NodeReplExecStatus): Promise<void> {
     const handle = this.kernel;
     if (!handle) return;
@@ -999,6 +1089,11 @@ export class NodeReplKernelManager {
     await this.terminateHandle(handle);
   }
 
+  // 【補足】カーネルの段階的な停止:
+  // 1. shutdown フレームを送り入力パイプを閉じる → 2.5 秒待つ
+  // 2. 終わらなければプロセスツリーに SIGTERM → 0.5 秒待つ
+  // 3. それでも終わらなければ SIGKILL（hardKill）→ 2.5 秒待つ
+  // 正常終了した場合も（POSIX では）残ったプロセスグループを掃除する。
   private async terminateHandle(handle: KernelHandle): Promise<void> {
     const running =
       handle.child.exitCode === null && handle.child.signalCode === null;
@@ -1007,9 +1102,13 @@ export class NodeReplKernelManager {
       // The kernel's pending read on this pipe keeps its process.exit()
       // from completing until the pipe reaches EOF; without it every
       // shutdown waits out the grace period and ends in a signal.
+      // カーネルはこのパイプで読み取り待ちをしているため、パイプが EOF になるまで
+      // process.exit() が完了しない。これが無いと、毎回の停止が猶予時間いっぱい待たされた末に
+      // シグナルで終わることになる。
       handle.toKernel.end();
     } catch {
       // The hard stop below remains authoritative.
+      // 下の強制停止が最終的な手段として確実に働く。
     }
     let exited = await this.waitForExit(handle.child, TERMINATE_GRACE_MS);
     let hardKill = false;
@@ -1026,6 +1125,10 @@ export class NodeReplKernelManager {
       // that exits before the hard stop, whether on its own or on SIGTERM
       // they ignored. They are still in its process group, which keeps its
       // ID while any of them lives, so stop them as the hard stop would.
+      // セッションが detach せずに起動したプロセスは、強制停止の前に（自発的に、あるいは
+      // 自分は無視した SIGTERM で）終了したカーネルより長生きする。それらはまだカーネルの
+      // プロセスグループに属しており、メンバーが生きている限りグループ ID は維持されるので、
+      // 強制停止と同じようにそれらも停止する。
       hardKill = await this.stopLeftoverProcessGroup(handle.pid);
     }
     debugLogger.debug(
@@ -1033,6 +1136,9 @@ export class NodeReplKernelManager {
     );
   }
 
+  // 【補足】プロセスグループ全体に SIGTERM を送り、最大 0.5 秒（50ms 間隔）生存確認し、残っていれば SIGKILL。
+  // `process.kill(-pgid, ...)` の負の pid は「プロセスグループ宛て」、シグナル 0 は存在確認のみ（POSIX の慣例）。
+  // 戻り値は SIGKILL を送ったかどうか。
   private async stopLeftoverProcessGroup(pgid: number): Promise<boolean> {
     const signalGroup = (signal: NodeJS.Signals | 0): boolean => {
       try {
@@ -1050,6 +1156,8 @@ export class NodeReplKernelManager {
     return signalGroup('SIGKILL');
   }
 
+  // 【補足】カーネルとその子孫プロセスにシグナルを送る。Windows では taskkill /T（ツリー全体）、
+  // /F（強制）を使い、失敗したら child.kill() にフォールバック。POSIX ではプロセスグループ宛てに送る。
   private signalProcessTree(handle: KernelHandle, hard: boolean): void {
     if (IS_WINDOWS) {
       const fallback = () => {
@@ -1057,6 +1165,7 @@ export class NodeReplKernelManager {
           handle.child.kill(hard ? 'SIGKILL' : 'SIGTERM');
         } catch {
           // Already gone.
+          // すでに終了している。
         }
       };
       const args = ['/pid', String(handle.pid), '/T', ...(hard ? ['/F'] : [])];
@@ -1097,10 +1206,12 @@ export class NodeReplKernelManager {
         handle.child.kill(hard ? 'SIGKILL' : 'SIGTERM');
       } catch {
         // Already gone.
+        // すでに終了している。
       }
     }
   }
 
+  // 【補足】子プロセスの終了を最大 timeoutMs 待つ。終了したら true、時間切れなら false。
   private waitForExit(
     child: ChildProcess,
     timeoutMs: number,
@@ -1162,6 +1273,7 @@ export class NodeReplKernelManager {
     );
   }
 
+  // 【補足】実行中セルの蓄積内容から NodeReplExecOutcome を組み立てる（イベント配列はコピーして返す）。
   private outcomeFromInflight(
     inflight: InflightExec | undefined,
     status: NodeReplExecStatus,

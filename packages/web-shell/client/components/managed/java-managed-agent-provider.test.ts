@@ -13,6 +13,19 @@ import {
   diagnosticTrace,
 } from './managed-diagnostics.test-fixtures';
 
+// 【補足】このファイルの役割: createJavaManagedAgentProvider()（java-managed-agent-provider.ts）の総合テスト。
+// このプロバイダーは Web Shell の UI（use-managed-*.ts のフック群、ManagedSessionsPage.tsx など）が使う
+// ManagedAgentProvider インターフェースを、Java 製マネージドエージェントサーバーの WebShell 用 HTTP ルート
+// （/api/agent/web-shell/v1/...）と公開 API（/v1/agents/...）に対応付ける変換層である。
+// 各テストは fetch を vi.fn<typeof fetch>() で差し替え、主に次を検証する:
+//   - 呼び出すルート URL・HTTP メソッド・本文（sessionId / requestId / idempotencyKey など）
+//   - 認証ヘッダー（getHeaders）・Cookie（credentials: 'include'）・中断シグナル（AbortSignal）の受け渡し
+//   - サーバー応答の検証（別セッション・別操作の応答は 'identity mismatch' で拒否）
+//   - Java 側のセッション状態から UI 用の能力フラグ（canSend / canCancel など）への射影（projection）
+//   - SSE（Server-Sent Events）ストリームのイベント変換、承認・質問への回答の非同期操作の追跡
+// 各機能（sideQueries, diagnostics, mcpManagement 等）は任意機能のため、`provider.xxx!` の非 null アサーションで呼んでいる。
+
+// 【補足】任意の値を 200 OK の JSON 応答（Response）にするヘルパー。fetch モックの戻り値に使う。
 function jsonResponse(value: unknown): Response {
   return new Response(JSON.stringify(value), {
     status: 200,
@@ -21,6 +34,11 @@ function jsonResponse(value: unknown): Response {
 }
 
 describe('createJavaManagedAgentProvider', () => {
+  // 【補足】サイドクエリ（会話本体とは別に投げる補助質問。/btw など）の 6 操作
+  // （context / create / list / get / stream / cancel）が、それぞれ session-side-queries/<操作> ルートへ送られることを検証する。
+  // stream は SSE の snapshot フレームを返し、afterRevision: 1 を指定すると resultRevision が 1 以下の
+  // 古いスナップショット（running）は捨てられ、それより新しい完全なスナップショットだけが届く（再開時の重複防止）。
+  // create には呼び出し側の冪等キーがそのまま付き、全リクエストに同じ中断シグナルが渡ることも確認する。
   it('uses the private product side-query routes and resumes full snapshots by revision', async () => {
     const running = {
       ...sideQuery,
@@ -92,6 +110,10 @@ describe('createJavaManagedAgentProvider', () => {
     ).toBe(true);
   });
 
+  // 【補足】診断情報（コンテキスト使用量・統計・リソース・エージェントトレース）が、それぞれ
+  // <ルート>/query へ読み取り専用（passive: 状態を変えない）で問い合わせられること、トレースにはページング用の
+  // cursor / limit が付くこと、別セッション（foreign）の応答は 'identity mismatch' で拒否されることを検証する。
+  // 最後に、closed（終了済み）セッションでも capabilities.diagnostics は true のまま、canSend は false になることを確認する。
   it('reads diagnostics through passive product routes and rejects foreign snapshots', async () => {
     const fetchImpl = vi
       .fn<typeof fetch>()
@@ -161,6 +183,8 @@ describe('createJavaManagedAgentProvider', () => {
     expect(summary.capabilities.canSend).toBe(false);
   });
 
+  // 【補足】サーバーが capabilities.clientFiles を true と広告（advertise）した場合だけ、
+  // UI 側の clientFiles 能力（クライアントからのファイル参照機能）が true になることを検証する。
   it('projects the client files capability only when the server advertises it', async () => {
     const fetchImpl = vi.fn<typeof fetch>();
     const provider = createJavaManagedAgentProvider({
@@ -183,6 +207,10 @@ describe('createJavaManagedAgentProvider', () => {
     }
   });
 
+  // 【補足】コンテキスト圧縮（会話履歴を要約してトークンを節約する操作）の送信が sessions/compress へ、
+  // 状態照会が operations/query へ送られることを検証する。送信には期待する圧縮リビジョン
+  // （expectedCompactionRevision: 楽観的排他制御の版番号）と冪等キーが付く。
+  // 応答の operationId や sessionId が要求と違えば 'identity mismatch' で拒否する。
   it('submits and reads a compression operation through the product routes', async () => {
     const operation = {
       operationId: 'compression-1',
@@ -258,6 +286,10 @@ describe('createJavaManagedAgentProvider', () => {
     ).rejects.toThrow('identity mismatch');
   });
 
+  // 【補足】セッション要約の compactionRevision と実行中の圧縮操作 ID が UI 用要約に写されること、
+  // 圧縮操作が進行中の間は canSend が false になり、新しいターン（Turn: 1 回のユーザー入力〜応答の単位）が
+  // 圧縮と競合（race）しないことを検証する。compactionRevision が無い応答では 0 とみなされること、
+  // contextCompression 機能はオプション指定なしでも常に提供されることも確認する。
   it('projects compression revision and remote operation without allowing a Turn to race it', async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
       jsonResponse({
@@ -299,6 +331,9 @@ describe('createJavaManagedAgentProvider', () => {
     ).toBeDefined();
   });
 
+  // 【補足】回復がブロックされたターン（recovery_blocked）を持つセッションは phase 'failed'・canSend false となり、
+  // 失敗コードが failure.code に入ることを検証する。キャンセル可否はサーバーの recovery.actions.cancel に従い、
+  // recovery 情報が無い（undefined）場合は従来どおりキャンセル可能として扱う（cancel !== false）。
   it.each([undefined, true, false])(
     'keeps a recovery-blocked Turn parked with server cancel permission %s',
     async (cancel) => {
@@ -343,6 +378,8 @@ describe('createJavaManagedAgentProvider', () => {
     },
   );
 
+  // 【補足】名前変更（rename）能力は、ターン実行中（canSend false）かどうかとは無関係に、
+  // サーバーが capabilities.rename を true と広告した場合だけ有効になることを検証する。
   it.each([true, false, undefined])(
     'uses the advertised rename capability %s independently of a running Turn',
     async (rename) => {
@@ -366,6 +403,9 @@ describe('createJavaManagedAgentProvider', () => {
     },
   );
 
+  // 【補足】名前変更の結果として、要求した名前ではなくサーバーが確定・保存した名前（Stored name）を返すこと
+  // （replayed: true は冪等キーによる再送で前回の結果が返された印）、および応答が別セッションのものだったり
+  // title を欠いていたりすると 'rename response is invalid' で拒否することを検証する。
   it('returns the confirmed rename and rejects a different Session or missing title', async () => {
     const fetchImpl = vi
       .fn<typeof fetch>()
@@ -395,6 +435,8 @@ describe('createJavaManagedAgentProvider', () => {
     ).rejects.toThrow('rename response is invalid');
   });
 
+  // 【補足】ツール実行の詳細（入力・出力）を tool-details/get から取得し、空文字の出力も
+  // 欠落扱いにせずそのまま返すこと、テナント/操作者ヘッダーと中断シグナルが付くことを検証する。
   it('reads tool details through the authenticated WebShell route and preserves empty output', async () => {
     const details = {
       input: { command: 'true' },
@@ -436,6 +478,8 @@ describe('createJavaManagedAgentProvider', () => {
     expect(new Headers(request?.headers).get('X-Qwen-Actor-Id')).toBe('actor');
   });
 
+  // 【補足】選択中セッションで使えるスキル一覧を session-skills/query へ POST で取得し、
+  // 認証ヘッダー・Cookie・中断シグナルが付くことを検証する。
   it('reads the selected Session Skill catalog with authenticated cancellable requests', async () => {
     const catalog = {
       skills: [{ name: 'review', description: 'Published review.' }],
@@ -467,6 +511,8 @@ describe('createJavaManagedAgentProvider', () => {
     );
     expect(JSON.parse(String(init?.body))).toEqual({ sessionId: 'session-a' });
   });
+  // 【補足】選択中セッションの MCP（Model Context Protocol）サーバー一覧を session-mcp/query から取得することを、
+  // スキル一覧と同じ観点で検証する。
   it('reads the selected Session MCP catalog with authenticated cancellable requests', async () => {
     const catalog = {
       object: 'agent.mcp_catalog',
@@ -501,6 +547,10 @@ describe('createJavaManagedAgentProvider', () => {
     expect(JSON.parse(String(init?.body))).toEqual({ sessionId: 'session-a' });
   });
 
+  // 【補足】ワークスペース登録（ローカルノード上のディレクトリをワークスペースとして登録する機能）について、
+  // create が呼び出し側の冪等キーと新しい requestId を送ること、query / create の応答の operationId や
+  // 操作種別（workspace_create 以外）が違えば拒否すること、checkDirectory の応答の nodeId が違えば拒否することを検証する。
+  // enableWorkspaceBinding を指定しないプロバイダーでは workspaceBinding 自体が undefined（機能無効）になる。
   it('preserves Workspace registration keys and validates directory and operation identities', async () => {
     const operation = {
       operationId: 'registration-a',
@@ -568,6 +618,10 @@ describe('createJavaManagedAgentProvider', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】承認モード（default / auto-edit / yolo など。ツール実行前にユーザー確認を求めるかどうか）の
+  // 選択肢照会が session-approval/query、変更が session-approval/change へ送られ、変更時は呼び出し側の
+  // requestId と冪等キーをそのまま使うことを検証する。応答に混じった内部フィールド（privateRoute）は
+  // UI へ返す値から取り除かれる。approvalChange はオプション無しのプロバイダーでも常に提供される。
   it('uses the WebShell approval contract and preserves the exact request id and idempotency key', async () => {
     const selection = {
       approvalMode: 'default',
@@ -626,6 +680,9 @@ describe('createJavaManagedAgentProvider', () => {
     ).toBeDefined();
   });
 
+  // 【補足】保存済みエージェントのセッション要約から、現在有効な承認モード（approvalMode）・作成時の初期モード
+  // （initialApprovalMode）・承認リビジョンがそのまま UI 用要約へ写され、能力フラグ（approvalModeChange / actions）も
+  // 反映されることを検証する。status は大文字 'ACTIVE' でも受け付けている。
   it('preserves stored-agent effective and initial approval policy from Session summaries', async () => {
     const agentId = `agent_${'a'.repeat(32)}`;
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
@@ -663,6 +720,8 @@ describe('createJavaManagedAgentProvider', () => {
     });
   });
 
+  // 【補足】承認モード選択肢の応答が不正（モードが文字列でない・負のリビジョン・現在モードが選択肢に無い・
+  // 未知のモードを含む）なら 'Invalid Session approval options' で拒否することを検証する。%j は値を JSON で表示する書式。
   it.each([
     {
       approvalMode: ['yolo'],
@@ -699,6 +758,8 @@ describe('createJavaManagedAgentProvider', () => {
     ).rejects.toThrow('Invalid Session approval options');
   });
 
+  // 【補足】auto モードとセッション単位の権限ルール（allow / ask / deny のパターン一覧）が、
+  // 既存の承認 API の照会・変更でそのまま往復（round-trip）できることを検証する。
   it('round-trips Auto and Session rules through the existing approval contract', async () => {
     const permissionRules = {
       allow: ['Read'],
@@ -744,6 +805,9 @@ describe('createJavaManagedAgentProvider', () => {
     });
   });
 
+  // 【補足】モデル変更の選択肢はサーバーが返したモデル一覧だけを使い、route / provider / credentials といった
+  // 内部情報は UI へ返す値から除去すること、変更送信では凍結された（再送でも変わらない）冪等キーと
+  // 期待リビジョンをそのまま送ることを検証する。modelChange もオプション無しで常に提供される。
   it('uses only server model choices and preserves the frozen change key and revision', async () => {
     const fetchImpl = vi
       .fn<typeof fetch>()
@@ -803,6 +867,8 @@ describe('createJavaManagedAgentProvider', () => {
     ).toBeDefined();
   });
 
+  // 【補足】モデル選択肢の応答が不正（modelId 重複・label が文字列でない・modelId に改行・負のリビジョン・
+  // 一覧が空なのにリビジョン 1・supported が真偽値でない）なら 'Invalid Session model options' で拒否することを検証する。
   it.each([
     {
       models: [
@@ -836,6 +902,8 @@ describe('createJavaManagedAgentProvider', () => {
     ).rejects.toThrow('Invalid Session model options');
   });
 
+  // 【補足】モデル変更（B へ、期待リビジョン 1）の応答が、別セッション・別モデル・リビジョンが進んでいない・
+  // リビジョンが整数でない、のいずれかなら元の要求を確認できないとして 'Model change identity mismatch' で拒否することを検証する。
   it.each([
     {
       sessionId: 'other',
@@ -874,6 +942,8 @@ describe('createJavaManagedAgentProvider', () => {
       ).rejects.toThrow('Model change identity mismatch');
     },
   );
+  // 【補足】セッション要約の modelContext（直近に観測したモデル ID・入力トークン数・コンテキストウィンドウ長）に
+  // 任意の値を入れて getSession し、UI 用に射影された modelContext を返すテスト用ヘルパー。
   async function readModelContext(value: unknown) {
     const provider = createJavaManagedAgentProvider({
       baseUrl: 'https://product.example',
@@ -893,6 +963,8 @@ describe('createJavaManagedAgentProvider', () => {
       .modelContext;
   }
 
+  // 【補足】観測済みの 4 項目（modelId / inputTokens / contextWindowSize / observedAt）だけを公開し、
+  // 内部情報（rawResource / budget / route）は落とすこと、inputTokens が 0 でも欠落扱いにしないことを検証する。
   it('publishes only observed model-context fields including zero input tokens', async () => {
     expect(
       await readModelContext({
@@ -912,6 +984,8 @@ describe('createJavaManagedAgentProvider', () => {
     });
   });
 
+  // 【補足】modelId や observedAt が欠落・不正（数値の modelId、空白だけ、負・小数・安全な整数の範囲外）なら、
+  // 観測そのものを無効として modelContext を undefined にすることを検証する。
   it.each([
     undefined,
     null,
@@ -925,6 +999,8 @@ describe('createJavaManagedAgentProvider', () => {
     expect(await readModelContext(value)).toBeUndefined();
   });
 
+  // 【補足】inputTokens / contextWindowSize のうち不正な値（負・0 のウィンドウ・小数・範囲外・文字列）は
+  // 推測で補わず個別に省略し、有効な項目だけを残すことを検証する（UI に誤った使用率を表示しないため）。
   it.each([
     {
       inputTokens: -1,
@@ -952,6 +1028,8 @@ describe('createJavaManagedAgentProvider', () => {
     },
   );
 
+  // 【補足】バックグラウンドタスク一覧は productScope が無くても読め、キャンセル機能も常に公開されること、
+  // 一覧取得が tasks/query へ cursor / limit / 中断シグナル付きで送られることを検証する。
   it('reads tasks without identity scope and exposes cancellation regardless of product scope', async () => {
     const fetchImpl = vi
       .fn<typeof fetch>()
@@ -978,6 +1056,8 @@ describe('createJavaManagedAgentProvider', () => {
     expect(fetchImpl.mock.calls[0][1]?.signal).toBe(abort.signal);
   });
 
+  // 【補足】タスクのキャンセル送信が呼び出し側の冪等キーを保ち、キャンセル操作の照会で応答の taskId や
+  // 操作種別（task_cancel 以外）が違えば 'identity mismatch' で拒否することを検証する。
   it('preserves the task cancel key and validates operation identity and type', async () => {
     const operation = {
       operationId: 'op1',
@@ -1030,6 +1110,8 @@ describe('createJavaManagedAgentProvider', () => {
       }),
     ).rejects.toThrow('identity mismatch');
   });
+  // 【補足】ワークスペースに紐付いた空のセッション（まだターンが無い、lastSequence 0）は phase 'created' のまま、
+  // サーバーが workspaceTurns 能力を広告していないので送信もキャンセルもできない状態になることを検証する。
   it('keeps an empty bound session idle and disables execution', async () => {
     const provider = createJavaManagedAgentProvider({
       baseUrl: 'https://product.example',
@@ -1059,6 +1141,9 @@ describe('createJavaManagedAgentProvider', () => {
     );
   });
 
+  // 【補足】ワークスペースに紐付いていない空セッションでは、ワークスペース紐付け機能の有効/無効
+  // （enableWorkspaceBinding）にかかわらず、最初のメッセージを送信できる（canSend true）ことを検証する。
+  // 直前のテスト（紐付き空セッションは送信不可）との対比になっている。
   it.each([false, true])(
     'allows the first message in an unbound empty session (opt-in: %s)',
     async (enableWorkspaceBinding) => {
@@ -1087,6 +1172,9 @@ describe('createJavaManagedAgentProvider', () => {
     },
   );
 
+  // 【補足】ワークスペース新規作成ボタンの可否（canCreateWorkspace）は、サーバーの capabilities.workspaceCreation が
+  // true の場合だけ有効になること、作成要求は workspaces/create へ保存済みの冪等キー（saved-key）と中断シグナル付きで
+  // 送られる（再送しても同じコマンドになるよう凍結されている）ことを検証する。
   it.each([true, false, undefined])(
     'uses only the server Workspace creation capability (%s) and freezes the create command',
     async (workspaceCreation) => {
@@ -1144,6 +1232,8 @@ describe('createJavaManagedAgentProvider', () => {
     },
   );
 
+  // 【補足】ワークスペース一覧の capabilities.workspaceArtifactLibrary が artifactLibrary フラグに写されること、
+  // および成果物ライブラリの一覧取得が workspaces/artifacts/query へ cursor / limit / 中断シグナル付きで送られることを検証する。
   it('wires the workspace artifact reader and maps the page capability flag', async () => {
     const page = { data: [], nextCursor: null, hasMore: false };
     const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async (url) =>
@@ -1192,6 +1282,7 @@ describe('createJavaManagedAgentProvider', () => {
     expect(fetchImpl.mock.calls[1][1]?.signal).toBe(abort.signal);
   });
 
+  // 【補足】サーバーが workspaceArtifactLibrary を返さない（古いサーバー等）場合は false 扱いになることを検証する。
   it('defaults the artifact library flag to false when the page omits it', async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
       jsonResponse({
@@ -1213,6 +1304,10 @@ describe('createJavaManagedAgentProvider', () => {
     ).toBe(false);
   });
 
+  // 【補足】ワークスペースに紐付いた空セッションの作成（createEmpty）は、応答に turnId が無くても成功し、
+  // 要求本文が input: []・managed_ で始まる requestId・冪等キー・workspace 指定を含むことを検証する。
+  // 一覧の既定値（作成不可・承認モード選択不可・nextCursor は null → undefined）や、storageKey に agentId が
+  // 含まれること、productScope 無しで紐付け機能を有効にすると構築時に例外になることも確認する。
   it('creates a bound empty session without requiring turnId', async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async (input) =>
       jsonResponse(
@@ -1279,6 +1374,9 @@ describe('createJavaManagedAgentProvider', () => {
     ).toThrow('productScope');
   });
 
+  // 【補足】空セッション作成（createEmpty）と初回入力付き作成（createSession）の両方で、明示指定された
+  // メモリストア・モデル・承認モード・worktree（Git の作業ツリー）・拡張 pin・凍結済み冪等キーが
+  // そのまま要求本文に入ることを検証する。
   it('preserves explicit memory, model, worktree and extension pins on both creation paths', async () => {
     const fetchImpl = vi
       .fn<typeof fetch>()
@@ -1328,6 +1426,9 @@ describe('createJavaManagedAgentProvider', () => {
     }
   });
 
+  // 【補足】ワークスペース一覧の approvalModeSelection 能力の検出、エージェントごとのセッション作成オプション
+  // （session-options/query）の取得、そして両作成経路で明示した承認モードを送ることを検証する。
+  // 承認モードを指定しなかった場合は approvalMode キー自体を送らない（サーバー既定に任せる）ことも確認する。
   it('discovers policy selection, reads options and sends explicit policies for both bound creation paths', async () => {
     const options = {
       approvalMode: 'default',
@@ -1394,6 +1495,8 @@ describe('createJavaManagedAgentProvider', () => {
     ).not.toHaveProperty('approvalMode');
   });
 
+  // 【補足】セッション要約から読み戻した承認モードのうち、UI が扱える 4 種（default / auto-edit / auto / yolo）だけを
+  // 公開し、それ以外（plan・未指定・オブジェクト）はプロパティごと省略することを検証する。
   it.each([
     'default',
     'auto-edit',
@@ -1429,6 +1532,8 @@ describe('createJavaManagedAgentProvider', () => {
     },
   );
 
+  // 【補足】紐付きセッションと最初のターンを 1 回のリクエストで作成し、入力テキストが input_text ブロックに、
+  // clientId が metadata に入ること、fetch は 1 回だけであることを検証する。
   it('creates a bound Session and initial Turn in one request with the chosen preset', async () => {
     const fetchImpl = vi
       .fn<typeof fetch>()
@@ -1464,6 +1569,8 @@ describe('createJavaManagedAgentProvider', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】初回入力付き作成の応答に turnId が無い場合、入力が受理（admission）されたか確認できないため
+  // 'admission identity' 例外にすることを検証する。
   it('rejects initial-input admission without a Turn identity', async () => {
     const provider = createJavaManagedAgentProvider({
       baseUrl: 'https://product.example',
@@ -1481,6 +1588,8 @@ describe('createJavaManagedAgentProvider', () => {
     ).rejects.toThrow('admission identity');
   });
 
+  // 【補足】ホストアプリが text 付きの広いオブジェクトを createEmpty に使い回しても、input は空配列のまま
+  // （意図しないターンを開始しない）であることを検証する。
   it('keeps createEmpty empty when a host reuses a wider request object', async () => {
     const fetchImpl = vi
       .fn<typeof fetch>()
@@ -1507,6 +1616,10 @@ describe('createJavaManagedAgentProvider', () => {
       JSON.parse(fetchImpl.mock.calls[0][1]!.body as string).input,
     ).toEqual([]);
   });
+  // 【補足】Java のセッション状態（ACTIVE）・実行環境（environment.state: starting）・進行中ターン（IN_PROGRESS）が、
+  // UI 用要約の activeTurnId / phase 'agent_running' / runtimeState / runtimeReady false / 送信不可・キャンセル可 に
+  // 写されることを検証する。baseUrl のクエリ（token）が storageKey に混入しないこと（秘密情報の保存防止）、
+  // 取得先が sessions/get であることも確認する。
   it('maps Java session, environment, and active turn state', async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
       jsonResponse({
@@ -1553,6 +1666,8 @@ describe('createJavaManagedAgentProvider', () => {
     );
   });
 
+  // 【補足】[セッション状態, ターン状態, 期待 phase, canSend, canCancel] の組み合わせ表で、
+  // 状態から UI の操作可否への対応付けを検証する。`as const` でタプルの各要素をリテラル型に固定している。
   it.each([
     ['active', 'running', 'agent_running', false, true],
     ['active', 'cancelling', 'cancelling', false, false],
@@ -1560,6 +1675,8 @@ describe('createJavaManagedAgentProvider', () => {
     ['deleting', 'failed', 'failed', false, false],
     // A terminal turn on an ACTIVE session enables the composer again; the
     // only canSend: true row, the state a hardcoded false would delete.
+    // ACTIVE なセッション上でターンが終了状態になると入力欄が再び使えるようになる。canSend: true になる唯一の行で、
+    // canSend を false に固定するような実装ミスがあればこの状態が失われる（それを検出するための行）。
     ['active', 'completed', 'completed', true, false],
   ] as const)(
     'maps %s/%s to usable controls',
@@ -1591,6 +1708,8 @@ describe('createJavaManagedAgentProvider', () => {
     },
   );
 
+  // 【補足】セッション一覧（sessions/query）に cursor / limit を送り、応答の nextCursor をそのまま返すこと、
+  // 一覧の各項目も UI 用要約（能力フラグ付き）に変換されることを検証する。
   it('maps the session list page, sends cursor and limit, and passes through nextCursor', async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
       jsonResponse({
@@ -1635,6 +1754,9 @@ describe('createJavaManagedAgentProvider', () => {
     );
   });
 
+  // 【補足】トランスクリプト（会話履歴）取得で、呼び出し側の before カーソルを加工せず cursor として送ること、
+  // 応答の olderCursor をそのまま返し、lastEventId には lastSequence（7）ではなく coveredSequence（5: メッセージとして
+  // 反映済みの通番）を使うこと、履歴形式が 'items' になることを検証する。
   it('sends the paging cursor verbatim on transcript queries', async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
       jsonResponse({
@@ -1674,6 +1796,9 @@ describe('createJavaManagedAgentProvider', () => {
     );
   });
 
+  // 【補足】coveredSequence が欠落・null・負・小数の場合、最新位置（head）から再開したことにして
+  // 抜けを見逃すのではなく、'Invalid message transcript coverage.' で拒否することを検証する。
+  // 先頭の `_label` はテスト名の表示専用で、本体では使わない。
   it.each([
     ['missing', undefined],
     ['null', null],
@@ -1705,6 +1830,8 @@ describe('createJavaManagedAgentProvider', () => {
     },
   );
 
+  // 【補足】個人メモリ（memoryStoreId）は明示的に選択された場合だけ作成要求に含め、
+  // 未選択なら memoryStoreId キー自体を送らないことを検証する。
   it('forwards personal memory only when explicitly selected', async () => {
     const fetchImpl = vi
       .fn<typeof fetch>()
@@ -1733,6 +1860,10 @@ describe('createJavaManagedAgentProvider', () => {
     ).not.toHaveProperty('memoryStoreId');
   });
 
+  // 【補足】セッション作成（sessions/create）・プロンプト送信（turns/submit）・キャンセル（turns/cancel）が
+  // それぞれ 1 回ずつ Java サーバーへ送られ、submit / cancel の結果に永続化された操作 ID（operationId）が含まれることを検証する。
+  // 作成本文は managed_ 始まりの requestId・冪等キー・既定エージェント 'qwen-code'・input_text を含み、
+  // environmentId や admissionProfile といった余計なフィールドを送らないことも確認する。
   it('sends idempotent create, submit, and cancel commands only to Java', async () => {
     const fetchImpl = vi
       .fn<typeof fetch>()
@@ -1795,6 +1926,8 @@ describe('createJavaManagedAgentProvider', () => {
       );
   });
 
+  // 【補足】submit / cancel の応答に永続化された操作（operationId 等）が無い場合、受理を確認できないため
+  // identity を含むエラーで拒否することを検証する。
   it.each(['submit', 'cancel'] as const)(
     'rejects a %s response without its durable operation',
     async (command) => {
@@ -1818,6 +1951,7 @@ describe('createJavaManagedAgentProvider', () => {
     },
   );
 
+  // 【補足】入力テキストから自動生成するセッションタイトルで、制御文字が取り除かれることを検証する。
   it('strips control characters from the derived create title', async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () =>
       jsonResponse({
@@ -1835,6 +1969,11 @@ describe('createJavaManagedAgentProvider', () => {
     // Pasted terminal output carries ANSI escapes, NUL, BEL or DEL; the
     // server refuses C0 control characters in a title with 400
     // invalid_title, so the derivation strips them before posting.
+    //
+    // 日本語
+    // 貼り付けられたターミナル出力には ANSI エスケープ・NUL・BEL・DEL が含まれる。サーバーはタイトル中の
+    // C0 制御文字を 400 invalid_title で拒否するため、タイトル導出時に送信前に取り除く。
+    // 【補足】実装（titleFor）は制御文字を空白に置き換えてから trim・空白圧縮するため、ESC（\u001b）と BEL（\u0007）だけが消え、後続の '[31m' などは文字として残る。
     await provider.createSession(
       { text: '\u001b[31mERROR\u001b[0m the build failed\u0007' },
       { clientId: 'client-1', idempotencyKey: 'key-1' },
@@ -1849,6 +1988,8 @@ describe('createJavaManagedAgentProvider', () => {
     );
   });
 
+  // 【補足】ワークスペース紐付きの作成でも、作成時に指定したスキル定義と、プロンプトから導出したタイトル
+  // （制御文字除去済み）が送られること、さらにタイトルの長さ上限での切り詰めがサロゲートペアを分断しないことを検証する。
   it('preserves creation Skills and the prompt-derived title for a Workspace-bound create', async () => {
     const skills = [
       {
@@ -1876,6 +2017,8 @@ describe('createJavaManagedAgentProvider', () => {
 
     // The bound create omitted the title, so the list and header showed a
     // Session-ID prefix while the standard shell shows a prompt-derived title.
+    // 以前は紐付き作成でタイトルを省略していたため、一覧やヘッダーにはセッション ID の先頭が表示されていた。
+    // 一方、通常のシェルではプロンプトから導出したタイトルが表示される（この差をなくすための検証）。
     await provider.workspaceBinding!.createSession!(
       {
         agentId: 'qwen-code',
@@ -1899,6 +2042,12 @@ describe('createJavaManagedAgentProvider', () => {
     // The cap must slice by code point: a code-unit cut at 77 splits an astral
     // character, sending a title that ends in a lone high surrogate, which no
     // store column keeps, so the server would persist the tail as '?'.
+    //
+    // 日本語
+    // 上限での切り詰めはコードポイント単位で行う必要がある。コードユニット（UTF-16 の 16 ビット単位）で 77 の位置で切ると
+    // アストラル文字（BMP 外の文字。ここでは絵文字）が分断され、孤立した上位サロゲートで終わるタイトルが送られてしまう。
+    // そのような値はどの格納カラムも保持できず、サーバーは末尾を '?' として保存してしまう。
+    // 【補足】Java の String と同様、JS の文字列も UTF-16 なので、絵文字 1 文字は 2 コードユニットになる。
     await provider.workspaceBinding!.createSession!(
       {
         agentId: 'qwen-code',
@@ -1912,6 +2061,8 @@ describe('createJavaManagedAgentProvider', () => {
     expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(capped)).toBe(false);
   });
 
+  // 【補足】ブラウザ保存領域の名前空間 storageKey が productScope（テナント・操作者）ごとに異なることを検証する。
+  // 同じブラウザで別ユーザーに切り替えても、前のユーザーの保存データを読まないため。
   it('scopes the storageKey by product identity', () => {
     const a = createJavaManagedAgentProvider({
       baseUrl: 'https://product.example',
@@ -1925,6 +2076,9 @@ describe('createJavaManagedAgentProvider', () => {
     expect(a.storageKey).toContain('tenant:actor-a');
   });
 
+  // 【補足】イベント購読（SSE）の再開位置 lastEventId が、Java 公開 API の afterSequence としてだけ送られること、
+  // turn.completed イベントが UI 用の 'completed' イベント（id は sequence）に変換されることを検証する。
+  // `for await ... of` は非同期イテレーター（AsyncIterable）を順に消費する構文で、ストリーム終端でループを抜ける。
   it('uses lastEventId only as the Java public sequence cursor', async () => {
     const fetchImpl = vi
       .fn<typeof fetch>()
@@ -1956,6 +2110,8 @@ describe('createJavaManagedAgentProvider', () => {
     });
   });
 
+  // 【補足】SSE 接続が確立したことを onEstablished コールバックで 1 回だけ呼び出し元へ通知することを検証する
+  // （UI の再接続中表示の解除などに使う）。
   it('forwards stream establishment to the subscribe caller', async () => {
     const provider = createJavaManagedAgentProvider({
       baseUrl: 'https://product.example',
@@ -1983,6 +2139,8 @@ describe('createJavaManagedAgentProvider', () => {
     ]);
   });
 
+  // 【補足】SSE のコメント行（': keepalive'。CRLF 区切りも含む）を受けるたびに onAlive を呼ぶこと
+  // （接続が生きていることの監視に使う）、keep-alive 自体はイベントとして流さないことを検証する。
   it('forwards stream keep-alives to the subscribe caller', async () => {
     const provider = createJavaManagedAgentProvider({
       baseUrl: 'https://product.example',
@@ -2010,6 +2168,9 @@ describe('createJavaManagedAgentProvider', () => {
     ]);
   });
 
+  // 【補足】サーバーが resync_required（要求位置の再生ができないので再同期が必要）を送ってきたら、
+  // 'stream_gap' イベント（id は要求時の lastEventId、data に replayFloorSequence）を 1 つ流してストリームを終了し、
+  // 後続のイベント（id 43）は流さないことを検証する。UI 側はこれを受けてスナップショットを読み直す。
   it('turns a resync frame into a stream gap and stops', async () => {
     const provider = createJavaManagedAgentProvider({
       baseUrl: 'https://product.example',
@@ -2041,6 +2202,9 @@ describe('createJavaManagedAgentProvider', () => {
     ]);
   });
 
+  // 【補足】Java の正規イベント（turn.accepted / item.output_text.delta）だけから成るトランスクリプトが、
+  // UI 用イベント（accepted / assistant_delta、id は sequence）に変換され、olderCursor と
+  // lastEventId（coveredSequence）が引き継がれることを検証する。
   it('projects a bounded transcript snapshot from canonical Java events', async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
       jsonResponse({
@@ -2091,6 +2255,9 @@ describe('createJavaManagedAgentProvider', () => {
     expect(transcript.lastEventId).toBe(4);
   });
 
+  // 【補足】永続化されたアイテム（ユーザー入力メッセージ・アシスタント出力メッセージ）から履歴イベントを組み立て
+  // （assembledFromItem: true の印付き。id はアイテムの firstSequence）、制御イベント（turn.completed）と
+  // 通番順に合成して履歴を復元（hydrate）することを検証する。hasMore false なので olderCursor は無い。
   it('hydrates history from durable items plus control events', async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
       jsonResponse({
@@ -2184,6 +2351,13 @@ describe('createJavaManagedAgentProvider', () => {
     expect(transcript.lastEventId).toBe(4);
   });
 
+  // 【補足】承認待ちアクション（ツール実行の承認要求）について、次を一連で検証する:
+  //   1. actions/query の結果から、未決（requested）の permission 種別だけを UI 用の形に変換して返す
+  //      （決定済み decided や question 種別は除外。inputPreview は有無どちらでもそのまま引き継ぐ）
+  //   2. actions/respond に入力/ポリシーのリビジョン付きの回答を冪等キー付きで送り、受理後は
+  //      operations/query で同じ操作の完了を追跡する（回答を再送しない）
+  //   3. 冪等キーによる再送（replayed）の結果が failed / cancelled / recovery_blocked なら例外にし、
+  //      failureCode をエラーの code に載せる
   it.each([
     undefined,
     { text: '{"input":', truncated: true, byteLength: 9000 },
@@ -2287,6 +2461,7 @@ describe('createJavaManagedAgentProvider', () => {
         },
       });
       // The accepted answer is followed on its own operation, not re-sent.
+      // 受理された回答は、再送せずにその回答自身の操作（operation）を照会して追跡する。
       expect(String(fetchImpl.mock.calls[2][0])).toBe(
         'https://product.example/api/agent/web-shell/v1/operations/query',
       );
@@ -2319,6 +2494,8 @@ describe('createJavaManagedAgentProvider', () => {
 
       // The failure code rides the error so the hook can classify it (an ended
       // Action vs a delivery failure worth retrying).
+      // 失敗コードをエラーに載せることで、フック（use-managed-actions.ts 等）が分類できるようにする
+      // （アクション自体が終了したのか、再試行する価値のある配送失敗なのか）。
       fetchImpl.mockResolvedValueOnce(
         new Response(
           JSON.stringify({
@@ -2366,6 +2543,9 @@ describe('createJavaManagedAgentProvider', () => {
     },
   );
 
+  // 【補足】永続化された質問アクション（question 種別）が一覧に変換されて返ること、構造化された回答
+  // （質問 ID ごとの選択肢 ID・自由記述）がリビジョン付きで actions/respond に送られることを検証する。
+  // 質問に対して承認用の 'allow' を返そうとすると、送信前に 'kind does not match' で拒否する（fetch は増えない）。
   it('lists a durable question and submits its structured answer through the existing operation', async () => {
     const question = pendingQuestion();
     const fetchImpl = vi
@@ -2429,6 +2609,10 @@ describe('createJavaManagedAgentProvider', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】承認への回答が受理された後の非同期操作の追跡（ポーリング）を検証するグループ。
+  // 偽タイマー（vi.useFakeTimers）でポーリング間隔を早送りし、操作の最終状態に応じた結果・コールバックを確認する。
+  // eslint-disable 付きの `const answer = expect(...).rejects...` は、タイマーを進める前に拒否ハンドラを付けておき
+  // （未処理の拒否を防ぐ）、進めた後に await するための書き方。
   describe('an accepted approval answer', () => {
     const action = {
       actionId: 'tool_approval_1',
@@ -2444,6 +2628,8 @@ describe('createJavaManagedAgentProvider', () => {
         { id: 'deny', label: 'Deny' },
       ],
     };
+    // 【補足】指定状態の action_response 操作の応答を作るヘルパー。running のときだけ deliveryState が leased になる。
+    // urls は fetch の呼び出し URL から共通の接頭辞を取り除き、呼び出し順を読みやすく比較するためのヘルパー。
     const operation = (status: string, failureCode?: string) =>
       jsonResponse({
         operationId: 'op-1',
@@ -2470,6 +2656,8 @@ describe('createJavaManagedAgentProvider', () => {
       vi.useRealTimers();
     });
 
+    // 【補足】回答の受理後、追跡中の操作が pending → running → failed と進んだら、失敗コード付きの
+    // 'approval answer failed (...)' で拒否し、通信は回答 1 回 + 照会のみであることを検証する。
     it('rejects when the operation it was accepted on later fails', async () => {
       const fetchImpl = vi
         .fn<typeof fetch>()
@@ -2497,6 +2685,8 @@ describe('createJavaManagedAgentProvider', () => {
       ]);
     });
 
+    // 【補足】ポーリングの時間予算を過ぎても操作が running のままなら、失敗ではなく「まだ確認できていない」
+    // （not confirmed yet）として拒否し、その間に回答を再送していないことを検証する。
     it('reports an answer still unsettled after the polling budget as unconfirmed', async () => {
       const fetchImpl = vi
         .fn<typeof fetch>()
@@ -2517,12 +2707,15 @@ describe('createJavaManagedAgentProvider', () => {
       await answer;
       const calls = urls(fetchImpl);
       // One answer, then reads of that same operation only.
+      // 回答は 1 回だけで、その後は同じ操作の読み取りだけが続く。
       expect(calls[0]).toBe('/actions/respond');
       expect(calls.slice(1).every((url) => url === '/operations/query')).toBe(
         true,
       );
       expect(calls.length).toBeGreaterThan(2);
     });
+    // 【補足】受理（admission）時に onAccepted、最終確定（settlement）時に onSettlement が、この順で呼ばれることを検証する。
+    // invocationCallOrder は vi.fn の全モック共通の呼び出し通番で、異なるモック間の呼び出し順の比較に使える。
     it('observes accepted admission before a completed response settles', async () => {
       const onAccepted = vi.fn();
       const onSettlement = vi.fn();
@@ -2560,6 +2753,8 @@ describe('createJavaManagedAgentProvider', () => {
       );
     });
 
+    // 【補足】操作が失敗した場合でも、拒否する前に onAccepted と（失敗コード付きの）onSettlement で
+    // 受理と失敗の証拠を呼び出し元へ渡すことを検証する。
     it('preserves accepted and failed operation evidence before rejecting', async () => {
       const onAccepted = vi.fn();
       const onSettlement = vi.fn();
@@ -2597,6 +2792,8 @@ describe('createJavaManagedAgentProvider', () => {
       );
     });
 
+    // 【補足】回答の応答に operationId が無い場合は受理を確認できないため、コールバックを呼ばずに
+    // 'identity mismatch' で拒否し、照会も行わないことを検証する。
     it('does not report admission for a response without operation identity', async () => {
       const onAccepted = vi.fn();
       const onSettlement = vi.fn();
@@ -2627,6 +2824,8 @@ describe('createJavaManagedAgentProvider', () => {
       expect(fetchImpl).toHaveBeenCalledTimes(1);
     });
 
+    // 【補足】受理後の照会で別の operationId の応答が返ってきた場合、受理通知は済んでいても
+    // 確定通知（onSettlement）は出さずに 'identity mismatch' で拒否することを検証する。
     it('rejects a polled operation with mismatched identity without reporting settlement', async () => {
       const onAccepted = vi.fn();
       const onSettlement = vi.fn();
@@ -2664,6 +2863,8 @@ describe('createJavaManagedAgentProvider', () => {
     });
   });
 
+  // 【補足】サーバーが capabilities.actions を true とした場合だけ UI の能力に actions: true が付き、
+  // false の項目（tasks: false）や広告の無い項目はキーごと現れないことを検証する。
   it('reports the actions capability only when the Session has it', async () => {
     const session = {
       sessionId: 'session-1',
@@ -2692,6 +2893,8 @@ describe('createJavaManagedAgentProvider', () => {
     ).toEqual({ canSend: true, canCancel: false });
   });
 
+  // 【補足】端末（terminal）能力は true / null（サーバーが明示的に「不明」を返した状態）をそのまま写し、
+  // 広告が無ければキーを付けないことを検証する。
   it('reports the terminal capability from the Session summary', async () => {
     const session = {
       sessionId: 'session-1',
@@ -2735,6 +2938,8 @@ describe('createJavaManagedAgentProvider', () => {
     });
   });
 
+  // 【補足】ワークスペース紐付きセッションでは、サーバーが呼び出し元に新しいターンを許可する
+  // （workspaceTurns: true）場合だけ送信可能になることを検証する。
   it('lets a bound Session send only when the service allows its caller', async () => {
     const bound = {
       sessionId: 'bound-1',
@@ -2775,6 +2980,8 @@ describe('createJavaManagedAgentProvider', () => {
     ).toEqual({ canSend: false, canCancel: false, tasks: true });
   });
 
+  // 【補足】紐付きセッションで実行中のターンがある場合、workspaceTurns の値にかかわらずキャンセル可能
+  // （canCancel true）になることを検証する。
   it.each([true, false])(
     'offers cancel for a running bound Turn when workspaceTurns is %s',
     async (workspaceTurns) => {
@@ -2801,6 +3008,10 @@ describe('createJavaManagedAgentProvider', () => {
       // The creator may still cancel after the Workspace stops admitting
       // new work, so cancel does not follow workspaceTurns; the server
       // refuses anyone else.
+      //
+      // 日本語
+      // ワークスペースが新しい作業の受け付けを止めた後でも、作成者はキャンセルできる。そのため cancel は
+      // workspaceTurns に連動させない。作成者以外からのキャンセルはサーバーが拒否する。
       expect(
         (await provider.getSession('bound-1', { clientId: 'c' })).capabilities,
       ).toEqual({
@@ -2812,6 +3023,9 @@ describe('createJavaManagedAgentProvider', () => {
     },
   );
 
+  // 【補足】シェル（フォアグラウンドシェル）セッションでは、新しい送信の可否が capabilities.foregroundShell に従い、
+  // 実行中ターンがあるときは foregroundShell の値にかかわらずキャンセルできることを検証する。
+  // foregroundShell 自体は UI の能力オブジェクトには公開されず、canSend の判定にだけ使われる。
   it.each([true, false])(
     'gates fresh Shell sending with foregroundShell=%s while retaining cancellation',
     async (enabled) => {
@@ -2864,6 +3078,9 @@ describe('createJavaManagedAgentProvider', () => {
     },
   );
 
+  // 【補足】成果物ダウンロードで、呼び出し元の中断シグナルがホスト提供の保存先（saveArtifact）と、
+  // その中で開くコンテンツ取得の fetch の両方へ同じものとして渡されることを検証する。
+  // fetch モック内の expect で、通信時点のシグナルを直接確認している。
   it('passes download cancellation through the host sink to the content fetch', async () => {
     const abort = new AbortController();
     const fetchImpl = vi

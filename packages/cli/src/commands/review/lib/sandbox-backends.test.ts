@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: sandbox-backends.ts（レビュー対象コードを実行する隔離バックエンドの選択）のテスト。
+//   - requestedSandboxBackend: 運用者の環境変数 QWEN_REVIEW_SANDBOX_BACKEND の解釈（リポジトリの .env 由来は無視）
+//   - buildReviewBackendPlan: firecracker / vfkit / provider-vm ごとの前提条件チェック（不足を missing に列挙）
+//   - selectReviewSandboxBackend: 実行クラス（sandbox-trust.ts の判定結果）に応じた選択と、格下げしない fail-closed 動作
+// 本体の利用元は lib/sandboxed-exec.ts の sandboxVerdict()。ここで選択を誤ると、ハードウェア隔離が必要な
+// 信頼できないコードを共有カーネルのコンテナで動かしてしまうため、拒否（refused）側の検証が多い。
 import { describe, it, expect, afterEach } from 'vitest';
 import { createServer, type Server } from 'node:net';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -17,6 +23,9 @@ import {
   type ReviewBackendProbe,
 } from './sandbox-backends.js';
 
+// 【補足】ホストに何もない状態の ReviewBackendProbe を作り、必要な項目だけ overrides で上書きするテスト用ファクトリー。
+// `Partial<T>` は T の全プロパティを省略可能にした型、`...overrides` はスプレッド構文で後ろの値が優先される。
+// 実際のホストを調べる probeHostReviewBackends() を使わないので、OS に依存せず全分岐を検証できる。
 const emptyProbe = (
   overrides: Partial<ReviewBackendProbe> = {},
 ): ReviewBackendProbe => ({
@@ -30,6 +39,9 @@ const emptyProbe = (
   ...overrides,
 });
 
+// 【補足】第 2 引数 fileSourced は「その環境変数がファイル（.env）由来か」を返す関数。本番では
+// config/environment.ts の isFileSourcedEnvKey が既定値。ここでは関数を差し替えて、
+// 有効値の正規化（大文字 → 小文字）、不正値の 'auto' への丸め、.env 由来の値の無視を確認する。
 describe('requestedSandboxBackend', () => {
   it('parses valid operator values and ignores repository .env values', () => {
     expect(
@@ -59,6 +71,7 @@ describe('requestedSandboxBackend', () => {
   });
 });
 
+// 【補足】バックエンドごとの前提条件。不足していれば ready: false と missing の一覧（エラー表示用）を返す。
 describe('buildReviewBackendPlan', () => {
   it('validates firecracker Linux KVM + jailer + kernel/rootfs prerequisites', () => {
     const missing = buildReviewBackendPlan('firecracker', emptyProbe());
@@ -117,6 +130,10 @@ describe('buildReviewBackendPlan', () => {
     expect(x64Mac.missing).toContain('darwin-arm64-host');
   });
 
+  // 【補足】provider-vm の検証。fcsandbox の既定・汎用テンプレート（外部ネットワークへ出られる可能性がある）は拒否し、
+  // 明示的な VPC 隔離テンプレートのみ許可する。エンドポイントは https 必須。
+  // 途中の probeHostReviewBackends の確認は、カーネル / rootfs にディレクトリを指定しても「読めるファイル」と
+  // 見なさない（undefined になる）ことを検証している。
   it('rejects fcsandbox default template and accepts explicit VPC-isolated template or aliyun-ecs', () => {
     const defaultTpl = buildReviewBackendPlan(
       'provider-vm',
@@ -187,6 +204,13 @@ describe('buildReviewBackendPlan', () => {
   });
 });
 
+// 【補足】選択の戻り値は kind で区別する判別可能なユニオン型（discriminated union）。
+// `if (x.kind === 'refused')` の中では TypeScript が型を絞り込み、reason / checked などその種類固有の
+// プロパティに安全にアクセスできる（Java の instanceof + キャストを型システムが自動で行うイメージ）。
+//   - container: 共有カーネルで良い実行（trusted-shared-kernel）をコンテナで実行
+//   - hardware-planned: ハードウェア隔離の前提は揃っているが、実行用ブリッジは未接続
+//   - hardware-bridge: 前提が揃い、ゲスト実行ブリッジの UNIX ドメインソケット（UDS）も有効
+//   - refused: 条件を満たせないので実行を拒否（ホストやコンテナへの格下げはしない）
 describe('selectReviewSandboxBackend', () => {
   it('selects container for trusted-shared-kernel when available and refuses without host downgrade when absent', () => {
     const ok = selectReviewSandboxBackend({
@@ -209,6 +233,8 @@ describe('selectReviewSandboxBackend', () => {
     expect(refused.kind).toBe('refused');
   });
 
+  // 【補足】hardware-isolated が必要な実行では、運用者がコンテナを明示要求しても拒否する（checked は空 = 候補を試していない）。
+  // macOS arm64 で何も揃っていない場合は、vfkit → provider-vm の順に試して両方不足と報告することも確認する。
   it('never downgrades hardware-isolated to container even when Docker and provider-vm are ready', () => {
     const forcedContainer = selectReviewSandboxBackend({
       executionClass: 'hardware-isolated',
@@ -264,6 +290,8 @@ describe('selectReviewSandboxBackend', () => {
     }
   });
 
+  // 【補足】次のテストで作った一時ディレクトリと待ち受けサーバーを afterEach で必ず片付ける。
+  // splice(0) は配列を空にしつつ中身を取り出す書き方。server.close() はコールバック形式なので Promise で包んで await する。
   const dirs: string[] = [];
   const servers: Server[] = [];
   afterEach(async () => {
@@ -275,6 +303,10 @@ describe('selectReviewSandboxBackend', () => {
     }
   });
 
+  // 【補足】node:net の createServer().listen(パス) で本物の UNIX ドメインソケットを作り、ブリッジのソケット検証
+  // （validateBridgeSocketEndpoint）を通ることを確認する。存在しないソケットなら 'bridge socket invalid' で拒否。
+  // Windows では UDS のパス形式が異なるためスキップする。/tmp を直接使うのは、ソケットパスの長さ制限（約 104〜108 バイト）を
+  // 超えないため【推測】。
   it.skipIf(process.platform === 'win32')(
     'returns hardware-bridge when host microVM prerequisites AND a valid UDS bridge socket are ready, and refuses invalid sockets',
     async () => {

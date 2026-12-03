@@ -1,11 +1,19 @@
 import { expect, it, vi } from 'vitest';
 import { createJavaManagedAgentProvider } from './java-managed-agent-provider';
 
+// 【補足】このファイルの役割: createJavaManagedAgentProvider()（java-managed-agent-provider.ts）の
+// extensions（ワークスペース拡張機能）API のうち、パッケージのインポート（プレビュー/公開）と
+// 照会系（inspect・操作結果の lookup）が、サーバーの正しいルートへ正しい形式で送られることを検証する。
+// UI 側では ManagedExtensionInstaller.tsx / managed-extension-install.ts などから使われる。
+
+// 【補足】公開済み拡張パッケージを特定する pin（拡張 ID・パッケージ版・パッケージのダイジェスト）。
 const pin = {
   extensionId: 'ext_00000000-0000-4000-8000-000000000001',
   packageRevision: 1,
   packageDigest: 'a'.repeat(64),
 };
+// 【補足】インポート時に URL クエリで送るメタデータ。`as const` はリテラル型（'skill' 等）に固定する指定で、
+// string に広がらないため送信型のユニオン型にそのまま合う。
 const metadata = {
   sourceKind: 'skill' as const,
   target: { platform: 'linux' as const, arch: 'x64' as const },
@@ -17,6 +25,10 @@ const response = (value: unknown) =>
     headers: { 'content-type': 'application/json' },
   });
 
+// 【補足】プレビュー（/imports/preview）と公開（/imports）の両方で、元のアーカイブ（Blob）を
+// application/octet-stream の本文としてそのまま送り、workspaceId と JSON 化したメタデータは
+// URL クエリで渡すことを検証する。認証ヘッダー・Cookie・中断シグナルも付く。
+// 副作用の無いプレビューには Idempotency-Key ヘッダーを付けず、公開（変更操作）にだけ付ける点が要点。
 it('streams original inputs with scoped credentials and leaves pure preview without a command key', async () => {
   const fetchImpl = vi
     .fn<typeof fetch>()
@@ -61,6 +73,10 @@ it('streams original inputs with scoped credentials and leaves pure preview with
   }
 });
 
+// 【補足】inspect（pin の検査）・lookupPackageOperation（設定変更等の操作結果）・lookupApplyOperation
+// （セッションへの適用結果）が、それぞれ専用の照会ルートに冪等キーだけを送ることを検証する。
+// 結果確認のために変更操作そのものを再送（replay）しないことが目的。session-extensions の照会だけは
+// 応答形式が検証されるため、URL に応じて有効なスナップショットを返すようモックしている。
 it('looks up publication/settings and apply receipts without replaying mutations', async () => {
   const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async (url) =>
     response(

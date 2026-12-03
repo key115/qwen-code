@@ -14,16 +14,34 @@
  * were measured, with one deliberate difference: a dropped connection ends the
  * relay instead of reconnecting, so control of this computer never resumes
  * without a fresh approval on it.
+ *
+ * 日本語
+ * `qwen serve` の逆方向ツールチャネル（reverse tool channel）のクライアント側。`/acp` に接続し、
+ * ACP の `initialize`、`mcp_register { server, sessionId }` を送ってから、デーモンが送ってくる
+ * `mcp_message` フレームに応答する。
+ *
+ * Web Shell のローカルファイルブリッジ（`packages/web-shell/client/local-files/bridge-client.ts`）に
+ * 倣っている（そのリトライ規則は実測に基づく）。ただし意図的な違いが 1 つある: 接続が切れたら
+ * 再接続せずにリレーを終了する。これにより、このコンピューターの操作権が、手元での新たな承認なしに
+ * 復活することは決してない。
+ *
+ * 【補足】このファイルの役割: AcpRelay クラスがデーモンとの WebSocket セッションの状態機械を担う。
+ * 受信した MCP リクエスト（mcp_message の payload）は options.rpc（mcp-child-relay.ts の
+ * McpChildRelay）に渡され、node_repl 子プロセスの応答を mcp_message として返す。
+ * runtime.ts の runRelay() で生成・実行される。ACP（Agent Client Protocol）は JSON-RPC ベースのプロトコル。
  */
 
 import { DESKTOP_RELAY_SERVER_NAME } from './constants.js';
 import { errorReply, type JsonRpcMessage } from './mcp-child-relay.js';
 
+// 【補足】接続先ワークスペースの指定。kind='id' はワークスペース ID、'cwd' は作業ディレクトリで指定する。
 export interface WorkspaceSelector {
   kind: 'id' | 'cwd';
   value: string;
 }
 
+// 【補足】WebSocket 実装を抽象化したインターフェース群。本番は runtime.ts の openWsSocket()、
+// テスト（acp-relay.test.ts）では偽のソケットを注入する。
 export interface RelaySocketHandlers {
   open(): void;
   message(data: string): void;
@@ -43,6 +61,8 @@ export type OpenRelaySocket = (
 
 export type AcpRelayPhase = 'connecting' | 'registering' | 'connected';
 
+// 【補足】リレーの終了理由。stopped=自分から停止、closed=接続確立後に正常クローズ、
+// failed=接続/初期化/登録の失敗や異常クローズ（code に機械可読な理由）。
 export type AcpRelayEnd =
   | { reason: 'stopped' }
   | { reason: 'closed'; detail: string }
@@ -63,6 +83,7 @@ export interface AcpRelayOptions {
   registerTimeoutMs?: number;
 }
 
+// 【補足】ACP initialize リクエストの固定 ID。応答フレームをこの ID で識別する。
 const INITIALIZE_ID = 'desktop-relay-acp-initialize';
 const DEFAULTS = {
   maxRegisterAttempts: 6,
@@ -70,6 +91,8 @@ const DEFAULTS = {
   registerTimeoutMs: 30_000,
 };
 
+// 【補足】daemonUrl のパス部分を末尾 `/` 付きのディレクトリとして扱い、その下に path を連結する
+// （例: https://h/base + 'acp' → https://h/base/acp）。
 function relativeTo(daemonUrl: string, path: string): URL {
   const base = new URL(daemonUrl);
   return new URL(path, `${base.origin}${base.pathname.replace(/\/?$/, '/')}`);
@@ -78,6 +101,11 @@ function relativeTo(daemonUrl: string, path: string): URL {
 /**
  * Same shape as the Web Shell's `buildAcpWsUrl`: the bare `/acp` upgrade binds
  * the primary workspace, and a secondary session needs the qualified route.
+ *
+ * 日本語
+ * Web Shell の `buildAcpWsUrl` と同じ形。修飾なしの `/acp` へのアップグレードはプライマリ
+ * ワークスペースに結び付き、セカンダリのセッションには修飾付きのルート
+ * （`workspaces/<値>/acp`）が必要。http(s) は ws(s) に置き換える。
  */
 export function buildAcpUrl(
   daemonUrl: string,
@@ -116,6 +144,8 @@ function errorText(error: unknown): string {
   return String(error);
 }
 
+// 【補足】状態遷移: connecting（ソケット接続中 → initialize 送信）→ registering（mcp_register 送信、
+// 応答待ち）→ connected（mcp_message に応答）。どの段階でも finish() で終了し、run() の Promise が解決する。
 export class AcpRelay {
   private readonly options: AcpRelayOptions;
   private readonly serverName: string;
@@ -133,13 +163,15 @@ export class AcpRelay {
     this.serverName = options.serverName ?? DESKTOP_RELAY_SERVER_NAME;
   }
 
-  /** Connects, and resolves once the relay has ended with the reason. */
+  /** Connects, and resolves once the relay has ended with the reason. （接続し、リレーが終了したらその理由で resolve する） */
   run(): Promise<AcpRelayEnd> {
     return new Promise((resolve) => {
       this.resolveEnd = resolve;
       this.setPhase('connecting');
       // A non-browser client may send the bearer as a plain header; the
       // daemon's cross-site check only applies to requests with an Origin.
+      // ブラウザ以外のクライアントは Bearer トークンを通常のヘッダーとして送ってよい。
+      // デーモンのクロスサイトチェックは Origin 付きのリクエストにしか適用されない。
       const headers: Record<string, string> = {};
       if (this.options.token) {
         headers['authorization'] = `Bearer ${this.options.token}`;
@@ -151,6 +183,8 @@ export class AcpRelay {
           {
             open: () => this.sendInitialize(),
             message: (data) => void this.onMessage(data),
+            // 【補足】connected 到達後に 1000（正常）/1001（離脱）で閉じた場合だけ closed、
+            // それ以外（接続前のクローズや異常コード）は failed として扱う。
             close: (code, reason) =>
               this.finish(
                 this.phase !== 'connected' || (code !== 1000 && code !== 1001)
@@ -173,7 +207,7 @@ export class AcpRelay {
     });
   }
 
-  /** Withdraws the tools from the session and closes the connection. */
+  /** Withdraws the tools from the session and closes the connection. （セッションからツールを取り下げ、接続を閉じる） */
   stop(): void {
     if (this.ended !== undefined) return;
     this.send({ type: 'mcp_unregister', server: this.serverName });
@@ -200,6 +234,8 @@ export class AcpRelay {
     });
     // The daemon closes an uninitialized socket after 30 s; give up first so
     // the reason is ours rather than a bare close.
+    // デーモンは初期化されないソケットを 30 秒後に閉じる。その前にこちらから諦めることで、
+    // 単なるクローズではなく自分たちの理由（initialize_timeout）で終了できる。
     this.initializeTimer = setTimeout(() => {
       this.initializeTimer = undefined;
       this.finish({
@@ -210,6 +246,7 @@ export class AcpRelay {
     }, this.options.initializeTimeoutMs ?? DEFAULTS.initializeTimeoutMs);
   }
 
+  // 【補足】mcp_register を送り、registerTimeoutMs 以内に mcp_registered が来なければ再試行する。
   private sendRegister(): void {
     if (this.registerTimer) clearTimeout(this.registerTimer);
     this.registerAttempts += 1;
@@ -225,6 +262,8 @@ export class AcpRelay {
     }, this.options.registerTimeoutMs ?? DEFAULTS.registerTimeoutMs);
   }
 
+  // 【補足】登録の再試行。試行回数が maxRegisterAttempts（既定 6）に達したら register_failed で終了。
+  // registerRetryInFlight で再試行の多重実行を防ぐ。
   private async retryRegister(reason: string): Promise<void> {
     if (this.ended !== undefined || this.registerRetryInFlight) return;
     this.registerRetryInFlight = true;
@@ -246,6 +285,11 @@ export class AcpRelay {
     }
   }
 
+  // 【補足】デーモンからの受信フレームの振り分け。
+  // - initialize の応答 → 成功なら登録へ進む、エラーなら終了
+  // - mcp_registered → connected へ遷移
+  // - mcp_error → コードに応じて再試行/無視/終了
+  // - mcp_message → node_repl に転送して応答（answer）
   private async onMessage(data: string): Promise<void> {
     if (this.ended !== undefined) return;
     let parsed: unknown;
@@ -293,10 +337,13 @@ export class AcpRelay {
           return;
         }
         // One shed frame while connected; the registration stays live.
+        // 接続中にフレームが 1 つ間引かれただけ。登録は有効なまま。
         if (frame.code === 'rate_limited') return;
         if (frame.code === 'already_registered') {
           // Our own earlier register is still being added at the daemon;
           // wait for its reply, but keep retries within the registration budget.
+          // 先に送った自分の登録がデーモン側でまだ追加処理中。その応答を待つが、
+          // 再試行は登録の試行回数の範囲内に収める。
           if (this.registerTimer) clearTimeout(this.registerTimer);
           this.registerTimer = setTimeout(() => {
             this.registerTimer = undefined;
@@ -319,10 +366,13 @@ export class AcpRelay {
         return;
       default:
         // ACP session traffic this client did not ask for.
+        // このクライアントが要求していない ACP セッションのトラフィック（無視する）。
         return;
     }
   }
 
+  // 【補足】mcp_message の処理。frame.id は外側（デーモンとの）フレーム ID、payload.id は内側の
+  // JSON-RPC リクエスト ID。payload を rpc.handle() に渡し、結果を同じ外側 id で返信する。
   private async answer(frame: InboundFrame): Promise<void> {
     const id = frame.id;
     const payload = frame.payload;
@@ -349,6 +399,9 @@ export class AcpRelay {
     }
     // A cancelled MCP call has no child reply, but the daemon still needs its
     // outer frame settled; otherwise its timeout disconnects the MCP server.
+    // キャンセルされた MCP 呼び出しには子プロセスからの応答が無いが、デーモンは外側のフレームを
+    // 決着させる必要がある。そうしないとデーモン側のタイムアウトで MCP サーバーが切断されてしまう。
+    // 【補足】-32800 は LSP 由来の「Request cancelled」エラーコード。
     if (
       reply === undefined &&
       (typeof requestId === 'string' || typeof requestId === 'number')
@@ -356,6 +409,7 @@ export class AcpRelay {
       reply = errorReply(requestId, -32800, 'Request cancelled');
     }
     // Notifications get no reply, and a reply after the end has nowhere to go.
+    // 通知（notification）には応答しない。また終了後の応答には送り先が無い。
     if (reply === undefined || this.ended !== undefined) return;
     this.send({
       type: 'mcp_message',
@@ -365,6 +419,7 @@ export class AcpRelay {
     });
   }
 
+  // 【補足】終了処理（冪等）。タイマーを止め、ソケットを閉じ、run() の Promise を解決する。
   private finish(end: AcpRelayEnd): void {
     if (this.ended !== undefined) return;
     this.ended = end;
@@ -378,6 +433,7 @@ export class AcpRelay {
       socket?.close();
     } catch {
       // Already closing.
+      // すでにクローズ中。
     }
     this.resolveEnd?.(end);
   }
@@ -387,6 +443,7 @@ export class AcpRelay {
       this.socket?.send(JSON.stringify(frame));
     } catch {
       // A send on a closing socket surfaces as its close event.
+      // クローズ中のソケットへの送信失敗は、close イベントとして表面化する（ここでは無視）。
     }
   }
 }

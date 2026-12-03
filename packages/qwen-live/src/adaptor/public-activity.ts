@@ -4,9 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ACP の session/update 通知（sessionUpdate）から、ユーザー（音声モデル）に見せてよい
+// 「公開アクティビティ」だけを抜き出して BackendEvent の 'activity' に変換する。
+// 呼び出し元: acp-adaptor.ts（ACP 通知の処理）と qwen-code-adaptor.ts（qwen serve の SSE イベント処理）。
 import { isRecord, stripControlSequences } from './adaptor-utils.js';
 import type { BackendEvent } from './types.js';
 
+// 【補足】update の sessionUpdate 種別ごとの変換:
+// - agent_message_chunk: エージェントの発話テキスト。バックグラウンドタスク由来の通知（_meta.source）は除外する。
+// - plan: 計画エントリ（最大 24 件）を "[status] 内容" 形式の行にする。不明な status は pending 扱い。
+// - tool_call_update: ツール呼び出しのタイトル・状態・テキスト内容を連結する。
+// - その他: undefined（無視）。
+// 最後に制御文字（ANSI エスケープなど）を除去して 8192 文字に切り詰め、空なら undefined を返す。
+// 戻り値の型 Extract<BackendEvent, { type: 'activity' }> は、ユニオン型から type が 'activity' の
+// メンバーだけを取り出す TypeScript のユーティリティ型。
 export function publicActivity(
   update: Record<string, unknown>,
   jobRef?: string,

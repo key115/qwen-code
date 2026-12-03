@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: プロバイダーメディアゲート（M4）を「本物の MySQL」で実行するための起動スクリプト。
+// 使い捨て（disposable）の mysqld を一時ディレクトリに初期化・起動し、Maven（failsafe）で
+// HostedWorkspaceToolTurnIT#providerMediaReachesModelAndSurvivesReplyLossAndBrokerRestartOnMySql を実行し、
+// 最後に MySQL を必ず停止して一時ディレクトリを消す（packages/managed-agent-server/README.md の
+// 「Disposable MySQL safety」で、起動と停止を対にしたスクリプトの例として挙げられている）。
+// 使い方:
+// - `node provider-media-mysql.mjs --prepare-only` : MySQL の起動〜DB 作成だけを試して片付ける（環境確認用）。
+// - `node provider-media-mysql.mjs --bundle-ready <dist/cli.js の SHA-256>` : 事前にビルド済みのバンドルが
+//   確認したものと同一であることをハッシュで確かめてからゲートを実行し、実行後も変わっていないことを再確認する。
+// 標準出力の M4_* 行（M4_BUNDLE_SHA256, M4_ISOLATED_MYSQL, M4_ISOLATED_MYSQL_CLEANED）は実行証跡。
 import assert from 'node:assert/strict';
 import console from 'node:console';
 import { spawn, execFileSync } from 'node:child_process';
@@ -40,6 +50,8 @@ if (!prepareOnly) {
   assert.equal(process.argv[3], hash, 'The confirmed packaged CLI has changed');
   console.log(`M4_BUNDLE_SHA256 ${hash}`);
 }
+// 【補足】MySQL のデータディレクトリ・ソケット・ログ・QWEN_HOME をすべて 1 つの一時ディレクトリ（権限 700）に
+// 閉じ込め、他の環境（ユーザーの ~/.qwen や既存の MySQL）に影響しないようにする。
 const temporary = await mkdtemp(
   path.join(tmpdir(), PROVIDER_MEDIA_MYSQL_PREFIX),
 );
@@ -51,6 +63,8 @@ let verification;
 try {
   await chmod(temporary, 0o700);
   await mkdir(datadir);
+  // 【補足】空きポートの取得: 一旦 port 0 で listen して OS に割り当てさせ、番号だけ控えて閉じる
+  // （閉じた直後に別プロセスに取られる可能性はあるが、テスト用途では許容）。
   const listener = createServer();
   let port;
   try {
@@ -61,6 +75,9 @@ try {
   } finally {
     await new Promise((resolve) => listener.close(resolve));
   }
+  // 【補足】--initialize-insecure で root パスワード無しのデータディレクトリを初期化し、その後 mysqld を
+  // 子プロセスとして起動する。--no-defaults でユーザー/システムの my.cnf を読まない。--mysqlx=OFF で X プロトコルの
+  // ポートを開かない。--log-error で mysqld 自身にログを書かせる（README の安全規則に対応）。
   execFileSync(
     'mysqld',
     ['--no-defaults', '--initialize-insecure', `--datadir=${datadir}`],
@@ -83,6 +100,8 @@ try {
   mysql.on('error', (cause) => {
     mysqlFailure = cause;
   });
+  // 【補足】起動待ち: 30 秒を期限に 100ms 間隔で mysqladmin ping を繰り返す。途中で mysqld が終了したり
+  // spawn エラーが起きたりしたら即座に失敗させる。
   const startupDeadline = Date.now() + 30_000;
   for (;;) {
     try {
@@ -131,6 +150,9 @@ try {
         { encoding: 'utf8', timeout: 5000, killSignal: 'SIGKILL' },
       ).trim(),
   );
+  // 【補足】Maven で Java の結合テストを 1 メソッドだけ実行する。-Phosted-workspace-tools プロファイル、
+  // テスト対象の CLI バンドル（dist/cli.js）・Node 実行ファイル・MySQL 接続先をシステムプロパティで渡す。
+  // stdio: 'inherit' で Maven の出力をそのまま流す。終了コード 0 以外はゲート失敗。
   if (!prepareOnly) {
     verification = spawn(
       maven,
@@ -177,6 +199,9 @@ try {
     );
   }
 } finally {
+  // 【補足】後片付け（失敗時も必ず実行）: Maven → MySQL の順に停止する。MySQL はまず mysqladmin shutdown で
+  // 穏当に止め、失敗したら SIGKILL（stopFixtureProcess は猶予後にも SIGKILL する）。最後に一時ディレクトリを削除。
+  // 【補足】datadir を消した後に mysqld が生き残ると巨大なエラーログを出し続けるため、削除は停止の後に行う。
   await stopFixtureProcess(verification);
   await stopFixtureProcess(mysql, () => {
     try {

@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: same-file.ts の isSameFile()（2 つのパスが同じファイルを指すかの判定）のテスト。
+// 本物の一時ディレクトリ上にハードリンク・シンボリックリンクを作り、さらに node:fs をモックして
+// 「inode を返さない FAT/exFAT」「64 ビット ID が JS の安全な整数範囲を超える NTFS」「大小文字を区別しない
+// ボリューム」を模擬する。isSameFile の結果は save-artifact.ts / findings.ts / repo-context.ts の上書き防止
+// （別名経由で入力ファイルを出力で潰さない）に使われるため、誤判定はそのまま安全機構の無効化につながる。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   linkSync,
@@ -55,6 +60,10 @@ const caseInsensitiveVolume = vi.hoisted(() => ({
   aliases: new Map<string, string>(),
 }));
 
+// 【補足】node:fs の部分モック。statSync は上の 3 つの模擬設定（inoZeroVolume / bigInodeVolume /
+// caseInsensitiveVolume）に応じて ino を書き換え、realpathSync は大小文字の別名を解決する。
+// realpathSync.native（ネイティブ実装）はディスク上の表記を、JS 版は呼び出し元の表記を返すよう作り分けている。
+// default エクスポートにも同じ関数を入れるのは、`import fs from 'node:fs'` 形式の利用にも効かせるため。
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   const resolveAlias = (filePath: string): string =>
@@ -121,6 +130,8 @@ describe('isSameFile', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  // 【補足】ctx.skip() は vitest のテストコンテキストの機能で、実行時の条件によってテストをスキップ扱いにする
+  // （inode を返さないファイルシステム上ではハードリンクを dev/ino で判定できないため）。
   it('treats two hard links to one file as the same file', (ctx) => {
     const original = join(dir, 'original.json');
     writeFileSync(original, '{}');
@@ -270,6 +281,8 @@ describe('isSameFile', () => {
     }
   });
 
+  // 【補足】以下は存在しないパスを含む比較。片方または両方が未作成なら inode がないため、
+  // 実在する祖先ディレクトリを正規化した表記で判定する（保存先がまだ無い段階の上書き検査で使われる）。
   it('treats two distinct files as different files', () => {
     const left = join(dir, 'left.json');
     const right = join(dir, 'right.json');

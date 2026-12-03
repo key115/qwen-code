@@ -12,6 +12,12 @@
 // デーモンの `serverId` はユーザー設定なら `user:<configKey>`、
 // プラグインの宣言なら `plugin:<url-encoded plugin id>:<name>`。
 // プラグイン ID は `:` を含まないようエンコードし、その後ろ全体を名前とする。
+// 【補足】このファイルの役割: ホストとの API で MCP サーバーを指す文字列 ID（serverId）の
+// 生成・解析・プールキーからの変換を行う。
+// 例: `user:github`、`plugin:my%3Aplugin:server-a`、`enterprise:<sourceId>:<name>`。
+// 【注意: 実装との差異】上記の説明には `enterprise:<sourceId>:<name>` 形式が書かれていないが、
+// parseServerId() はこの形式も解析する（企業管理のサーバー。enterprise.ts 参照）。
+// 利用先: 同ディレクトリの queries.ts / writes.ts / poolSync.ts / daemonMcpService.ts。
 
 import {
   mcpServerKeyId,
@@ -23,6 +29,7 @@ import { userMcpServerKey } from '../../../mcp/framework.js';
 const USER_PREFIX = 'user:';
 const PLUGIN_PREFIX = 'plugin:';
 
+// 【補足】解析結果の判別可能ユニオン。kind で user / enterprise / plugin を区別する。
 export type ParsedServerId =
   | { readonly kind: 'user'; readonly configKey: string }
   | { readonly kind: 'enterprise'; readonly sourceId: string; readonly name: string }
@@ -42,6 +49,11 @@ export function pluginMcpServerId(pluginId: string, name: string): string {
 
 /** The same id `serverIdOf` produces, from a pool key alone. */
 // プールのキーだけから、`serverIdOf` が作るものと同じ ID を求める。
+// 【補足】プラグイン由来のキーは source が `plugin:<プラグイン ID>~<設定ダイジェスト>` の形
+// （core の mcp/server-key.ts の pluginMcpSourceId()）なので、`~` より前をプラグイン ID として
+// 取り出す。ダイジェストは設定違いのセッションを区別する値で、serverId には含めない。
+// ユーザー設定由来ならユーザー ID、
+// どちらでもなければ core の汎用 ID（mcpServerKeyId）を使う。
 export function serverIdForKey(key: McpServerKey): string {
   if (key.source.startsWith(PLUGIN_PREFIX)) {
     const separator = key.source.indexOf('~');
@@ -70,6 +82,8 @@ export function parseServerId(serverId: string): ParsedServerId | undefined {
     const match = /^enterprise:([^:]+):([^:]+)$/.exec(serverId);
     return match ? { kind: 'enterprise', sourceId: match[1]!, name: match[2]! } : undefined;
   }
+  // 【補足】plugin 形式: 最初の `:` までがエンコード済みプラグイン ID、残り全体が名前。
+  // decodeURIComponent は不正なエンコードで例外を投げるので、その場合も undefined を返す。
   if (!serverId.startsWith(PLUGIN_PREFIX)) return undefined;
   const rest = serverId.slice(PLUGIN_PREFIX.length);
   const separator = rest.indexOf(':');

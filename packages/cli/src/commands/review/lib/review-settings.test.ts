@@ -4,8 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: review-settings.ts の operatorReviewSettings()（settings.json の `review` セクションから
+// 運用者の方針 = attribution / comment / effort / severityFloor / reverseAuditRounds / approachRounds を読む関数）のテスト。
+// 検証の柱:
+//   1. ワークスペース（リポジトリ）スコープの設定を読まないこと（レビュー対象のリポジトリが方針を書き換えられないように）
+//   2. 手で編集された不正な型の値は既定値に戻すこと（特に公開投稿を有効にする comment は本物の true のみ）
+//   3. 設定の読み込みや stderr への通知が失敗してもレビューを止めないこと
+// 本体の利用元: fetch-pr.ts、capture-local.ts、submit.ts、compose-review.ts、parse-args.ts、lib/sandboxed-exec.ts など。
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+// 【補足】vi.hoisted() で作った関数は、ファイル先頭へ巻き上げ（hoist）られる vi.mock() のファクトリーからも参照できる。
+// 通常の const はモジュール読み込み時点では未初期化のため、vi.mock 内で使うと参照エラーになる。
 const loadSettingsMock = vi.hoisted(() => vi.fn());
 const stderr = vi.hoisted(() => vi.fn());
 // The two writers are NOT interchangeable, so the mock must not make them so:
@@ -25,6 +34,8 @@ const stderrSafe = vi.hoisted(() =>
     }
   }),
 );
+// 【補足】importOriginal で本物のモジュールを読み、stderr 出力関数だけをスパイに差し替える部分モック。
+// settings.js も同様に loadSettings だけを差し替え、テストごとに返す設定を setReview() で切り替える。
 vi.mock('../../../utils/stdioHelpers.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('../../../utils/stdioHelpers.js')>();
@@ -42,6 +53,8 @@ vi.mock('../../../config/settings.js', async (importOriginal) => {
 import { operatorReviewSettings } from './review-settings.js';
 import { getDialogSettingKeys } from '../../../config/settingsUtils.js';
 
+// 【補足】loadSettings() が返す LoadedSettings のうち、テスト対象が読む `merged.review` だけを持つ値を返させる。
+// unknown 型にしているのは、型として不正な値（文字列の "false" など）もわざと渡すため。
 function setReview(review: unknown): void {
   loadSettingsMock.mockReturnValue({ merged: { review } });
 }
@@ -53,6 +66,8 @@ describe('operatorReviewSettings', () => {
     stderrSafe.mockClear();
   });
 
+  // 【補足】loadSettings に skipWorkspaceSettings: true が渡ることを確認する。レビュー対象のリポジトリ内の
+  // .qwen/settings.json が自動投稿などの方針を決められると、外部 PR が運用者の設定を乗っ取れてしまうため。
   it('resolves from operator scopes only — a repository must not set review policy', () => {
     setReview({});
     operatorReviewSettings();
@@ -98,6 +113,8 @@ describe('operatorReviewSettings', () => {
     });
   });
 
+  // 【補足】effort / severityFloor は文字列ならそのまま渡し（大文字小文字や 'auto' の解決は呼び出し側の責務）、
+  // 文字列以外は undefined にして呼び出し側へ漏らさないことを検証する。
   it('effort passes through raw — callers resolve auto and case variants', () => {
     setReview({ effort: 'Low' });
     expect(operatorReviewSettings().effort).toBe('Low');
@@ -139,6 +156,9 @@ describe('operatorReviewSettings', () => {
     }
   });
 
+  // 【補足】以下 2 つは設定読み込みが例外を投げたときの縮退（degrade）動作の検証。2 つ目は通知用の stderr まで
+  // EPIPE で失敗するケースで、writeStderrLineSafe を使っていれば例外が外に出ないことを確認する。
+  // 縮退時の戻り値に reverseAuditRounds / approachRounds: undefined が明示的に含まれる点が正常時と異なる。
   it('degrades to the safe defaults when the settings cannot be loaded', () => {
     // `loadSettings` throws a FatalConfigError when any settings file fails to
     // read or parse, and this is now read while the plan is being captured —
@@ -251,6 +271,8 @@ describe('operatorReviewSettings', () => {
   });
 });
 
+// 【補足】getDialogSettingKeys() は設定スキーマで showInDialog: true の項目のキー一覧を返す（config/settingsUtils.ts）。
+// review.* の 6 項目すべてが /settings ダイアログに表示されることを固定する。
 describe('review settings in the /settings dialog', () => {
   it('exposes every review setting for toggling', () => {
     // Maintainer A/B verification of this PR caught the description claiming

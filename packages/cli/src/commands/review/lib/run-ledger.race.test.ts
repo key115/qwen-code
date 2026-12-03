@@ -23,6 +23,12 @@
 // 一時的な EMFILE やウイルス対策スキャナーによる EPERM がその間に解消すると、初回が失敗して確認時には成功し、空の代替値から台帳を書き直して全セッションを消してしまった。
 // 障害を注入するテストはこのファイルに分け、他の run-ledger テストは実際のファイルシステムを使う。
 // 実行環境では node:fs は封印された ESM 名前空間で、vi.mock が対象モジュールに届かず vi.spyOn でもエクスポートを再定義できないので、モジュール自身の ledgerIoForTests を介して障害を発生させる。
+//
+// 【補足】このファイルの役割: run-ledger.ts（レビュー実行の台帳 = 計画ファイルの隣に置く run-sessions / resume マーカー）
+// の書き込み処理が「一度だけ読む」ことを、障害注入で固定するテスト。
+// ledgerIoForTests は run-ledger.ts が内部で使う fs 関数（readFileSync / statSync 等）をまとめたオブジェクトで、
+// テストから vi.spyOn で差し替えられる「継ぎ目（seam）」。Java でいえばテスト用に DI した I/O ラッパーに相当する。
+// 通常のテストは run-ledger.test.ts にある。
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
@@ -47,6 +53,9 @@ import {
 let root: string;
 let plan: string;
 
+// 【補足】envOf: 台帳の書き手が読む環境変数（プロジェクトディレクトリとセッション ID）を組み立てる。
+// transient: Node.js の fs エラーと同じく code プロパティ（'EMFILE' 等）を持つ Error を作る。
+// Object.assign で既存オブジェクトにプロパティを追加しており、戻り値の型は Error & { code: string }。
 const envOf = (sessionId: string): NodeJS.ProcessEnv => ({
   QWEN_CODE_PROJECT_DIR: root,
   QWEN_CODE_SESSION_ID: sessionId,
@@ -55,6 +64,9 @@ const envOf = (sessionId: string): NodeJS.ProcessEnv => ({
 const transient = (code: string): Error =>
   Object.assign(new Error(code), { code });
 
+// 【補足】各テストごとに一時ディレクトリを作り、計画ファイル（qwen-review-pr-7-fetch.json）を置く。
+// realpathSync は macOS の /var → /private/var のようなシンボリックリンクを解決し、パス比較のずれを防ぐ。
+// afterEach の vi.restoreAllMocks() で spyOn による差し替えを元に戻す。
 beforeEach(() => {
   root = realpathSync(mkdtempSync(join(tmpdir(), 'run-ledger-race-')));
   plan = join(root, 'qwen-review-pr-7-fetch.json');
@@ -82,6 +94,8 @@ describe('single-read ledger writers', () => {
     expect(sessionEntryCount(plan)).toBe(2);
   });
 
+  // 【補足】mockImplementationOnce は「次の 1 回だけ」例外を投げる。台帳の読み取りが失敗したら追記をあきらめ、
+  // 空の一覧から書き直して既存エントリを消さないことを確認する。
   it('a transient fault on that one read refuses the append, never clobbers', () => {
     appendRunSession(plan, envOf('S1'));
     const before = readFileSync(runSessionsPath(plan), 'utf8');
@@ -97,6 +111,7 @@ describe('single-read ledger writers', () => {
     expect(sessionEntryCount(plan)).toBe(1);
   });
 
+  // 【補足】再開（resume）マーカーの記録でも同じ方針: 読み取り失敗時は記録を見送り、既存の S1 を保つ。
   it('a transient fault on the marker read refuses the record, never clobbers', () => {
     recordResume(plan, envOf('S1'));
     const before = readFileSync(resumeMarkerPath(plan), 'utf8');

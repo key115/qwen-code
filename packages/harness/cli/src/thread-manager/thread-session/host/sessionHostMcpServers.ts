@@ -16,7 +16,29 @@
  *
  * MCP 状态表是模块级单例且只按 server 名键控：两个会话注入同名 server 会互相覆盖
  * 状态与 OAuth-required 标志。
+ *
+ * 日本語
+ * SDK が注入するインプロセス（in-process）MCP サーバーの登録（`initialize` で宣言された `mcpServers`）。
+ * wire 上のキー `sdkMcpServers` / `sdkMcpToolOverrides` はホスト側のグルーコードが中立的なフィールド
+ * `mcpServers` / `mcpToolOverrides` に対応付け、ホストは別途中立的な `mcpServerConfigOverrides` も宣言できる。
+ * このモジュールは wire のキー名を読まない。ログやエラーメッセージ中の `sdkMcpServers` は worker と揃えた
+ * 既存の文言なので、そのまま残している。
+ *
+ * トランスポート層のクロージャは意味上のペイロード `{ serverName, message }` だけを報告し、フレームは組み立てない:
+ * subtype、スネークケースのフィールド名、request_id の対応付けはホストの責務。この接続をしないと
+ * `mcp_message` 逆方向リクエストは発生しない。
+ *
+ * MCP の状態テーブルはモジュールレベルのシングルトンで、サーバー名だけをキーにしている: 2 つのセッションが
+ * 同じ名前のサーバーを注入すると、状態と OAuth-required フラグを互いに上書きしてしまう。
  */
+
+// 【補足】このファイルの役割:
+// - SDK 利用者が自分のプロセス内に実装した MCP サーバー（例: SDK の createSdkMcpServer で作ったツール群）を、
+//   CLI 側の MCP クライアントマネージャーに「SDK MCP クライアント」として登録する。
+// - CLI → SDK への MCP JSON-RPC メッセージは、標準入出力やソケットではなくホストの逆方向リクエスト
+//   `sendMcpMessage`（wire 上は mcp_message）に載せて往復させる。下の transport 関数がその橋渡し。
+// - 呼び出し元: thread-session/threadSession.ts の applyInitializeDeclarations()。
+// - 登録本体: harness/core の mcp/sessionMcpManager/sessionMcpManager.ts の registerSdkMcpClients()。
 
 import {
   runLogger,
@@ -27,7 +49,9 @@ import { isStringProp } from '../../support/protocolError.js';
 import type { ThreadHostRequests } from '../contract/hostContext.js';
 import type { ThreadSessionDeclarations } from '../contract/threadSessionTypes.js';
 
-/** 键存在且值为布尔。 */
+/** 键存在且值为布尔。 （キーが存在し、かつ値が boolean であることを確かめる型ガード） */
+// 【補足】ジェネリクス `<K extends string>` でキー名をリテラル型として受け取り、戻り値の型述語で
+// 「obj[K] は boolean」と TS に教える。true の分岐では rawToolOverrideRecord.alwaysLoad が boolean 型になる。
 function isBooleanProp<K extends string>(
   obj: Record<string, unknown>,
   key: K,
@@ -38,15 +62,25 @@ function isBooleanProp<K extends string>(
 
 export interface HostMcpServersParams {
   readonly config: Config;
-  /** `initialize` 的中立声明袋；只读 `mcpServers` / `mcpToolOverrides` / `mcpServerConfigOverrides`。 */
+  /** `initialize` 的中立声明袋；只读 `mcpServers` / `mcpToolOverrides` / `mcpServerConfigOverrides`。 （`initialize` の中立的な宣言の入れ物。`mcpServers` / `mcpToolOverrides` / `mcpServerConfigOverrides` だけを読む） */
   readonly declarations: ThreadSessionDeclarations;
-  /** 宿主反向请求通道；由会话提供，新会话直接转发 host.requests.sendMcpMessage。 */
+  /** 宿主反向请求通道；由会话提供，新会话直接转发 host.requests.sendMcpMessage。 （ホストへの逆方向リクエストの通り道。セッションが提供し、新しいセッションは host.requests.sendMcpMessage にそのまま転送する） */
   readonly sendMcpMessage: ThreadHostRequests['sendMcpMessage'];
 }
 
 /**
  * 注册 SDK 声明的 in-process MCP server；没声明时为空操作。注册失败只 warn 不抛，
  * 单个 server 连不上不该让整个 initialize 失败。
+ *
+ * 日本語
+ * SDK が宣言したインプロセス MCP サーバーを登録する。宣言が無ければ何もしない。登録失敗は warn ログだけで
+ * 例外は投げない: 1 つのサーバーに接続できないことで initialize 全体を失敗させるべきではないため。
+ *
+ * 【補足】処理の流れ:
+ * 1. `mcpServers`（サーバー名の配列）から有効な名前だけを取り出す。
+ * 2. `mcpToolOverrides` からツール単位の上書き（公開名 exposedName / 常時ロード alwaysLoad）を集める。
+ * 3. `mcpServerConfigOverrides` からサーバー単位の設定上書きを集める。
+ * 4. ホスト経由で MCP メッセージを往復させる transport を作り、registerSdkMcpClients() に渡して接続する。
  */
 export async function registerHostMcpServers(
   params: HostMcpServersParams,
@@ -62,6 +96,8 @@ export async function registerHostMcpServers(
   if (serverNames.length === 0) return;
 
   // 工具级覆盖（改名 / 强制加载）只认已声明的 server，其余整条丢弃。
+  // ツール単位の上書き（名前変更 / 強制ロード）は宣言済みのサーバーに対するものだけを受け付け、それ以外は丸ごと捨てる。
+  // 【補足】形: { [serverName]: { [toolName]: { exposedName?, alwaysLoad? } } }
   const toolOverridesByServer: Record<
     string,
     Record<string, McpToolRuntimeOverride>
@@ -152,6 +188,13 @@ export async function registerHostMcpServers(
   // 与 request_id 相关性配对全部是宿主的私事（见文件头）。不传 options.signal：
   // core 的传输层回调（SendMcpMessageCallback）本来就没有 per-call 取消信号，
   // 缺省时在途请求由宿主按会话级信号兜（hostContext.ts 的约定）。
+  // 呼び出しのたびに、ホスト経由で mcp_message 逆方向リクエストを 1 回送り結果を待つ。フレームの形（subtype、
+  // スネークケースのフィールド名）と request_id の対応付けはすべてホスト側の内部事情（ファイル冒頭参照）。
+  // options.signal は渡さない: core のトランスポート層コールバック（SendMcpMessageCallback）にはもともと
+  // 呼び出し単位のキャンセルシグナルが無く、省略時は送信中のリクエストをホストがセッション単位のシグナルで
+  // 面倒を見る（hostContext.ts の取り決め）。
+  // 【補足】応答に mcp_response が無ければ例外にして、MCP クライアント側でエラーとして扱わせる。
+  // `as never` は戻り値の型を core が期待する型へ無理やり合わせるための型アサーション（実行時には何もしない）。
   const transport = async (serverName: string, message: unknown) => {
     const response = await sendMcpMessage({ serverName, message });
     if (

@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `node-repl-mcp desktop-relay <command>` のサブコマンド実装。
+// src/index.ts から動的 import され、runDesktopRelayCommand() が呼ばれる。
+// - install: <home> に node-repl-mcp と @qwen-code/cua-sdk を npm install し、launchd に登録（macOS のみ）
+// - uninstall: launchd から登録解除（--purge でランタイムも削除）
+// - status / disconnect: active.json を読んで状態表示 / 稼働中リレーに SIGTERM
+// - agent: launchd が接続ごとに起動する内部コマンド（runtime.ts の runAgent()）
+// 戻り値は終了コード（0=成功, 1=失敗, 2=使い方の誤り）。
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -44,6 +51,7 @@ Commands:
       Request a local disconnect even when the loopback socket is unreachable.
 `;
 
+// 【補足】`--name value` 形式のオプション値を取り出す簡易パーサ。値が無い/次が `--` で始まる場合は undefined。
 function flag(args: string[], name: string): string | undefined {
   const index = args.indexOf(name);
   const value = index >= 0 ? args[index + 1] : undefined;
@@ -59,11 +67,17 @@ export function currentUid(): number {
   // invoking user's `gui/<uid>` domain. Querying `gui/0` finds nothing, so the
   // unload guard in `uninstallLaunchAgent` could not tell a live agent from an
   // absent one and would delete the plist out from under it.
+  // `sudo` 下では実効 uid は 0 だが、launchd はエージェントを起動したユーザーの `gui/<uid>`
+  // ドメインで保持している。`gui/0` を問い合わせても何も見つからないため、`uninstallLaunchAgent`
+  // のアンロード確認が稼働中のエージェントと存在しないエージェントを区別できず、
+  // 稼働中のまま plist を削除してしまう。そのため SUDO_UID を優先する。
   const sudoUid = Number(process.env['SUDO_UID'] ?? '');
   if (Number.isInteger(sudoUid) && sudoUid > 0) return sudoUid;
   return process.getuid?.() ?? os.userInfo().uid;
 }
 
+// 【補足】ディレクトリが desktop-relay のランタイムディレクトリかを、package.json の name で判定する。
+// ルートやホームディレクトリは常に false。誤って無関係なディレクトリに install / purge（rm -rf）しないための安全策。
 export function isRelayHome(home: string): boolean {
   if (home === path.parse(home).root || home === os.homedir()) return false;
   try {
@@ -82,15 +96,22 @@ export function purgeRelayHome(home: string): boolean {
   return true;
 }
 
+// 【補足】npm の起動方法を決める。npx 経由なら npm_execpath（npm-cli.js）を同じ Node で実行し、
+// それ以外は PATH 上の `npm` を使う。
 function npmInvocation(): { command: string; args: string[] } {
   const npmCli = process.env['npm_execpath'];
   // Under npx this is npm's own CLI script; run it with the same Node.
+  // npx 下ではこれは npm 自身の CLI スクリプトなので、同じ Node で実行する。
   if (npmCli && path.basename(npmCli) === 'npm-cli.js') {
     return { command: process.execPath, args: [npmCli] };
   }
   return { command: 'npm', args: [] };
 }
 
+// 【補足】install の手順:
+// 1. macOS 以外は拒否 → 2. 既存ディレクトリがランタイムでなければ拒否
+// 3. 専用 package.json を作成 → 4. npm install --prefix <home> で本体と SDK を入れる
+// 5. インストールされた dist/index.js を launchd の起動コマンドとして plist を登録
 function install(args: string[]): number {
   if (process.platform !== 'darwin') {
     process.stderr.write(
@@ -103,6 +124,7 @@ function install(args: string[]): number {
     flag(args, '--cua-sdk-version') ?? DESKTOP_RELAY_CUA_SDK_VERSION;
   // By default the published copy of this very version; an unreleased build
   // passes its packed tarball instead.
+  // 既定ではこのバージョン自身の公開版を使う。未リリースのビルドは代わりに pack した tarball を渡す。
   const packageSpec =
     flag(args, '--package') ?? `@qwen-code/node-repl-mcp@${packageVersion()}`;
   if (fs.existsSync(home) && !isRelayHome(home)) {
@@ -115,6 +137,8 @@ function install(args: string[]): number {
   const manifest = path.join(home, 'package.json');
   // A manifest of its own keeps `npm install --prefix` from walking up into
   // whatever project happens to contain the home directory.
+  // 専用のマニフェストを置くことで、`npm install --prefix` がホームディレクトリを含む
+  // 無関係なプロジェクトへと上位ディレクトリを辿ってしまうのを防ぐ。
   if (!fs.existsSync(manifest)) {
     fs.writeFileSync(
       manifest,
@@ -170,6 +194,7 @@ function install(args: string[]): number {
     plist: buildLaunchAgentPlist({
       label: DESKTOP_RELAY_LABEL,
       // An absolute Node path: launchd starts jobs with a minimal PATH.
+      // Node は絶対パスで指定する: launchd は最小限の PATH でジョブを起動するため。
       programArguments: [
         process.execPath,
         entry,
@@ -236,6 +261,9 @@ function status(args: string[]): number {
   return 0;
 }
 
+// 【補足】ループバックソケット経由ではなく、ローカルで直接リレープロセスに SIGTERM を送る。
+// processIdentity が一致する場合のみ送る（pid 再利用による誤爆を防ぐ）。SIGTERM を受けたリレーは
+// runtime.ts の runRelay() で relay.stop() を呼び、mcp_unregister を送って終了する。
 function disconnect(args: string[]): number {
   const record = createRecordStore(homeFrom(args)).read();
   if (
@@ -277,6 +305,7 @@ export async function runDesktopRelayCommand(args: string[]): Promise<number> {
       return disconnect(rest);
     case 'agent':
       // Started by launchd for each accepted connection, not by hand.
+      // 受け付けた接続ごとに launchd が起動する。手動で実行するものではない。
       await runAgent(homeFrom(rest));
       return 0;
     case undefined:

@@ -1,3 +1,13 @@
+// 【補足】このファイルの役割: 入力欄で `@` を打ったときに出る候補メニュー（@メンション）の
+// 「組み込みプロバイダー（候補の供給元）」と、その周辺のユーティリティを定義する。
+// - ファイル（files）: ワークスペースのディレクトリ一覧／ファイル検索／glob で `@path/to/file` 候補を出す
+// - 拡張機能（extensions）: 有効な拡張機能を `@ext:<name>` 候補として出す
+// - MCP リソース（mcp-resources）: MCP サーバーを候補に出し、選ぶとそのリソース一覧へ潜る
+// あわせて、プロバイダー由来のテキスト（ファイル名・説明など）に混じる ANSI エスケープや
+// BiDi 制御文字を除去するサニタイズ処理、`@` 参照用のエスケープ処理、結果のキャッシュも提供する。
+// 主な利用元: hooks/useAtMentionMenu.ts（メニュー本体のフック）。
+// 【補足】ワークスペース操作（listDirectory など）は関数型として注入され、このファイル自体は
+// デーモン API に直接依存しない（テストで差し替えやすい設計）。
 import type {
   WebShellAtItem,
   WebShellAtProvider,
@@ -64,12 +74,16 @@ type LoadMcpResourcesFn = (
   }>;
 }>;
 
+// 【補足】`Awaited<ReturnType<F>>` は「関数 F の戻り値 Promise が解決した後の型」を取り出す型演算。
 type DirectoryListing = Awaited<ReturnType<ListDirectoryFn>>;
 type GlobWorkspaceResult = Awaited<ReturnType<GlobWorkspaceFn>>;
 type ExtensionsStatus = Awaited<ReturnType<LoadExtensionsStatusFn>>;
 export type McpStatus = Awaited<ReturnType<LoadMcpStatusFn>>;
 type McpResources = Awaited<ReturnType<LoadMcpResourcesFn>>;
 
+// 【補足】組み込みプロバイダーの結果キャッシュ。値は Promise のまま保持するので、同じキーへの同時要求は
+// 1 回の通信を共有する。ディレクトリ一覧は dirPath、glob 結果はパターン、MCP リソースはサーバー名がキー。
+// useAtMentionMenu.ts 側で、メニューを閉じたとき・ワークスペースが切り替わったとき・アンマウント時に作り直される。
 export interface BuiltinProviderCache {
   directories: Map<string, Promise<DirectoryListing>>;
   globResults: Map<string, Promise<GlobWorkspaceResult>>;
@@ -86,6 +100,10 @@ export function createBuiltinProviderCache(): BuiltinProviderCache {
   };
 }
 
+// 【補足】キャッシュ付き読み込み。キャッシュに無ければ load() を呼んで Promise を登録する。
+// - 失敗したらキャッシュから消す（次回再試行できるように）
+// - 完了前に signal が中断されたらキャッシュから消す（中断された要求の Promise を他が使い回さないように）
+// - `cache.get(key) === promise` の確認は、既に別の Promise に置き換わっていたら消さないための保護
 export function getCached<K, V>(
   cache: Map<K, Promise<V>>,
   key: K,
@@ -115,6 +133,9 @@ export function getCached<K, V>(
   return promise;
 }
 
+// 【補足】プロバイダーが使うワークスペース操作。いずれも省略可能で、無い機能は候補に出さない。
+// searchWorkspaceFiles はファイル名検索（あれば glob より優先）、prepareFileReference は参照挿入前の前処理、
+// scopeKey はキャッシュのスコープ識別子、filesOnly はファイルのみ（ディレクトリ自体の参照を出さない）。
 export interface AtMentionWorkspaceActions {
   globWorkspace?: GlobWorkspaceFn;
   searchWorkspaceFiles?: (
@@ -133,6 +154,8 @@ export interface AtMentionWorkspaceActions {
   loadMcpResources?: LoadMcpResourcesFn;
 }
 
+// 【補足】メニューの 1 項目。kind の意味: 'insert' は選ぶと insertText を挿入、'directory' はそのディレクトリへ
+// 潜る、'mcp-server' はそのサーバーのリソース一覧へ潜る、'upload' はファイルアップロードを開始する。
 export interface AtMentionItem extends WebShellAtItem {
   kind?: 'insert' | 'directory' | 'mcp-server' | 'upload';
   fileKind?: DirectoryEntry['kind'];
@@ -143,6 +166,8 @@ export interface AtMentionItem extends WebShellAtItem {
 export const ITEM_LIMIT = 50;
 // The empty-query file root view prefixes the current-directory item and,
 // when upload is available, the upload item ahead of the file entries.
+// クエリが空のファイルのルート表示では、ファイル項目の前に「現在のディレクトリ」項目と、
+// アップロードが使えるときは「アップロード」項目を置くので、その 2 件分だけ上限を増やす。
 export const FILE_ROOT_ITEM_LIMIT = ITEM_LIMIT + 2;
 export const FILE_PROVIDER_ID = 'files';
 export const EXTENSIONS_PROVIDER_ID = 'extensions';
@@ -152,11 +177,16 @@ export const BUILTIN_PROVIDER_IDS: readonly WebShellBuiltinAtProviderId[] = [
   EXTENSIONS_PROVIDER_ID,
   MCP_RESOURCES_PROVIDER_ID,
 ];
+// 【補足】ESC（0x1B）で始まる ANSI エスケープシーケンス（端末の色指定など）を検出する正規表現。
 const ESC = String.fromCharCode(27);
 const ANSI_RE = new RegExp(`${ESC}(?:[@-Z\\\\-_]|\\[[0-?]*[ -/]*[@-~])`, 'g');
 // Strip zero-width and BiDi controls so provider text cannot spoof paths/URIs.
+// ゼロ幅文字と BiDi（双方向テキスト）制御文字を除去し、プロバイダーのテキストでパスや URI を
+// 偽装（表示順を入れ替えて別のファイル名に見せる等）できないようにする。
 const BIDI_CONTROL_RE = /[\u200B\u200E\u200F\u061C\u2066-\u2069\u202A-\u202E]/g;
+// 【補足】サニタイズの結果が空になった場合に代わりに表示する文字列。
 export const SAFE_DISPLAY_FALLBACK = '[invalid]';
+// 【補足】`@` 参照の中でそのまま書けない文字（文字・数字・`_./-` 以外）。これらは `\` でエスケープする。
 const AT_REFERENCE_UNSAFE_CHARS = /[^\p{L}\p{N}_./-]/gu;
 
 function joinWorkspacePath(dirPath: string, name: string): string {
@@ -164,6 +194,8 @@ function joinWorkspacePath(dirPath: string, name: string): string {
   return `${dirPath.replace(/\/+$/, '')}/${name}`;
 }
 
+// 【補足】パスを正規化する。空要素と `.` を除き、`..` で 1 つ上がる。結果が空なら '.'（ルート）。
+// 例: './src/../lib//a' → 'lib/a'。ルートより上へは出られない（pop が空配列で何もしない）。
 export function normalizeDirectoryPath(path: string): string {
   const segments: string[] = [];
   for (const segment of path.split('/')) {
@@ -177,6 +209,8 @@ export function normalizeDirectoryPath(path: string): string {
   return segments.length > 0 ? segments.join('/') : '.';
 }
 
+// 【補足】ユーザー入力を glob パターンに安全に埋め込む。英字は `[aA]` の形にして大文字小文字を区別しない検索にし、
+// glob の特殊文字（`*?[]{}()!@+|\`）はバックスラッシュでエスケープする。
 export function escapeGlobQuery(query: string): string {
   return Array.from(query, (char) => {
     if (/[a-z]/i.test(char)) {
@@ -186,6 +220,7 @@ export function escapeGlobQuery(query: string): string {
   }).join('');
 }
 
+// 【補足】ファイル検索用の glob パターン。例: クエリ 'App' → '**/*[aA][pP][pP]*'（どの階層でも部分一致）。
 export function fileSearchGlobPattern(query: string): string {
   const normalizedQuery = unescapeAtReferenceText(query).replace(/^\.\//, '');
   return normalizedQuery ? `**/*${escapeGlobQuery(normalizedQuery)}*` : '**/*';
@@ -199,6 +234,7 @@ export function matchesQuery(
   return values.some((value) => value?.toLowerCase().includes(lowerQuery));
 }
 
+// 【補足】ディレクトリ参照として挿入するテキスト（ルートなら '@./ '、それ以外は '@dir/ '）。
 function directoryInsertText(path: string): string {
   const normalized = normalizeDirectoryPath(path);
   const safePath = sanitizeInsertText(normalized);
@@ -213,11 +249,15 @@ export function unescapeAtReferenceText(ref: string): string {
   return ref.replace(/\\(.)/g, '$1');
 }
 
+// 【補足】C0 制御文字（0x00〜0x1F）、DEL（0x7F）、C1 制御文字（0x80〜0x9F）以外なら安全な文字。
 function isSafeTextChar(char: string): boolean {
   const code = char.charCodeAt(0);
   return code > 0x1f && code !== 0x7f && (code < 0x80 || code > 0x9f);
 }
 
+// 【補足】ファイルクエリを「ディレクトリ部分」と「エントリ名の検索語」に分ける。
+// 例: 現在ディレクトリ 'src' でクエリ 'hooks/use' → { dirPath: 'src/hooks', entryQuery: 'use' }。
+// スラッシュを含まなければ現在ディレクトリ（fallbackDir）内を検索する。
 export function splitFileQuery(query: string, fallbackDir: string) {
   const normalizedQuery = unescapeAtReferenceText(query)
     .replace(/^\.\/+/, '')
@@ -239,6 +279,8 @@ export function splitFileQuery(query: string, fallbackDir: string) {
   };
 }
 
+// 【補足】表示用のサニタイズ: ANSI・BiDi・制御文字を除去し、連続空白を 1 つにまとめて trim。空なら undefined。
+// 下の sanitizeInsertText は挿入用で、空白を潰さず（ファイル名を変えないため）、空ならフォールバック文字列を返す。
 export function sanitizeDisplayText(raw: string): string | undefined {
   const stripped = raw
     .replace(ANSI_RE, '')
@@ -265,6 +307,11 @@ export function sanitizeInsertText(raw: string): string {
  * Build the composer insert text for a workspace file reference, e.g.
  * `@path/to/file `. Shared by the @ file provider and the file-upload flow so
  * both escape identically (filenames with spaces / non-ASCII / `%` are common).
+ *
+ * 日本語
+ * ワークスペースのファイル参照として入力欄に挿入するテキスト（例: `@path/to/file `）を組み立てる。
+ * @ ファイルプロバイダーとファイルアップロードの流れで共有し、両者が同じ方法でエスケープするようにする
+ * （空白・非 ASCII・`%` を含むファイル名はよくある）。
  */
 export function fileReferenceInsertText(filePath: string): string {
   return `@${escapeAtReferenceText(sanitizeInsertText(filePath))} `;
@@ -282,6 +329,7 @@ function sanitizeOptionalInsertText(
   return sanitizeInsertText(raw).trim();
 }
 
+// 【補足】入力欄タグ（チップ表示される参照）の文字列フィールドをサニタイズする。icon / metadata はそのまま。
 function sanitizeComposerTag(
   tag: WebShellComposerTag | undefined,
 ): WebShellComposerTag | undefined {
@@ -300,6 +348,9 @@ function sanitizeComposerTag(
   };
 }
 
+// 【補足】候補項目の全テキストをサニタイズする。ホストが追加した独自プロバイダー（customProvider）の項目は
+// 信頼度が低いので、内部用のフィールド（targetPath・serverName）を削除し、kind を 'insert' に固定する。
+// これにより独自プロバイダーが「任意のディレクトリへ潜る」「MCP サーバーを開く」動作を起こせない。
 export function sanitizeAtMentionItem(
   item: AtMentionItem,
   options?: { customProvider?: boolean },
@@ -340,6 +391,9 @@ export function sanitizeAtMentionItem(
   };
 }
 
+// 【補足】項目を選んだときに入力欄へ付けるタグを作る。項目自身が composerTag を持てばそれを使い、
+// 無ければ組み込みプロバイダーの種類（拡張機能・MCP・ファイル）に応じて作る。該当しなければ null（タグ無し）。
+// serialized は送信時にプロンプトへ書き出される文字列（挿入テキストを trim したもの）。
 export function createComposerTagForItem(
   providerId: string | undefined,
   item: AtMentionItem,
@@ -381,6 +435,14 @@ export function createComposerTagForItem(
   return null;
 }
 
+// 【補足】ファイルプロバイダーを作る。search() は次の優先順で候補を求める:
+// 1. クエリがあり '/' で終わらず、searchWorkspaceFiles があれば → ファイル名検索の結果
+// 2. listDirectory があり、（クエリが空 または ディレクトリ閲覧モードで '/' 終わり または glob が無い）なら
+//    → ディレクトリ一覧（ignore 対象を除き、名前で絞り込み、ディレクトリ優先・名前順）。
+//    先頭にアップロード項目と現在ディレクトリ項目を付ける
+// 3. それ以外は → glob（fileSearchGlobPattern）でワークスペース全体を検索
+// 引数はゲッター関数で受け取り、呼び出し時点の最新の操作・現在ディレクトリ・キャッシュを使う。
+// 中断（signal.aborted）された場合は空配列を返し、警告ログも出さない。
 export function createFileProvider(
   getActions: () => AtMentionWorkspaceActions | undefined,
   getCurrentDir: () => string,
@@ -446,6 +508,8 @@ export function createFileProvider(
           };
           // The upload item only shows with an empty entry query (like the
           // current-directory item) so it never pollutes filtered results.
+          // アップロード項目は（現在ディレクトリ項目と同様に）エントリの検索語が空のときだけ表示し、
+          // 絞り込み結果に紛れ込まないようにする。
           const uploadItem = entryQuery ? null : getUploadItem();
           return [
             ...(uploadItem ? [uploadItem] : []),
@@ -516,6 +580,9 @@ export function createFileProvider(
   };
 }
 
+// 【補足】拡張機能プロバイダーを作る。有効な拡張機能だけを `@ext:<name>` 候補にし、名前か説明で絞り込み、
+// クエリで始まるものを先に、その後は名前順に並べる。拡張機能の状態は 1 回だけ取得してキャッシュし、
+// 失敗したらキャッシュを消して次回再取得する（`??=` で未取得時だけ代入）。
 export function createExtensionProvider(
   getActions: () => AtMentionWorkspaceActions | undefined,
   getCache: () => BuiltinProviderCache,
@@ -590,6 +657,10 @@ export function createExtensionProvider(
   };
 }
 
+// 【補足】MCP リソースプロバイダーを作る。無効でない MCP サーバーを候補に出す。
+// - リソース数が 0、またはリソース一覧を取得できない場合 → サーバー自体への参照 `@mcp:<server>` を挿入する項目
+// - それ以外 → kind 'mcp-server' の項目（選ぶと useAtMentionMenu.ts 側でそのサーバーのリソース一覧へ潜る）
+// description にはリソース数（formatResourceCount で多言語整形）を表示する。
 export function createMcpResourcesProvider(
   getActions: () => AtMentionWorkspaceActions | undefined,
   getCache: () => BuiltinProviderCache,

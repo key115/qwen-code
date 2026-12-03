@@ -14,6 +14,13 @@ import type { McpAuthMethod, ResolvedMcpServer } from './queries.js';
 import type { LoadedSettings } from '../../../config/settings.js';
 import { DaemonMcpError } from './errors.js';
 
+// 【補足】このファイルの役割: デーモンの MCP 管理操作（queries.ts / writes.ts /
+// authorization.ts / poolSync.ts / enterprise.ts）が必要とする「プロセス側の機能」を
+// インターフェース DaemonMcpContext として抽象化する。実装は daemonMcpService.ts の
+// DaemonMcpService が提供し、各操作関数はこの型だけに依存する（テストでモックを差し込みやすい）。
+// 用語: プール（pool）＝プロセス全体で共有する MCP サーバー接続の集合（McpManager が管理）。
+// メソッド名の後ろの `?`（resolveEnterprise? など）は「実装が省略可能なメソッド」を表す。
+
 /** What the daemon MCP operations need from the process. */
 // デーモンの MCP 操作がプロセスに求めるもの。
 export interface DaemonMcpContext {
@@ -75,12 +82,16 @@ export interface DaemonMcpContext {
   syncPool(): Promise<void>;
 }
 
+// 【補足】製品が authMethodOf を提供しない場合の既定の認可方式判定: リモート（url または
+// httpUrl を持つ HTTP 系）サーバーは OAuth の可能性ありとして 'oauth'、stdio 等は 'none'。
 export function defaultMcpAuthMethod(config: MCPServerConfig): McpAuthMethod {
   return config.url !== undefined || config.httpUrl !== undefined
     ? 'oauth'
     : 'none';
 }
 
+// 【補足】McpManager が無い（MCP を動かさないモード）なら MCP_UNAVAILABLE エラーにする。
+// 戻り値は undefined を含まない McpManager 型になるので、呼び出し側で null チェック不要。
 export function requireManager(
   source: Pick<DaemonMcpContext, 'getMcpManager'>,
 ): McpManager {

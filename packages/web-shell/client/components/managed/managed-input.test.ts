@@ -6,7 +6,17 @@ import {
 } from './managed-input';
 import type { EditorHandle } from '../../hooks/useComposerCore';
 
+// 【補足】このファイルの役割: チャット入力欄のテキスト・添付ファイル・画像を、マネージドエージェント API の
+// 入力ブロック（input_text / input_file / input_image）へ変換する encodeManagedInput()、
+// 保存済み入力を検証する isManagedInput()、添付をエディタへ戻す restoreManagedAttachments()
+// （managed-input.ts。use-managed-chat-controller.ts / ManagedSessionsPage.tsx から利用）を検証する。
+// 送信待ちの入力はリロード復元のため保存されるので、復元時も新規入力と同じ厳しさで検証する必要がある。
+
 describe('Managed composer input snapshots', () => {
+  // 【補足】JPEG / GIF（87a・89a）/ WebP の正しいマジックバイト（ファイル先頭の識別バイト列）を持つ画像が、
+  // バイト列を変えずに input_image へ変換され、JSON 往復後も検証を通ることを検証する。
+  // 非標準の 'image/jpg' は送信時に 'image/jpeg' へ正規化されるが、保存済みの 'image/jpg' も受理する。
+  // btoa は文字列を Base64 にする関数で、'\xff\xd8\xff' は JPEG の先頭バイト。
   it.each([
     ['image/jpeg', btoa('\xff\xd8\xff')],
     ['image/jpg', btoa('\xff\xd8\xff')],
@@ -28,6 +38,8 @@ describe('Managed composer input snapshots', () => {
     },
   );
 
+  // 【補足】'image/jpg' で保存された画像をエディタへ戻すとき、正規の 'image/jpeg' として
+  // restoreImages に渡すことを検証する。EditorHandle は全メソッドを vi.fn() にした偽物。
   it('restores a JPEG alias with its canonical display MIME', () => {
     const editor: EditorHandle = {
       clearText: vi.fn(),
@@ -54,6 +66,8 @@ describe('Managed composer input snapshots', () => {
     ]);
   });
 
+  // 【補足】マジックバイトが MIME と合わない・壊れている（GIF88a、途中で切れたヘッダー、PNG を GIF と称する等）、
+  // Base64 に改行が混じる、BMP / HEIC など非対応形式の画像は、検証でも変換でも拒否されることを検証する。
   it.each([
     ['image/gif', btoa('GIF88a')],
     ['image/gif', btoa('GIF89')],
@@ -72,6 +86,9 @@ describe('Managed composer input snapshots', () => {
     ).rejects.toThrow();
   });
 
+  // 【補足】Blob の添付ファイルは保存（永続化）前に UTF-8 テキストとして読み出して固定し、
+  // 並び順はテキスト → ファイル → 画像になること、JSON 往復後も同一で検証を通ることを検証する。
+  // arrayBuffer が 1 回だけ呼ばれる＝内容を一度だけ読んで凍結（freeze）していることの確認。
   it('freezes UTF-8 Blob contents with text and images before a request can be persisted', async () => {
     const arrayBuffer = vi.fn(
       async () => new TextEncoder().encode('你好\ncontents').buffer,
@@ -104,6 +121,8 @@ describe('Managed composer input snapshots', () => {
     expect(arrayBuffer).toHaveBeenCalledOnce();
   });
 
+  // 【補足】テキスト無しでファイルだけの下書きも送れること（MIME 空なら application/octet-stream）、
+  // そして復元された保存データでも、PDF・未知のキー（data）・Base64 でない画像データは拒否されることを検証する。
   it('accepts a file-only draft and validates restored snapshots as strictly as fresh input', async () => {
     expect(
       await encodeManagedInput(
@@ -141,6 +160,8 @@ describe('Managed composer input snapshots', () => {
     ).toBe(false);
   });
 
+  // 【補足】バイナリ（PDF）・空ファイル・パスを含む名前（../a.txt）・不正な UTF-8 バイト列・
+  // 合計 8 MiB 超過は、途中までの要求を作らず例外で拒否されることを検証する。
   it('refuses binary, malformed UTF-8, empty and oversized files without a partial request', async () => {
     await expect(
       encodeManagedInput(

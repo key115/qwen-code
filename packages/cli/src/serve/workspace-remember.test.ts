@@ -651,6 +651,11 @@ describe('workspace memory remember routes', () => {
     // `remember_scope_mismatch` could fall through to the generic
     // remember-failed text and nobody would learn the write was refused for
     // crossing a scope boundary.
+    //
+    // 日本語
+    // スコープガードこそがスコープ付き remember API の要であり、その公開メッセージはクライアントが表示できる唯一の情報。
+    // この検証がないと `remember_scope_mismatch` が汎用の remember 失敗文言に埋もれてしまい、
+    // 書き込みがスコープ境界をまたいだために拒否されたことを誰も知ることができない。
     const post = await request(app)
       .post('/workspace/memory/remember')
       .send({ content: 'cross-scope', scope: 'user' })
@@ -929,6 +934,8 @@ describe('workspace memory remember routes', () => {
     });
   });
 
+  // 【補足】forget/dream 用の副上限（MAX_NON_REMEMBER_PENDING=8）を検証する。forget を 8 件積むと dream は 429 になるが、
+  // remember はまだ全体上限に余裕があるので 202 で受理される（削除・整理の集中で remember が枯渇しない設計）。
   it('reserves queue capacity for remember tasks when forget and dream burst', async () => {
     const pendingForget = deferred<BridgeWorkspaceMemoryForgetResult>();
     const bridge = buildBridgeStub({
@@ -956,6 +963,9 @@ describe('workspace memory remember routes', () => {
     });
   });
 
+  // 【補足】終了済みタスクの TTL（5 分）による削除を検証する。private な tasks マップへ型キャストで直接アクセスし、
+  // updatedAt を 6 分前に書き換える。削除は新規投入時（evictTerminalTasks）に行われるため、
+  // 書き換え直後はまだ取得でき、次の enqueue の後に消えていることを確認する。
   it('evicts terminal tasks after the TTL when new tasks are queued', async () => {
     const bridge = buildBridgeStub({});
     const lane = new WorkspaceRememberTaskLane(bridge);
@@ -981,6 +991,11 @@ describe('workspace memory remember routes', () => {
     expect(lane.get(first.taskId)).toBeUndefined();
   });
 
+  // 【補足】ワークスペース削除時のレーン制御を検証する:
+  // 1. beginDrain 中は enqueue が WorkspaceDrainingError を投げ、cancelDrain（削除の取り消し）で再び受け付ける。
+  // 2. dispose すると未開始（queued）タスクは即 failed（workspace_removed）になり、保留数は実行中の 1 件だけになる。
+  // 3. 実行中タスクはその後ブリッジが失敗しても workspace_removed で終わり、memory_changed は発行されず、
+  //    待機していたタスクがブリッジに渡ることもない。
   it('rolls back the enqueue gate and fails queued tasks on disposal', async () => {
     const first = deferred<BridgeWorkspaceMemoryRememberResult>();
     const bridge = buildBridgeStub({
@@ -1029,6 +1044,8 @@ describe('workspace memory remember routes', () => {
     ]);
   });
 
+  // 【補足】dispose 後にブリッジが「成功」で完了しても、結果は破棄され workspace_removed の失敗になり、
+  // イベントも発行されないことを確認する（削除済みワークスペースの書き込み結果をクライアントに見せないため）。
   it('fails a successful bridge result that settles after disposal', async () => {
     const first = deferred<BridgeWorkspaceMemoryRememberResult>();
     const bridge = buildBridgeStub({
@@ -1051,6 +1068,9 @@ describe('workspace memory remember routes', () => {
     expect(bridge.events).toEqual([]);
   });
 
+  // 【補足】ランタイム世代（generation）の検証。待機中タスクの assertGenerationOpen が、実行開始時点で
+  // 「世代が閉じた（ランタイムが再起動・停止した）」と例外を投げれば、そのタスクはブリッジを呼ばずに failed になる。
+  // 古いランタイム向けに受け付けたタスクが新しいランタイムで実行されるのを防ぐ。
   it('does not run a queued task after its runtime generation closes', async () => {
     const first = deferred<BridgeWorkspaceMemoryRememberResult>();
     const bridge = buildBridgeStub({
@@ -1080,6 +1100,9 @@ describe('workspace memory remember routes', () => {
     ]);
   });
 
+  // 【補足】直列実行の検証。1 件目が完了するまで 2 件目は開始されない（20ms 待っても starts は ['one'] のまま）。
+  // 1 件目を resolve すると 2 件目が開始し、最終的に両方 completed、memory_changed は 2 回発行される。
+  // 同じ MEMORY.md 等への同時書き込みを避けるための設計。
   it('runs hidden remember tasks serially within the remember lane', async () => {
     const first = deferred<BridgeWorkspaceMemoryRememberResult>();
     const second = deferred<BridgeWorkspaceMemoryRememberResult>();
@@ -1132,6 +1155,7 @@ describe('workspace memory remember routes', () => {
     expect(bridge.events).toHaveLength(2);
   });
 
+  // 【補足】remember / forget / dream は種類が違っても 1 本のレーンで投入順に 1 件ずつ実行されることを確認する。
   it('serializes remember, forget, and dream tasks in one lane', async () => {
     const remember = deferred<BridgeWorkspaceMemoryRememberResult>();
     const forget = deferred<BridgeWorkspaceMemoryForgetResult>();
@@ -1178,6 +1202,8 @@ describe('workspace memory remember routes', () => {
     dream.resolve({ touchedTopics: [], dedupedEntries: 0 });
   });
 
+  // 【補足】remember エージェントが何もファイルを更新しなかった（filesTouched が空）場合、
+  // 「記憶した」と誤解させないよう remember_no_update で failed にし、memory_changed も発行しないことを確認する。
   it('fails no-op remember results without publishing memory_changed', async () => {
     const bridge = buildBridgeStub({
       rememberImpl: vi.fn(async () => ({
@@ -1209,6 +1235,8 @@ describe('workspace memory remember routes', () => {
     expect(bridge.events).toHaveLength(0);
   });
 
+  // 【補足】forget/dream は「該当なし・変更なし」でも正常完了（completed）とするが、変化がないので memory_changed は発行しない。
+  // remember の no-op が失敗扱いなのと対照的な仕様である点に注意。
   it('does not publish memory_changed for no-op forget or dream results', async () => {
     const bridge = buildBridgeStub({
       forgetImpl: vi.fn(async () => ({
@@ -1247,6 +1275,8 @@ describe('workspace memory remember routes', () => {
     expect(bridge.events).toHaveLength(0);
   });
 
+  // 【補足】memory_changed の発行（イベントバス）が例外を投げても、記憶の更新自体は成功しているのでタスクは completed のまま、
+  // error も付かないことを確認する（通知失敗をタスク失敗に波及させない）。
   it('keeps the task completed when memory_changed publishing fails', async () => {
     const bridge = buildBridgeStub({
       publishImpl: vi.fn(() => {
@@ -1270,6 +1300,7 @@ describe('workspace memory remember routes', () => {
       });
   });
 
+  // 【補足】管理メモリが無効なワークスペースでは、remember の POST が投入前に 409 managed_memory_unavailable で拒否されることを確認する。
   it('returns 409 when managed memory is unavailable', async () => {
     const bridge = buildBridgeStub({
       available: false,
@@ -1285,6 +1316,9 @@ describe('workspace memory remember routes', () => {
     expect(bridge.rememberCalls).toHaveLength(0);
   });
 
+  // 【補足】forget は管理メモリの可否に関係なく実行できることを、available=false/true の両方で確認する
+  // （it.each は配列の各値でテストを繰り返す機能。%s に値が埋め込まれる）。
+  // 自動メモリを無効にした後でも、過去に保存した記憶を消せる必要があるため。
   it.each([false, true])(
     'runs forget with managed memory availability %s',
     async (available) => {
@@ -1308,6 +1342,8 @@ describe('workspace memory remember routes', () => {
     },
   );
 
+  // 【補足】管理メモリ無効かつ該当なしの forget は、summary 未指定でも既定文言（'No managed auto-memory entries matched.'）で
+  // completed になり、イベントは発行されないことを確認する。
   it('completes a no-op forget while automatic memory is unavailable', async () => {
     const bridge = buildBridgeStub({
       available: false,
@@ -1342,6 +1378,8 @@ describe('workspace memory remember routes', () => {
     expect(bridge.events).toHaveLength(0);
   });
 
+  // 【補足】可否チェック（isWorkspaceMemoryRememberAvailable）自体が例外を投げた場合、種類別のコード
+  // （remember_failed / dream_failed）で 500 を返し、どのタスクもブリッジに渡らないことを確認する。
   it('returns kind-specific error codes when the availability check throws', async () => {
     const bridge = buildBridgeStub({
       availableImpl: vi.fn().mockRejectedValue(new Error('bridge closed')),
@@ -1366,6 +1404,9 @@ describe('workspace memory remember routes', () => {
     expect(bridge.dreamCalls).toBe(0);
   });
 
+  // 【補足】可否チェックの await 中にランタイム世代が閉じた場合の競合を検証する。
+  // 手順: 1) POST を送り可否チェックを Deferred で止める 2) closed=true にして世代を閉じる 3) チェックを失敗させる。
+  // このとき「可否チェック失敗（500）」ではなく、世代が閉じたことを優先して 503 workspace_runtime_unavailable を返す。
   it('returns runtime unavailable when the generation closes during availability checking', async () => {
     const availability = deferred<boolean>();
     const availableImpl = vi.fn(() => availability.promise);
@@ -1393,6 +1434,8 @@ describe('workspace memory remember routes', () => {
     expect(response.body.code).toBe('workspace_runtime_unavailable');
   });
 
+  // 【補足】未信頼ワークスペースでは、タスク GET がタスク検索（404 判定）より前に 403 untrusted_workspace で拒否されることを、
+  // 3 種類それぞれで確認する（存在しない ID でも 404 ではなく 403 になる＝検索まで到達していない）。
   it.each(['remember', 'forget', 'dream'])(
     'rejects untrusted %s task reads before task lookup',
     async (kind) => {
@@ -1410,6 +1453,7 @@ describe('workspace memory remember routes', () => {
     },
   );
 
+  // 【補足】ランタイム世代が既に閉じている場合も、タスク GET は検索前に 503 workspace_runtime_unavailable を返すことを確認する。
   it.each(['remember', 'forget', 'dream'])(
     'rejects closed-generation %s task reads before task lookup',
     async (kind) => {
@@ -1429,6 +1473,10 @@ describe('workspace memory remember routes', () => {
     },
   );
 
+  // 【補足】投入時の例外から code を取り出す処理自体が失敗するケースを検証する。
+  // どのプロパティを読んでも例外を投げる Proxy（ES の動的プロキシ。Java の java.lang.reflect.Proxy に近い）を
+  // enqueue 系メソッドから投げさせ、それでも種類別の汎用コード（remember_failed 等）で 500 を返し、
+  // 抽出失敗が warn ログに 1 回ずつ（計 3 回）記録されることを確認する。
   it('falls back to kind-specific codes when enqueue code extraction throws', async () => {
     mockDebugLogger.warn.mockClear();
     const bridge = buildBridgeStub({});
@@ -1489,6 +1537,8 @@ describe('workspace memory remember routes', () => {
     );
   });
 
+  // 【補足】ドレイン中（削除処理中）のレーンへの投入は、WorkspaceDrainingError が 503 workspace_draining と
+  // 固定の公開メッセージに変換されることを確認する。
   it('maps a draining workspace to a stable 503 response', async () => {
     const bridge = buildBridgeStub({});
     const lane = new WorkspaceRememberTaskLane(bridge, '/work/draining');
@@ -1507,6 +1557,11 @@ describe('workspace memory remember routes', () => {
       });
   });
 
+  // 【補足】ブリッジ失敗のコード変換を 3 パターンで検証する:
+  // 1. Error に code プロパティ（remember_path_escape）→ そのコードと公開メッセージ、details にエラーメッセージ。
+  // 2. ACP の JSON-RPC エラー形式（data.errorKind）で managed_memory_unavailable → details は付けない
+  //    （内部の設定パスなどを含みうるメッセージを外に出さないため）。
+  // 3. data.errorKind が remember_timeout → タイムアウト用の公開メッセージ。
   it('records bridge failures with stable public error codes', async () => {
     const bridge = buildBridgeStub({
       rememberImpl: vi
@@ -1576,6 +1631,8 @@ describe('workspace memory remember routes', () => {
       });
   });
 
+  // 【補足】エラーメッセージに含まれる秘匿情報（Authorization: Bearer トークン）が、タスクの details と
+  // デバッグログ（details・stack）の両方で `<redacted>` にマスクされ、生のトークン文字列がどこにも残らないことを確認する。
   it('logs sanitized details for task-lane failures', async () => {
     mockDebugLogger.error.mockClear();
     const bridge = buildBridgeStub({
@@ -1618,6 +1675,8 @@ describe('workspace memory remember routes', () => {
     );
   });
 
+  // 【補足】レーン実行中のブリッジ失敗が「読むと例外を投げる Proxy」だった場合でも、remember_failed にフォールバックし、
+  // details は付けず、ログには '<details unavailable>' と抽出失敗の warn が記録されることを確認する。
   it('falls back when task-lane error code extraction throws', async () => {
     mockDebugLogger.error.mockClear();
     mockDebugLogger.warn.mockClear();
@@ -1664,6 +1723,8 @@ describe('workspace memory remember routes', () => {
     );
   });
 
+  // 【補足】forget / dream のブリッジ失敗がそれぞれ forget_failed / dream_failed として記録され、
+  // 種類別のログメッセージ（'Workspace memory forget task failed:' 等）に details と stack が残ることを確認する。
   it('records forget and dream failures with kind-specific error codes', async () => {
     mockDebugLogger.error.mockClear();
     const bridge = buildBridgeStub({

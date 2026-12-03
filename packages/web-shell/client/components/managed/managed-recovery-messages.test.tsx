@@ -11,7 +11,7 @@ import { SIMPLIFIED_ONLY_GLYPHS } from '../../test/zh-tw-glyphs';
 
 // 【補足】このファイルの役割: セッション回復（recovery）UI の文言フック useManagedRecoveryText()
 // （managed-recovery-messages.ts）を、繁体字中国語（zh-TW）設定で検証する。
-// 先頭の `@vitest-environment jsdom` は、このテストをブラウザ DOM を模した jsdom 環境で動かす指定。
+// 先頭行の vitest 環境指定（jsdom）は、このテストをブラウザ DOM を模した jsdom 環境で動かすためのもの。
 // renderHook は React フックをテスト用コンポーネント内で実行する @testing-library/react のヘルパーで、
 // wrapper で I18nProvider を被せて言語を zh-TW に固定している。
 

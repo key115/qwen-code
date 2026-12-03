@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ブローカー応答喪失（reply loss）のフォールト注入ドライバー（FG6A）。
+// Java 側の packages/managed-agent-server/verification/.../HostedWorkspaceToolTurnIT.java が
+// `node --import tsx hosted-broker-reply-loss-driver.ts <config.json>` として起動し、出力の
+// `HOSTED_REPLY_LOSS_OK` と結果ファイル（<config>.results）を検査する。
+// 構成: Hosted Harness デーモン（HostedHarnessProcess）→ このドライバーの中継プロキシ → 本物の Managed Runtime
+// ブローカー（Java/Spring）。プロキシはブローカーとのやり取りを記録（exchanges）しつつ、ケースごとに指定された
+// 操作（acquire / prepare / prepare-twice / start / status / cancel / release / release-before-forward）の
+// 応答を 1 回（prepare-twice は 2 回）わざと捨てる（接続を破棄する）。
+// その後、ツール実行が二重に起きないこと、回復が必要な状態の判定、トランスクリプト、再ロード時の挙動などを
+// assert で検証する。どれかが失敗すると例外でプロセスが非 0 終了し、Java 側のテストが失敗する。
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
@@ -13,6 +23,8 @@ import { fakeToolCall, startFakeOpenAIServer } from '../fake-openai-server.js';
 import { HostedHarnessProcess, waitUntil } from './hosted-harness-process.js';
 import { isLegitimateMountRelease } from './hosted-mount-release.js';
 
+// 【補足】設定 JSON（Java 側が書く）: テナント ID、セッションストアとブローカーの URL、ステータス応答を
+// 解放するゲートの URL、およびケース（セッション ID・ワークスペース・ディレクトリ・注入するフォールト）の一覧。
 const configPath = process.argv[2];
 const config = JSON.parse(await readFile(configPath, 'utf8')) as {
   tenantId: string;
@@ -26,6 +38,7 @@ const config = JSON.parse(await readFile(configPath, 'utf8')) as {
     fault: string;
   }>;
 };
+// 【補足】ブローカー応答のうち検証に使う部分（Reply）と、プロキシが記録する 1 回のやり取り（Exchange）。
 type Reply = {
   executionCallId?: string;
   status?: { state: string; result?: { executionStatus: string } };
@@ -36,6 +49,9 @@ type Exchange = {
   fields: Record<string, unknown>;
   reply: Reply;
 };
+// 【補足】現在のケースの状態。ケースごとにリセットされる:
+//   dropped = 実際に応答を捨てた回数、modelCalls = モデル呼び出し回数、
+//   proxyFailure = プロキシ内で起きた assert 失敗（メインの流れで再送出する）、exchanges = やり取りの記録。
 const cli = new HostedHarnessProcess();
 let sessionId = '';
 let clientId = '';
@@ -46,6 +62,8 @@ let modelCalls = 0;
 let proxyFailure: unknown;
 let exchanges: Exchange[] = [];
 
+// 【補足】Harness の HTTP API を呼び、期待するステータスコードであることを確認して JSON を返す。
+// body があれば POST、無ければ GET。失敗時のメッセージには Harness の出力も含める。
 async function json(route: string, body?: unknown, expected = 200) {
   const response = await cli.request(route, {
     method: body === undefined ? 'GET' : 'POST',
@@ -57,6 +75,8 @@ async function json(route: string, body?: unknown, expected = 200) {
   return text ? JSON.parse(text) : undefined;
 }
 
+// 【補足】本物のブローカーへリクエストをそのまま転送する。`:release-mount`（マウントの返却）だけは
+// 正当な非 200 応答もありうるので isLegitimateMountRelease() で判定し、それ以外は 200 を要求する。
 async function upstream(route: string, body?: Buffer<ArrayBuffer>) {
   const response = await fetch(new URL(route, config.brokerUrl), {
     method: body?.length ? 'POST' : 'GET',
@@ -80,6 +100,16 @@ async function upstream(route: string, body?: Buffer<ArrayBuffer>) {
   return { text, reply: JSON.parse(text) as Reply, status: response.status };
 }
 
+// 【補足】Harness とブローカーの間に入る中継プロキシ。処理の流れ:
+//   1. リクエストボディ（無ければクエリ）を fields として取り出し、パス末尾の `:xxx` から操作名を決める
+//      （GET は 'status'）。runtimes:warm などハーネス単位の操作は harnessScoped とする
+//   2. 別ケースの release-mount の再試行は記録せずに素通しする
+//   3. ハーネスセッション ID とランタイムセッション ID（= promptId）が現在のケースと一致することを検証する
+//   4. release-before-forward ケースでは、drain でない release をブローカーへ届ける「前に」切断する
+//   5. それ以外はブローカーへ転送して記録する。cancel ケースでは prepare 直後に Harness へキャンセルを送る
+//   6. 対象操作の応答を捨てる場合は切断する。status の場合は、実行中であることを確認 → ステータスゲートを
+//      解放 → ブローカー側で 'settled' になるのを確認してから捨てる
+//   7. 捨てない応答はそのまま返す
 const proxy = createServer(async (req, res) => {
   try {
     const route = new URL(req.url!, config.brokerUrl);
@@ -105,6 +135,8 @@ const proxy = createServer(async (req, res) => {
     ) {
       // An earlier case's owed handback (#13800) keeps retrying on its own
       // clock: forward it outside this case's ledger.
+      // 以前のケースの未返却のマウント返却（#13800）は、独自のタイミングで再試行され続ける:
+      // このケースの台帳（exchanges）の外で転送する。
       const { text, status } = await upstream(req.url!, body);
       res.writeHead(status, { 'Content-Type': 'application/json' });
       res.end(text);
@@ -142,6 +174,7 @@ const proxy = createServer(async (req, res) => {
         });
         assert.equal(released.status, 204);
         // Observe settlement upstream before hiding the reply from the Harness.
+        // Harness から応答を隠す前に、上流（ブローカー）で実行が確定したことを観測しておく。
         await waitUntil(
           async () =>
             (await upstream(req.url!)).reply.status?.state === 'settled',
@@ -163,6 +196,8 @@ const proxy = createServer(async (req, res) => {
 await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
 const address = proxy.address();
 assert(address && typeof address !== 'string');
+// 【補足】フェイクモデル: ツール結果がまだ無ければ proof.txt の 'x' を 'xx' に書き換える edit ツール呼び出しを返し、
+// ツール結果が 1 件届いたら（更新成功の文言を確認して）'FAULT_TURN_DONE' で終わる。
 const model = await startFakeOpenAIServer(({ body }) => {
   modelCalls++;
   const messages = body['messages'] as Array<{
@@ -196,6 +231,8 @@ const reports: Array<{
   idempotencyKey?: unknown;
 }> = [];
 
+// 【補足】Harness へのプロンプト送信ペイロードを作る。promptId は毎回新しい UUID、payloadDigest はプロンプト
+// 本体の SHA-256（Harness 側の重複検出・整合性確認用）。
 function input(text: string) {
   const prompt = [{ type: 'text', text }];
   return {
@@ -205,6 +242,17 @@ function input(text: string) {
   };
 }
 
+// 【補足】メイン処理: Harness をブローカー URL = このプロキシで起動し、ケースを順番に実行する。各ケースで:
+//   1. セッションを作成してプロンプトを送り、アクティブなプロンプトが無くなるまで待つ
+//   2. フォールトが実際に発火したこと、recoveryBlocked（回復が必要な状態）とモデル呼び出し回数が期待通りであること
+//   3. トランスクリプトの終端イベント（turn_*）とツール結果の数
+//   4. prepare の回数、再送された prepare が同じ executionCallId と同じ内容（requestId 以外）であること
+//      → 冪等キーにより二重実行されないことの確認
+//   5. start / acquire / release の回数、ワークスペースの proof.txt の内容（実行されたなら 'xx'）、
+//      Harness のルート側の proof.txt（'decoy'）が書き換えられていないこと
+//   6. ブロック中は新しいプロンプトが 409 で拒否されること
+//   7. デタッチ → 再ロード: ブロック中は 409、release 系のケースでは元の release だけが再試行されて
+//      ターンが完了すること、再ロードでモデルが呼ばれないこと
 try {
   await cli.start(model.baseUrl, {
     extraArgs: [
@@ -246,6 +294,9 @@ try {
       fault === 'prepare-twice' ? 2 : 1,
       `${fault}: fault did not fire`,
     );
+    // 【補足】prepare / start の応答喪失では回復ブロックにならず、それ以外ではブロックされることを期待する。
+    // 【推測】前者は冪等キーで安全に再試行でき、後者は実行結果（または後片付け）を確認できないため。release 系は再ロード時に後片付けを
+    // 再試行して回復できる。
     const blocked = !['prepare', 'start'].includes(fault);
     const retryRelease = ['release', 'release-before-forward'].includes(fault);
     assert.equal(
@@ -407,6 +458,8 @@ try {
     }
     // A blocked turn's owed mount handback (#13800) keeps retrying on its
     // own clock and is not reload traffic.
+    // ブロックされたターンの未返却のマウント返却（#13800）は独自のタイミングで再試行され続けるもので、
+    // 再ロードによる通信ではない。
     const cleanupRetries = exchanges
       .slice(traffic)
       .filter((entry) => entry.operation !== 'release-mount');
@@ -425,6 +478,7 @@ try {
           ...(entry.fields['drain'] === true ? { drain: true } : {}),
           requestId: entry.fields['requestId'],
           // Detach may drain the same binding while paying its cleanup debt.
+          // デタッチは、後片付けの借りを返す際に同じバインディングを drain することがある。
           ...(entry.fields['drain'] === true ? { drain: true } : {}),
         });
       }

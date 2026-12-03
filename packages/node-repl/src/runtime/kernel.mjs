@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: node_repl の「カーネル」本体。ホスト（packages/node-repl/src/kernel-manager.ts の
+// NodeReplKernelManager）が別プロセスとして spawn する Node.js スクリプトで、LLM が書いた JavaScript の
+// セル（Jupyter のセルのような単位）を vm コンテキスト内で評価する。
+// - 通信: fd 3（protocolOutput、カーネル→ホスト）と fd 4（protocolInput、ホスト→カーネル）を使った
+//   改行区切り JSON（NDJSON）のフレーム。stdout/stderr はユーザー出力と混ざらないよう別扱い。
+// - 受信メッセージ: init / exec / cancel / addModuleRoot / shutdown（routeMessage() 参照）。
+// - 送信メッセージ: ready / output / image / execResult / addModuleRootResult / fatal。
+// - セルのソースは事前に packages/node-repl/src/cell-transform.ts で ES モジュールに変換済みで、
+//   ./module-loader.mjs の createCell() が vm.SourceTextModule として評価する。
+// - セル間で変数（束縛, binding）を持ち越すため、bindings マップに値と参照を保持する。
+// 【補足】名前に untrusted とあるが、security-policy.ts の説明どおり強いサンドボックスではなく、
+// 主に出力量の上限・タイマー数の上限・キャンセル制御・ファイル読み取り範囲の制限を担う。
 import vm from 'node:vm';
 import fs from 'node:fs';
 import process from 'node:process';
@@ -29,10 +41,16 @@ import {
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createModuleLoader } from './module-loader.mjs';
 
+// 【補足】ホストとの通信路。fd 3 へ書き、fd 4 から読む（kernel-manager.ts で stdio の 4・5 番目として pipe 済み）。
+// asyncContext（AsyncLocalStorage）は、非同期処理の連鎖をまたいで「どのセル実行（execId）由来か」を
+// 追跡するための仕組み。Java の ThreadLocal に近いが、スレッドではなく非同期コンテキスト単位で値を持つ。
 const protocolOutput = fs.createWriteStream(null, { fd: 3 });
 const protocolInput = fs.createReadStream(null, { fd: 4 });
 const asyncContext = new AsyncLocalStorage();
 
+// 【補足】出力・画像の各種上限。1 イベントあたりの文字数、1 セルあたりの合計バイト数・イベント数、
+// エラー文字列長、画像サイズ（base64 は 4/3 倍、パーセントエンコードは最大 3 倍になるため別途上限を計算）など。
+// 暴走したセルがホストのメモリや LLM のコンテキストを溢れさせないための防御。
 const MAX_TEXT_EVENT_CHARS = 8 * 1024 * 1024;
 const MAX_RAW_TEXT_BYTES = 16 * 1024 * 1024;
 const MAX_RAW_TEXT_EVENTS = 128 * 1024;
@@ -43,6 +61,9 @@ const MAX_PERCENT_ENCODED_IMAGE_CHARS = MAX_IMAGE_BYTES * 3;
 const MAX_RAW_IMAGES = 64;
 const MAX_RAW_IMAGE_CHARS = 128 * 1024 * 1024;
 const IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+// 【補足】TypedArray の buffer / byteOffset / byteLength の「元の」getter を起動時に退避しておく。
+// ユーザーコードが Uint8Array のプロパティを上書きしても、resolveImagePayload() で Reflect.apply により
+// 本来の getter を呼べるようにするため（改ざん耐性）。
 const TYPED_ARRAY_PROTOTYPE = Object.getPrototypeOf(Uint8Array.prototype);
 const TYPED_ARRAY_BUFFER_GETTER = Object.getOwnPropertyDescriptor(
   TYPED_ARRAY_PROTOTYPE,
@@ -57,6 +78,14 @@ const TYPED_ARRAY_BYTE_LENGTH_GETTER = Object.getOwnPropertyDescriptor(
   'byteLength',
 ).get;
 
+// 【補足】カーネル全体の可変状態。
+// - config: init メッセージで受け取る設定（cwd、モジュールルート、読み取り可能ルートなど）
+// - generation: カーネルの世代番号（リセットのたびにホスト側で増える）
+// - untrustedContext / loader: セルを評価する vm コンテキストとモジュールローダー
+// - bindings: セル間で持ち越す変数名 → { value, reference, kind } のマップ
+// - activeExec: 実行中のセルの状態（同時に 1 つだけ）
+// - operationChain: init/exec/addModuleRoot を直列化するための Promise チェーン
+// - pendingCancelExecId: exec より先に届いた cancel を覚えておくための ID
 let config = null;
 let generation = 0;
 let untrustedContext = null;
@@ -68,13 +97,15 @@ let shuttingDown = false;
 let pendingCancelExecId = null;
 
 const timers = new Map();
-/** Upper bound on concurrently live sandbox timers (see scheduleTimer). */
+/** Upper bound on concurrently live sandbox timers (see scheduleTimer). （同時に生存できるサンドボックス内タイマー数の上限。scheduleTimer を参照） */
 const MAX_LIVE_TIMERS = 1024;
-/** Unhandled rejections that surfaced between cells, reported on the next one. */
+/** Unhandled rejections that surfaced between cells, reported on the next one. （セルとセルの間に発生した未処理の Promise 拒否。次のセル実行時に報告する） */
 const lateRejections = [];
 const MAX_LATE_REJECTIONS = 32;
 let nextTimerId = 1;
 
+// 【補足】ホストへ 1 フレーム（JSON 1 行）を送る。シャットダウン中は fatal 以外を捨てる。
+// 書き込みに失敗した＝ホストとの通信路が壊れたので、プロセスを終了する。
 function send(frame) {
   if (shuttingDown && frame.type !== 'fatal') return;
   try {
@@ -84,6 +115,7 @@ function send(frame) {
   }
 }
 
+// 【補足】文字列を limit 文字で切り詰め、切り捨てた文字数を末尾に注記する。
 function capText(value, limit = MAX_TEXT_EVENT_CHARS) {
   const text = String(value);
   if (text.length <= limit) return text;
@@ -93,11 +125,15 @@ function capText(value, limit = MAX_TEXT_EVENT_CHARS) {
   );
 }
 
+// 【補足】現在の非同期コンテキストに紐づく execId を返す（セル外のコールバックなら null）。
 function currentExecId() {
   const store = asyncContext.getStore();
   return store && typeof store.execId === 'string' ? store.execId : null;
 }
 
+// 【補足】throw された任意の値を、ホストに送れる { name, message, stack, code, details } に変換する。
+// ユーザーコードは getter で例外を投げる悪意ある/壊れたオブジェクトも throw できるため、
+// 各プロパティの読み取りを個別の try/catch で囲み、診断情報の取得失敗で元のエラーが失われないようにしている。
 function describeThrown(error) {
   if (error && typeof error === 'object') {
     let name = 'Error';
@@ -109,6 +145,7 @@ function describeThrown(error) {
       if (typeof error.name === 'string') name = error.name;
     } catch {
       // Keep the default name.
+      // 既定の名前（'Error'）のままにする。
     }
     try {
       message =
@@ -120,6 +157,7 @@ function describeThrown(error) {
       if (typeof error.stack === 'string') stack = error.stack;
     } catch {
       // Stack is optional.
+      // スタックは任意項目なので取得できなくてもよい。
     }
     try {
       const value = Object.getOwnPropertyDescriptor(error, 'code')?.value;
@@ -141,6 +179,7 @@ function describeThrown(error) {
       }
     } catch {
       // Optional diagnostics must not replace the original failure.
+      // 任意の診断情報の取得失敗で、元のエラーを置き換えてはならない。
     }
     return {
       name: capText(name, 1024),
@@ -159,6 +198,9 @@ function describeThrown(error) {
   };
 }
 
+// 【補足】セルがキャンセルされたことを表す内部エラー。name を 'AbortError' にして、
+// 標準の AbortSignal によるキャンセルと同じ種類として扱えるようにしている。
+// handleExec() の catch で status 'cancelled' の判定に使われる。
 class CellCancelledError extends Error {
   constructor() {
     super('Execution was cancelled.');
@@ -166,6 +208,9 @@ class CellCancelledError extends Error {
   }
 }
 
+// 【補足】console.log などに渡された値を表示用文字列にする。Error は "Name: message" 形式、
+// それ以外は util.inspect で 1 行に整形する。customInspect/getters を無効にして、
+// ユーザー定義の inspect や getter が副作用を起こさないようにしている。
 function formatValue(value) {
   if (typeof value === 'string') return value;
   if (utilTypes.isNativeError(value)) {
@@ -175,6 +220,7 @@ function formatValue(value) {
       if (typeof value.name === 'string' && value.name) name = value.name;
     } catch {
       // Keep the default name.
+      // 既定の名前（'Error'）のままにする。
     }
     try {
       message = typeof value.message === 'string' ? value.message : '';
@@ -206,6 +252,11 @@ function formatArgs(args) {
   return formatted;
 }
 
+// 【補足】セルからのテキスト出力（console.* / nodeRepl.write）をホストへ 'output' フレームとして送る。
+// - 現在の execId が実行中のセルと一致しない（終了済みセルのタイマー等）場合は捨てる。
+// - 1 セルあたりのイベント数・合計バイト数の上限を超えたら rawTextTruncated を立てて以降を捨てる。
+// - 残りバイト数に収まるよう UTF-8 で切り詰める。StringDecoder を使うのは、マルチバイト文字の
+//   途中で切れた不完全なバイト列を文字化けさせずに落とすため。
 function emitText(kind, level, text) {
   const execId = currentExecId();
   if (!activeExec || activeExec.execId !== execId) return;
@@ -240,6 +291,7 @@ function emitText(kind, level, text) {
   });
 }
 
+// 【補足】child が parent 配下（または同一）かを判定する。'..' で始まる相対パスや別ドライブは配下ではない。
 function isUnder(child, parent) {
   const relative = path.relative(parent, child);
   return (
@@ -248,6 +300,7 @@ function isUnder(child, parent) {
   );
 }
 
+// 【補足】2 つのパスが同一か比較する。Windows はファイルシステムが大文字小文字を区別しないため小文字化して比較。
 function sameCanonicalPath(left, right) {
   const normalizedLeft = path.resolve(left);
   const normalizedRight = path.resolve(right);
@@ -256,6 +309,9 @@ function sameCanonicalPath(left, right) {
     : normalizedLeft === normalizedRight;
 }
 
+// 【補足】emitImage の file: URL で読めるファイルを、config.readableRoots（ワークスペースとセッション用一時ディレクトリ）
+// 配下に限定する。シンボリックリンクを realpath で解決してから判定するので、リンク経由の脱出を防げる。
+// ルート自体がリンクに差し替えられていないか（root と実パスが一致するか）も毎回確認する。許可外なら null。
 function resolveReadableFile(filePath) {
   let real;
   try {
@@ -274,6 +330,8 @@ function resolveReadableFile(filePath) {
   return allowed ? real : null;
 }
 
+// 【補足】先頭バイト（マジックナンバー）から画像形式を判定する。PNG（89 50 4E 47 0D 0A 1A 0A）、
+// JPEG（FF D8 FF）、WebP（"RIFF" ... "WEBP"）のみ対応。それ以外は null。
 function sniffImageMime(buffer) {
   if (
     buffer.length >= 8 &&
@@ -306,6 +364,12 @@ function sniffImageMime(buffer) {
   return null;
 }
 
+// 【補足】nodeRepl.emitImage() に渡された画像を検証し、{ data: base64, mimeType, metadata? } に正規化する。
+// 入力の種類:
+// 1. kind 'bytes': Uint8Array などのバイト列（退避済みの getter で安全に Buffer 化）
+// 2. kind 'url' の data: URL（base64 またはパーセントエンコード）
+// 3. kind 'url' の file: URL（resolveReadableFile() で許可されたファイルのみ）
+// 最後にサイズ上限とマジックナンバーを確認し、宣言された MIME と実際の形式が一致しなければエラーにする。
 function resolveImagePayload(payload) {
   let buffer;
   let declaredMime = null;
@@ -320,6 +384,8 @@ function resolveImagePayload(payload) {
     buffer = Buffer.from(arrayBuffer, byteOffset, byteLength);
     // Normalize like the data: URL branch below — MIME types are
     // case-insensitive (RFC 6838), so `Image/PNG` must behave identically here.
+    // 下の data: URL の分岐と同様に正規化する。MIME タイプは大文字小文字を区別しない（RFC 6838）ため、
+    // `Image/PNG` もここで同じように扱われなければならない。
     declaredMime =
       typeof payload.mimeType === 'string'
         ? payload.mimeType.toLowerCase()
@@ -401,12 +467,22 @@ function resolveImagePayload(payload) {
   };
 }
 
+// 【補足】セル内の setTimeout / setInterval の実体（BOOTSTRAP_SOURCE のラッパーから bridge 経由で呼ばれる）。
+// ホストの本物のタイマーを使いつつ、独自の数値 ID と execId を timers マップに記録する。
+// コールバックは登録時の execId の非同期コンテキストで実行するので、その出力は元のセルに紐づく
+// （元のセルが終了済みなら emitText() 側で捨てられる）。遅延は 0〜2^31-1 ms に丸める。
 function scheduleTimer(callback, delay, repeat) {
   const execId = currentExecId();
   // Timers outlive the cell that armed them (deliberately — polling across
   // cells is useful), so an unbounded count would let one botched loop
   // permanently saturate this session's event loop. Cap the number of LIVE
   // timers; cancelled/fired one-shots free their slot.
+  //
+  // 日本語
+  // タイマーはそれを設定したセルより長生きする（セルをまたいだポーリングが便利なので意図的）。
+  // そのため数に上限がないと、1 つの誤ったループがこのセッションのイベントループを恒久的に
+  // 埋め尽くしてしまう。「生存中」のタイマー数に上限を設ける。キャンセル済み／発火済みの
+  // 1 回限りのタイマーは枠を解放する。
   if (timers.size >= MAX_LIVE_TIMERS) {
     throw new Error(
       `node_repl allows at most ${MAX_LIVE_TIMERS} live timers; clear existing timers or call node_repl_reset`,
@@ -433,6 +509,7 @@ function scheduleTimer(callback, delay, repeat) {
   return timerId;
 }
 
+// 【補足】clearTimeout / clearInterval の実体。不正な ID や未登録の ID は黙って無視する（標準と同じ挙動）。
 function cancelTimer(timerId) {
   if (typeof timerId !== 'number' || !Number.isSafeInteger(timerId)) return;
   const record = timers.get(timerId);
@@ -446,12 +523,16 @@ function clearAllTimers() {
   for (const [timerId] of timers) cancelTimer(timerId);
 }
 
+// 【補足】特定のセルが設定したタイマーだけを解除する（キャンセル・タイムアウト時に使用）。
 function clearTimersForExec(execId) {
   for (const [timerId, timer] of timers) {
     if (timer.execId === execId) cancelTimer(timerId);
   }
 }
 
+// 【補足】nodeRepl.signal.waitUntil(promise) の実体。ネイティブ操作（Computer Use など）の終端 Promise を
+// 「キャンセルバリア」として登録し、キャンセル時にはそれらがすべて決着するまでセルを終了扱いにしない。
+// 実行中のセル以外（終了済みセル）から呼ばれた場合は何もせず値をそのまま返す。
 function trackCancellationBarrier(exec, value) {
   if (activeExec !== exec) return value;
   const barrier = Promise.resolve(value);
@@ -464,9 +545,19 @@ function trackCancellationBarrier(exec, value) {
   // already-dispatched operation as committed, refused, or failed. The cell
   // transform independently guards the caller's `await`, preventing user code
   // from continuing after cancellation while the kernel drains this barrier.
+  //
+  // 日本語
+  // 呼び出された側（callee）は本当の終端値を受け取る必要がある。そうすれば、既に送出された操作が
+  // 確定したのか、拒否されたのか、失敗したのかを分類できる。呼び出し側の `await` はセル変換
+  // （cell-transform）が別途ガードしているので、カーネルがこのバリアの完了を待つ間に、
+  // キャンセル後のユーザーコードが先へ進むことはない。
   return barrier;
 }
 
+// 【補足】nodeRepl.signal.guardAwait(x) の実体。cell-transform.ts がセル内の `await x` を
+// `await nodeRepl.signal.guardAwait(x)` に書き換えるため、すべての await がここを通る。
+// 通常は x の結果をそのまま resolve/reject するが、キャンセル（abort）後は「永遠に決着しない Promise」
+// を返すことで、ユーザーコードの続き（await 以降）を実行させない。
 function guardCancellationContinuation(exec, value) {
   const awaited = Promise.resolve(value);
   return new Promise((resolve, reject) => {
@@ -482,6 +573,12 @@ function guardCancellationContinuation(exec, value) {
     // catch/finally side effects after the host had reported cancellation.
     // Leaving only this guarded continuation pending makes cancellation
     // uncatchable while the outer execution controller settles the cell.
+    //
+    // 日本語
+    // ユーザーコードに reject を伝えてはならない。セルがその拒否を catch して、ホストが
+    // キャンセルを報告した後に catch/finally の副作用を実行してしまう可能性があるからだ。
+    // このガードされた継続だけを pending のまま残すことで、外側の実行制御がセルを決着させる間、
+    // キャンセルを catch 不可能にしている。
     const onAbort = () => {
       cancelled = true;
       exec.abortController.signal.removeEventListener('abort', onAbort);
@@ -500,6 +597,9 @@ function guardCancellationContinuation(exec, value) {
   });
 }
 
+// 【補足】nodeRepl.signal.guardAsyncIterable(it) の実体。`for await (... of it)` 用に、
+// イテレータの next/return/throw の結果をすべて guardCancellationContinuation() で包んだ
+// 非同期イテラブルを返す。同期イテラブルも受け付ける。イテラブルでなければそのまま返す。
 function guardAsyncIterable(exec, iterable) {
   const asyncFactory = iterable?.[Symbol.asyncIterator];
   const syncFactory = iterable?.[Symbol.iterator];
@@ -531,6 +631,13 @@ function guardAsyncIterable(exec, iterable) {
 // real, never-aborted signal whose guard helpers are transparent in that
 // state, rather than breaking persistent background work with an undefined
 // signal. Its properties are immutable just like the per-cell helpers below.
+//
+// 日本語
+// 成功したセルは、非同期のタイマーコールバックを意図的に残していくことがある。その変換済みの
+// `await` は、元のセルが終了した後（キャンセル対象となる実行が存在しない状態）でも
+// nodeRepl.signal を読む。その状態で signal が undefined になって永続的なバックグラウンド処理が
+// 壊れないよう、決して中断（abort）されない本物の signal を返し、そのガード用ヘルパーは
+// 素通し（透過的）にする。そのプロパティは、下にあるセルごとのヘルパーと同様に変更不可である。
 const idleSignal = new globalThis.AbortController().signal;
 Object.defineProperty(idleSignal, 'waitUntil', {
   value: (value) => Promise.resolve(value),
@@ -543,6 +650,7 @@ Object.defineProperty(idleSignal, 'guardAsyncIterable', {
 });
 Object.freeze(idleSignal);
 
+// 【補足】nodeRepl.getHeapStatus() 用に、プロセスのメモリ使用量と V8 ヒープ統計を返す。
 function heapStatus() {
   const memory = process.memoryUsage();
   const heap = v8.getHeapStatistics();
@@ -558,6 +666,16 @@ function heapStatus() {
   };
 }
 
+// 【補足】vm コンテキスト内（セルと同じグローバル空間）で最初に実行されるブートストラップコード。
+// テンプレートリテラル（文字列）なので、この中身にコメントを追加すると実行コードが変わってしまう点に注意。
+// 主な処理:
+// 1. 組み込みオブジェクト（Error, JSON.parse など）を起動直後に退避する。ユーザーコードが後で
+//    グローバルを書き換えてもブリッジ処理が影響を受けないようにするため。
+// 2. globalThis.nodeRepl（write / emitImage / getHeapStatus / signal）を定義し、deepFreeze で凍結する。
+// 3. console.* と setTimeout/setInterval/clearTimeout/clearInterval を、ホスト側の bridge 関数に
+//    委譲するラッパーで置き換える（変更不可なプロパティとして定義）。
+// bridge から投げられたエラーは bridgeError() でコンテキスト内の Error に作り直す。ホスト側の
+// Error オブジェクト（別レルム）をそのままユーザーに渡さないため。
 const BOOTSTRAP_SOURCE = String.raw`
 'use strict';
 
@@ -727,6 +845,11 @@ intrinsicObjectDefineProperties(globalThis, {
 
 `;
 
+// 【補足】セルを評価する vm コンテキストを作成する。
+// - Object.create(null) をグローバルにし、必要な Web 標準 API（Buffer, URL, fetch, crypto など）だけを公開する。
+// - codeGeneration: { strings: false, wasm: false } で eval / new Function と WebAssembly のコンパイルを禁止する。
+// - bridge はホスト側関数への入口で、Object.freeze して BOOTSTRAP_SOURCE に引数として渡す。
+// 呼び出し元: initialize()。
 function createContext(name) {
   const context = vm.createContext(Object.create(null), {
     name,
@@ -796,6 +919,8 @@ function createContext(name) {
   return context;
 }
 
+// 【補足】ホストからの 'init' メッセージを処理する。設定を保存し、コンテキストとモジュールローダーを作成して
+// 'ready' を返す。2 回目の init や不正な世代番号は fatal 扱い。
 function initialize(message) {
   if (config) throw new Error('kernel was initialized twice');
   if (!Number.isInteger(message.generation) || message.generation < 1) {
@@ -820,10 +945,12 @@ function initialize(message) {
   send({ type: 'ready', generation, pid: process.pid });
 }
 
+// 【補足】現在の束縛名をソートして返す（execResult でホストに通知する）。
 function sortedBindingNames() {
   return [...bindings.keys()].sort();
 }
 
+// 【補足】{ name, kind } の配列を名前順で返す。ホスト側スナップショットとの一致確認に使う。
 function sortedBindingDescriptors() {
   return [...bindings]
     .map(([name, binding]) => ({ name, kind: binding.kind }))
@@ -832,6 +959,7 @@ function sortedBindingDescriptors() {
     );
 }
 
+// 【補足】ホストが送ってきた previousBindings とカーネル側の束縛一覧が完全一致するか確認する。
 function sameBindings(left, right) {
   if (!Array.isArray(left) || left.length !== right.length) return false;
   return left.every(
@@ -842,6 +970,7 @@ function sameBindings(left, right) {
   );
 }
 
+// 【補足】セル変換結果の bindingExports から「束縛名 → 種別（const/let など）」のマップを作る。
 function bindingKinds(bindingExports) {
   return new Map(
     bindingExports.map(({ bindingName, bindingKind }) => [
@@ -851,6 +980,9 @@ function bindingKinds(bindingExports) {
   );
 }
 
+// 【補足】エラーで終わったセルについて、セルが途中まで実行した時点の束縛スナップショット
+// （cell-transform.ts が生成する snapshot export）を読み取る。読めなければ null を返し、
+// 呼び出し側はセル実行前の束縛に戻す。
 function readPartialSnapshot(module, exportName, kinds) {
   try {
     const snapshot = module.namespace[exportName];
@@ -871,6 +1003,7 @@ function readPartialSnapshot(module, exportName, kinds) {
   }
 }
 
+// 【補足】成功したセルのモジュール名前空間から、各束縛の値と参照オブジェクト（{ value } を持つ）を読み取る。
 function readSuccessfulBindings(module, bindingExports) {
   const next = new Map();
   for (const { bindingName, bindingKind, exportName } of bindingExports) {
@@ -883,6 +1016,8 @@ function readSuccessfulBindings(module, bindingExports) {
   return next;
 }
 
+// 【補足】束縛をチェックポイントの状態に巻き戻す。const 以外は参照オブジェクトの value も書き戻し、
+// 前のセルの変数を共有している他のモジュールからも元の値が見えるようにする。
 function restoreBindings(checkpoint) {
   for (const binding of checkpoint.values()) {
     if (binding.kind !== 'const') binding.reference.value = binding.value;
@@ -890,6 +1025,15 @@ function restoreBindings(checkpoint) {
   bindings = checkpoint;
 }
 
+// 【補足】ホストからの 'exec' メッセージを処理し、1 つのセルを実行する中心処理。
+// 1. 同時実行の禁止と、ホスト・カーネル間の束縛スナップショットの一致を確認する。
+// 2. exec（実行状態）を作り、AbortController の signal に waitUntil / guardAwait / guardAsyncIterable を生やす。
+// 3. asyncContext.run() で execId を紐づけた状態で、前回までの遅延した未処理拒否を出力し、セルを生成・評価する。
+//    評価（evaluation）とキャンセル（cancellation）の Promise.race で、先に終わった方を採用する。
+// 4. 成功なら束縛を更新して status 'ok' を送る。
+// 5. 失敗なら status を cancelled / timeout / error に分類し、キャンセル系はタイマー解除とバリア待ちを行う。
+//    error のときは途中までのスナップショット、それ以外はセル実行前の束縛に戻して結果を送る。
+// 呼び出し元: routeMessage()（operationChain で直列化される）。
 async function handleExec(message) {
   if (!config || !loader) throw new Error('kernel is not initialized');
   if (activeExec) throw new Error('kernel received overlapping executions');
@@ -935,6 +1079,7 @@ async function handleExec(message) {
   try {
     await asyncContext.run({ execId: message.execId }, async () => {
       // Surface any rejection that settled between cells before running this one.
+      // このセルを実行する前に、セルとセルの間で発生した Promise 拒否を表に出す。
       while (lateRejections.length > 0) {
         emitText('console', 'error', lateRejections.shift());
       }
@@ -951,6 +1096,8 @@ async function handleExec(message) {
       const cancellation = new Promise((_, reject) => {
         rejectCancellation = reject;
       });
+      // 【補足】キャンセル処理。signal を abort し、このセルのタイマーを解除したうえで、
+      // 登録済みのキャンセルバリア（waitUntil）がすべて決着してから cancellation を reject する。
       activeExec.cancel = () => {
         if (
           activeExec?.execId !== message.execId ||
@@ -970,11 +1117,14 @@ async function handleExec(message) {
           rejectCancellation(new CellCancelledError());
         });
       };
+      // 【補足】exec 処理より先に cancel が届いていた場合は、ここで即座にキャンセルする。
       if (pendingCancelExecId === message.execId) {
         pendingCancelExecId = null;
         activeExec.cancel();
       }
       const evaluation = (async () => {
+        // 【補足】preloadCua が有効なら、初回のセル実行時に Computer Use SDK（@qwen-code/cua-sdk）を
+        // 動的 import し、globalThis.cua として注入する（遅延読み込みで起動を軽くする）。
         if (config.preloadCua && !untrustedContext.cua) {
           const { createCua } = await import('@qwen-code/cua-sdk/runtime');
           if (exec.cancelRequested || activeExec !== exec)
@@ -988,8 +1138,10 @@ async function handleExec(message) {
         }
         if (exec.cancelRequested || activeExec !== exec)
           throw new CellCancelledError();
+        // 【補足】timeout は同期実行部分の上限（超えると ERR_SCRIPT_EXECUTION_TIMEOUT）。
         await cell.evaluate({ timeout: message.timeoutMs });
       })();
+      // 【補足】race で負けた側の拒否が unhandledRejection にならないよう、空の catch を付けておく。
       void evaluation.catch(() => undefined);
       await Promise.race([evaluation, cancellation]);
       if (activeExec.cancelRequested) throw new CellCancelledError();
@@ -1019,6 +1171,11 @@ async function handleExec(message) {
       // signal.waitUntil. The JavaScript continuation stops immediately, but
       // the cell is not reported terminal until already-dispatched native work
       // has reached a known final state.
+      //
+      // 日本語
+      // キャンセル可能なネイティブ API は、終端の Promise を signal.waitUntil で登録する。
+      // JavaScript の継続は即座に止まるが、既に送出されたネイティブ処理が確定した最終状態に
+      // 到達するまでは、セルを終了（terminal）として報告しない。
       await Promise.allSettled([...exec.cancellationBarriers]);
     }
     if (status === 'error' && cellModule) {
@@ -1049,6 +1206,8 @@ async function handleExec(message) {
   }
 }
 
+// 【補足】'cancel' メッセージの処理。operationChain を通さず即座に処理される（routeMessage 参照）。
+// 対象のセルが実行中ならキャンセルし、まだ始まっていなければ pendingCancelExecId に記録しておく。
 function handleCancel(message) {
   if (activeExec?.execId === message.execId) {
     activeExec.cancel?.();
@@ -1057,6 +1216,8 @@ function handleCancel(message) {
   pendingCancelExecId = message.execId;
 }
 
+// 【補足】'addModuleRoot' メッセージの処理。bare パッケージ名の解決に使う node_modules を追加する
+// （ホスト側 kernel-manager.ts の addModuleRoot() → sendAddRoot() から届く）。重複は無視する。
 function handleAddModuleRoot(message) {
   if (!config) throw new Error('kernel is not initialized');
   const root = {
@@ -1077,6 +1238,10 @@ function handleAddModuleRoot(message) {
   });
 }
 
+// 【補足】カーネルを終了する。実行中のセルを中断し、タイマーを全解除し、Computer Use のリソースを
+// 非同期破棄（Symbol.asyncDispose）する。removeSessionTmpDir が true（ホストとの接続が切れて
+// 孤児になった場合）ならセッション用一時ディレクトリも削除する。
+// 後始末がハングしても 2 秒後に強制終了する安全網を張っている（unref() でイベントループを延命させない）。
 async function shutdown(removeSessionTmpDir = false) {
   if (shuttingDown) return;
   shuttingDown = true;
@@ -1098,6 +1263,7 @@ async function shutdown(removeSessionTmpDir = false) {
       }
     } catch {
       // The orphan is already exiting; cleanup remains best-effort.
+      // 孤児プロセスは既に終了しつつあるので、後始末はベストエフォート（失敗しても無視）とする。
     }
   }
   protocolInput.destroy();
@@ -1105,12 +1271,16 @@ async function shutdown(removeSessionTmpDir = false) {
   hostSetTimeout(() => process.exit(0), 100).unref();
 }
 
+// 【補足】回復不能なエラー（プロトコル違反など）をホストに 'fatal' として通知し、終了コード 1 で終了する。
 function fatal(error) {
   const described = describeThrown(error);
   send({ type: 'fatal', message: described.message });
   hostSetTimeout(() => process.exit(1), 10).unref();
 }
 
+// 【補足】受信メッセージの振り分け。shutdown と cancel は即時処理し、それ以外（init / exec / addModuleRoot）は
+// operationChain に連結して 1 つずつ順番に処理する（exec 実行中に別の exec が始まらないようにするため）。
+// 処理中の例外はすべて fatal() に送られる。
 function routeMessage(message) {
   if (!message || typeof message !== 'object') {
     throw new Error('protocol message must be an object');
@@ -1138,7 +1308,13 @@ let inputBuffer = '';
 let inputBufferBytes = 0;
 // Index to start scanning for the next newline. Reset to 0 if a drain is ever
 // interrupted, so complete frames left in the buffer are not skipped.
+// 次の改行を探し始める位置。取り出し処理（drain）が途中で中断された場合は 0 に戻し、
+// バッファに残った完全なフレームを読み飛ばさないようにする。
 let inputScanFrom = 0;
+// 【補足】ホストからのデータ受信処理。チャンクをバッファに追記し、改行ごとに 1 フレームとして JSON.parse して
+// routeMessage() に渡す。前回までに改行がないと確認済みの位置（inputScanFrom）から探索して再走査を避ける。
+// 改行の来ない巨大フレーム（64 MiB 超）は fatal にしてバッファを破棄する。
+// 入出力ストリームの終了・エラーはホストが消えたことを意味するので、一時ディレクトリごと後始末して終了する。
 protocolInput.setEncoding('utf8');
 protocolInput.on('data', (chunk) => {
   const searchFrom = inputScanFrom;
@@ -1178,12 +1354,18 @@ protocolInput.on('end', () => shutdown(true));
 protocolInput.on('error', () => shutdown(true));
 protocolOutput.on('error', () => shutdown(true));
 
+// 【補足】未処理の Promise 拒否でカーネルが落ちないよう捕捉する（Node.js の既定ではプロセスが終了する）。
 process.on('unhandledRejection', (error) => {
   const message = `Uncaught (in promise) ${describeThrown(error).message}`;
   // emitText is gated on the active exec, but rejections routinely settle just
   // AFTER the cell returns (a dangling promise, a timer callback). Reporting
   // them into the current exec when one is active, and otherwise buffering them
   // for the next cell, keeps them visible instead of vanishing silently.
+  //
+  // 日本語
+  // emitText は実行中のセルでしか出力しないが、Promise の拒否はセルが返った「直後」に決着することがよくある
+  // （放置された Promise やタイマーのコールバックなど）。実行中のセルがあればそこへ報告し、
+  // なければ次のセル用にバッファしておくことで、黙って消えずに見えるようにする。
   if (activeExec) {
     asyncContext.run({ execId: activeExec.execId }, () => {
       emitText('console', 'error', message);

@@ -10,6 +10,15 @@
  * Cleans dist plus the incremental build info together (removing dist alone
  * leaves tsc's buildinfo claiming everything is up to date, so `tsc --build`
  * would emit nothing), compiles TypeScript, and sanity-checks the emit.
+ *
+ * 日本語
+ * @qwen-code/qwen-live のビルドスクリプト。
+ *
+ * dist とインクリメンタルビルド情報（tsbuildinfo）を一緒に削除する（dist だけを消すと、tsc の
+ * buildinfo が「すべて最新」と主張し続けるため `tsc --build` が何も出力しなくなる）。
+ * その後 TypeScript をコンパイルし、出力が正しく生成されたかを簡易チェックする。
+ * 【補足】package.json の build スクリプトから `node build.mjs` として実行される想定【推測】。
+ * 最後のループで dist/index.js（CLI エントリ）と dist/daemon.js の存在を確認し、無ければ失敗させる。
  */
 import { existsSync, rmSync } from 'node:fs';
 import path from 'node:path';
@@ -25,6 +34,8 @@ rmSync(path.join(here, 'tsconfig.build.tsbuildinfo'), { force: true });
 
 // Resolve tsc through node rather than `npx` so this also works on Windows,
 // where execFileSync cannot resolve `npx.cmd` without a shell.
+// `npx` ではなく node 経由で tsc を解決・実行する。こうすると Windows でも動く
+// （Windows では execFileSync がシェルなしでは `npx.cmd` を解決できないため）。
 execFileSync(
   process.execPath,
   [require.resolve('typescript/bin/tsc'), '--build', 'tsconfig.build.json'],

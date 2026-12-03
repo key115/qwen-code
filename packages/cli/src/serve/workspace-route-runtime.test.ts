@@ -31,10 +31,23 @@ import {
 import { createWorkspaceRuntimeSessionService } from './workspace-runtime-storage.js';
 import { arePermissionBitsEnforced } from '../test-utils/permission-bits.js';
 
+// 【補足】このファイルの役割: workspace-route-runtime.ts（serve デーモンの HTTP ルートが、リクエスト中の
+// ワークスペース指定や `?cwd=` を「どのランタイム・どのディレクトリで処理するか」に解決するヘルパー群）の単体テスト。
+// - resolveContainedCwd / resolveContainedCwdOrFail: `?cwd=` をワークスペース内に閉じ込める（読み取り用は寛容、変更用は厳格）。
+// - resolveSessionManagedGitCwd(ForRoute): git 系ルート（routes/workspace-git*.ts 等）で、セッション管理の
+//   git worktree を所有セッションにだけ許可する。実際に一時ディレクトリへ git リポジトリを作って検証する。
+// - resolveWorkspaceEntryBySelector / resolveWorkspaceRuntimeFromParam / resolveTrustedRuntime /
+//   resolveWorkspaceRuntimeWithLiveCompatibilityFromParam: `/workspaces/:workspace/...` の :workspace を
+//   ワークスペースレジストリ（workspace-registry.ts）のエントリ・ランタイムに解決し、未知/利用不可/未信頼を区別して応答する。
+// 主な利用元は serve/routes/*.ts の各ワークスペースルートと serve/server.ts。
+
+// 【補足】`?cwd=` クエリだけを持つ最小限の express Request を作る（cwd 未指定なら query は空）。
 function fakeReq(cwd?: unknown): Request {
   return { query: cwd !== undefined ? { cwd } : {} } as Request;
 }
 
+// 【補足】読み取り系ルート向けの寛容版。不正・境界外・存在しない `?cwd=` はすべて「ワークスペースルートに
+// フォールバック」する仕様を検証する。各テストの前に実ディレクトリ（ワークスペースと外部ディレクトリ）を一時作成し、後で削除する。
 describe('resolveContainedCwd', () => {
   let workspace: string;
   let outside: string;
@@ -69,6 +82,8 @@ describe('resolveContainedCwd', () => {
     );
   });
 
+  // 【補足】"..build" のように ".." で始まる名前のディレクトリは親ディレクトリ参照ではない。
+  // 相対パスが ".." で始まるかを文字列で雑に判定すると誤って「境界外」と扱ってしまうため、その回帰を防ぐ。
   it('returns the resolved path for a contained directory starting with dotdot', () => {
     const sub = path.join(workspace, '..build');
     fs.mkdirSync(sub);
@@ -87,6 +102,7 @@ describe('resolveContainedCwd', () => {
     expect(resolveContainedCwd(fakeReq(outside), workspace)).toBe(workspace);
   });
 
+  // 【補足】ワークスペース内に置いた「外部を指すシンボリックリンク」は、realpath で解決すると境界外になるので拒否される。
   it('returns workspaceCwd for a symlink escaping the workspace', () => {
     const link = path.join(workspace, 'link');
     fs.symlinkSync(outside, link);
@@ -99,6 +115,9 @@ describe('resolveContainedCwd', () => {
   });
 });
 
+// 【補足】変更系ルート向けの厳格版。`?cwd=` が「本当に無い」ときだけルートを返し、指定されたが不正
+// （配列・空文字・オブジェクト・境界外・シンボリックリンク脱出・存在しない）なら null（fail closed＝安全側に失敗）を返す。
+// 変更操作が意図しないディレクトリ（登録ルート）で黙って実行されるのを防ぐための仕様。
 describe('resolveContainedCwdOrFail', () => {
   let workspace: string;
   let outside: string;
@@ -163,6 +182,14 @@ describe('resolveContainedCwdOrFail', () => {
   });
 });
 
+// 【補足】git 系ルートの `?cwd=` 検証（resolveSessionManagedGitCwd）を、本物の git コマンドで作った一時リポジトリで検証する。
+// 重点は「セッション管理用 worktree（<repo>/.qwen/worktrees/<slug>）は、それを所有する実行中セッションにだけ許可する」点。
+// 所有の確認には 3 つの証拠を突き合わせる:
+//   - worktree 内のマーカーファイル `.qwen-session`（中身がセッション ID）
+//   - ランタイムの SessionService が管理するサイドカー JSON（worktreePath 等を記録）
+//   - ブリッジの getSessionExecutionSnapshot（そのセッションが実行中で、このワークスペース・worktree に属するか）
+// beforeEach では git init・ユーザー設定・GPG 署名無効化・空の hooksPath 指定（利用者の git フックの影響を排除）を行い、
+// 1 コミット作っておく。
 describe('resolveSessionManagedGitCwd', () => {
   let repo: string;
   let runtimeBase: string;
@@ -194,6 +221,14 @@ describe('resolveSessionManagedGitCwd', () => {
     fs.rmSync(runtimeBase, { recursive: true, force: true });
   });
 
+  // 【補足】所有判定の総合テスト。1 つの worktree を作り、条件を 1 つずつ崩して null（拒否）になることを順に確認する:
+  // 1. 正規の所有セッション（?sessionId 付き）と、sessionId なしのレガシー要求（マーカーから ID を読む）は許可。
+  // 2. 不正な sessionId（空・形式違い・配列・別 ID）は拒否。
+  // 3. セッションが実行中でない／スナップショットのワークスペースが違う場合は拒否。
+  // 4. worktree 内のサブディレクトリは許可。
+  // 5. 環境変数 GIT_DIR / GIT_WORK_TREE で別リポジトリ（おとり）を指しても判定が影響されない。
+  // 6. マーカーが大きすぎる・サイドカー JSON が壊れている（ルート版では 400 invalid_cwd）・マーカーの ID 不一致・
+  //    マーカー削除・シンボリックリンクのマーカー・.git ファイルを別 worktree のものにすり替え、はいずれも拒否。
   it('authorizes only the live session that owns the managed worktree', async () => {
     const worktree = path.join(repo, '.qwen', 'worktrees', 'branch-a');
     fs.mkdirSync(path.dirname(worktree), { recursive: true });
@@ -222,6 +257,7 @@ describe('resolveSessionManagedGitCwd', () => {
         }),
       },
     } as unknown as WorkspaceRuntime;
+    // 【補足】本番と同じ SessionService からサイドカーの保存パスを求め、所有情報を JSON で書き込む。
     const sidecarPath =
       createWorkspaceRuntimeSessionService(runtime).getWorktreeSessionPath(
         sessionId,
@@ -253,6 +289,8 @@ describe('resolveSessionManagedGitCwd', () => {
       fs.realpathSync(worktree),
     );
 
+    // 【補足】vi.spyOn で既存メソッドを監視・一時差し替えする。mockImplementationOnce / mockReturnValueOnce は
+    // 次の 1 回の呼び出しだけ挙動を変える（「セッションが生きていない」「別ワークスペースのセッション」を再現）。
     const getSnapshot = vi.spyOn(runtime.bridge, 'getSessionExecutionSnapshot');
     for (const invalidSessionId of [
       '',
@@ -292,6 +330,9 @@ describe('resolveSessionManagedGitCwd', () => {
       fs.realpathSync(nested),
     );
 
+    // 【補足】GIT_DIR / GIT_WORK_TREE はデーモンの親環境から git に引き継がれうる。判定用の git 実行が
+    // これらに影響されて別リポジトリを見てしまわないこと（gitEnv() で除去されること）を、おとりリポジトリで確認する。
+    // finally で環境変数を元に戻すのは、他のテストへ影響を残さないため。
     const decoy = fs.mkdtempSync(path.join(os.tmpdir(), 'git-env-decoy-'));
     execFileSync('git', ['init', '-q'], { cwd: decoy });
     const previousGitDir = process.env['GIT_DIR'];
@@ -319,11 +360,14 @@ describe('resolveSessionManagedGitCwd', () => {
       fs.rmSync(decoy, { recursive: true, force: true });
     }
 
+    // 【補足】ここから所有の証拠を 1 つずつ壊していく。まずマーカーがサイズ上限を超える場合。
     fs.writeFileSync(path.join(worktree, '.qwen-session'), 'x'.repeat(257));
     expect(await resolveSessionManagedGitCwd(owned, runtime)).toBeNull();
     expect(await resolveSessionManagedGitCwd(legacy, runtime)).toBeNull();
     fs.writeFileSync(path.join(worktree, '.qwen-session'), sessionId);
 
+    // 【補足】サイドカー JSON が壊れている場合。ルート版（…ForRoute）では、デーモン障害扱い（sendBridgeError）ではなく
+    // クライアント入力の問題として 400 invalid_cwd を返すことも確認する。
     const validSidecar = fs.readFileSync(sidecarPath, 'utf8');
     fs.writeFileSync(sidecarPath, '{ malformed');
     expect(await resolveSessionManagedGitCwd(legacy, runtime)).toBeNull();
@@ -356,6 +400,8 @@ describe('resolveSessionManagedGitCwd', () => {
     );
     expect(await resolveSessionManagedGitCwd(legacy, runtime)).toBeNull();
 
+    // 【補足】マーカーがシンボリックリンクの場合（中身が正しくても）拒否する。リンク先の差し替えによる偽装を防ぐ。
+    // Windows ではシンボリックリンク作成に権限が要るため対象外。
     if (process.platform !== 'win32') {
       const target = path.join(worktree, 'marker-target');
       fs.writeFileSync(target, sessionId);
@@ -367,6 +413,8 @@ describe('resolveSessionManagedGitCwd', () => {
 
     fs.rmSync(path.join(worktree, '.qwen-session'));
     fs.writeFileSync(path.join(worktree, '.qwen-session'), sessionId);
+    // 【補足】最後に、worktree の `.git` ファイル（gitdir: へのポインタ）を別 worktree のものにすり替える。
+    // .git/worktrees/<name>/gitdir の逆参照と一致しなくなるので拒否される。
     const otherWorktree = path.join(repo, '.qwen', 'worktrees', 'branch-other');
     execFileSync(
       'git',
@@ -389,6 +437,8 @@ describe('resolveSessionManagedGitCwd', () => {
     expect(await resolveSessionManagedGitCwd(legacy, runtime)).toBeNull();
   });
 
+  // 【補足】ワークスペースがリポジトリのサブディレクトリ（packages/app）で、サイドカーの originalCwd もそこを指す場合でも、
+  // リポジトリ直下の管理 worktree を所有セッションとして許可できることを確認する（モノレポの一部をワークスペースにする構成）。
   it('accepts an existing sidecar whose original cwd is a repo subdirectory', async () => {
     const workspace = path.join(repo, 'packages', 'app');
     fs.mkdirSync(workspace, { recursive: true });
@@ -447,6 +497,10 @@ describe('resolveSessionManagedGitCwd', () => {
     );
   });
 
+  // 【補足】2 つのエッジケースを同時に検証する:
+  // 1. サイドカー公開途中でのクラッシュ残骸（ハードリンク数 nlink=2 のサイドカー）も正当なものとして受け入れる。
+  // 2. read() が要求より少ないバイト数しか返さない「短い読み取り（short read）」でも、EOF まで読み切って正しく解析する。
+  //    FileHandle のプロトタイプの read をスパイで差し替え、1 回 16 バイトまでしか返さないようにして再現する。
   it('accepts a publish-window sidecar and reads it to EOF under short reads', async () => {
     const worktree = path.join(repo, '.qwen', 'worktrees', 'branch-residue');
     fs.mkdirSync(path.dirname(worktree), { recursive: true });
@@ -491,6 +545,10 @@ describe('resolveSessionManagedGitCwd', () => {
     // Publish-window residue: createWorktreeSession links the staged
     // sibling onto the sidecar path and only then unlinks the sibling, so
     // a crash leaves a complete, fsync'd sidecar at nlink 2.
+    //
+    // 日本語
+    // 公開途中の残骸: createWorktreeSession は準備した兄弟ファイルをサイドカーのパスにハードリンクし、
+    // その後で兄弟ファイルを unlink する。そのため途中でクラッシュすると、完全かつ fsync 済みのサイドカーが nlink 2 で残る。
     const stagedPath = `${sidecarPath}.deadbeef.tmp`;
     fs.writeFileSync(
       stagedPath,
@@ -511,6 +569,10 @@ describe('resolveSessionManagedGitCwd', () => {
     // POSIX permits short reads on regular files (FUSE/NFS); the resolver
     // must read to EOF rather than mistake a truncated document for the
     // whole sidecar.
+    //
+    // 日本語
+    // POSIX では通常ファイルでも短い読み取り（short read）が起こりうる（FUSE や NFS など）。リゾルバーは
+    // 途中で切れた内容をサイドカー全体と誤認せず、EOF まで読み切らなければならない。
     const probe = await fsPromises.open(sidecarPath, 'r');
     const prototype = Object.getPrototypeOf(probe) as typeof probe;
     const originalRead = prototype.read;
@@ -545,6 +607,8 @@ describe('resolveSessionManagedGitCwd', () => {
     }
   });
 
+  // 【補足】管理 worktree ルートの下に `git init` した独立リポジトリ（linked worktree ではない）は、
+  // マーカーやサイドカーが揃っていても同じリポジトリ（common-dir 一致）ではないため拒否されることを確認する。
   it('rejects a standalone repository under the managed worktree root', async () => {
     const worktree = path.join(repo, '.qwen', 'worktrees', 'standalone');
     fs.mkdirSync(worktree, { recursive: true });
@@ -592,6 +656,8 @@ describe('resolveSessionManagedGitCwd', () => {
     expect(await resolveSessionManagedGitCwd(request, runtime)).toBeNull();
   });
 
+  // 【補足】PATH を空にして git が見つからない（ENOENT）状況を作り、ルート版がこれをクライアントの入力エラー（400）ではなく
+  // デーモン側のインフラ障害として sendBridgeError に渡すことを確認する。finally で PATH を戻す。
   it('reports a missing git executable as an infrastructure error', async () => {
     const subdirectory = path.join(repo, 'packages', 'app');
     fs.mkdirSync(subdirectory, { recursive: true });
@@ -623,6 +689,9 @@ describe('resolveSessionManagedGitCwd', () => {
     }
   });
 
+  // 【補足】権限 000 のディレクトリを cwd に指定した場合、git の起動失敗はクライアント指定パスの問題なので
+  // 500 ではなく 400 にすることを確認する。it.skipIf は条件が真ならテストをスキップする（root 実行や Windows など
+  // パーミッションビットが効かない環境では検証できないため）。
   it.skipIf(!arePermissionBitsEnforced())(
     'reports an unsearchable client cwd as invalid_cwd, not a daemon error',
     async () => {
@@ -630,6 +699,11 @@ describe('resolveSessionManagedGitCwd', () => {
       // failure surfaces one step later: git cannot spawn with a mode-000
       // cwd. That is a property of the client-supplied path, not of the
       // daemon's git installation, so it must answer 400, never 500.
+      //
+      // 日本語
+      // realpath に必要なのは親ディレクトリの実行（+x）権限だけなのでパスは解決でき、失敗はその次の段階で表に出る:
+      // モード 000 の cwd では git を起動できない。これはクライアントが指定したパスの性質であって、デーモンの
+      // git インストールの問題ではないため、400 を返さなければならず、500 を返してはならない。
       const locked = path.join(repo, 'locked');
       fs.mkdirSync(locked, { mode: 0o000 });
       const runtime = { workspaceCwd: repo } as unknown as WorkspaceRuntime;
@@ -657,6 +731,8 @@ describe('resolveSessionManagedGitCwd', () => {
     },
   );
 
+  // 【補足】cwd 解決の途中でランタイムがドレイン（停止・削除処理）に入った場合、generationGuard.assertOpen の例外を
+  // sendBridgeError に渡してエラー応答にし、古いランタイムの cwd で処理を続けないことを確認する。
   it('rejects a runtime that drains during cwd resolution', async () => {
     const error = new Error('runtime draining');
     const response = makeResponse();
@@ -684,6 +760,9 @@ describe('resolveSessionManagedGitCwd', () => {
     });
   });
 
+  // 【補足】git の判定処理が非同期（execFile の Promise 版）で、イベントループをブロックしないことを確認する。
+  // 50ms 眠ってから本物の git を呼ぶラッパースクリプトを PATH の先頭に置き、その間も 5ms 間隔の setInterval が
+  // 進んでいる（ticks > 3）ことを見る。execFileSync のような同期実行だと ticks が増えず、他のリクエストも止まってしまう。
   it.skipIf(process.platform === 'win32')(
     'keeps the event loop responsive during slow git probes',
     async () => {
@@ -715,6 +794,8 @@ describe('resolveSessionManagedGitCwd', () => {
     },
   );
 
+  // 【補足】ワークスペース自体が git 管理外の場合: 通常のサブディレクトリは許可するが、内部に入れ子になった
+  // 別リポジトリの linked worktree は拒否することを確認する（セッション所有を確認できない worktree での git 操作を防ぐ）。
   it('allows a contained cwd when the workspace is deterministically non-git', async () => {
     const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'non-git-'));
     const subdirectory = path.join(workspace, 'packages', 'app');
@@ -760,6 +841,7 @@ describe('resolveSessionManagedGitCwd', () => {
     }
   });
 
+  // 【補足】git 管理下のワークスペース内に入れ子になった別リポジトリの linked worktree も拒否されることを確認する。
   it('rejects a nested repository worktree inside a git workspace', async () => {
     const workspace = path.join(repo, 'packages', 'app');
     const nestedRepo = path.join(workspace, 'inner');
@@ -795,6 +877,9 @@ describe('resolveSessionManagedGitCwd', () => {
     ).toBeNull();
   });
 
+  // 【補足】入れ子リポジトリの .git 本体をワークスペース外に置いた（--separate-git-dir）場合でも、その linked worktree が
+  // 拒否されることを、git 管理外／管理下の両ワークスペースで確認する。`as const` は配列要素を文字列リテラル型
+  // （'non-git' | 'git'）として扱わせる指定で、kind の型が string に広がらないようにしている。
   it.each(['non-git', 'git'] as const)(
     'rejects an external-gitdir worktree nested in a %s workspace',
     async (kind) => {
@@ -856,6 +941,8 @@ describe('resolveSessionManagedGitCwd', () => {
     },
   );
 
+  // 【補足】linked worktree そのものがワークスペースとして登録されている場合は、cwd 省略・ルート指定・サブディレクトリ指定の
+  // いずれも許可されることを確認する（ワークスペースと同じ git-dir を持つので「別の worktree」ではない）。
   it('accepts a linked worktree that is itself the registered workspace', async () => {
     const worktree = path.join(repo, '.qwen', 'worktrees', 'registered');
     fs.mkdirSync(path.dirname(worktree), { recursive: true });
@@ -875,6 +962,7 @@ describe('resolveSessionManagedGitCwd', () => {
 
     // A contained subdirectory is the same checkout as the workspace even
     // though it also reports as a linked worktree.
+    // 内部のサブディレクトリも linked worktree として報告されるが、ワークスペースと同じチェックアウトである。
     const subdirectory = path.join(worktree, 'src');
     fs.mkdirSync(subdirectory);
     expect(
@@ -882,6 +970,7 @@ describe('resolveSessionManagedGitCwd', () => {
     ).toBe(fs.realpathSync(subdirectory));
   });
 
+  // 【補足】"..." や "..cache" のように ".." で始まる名前のディレクトリ配下も、境界外と誤判定されず許可されることを確認する。
   it.each(['...', '..cache'])(
     'accepts a contained cwd under a %s directory',
     async (segment) => {
@@ -897,6 +986,9 @@ describe('resolveSessionManagedGitCwd', () => {
   );
 });
 
+// 【補足】ここから下はワークスペース選択（:workspace パラメータ）系のテスト用ヘルパー。
+// makeRuntime: レジストリ登録に必要な最小限のフィールドだけを持つプライマリランタイムのスタブ。
+// 各テストではスプレッド構文（{ ...makeRuntime(), workspaceId: ... }）で一部だけ上書きしたコピーを作る。
 function makeRuntime(): WorkspaceRuntime {
   return {
     workspaceId: 'ws-primary',
@@ -911,6 +1003,8 @@ function makeRuntime(): WorkspaceRuntime {
   } as unknown as WorkspaceRuntime;
 }
 
+// 【補足】express の Response のモック。status()/json() が自分自身を返すようにして、
+// 実装側の `res.status(400).json({...})` というメソッドチェーンがそのまま動くようにしている。
 function makeResponse(): Response {
   const response = {
     set: vi.fn(),
@@ -922,7 +1016,10 @@ function makeResponse(): Response {
   return response as unknown as Response;
 }
 
+// 【補足】セレクター（ワークスペース ID または絶対パス）からレジストリのエントリを引く処理の照合規則を検証する。
 describe('resolveWorkspaceEntryBySelector', () => {
+  // 【補足】'.' や 'sub/..' のような相対パスは、デーモンの cwd を基準に解決するとたまたま登録ワークスペースと
+  // 一致してしまうが、それでも受け付けない（絶対パスか ID のみ）。ID 指定なら引けることも確認する。
   it('rejects relative selectors even when cwd is a registered workspace', () => {
     const runtime = { ...makeRuntime(), workspaceCwd: process.cwd() };
     const registry = createWorkspaceRegistry([runtime]);
@@ -936,6 +1033,8 @@ describe('resolveWorkspaceEntryBySelector', () => {
     );
   });
 
+  // 【補足】照合順の検証: ID がたまたまパス形式（'/work/secondary'）で、別ワークスペースの cwd と同じ文字列でも、
+  // ID の完全一致が cwd 一致より優先される。
   it('resolves a workspace id before another workspace with the same cwd selector', () => {
     const primary = { ...makeRuntime(), workspaceId: '/work/secondary' };
     const secondary = {
@@ -951,6 +1050,8 @@ describe('resolveWorkspaceEntryBySelector', () => {
     );
   });
 
+  // 【補足】シンボリックリンク（Windows ではジャンクション）経由の別名や、末尾に "/." を付けたパスも、
+  // 実パスに正規化して登録済みエントリに一致させることを確認する。
   it('resolves canonical and symlink aliases to the registered entry', () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'selector-'));
     try {
@@ -974,6 +1075,8 @@ describe('resolveWorkspaceEntryBySelector', () => {
     }
   });
 
+  // 【補足】Windows 形式のパス（ドライブレター、UNC パス）は、実在しなくても字句的な正規化
+  // （大文字小文字の無視・区切り文字の統一）で照合できることを確認する。テストを動かす OS に依存しない。
   it.each([
     ['C:\\Work\\Repo', 'c:/work/repo'],
     ['\\\\server\\share\\Repo', '\\\\SERVER\\share\\repo'],
@@ -991,6 +1094,8 @@ describe('resolveWorkspaceEntryBySelector', () => {
     },
   );
 
+  // 【補足】ドレイン中（削除処理中）のエントリはまだ引ける（＝「未知」ではなく「一時的に利用不可」と応答できる）が、
+  // commitDrain → completeDrain で削除が完了したら ID でもパスでも引けなくなることを確認する。
   it('retains registered unavailable entries and excludes removed entries', () => {
     const secondary = {
       ...makeRuntime(),
@@ -1017,6 +1122,8 @@ describe('resolveWorkspaceEntryBySelector', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】内部ランタイム（provenance='live-conversation'、会話用）・未登録 ID・登録ワークスペースの配下パスは、
+  // いずれも通常のセレクター解決では見つからないことを確認する（内部ランタイムを一般ルートに露出させない）。
   it('excludes internal, unknown, and nested workspace selectors', () => {
     const registry = createWorkspaceRegistry([
       makeRuntime(),
@@ -1041,6 +1148,8 @@ describe('resolveWorkspaceEntryBySelector', () => {
     }
   });
 
+  // 【補足】未登録の絶対パスを指定した場合、resolveWorkspaceEntryFromParam が従来どおりの 400 workspace_mismatch
+  // （登録ワークスペース数 workspaceCount 付き）を返すことを確認する（既存クライアントが依存する応答形式の維持）。
   it('preserves the route response for an unknown absolute selector', () => {
     const registry = createSingleWorkspaceRegistry(makeRuntime());
     const response = makeResponse();
@@ -1062,7 +1171,10 @@ describe('resolveWorkspaceEntryBySelector', () => {
   });
 });
 
+// 【補足】:workspace パラメータから「active なランタイム」を解決するルート用関数の応答の出し分けを検証する。
 describe('resolveWorkspaceRuntimeFromParam', () => {
+  // 【補足】内部ランタイムを ID でもパスでも指定した場合、通常の未登録と同じ 400 として扱い、
+  // 応答 JSON に内部ランタイムの cwd や ID を一切含めない（存在自体を漏らさない）ことを確認する。
   it.each(['ws-live', '/work/conversations'])(
     'treats internal selector %s as an ordinary workspace mismatch',
     (selector) => {
@@ -1102,6 +1214,8 @@ describe('resolveWorkspaceRuntimeFromParam', () => {
     },
   );
 
+  // 【補足】登録済みだが置き換え中（beginReplacement: 設定変更などでランタイムを作り直している途中）の場合は、
+  // 「未知」ではなく Retry-After: 1 付きの 503 workspace_runtime_unavailable を返し、クライアントに再試行を促すことを確認する。
   it('returns retryable unavailable for a registered transitioning workspace', () => {
     const registry = createSingleWorkspaceRegistry(makeRuntime());
     registry.beginReplacement(registry.primaryEntry, 'policy-2');
@@ -1124,6 +1238,8 @@ describe('resolveWorkspaceRuntimeFromParam', () => {
     });
   });
 
+  // 【補足】未登録（ID でも絶対パスでもない 'missing'）は 503 ではなく 400 workspace_mismatch になり、
+  // 「一時的に利用不可」と「存在しない」をクライアントが区別できることを確認する。
   it('keeps unknown workspaces distinct from unavailable registrations', () => {
     const registry = createSingleWorkspaceRegistry(makeRuntime());
     const response = makeResponse();
@@ -1143,6 +1259,8 @@ describe('resolveWorkspaceRuntimeFromParam', () => {
   });
 });
 
+// 【補足】信頼済みワークスペースのみを許可する版。信頼済みならランタイムを返し、未信頼なら 403 untrusted_workspace。
+// 未信頼フォルダ（ユーザーが信頼を承認していないディレクトリ）で設定やツールを実行させないための関門。
 describe('resolveTrustedRuntime', () => {
   it('returns an active trusted runtime', () => {
     const runtime = makeRuntime();
@@ -1181,6 +1299,9 @@ describe('resolveTrustedRuntime', () => {
   });
 });
 
+// 【補足】内部ランタイム（会話用 live-conversation）にもアクセスできる特別な入口の検証。
+// routes/goals.ts や routes/scheduled-tasks.ts などの一部ルートだけがこの関数を使う。
+// setup() はプライマリと内部ランタイムの 2 つを登録したレジストリを作る。
 describe('resolveWorkspaceRuntimeWithLiveCompatibilityFromParam', () => {
   function setup() {
     const primary = makeRuntime();
@@ -1198,6 +1319,7 @@ describe('resolveWorkspaceRuntimeWithLiveCompatibilityFromParam', () => {
     };
   }
 
+  // 【補足】内部ランタイムの ID または cwd の完全一致なら、この専用関数経由でのみ解決できることを確認する。
   it.each(['ws-live', '/work/conversations'])(
     'allows the exact internal selector %s only through the explicit seam',
     (selector) => {
@@ -1213,6 +1335,7 @@ describe('resolveWorkspaceRuntimeWithLiveCompatibilityFromParam', () => {
     },
   );
 
+  // 【補足】内部ランタイムには正規化による別名（'/work/conversations/.'）での一致を許さず 400 にする（完全一致のみ）。
   it('does not allow a path alias for the internal runtime', () => {
     const { registry } = setup();
     const response = makeResponse();
@@ -1229,6 +1352,8 @@ describe('resolveWorkspaceRuntimeWithLiveCompatibilityFromParam', () => {
     expect(response.status).toHaveBeenCalledWith(400);
   });
 
+  // 【補足】内部ランタイムがドレイン中など非 active の場合、内部のパスや ID を含まない汎用の
+  // 503 conversation_runtime_unavailable（retryable: true）を返すことを確認する。
   it('returns a sanitized unavailable response for inactive internal state', () => {
     const { internal, registry } = setup();
     registry.beginDrain(internal);

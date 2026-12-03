@@ -31,6 +31,11 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
+// 【補足】このファイルの役割: 「接続（Connect）」時のブラウザープロファイル初期化を、本物の MainActivity の接続処理で検証するテスト。
+// 接続プロファイルごとの WebView プロファイル（名前は "qwen-<browserId>"）は、未初期化（browserInitialized == false）なら
+// ページを読み込む「前に」閲覧データ（localStorage / Cookie / IndexedDB / Cache Storage）を消去してから使う決まりになっている。
+// 同じ名前のプロファイルに以前のデータ（古い接続や削除済み接続の残骸）が残っていても、新しい接続に漏れないようにするため。
+// 127.0.0.1 の空きポートで動く LocalFixture をデーモン役にし、最初の HTTP リクエストに古い Cookie が付いていないかまで確認する。
 /** Exercises the real Connect path without an external daemon or erasing app data.
  * 外部デーモンを使わず、アプリのデータも消去せずに、実際の Connect 操作を検証する。
  */
@@ -39,6 +44,11 @@ class ProfileInitializationDeviceTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext
 
+    // 【補足】手順: 1) 未初期化プロファイルの WebView プロファイルへ事前に古いデータ（STALE）を書き込む（seedStorage）。
+    // 2) 一覧から Connect → 読み込まれたページの初期状態（guardInitial）に古い localStorage・Cookie・IndexedDB・キャッシュが無く、
+    //    サーバーが受けた最初の文書リクエストにも Cookie が無いこと、保管庫で browserInitialized が true になったこと、
+    //    WebView が正しいプロファイル名を使っていることを確認する。
+    // 3) 新しいデータ（FRESH）を書いて一覧に戻り、再接続すると、今度は消去されずに FRESH が残っていること（初期化は 1 回だけ）。
     @Test fun staleUninitializedProfileClearsBeforeLoadThenReconnectPreserves() {
         val supported = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) &&
             WebViewFeature.isFeatureSupported(WebViewFeature.DELETE_BROWSING_DATA)
@@ -77,6 +87,9 @@ class ProfileInitializationDeviceTest {
         }
     }
 
+    // 【補足】MULTI_PROFILE は使えるが DELETE_BROWSING_DATA が使えない古い WebView プロバイダーの端末専用のテスト（他の端末ではスキップ）。
+    // 消去できないなら安全に初期化できないので、名前付きプロファイルも WebView も作らず「WebView を更新して」というメッセージを表示し、
+    // browserInitialized も立てず、デーモンへは 1 度も接続しないこと（fail closed）を確認する。
     @Test fun oldProviderFailsClosedBeforeCreatingNamedProfileOrWebView() {
         assumeTrue(WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) &&
             !WebViewFeature.isFeatureSupported(WebViewFeature.DELETE_BROWSING_DATA))
@@ -108,6 +121,8 @@ class ProfileInitializationDeviceTest {
         }
     }
 
+    // 【補足】ランダム名・トークン無しの合成プロファイルを本物の保管庫に追加して body を実行し、
+    // 終了後は（成否にかかわらず）WebView プロファイルの閲覧データ削除と保管庫からの削除を行う。
     private fun withSyntheticProfile(origin: String, body: (ConnectionProfile) -> Unit) {
         val store = AndroidProfileStore(context)
         val profile = ConnectionProfile.create("Initialization test ${UUID.randomUUID()}", origin, null)
@@ -132,6 +147,9 @@ class ProfileInitializationDeviceTest {
         }
     }
 
+    // 【補足】接続前に、同じ WebView プロファイル名・同じオリジンで一時的な WebView を作り、古いデータ（STALE）を書き込む。
+    // IndexedDB と Cache Storage は非同期 API なので、async 関数で書き込み、完了（seedReady）か失敗（seedError）をポーリングで待つ。
+    // @SuppressLint は「JavaScript を有効にしている」という Lint 警告をテストなので抑止するためのもの。
     @SuppressLint("SetJavaScriptEnabled")
     private fun seedStorage(profile: ConnectionProfile) {
         lateinit var view: WebView
@@ -177,6 +195,7 @@ class ProfileInitializationDeviceTest {
         } finally { instrumentation.runOnMainSync { view.destroy() } }
     }
 
+    // 【補足】一覧で profile.name の TextView を探し、その後ろにある最初の「Connect」ボタンをクリックする。
     private fun clickConnect(activity: MainActivity, profile: ConnectionProfile) {
         instrumentation.runOnMainSync {
             val views = allViews(activity.window.decorView)
@@ -194,6 +213,7 @@ class ProfileInitializationDeviceTest {
         }
     }
 
+    // 【補足】WebView がちょうど 1 つ作られ、フィクスチャページの初期状態の収集（guardReady）が完了するまで待つ。
     private fun awaitLoadedView(activity: MainActivity): WebView {
         var view: WebView? = null
         await("Connect did not create a WebView") {
@@ -213,6 +233,7 @@ class ProfileInitializationDeviceTest {
         (0 until view.childCount).flatMap { allViews(view.getChildAt(it)) }
     } else emptyList()
 
+    // 【補足】predicate が true になるまで 50ms 間隔で最大 15 秒待つ。
     private fun await(message: String, predicate: () -> Boolean) {
         val deadline = SystemClock.uptimeMillis() + 15_000
         while (!predicate()) {
@@ -229,9 +250,13 @@ class ProfileInitializationDeviceTest {
         return result
     }
 
+    // 【補足】デーモン役の最小 HTTP サーバー。受けたリクエスト数（requests）と、ルート文書 "/" へのリクエストに付いていた
+    // Cookie ヘッダー（documentCookies）を記録し、"/" には PAGE を、それ以外（favicon 等）には空の本文を返す。
+    // PAGE は読み込み直後に localStorage・Cookie・IndexedDB の DB 名・Cache Storage のキャッシュ名を window.guardInitial に集める。
+    // Cache-Control: no-store でブラウザーのキャッシュを使わせず、毎回サーバーに問い合わせさせる。
     private class LocalFixture : Closeable {
         private val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
-        val origin = "http://127.0.0.1:${server.localPort}/"
+        val origin = "http://127.0.0.1:${server.localPort}/" // 【補足】合成プロファイルの接続先オリジン
         val requests = AtomicInteger()
         val documentCookies: MutableList<String> = Collections.synchronizedList(mutableListOf())
         val failure = AtomicReference<Throwable?>()

@@ -14,6 +14,14 @@
 // 台帳が裏付けられない不正形式・期限切れ・パス階層を移動し得る項目は不在として読む。
 // 以前の証拠が見えなければ作業をやり直せるが、偽の証拠を実績と認めてはならない。
 // また同じPRでも計画を新しく書き実行の基準時刻を進めたら、空の履歴から始める。
+//
+// 【補足】このファイルの役割: run-ledger.ts のユニットテスト（障害注入を使うものは run-ledger.race.test.ts に分離）。
+// 検証対象: セッション台帳（run-sessions.json）への追記 appendRunSession、過去セッションの読み取り
+// priorSessionIds / priorSessionEntries / currentSessionEntry、件数 sessionEntryCount / ledgerResumeCount、
+// 再開マーカー（resume.json）の recordResume / recordRestart / readResumeMarker。
+// 本体の利用元: review/fetch-pr.ts（記録と再開回数の上限判定）、review/cost-ledger.ts・lib/transcripts.ts（過去試行の参照）、
+// lib/deadline.ts（currentSessionEntry）、review/recover-findings.ts（priorSessionIds）。
+// テストはすべて一時ディレクトリ上の実ファイルで行い、手書きの JSON を置いて「改ざん・破損・古い記録」を再現する。
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import {
@@ -65,10 +73,13 @@ const envOf = (sessionId: string): NodeJS.ProcessEnv => ({
 // sessionId が以前の証拠を読むことを許可する。
 // fetch-pr --resume が全検査に通った後で記録する条件である。
 // 以前の台帳項目を読むのに必要なので、内容を検証するテストではその前提を明示する。
+// 【補足】`atMs: number = Date.now()` は既定値付き引数。Java と違い、既定値の式は呼び出しごとに評価される。
 function authorize(sessionId: string, atMs: number = Date.now()): void {
   recordResume(plan, envOf(sessionId), atMs);
 }
 
+// 【補足】各テストで新しい一時ディレクトリと計画ファイルを用意する。台帳と再開マーカーは計画ファイル名から導く
+// 記録ディレクトリ（qwen-review-pr-7-fetch-prompts/）の中に作られる。計画ファイルの mtime が「この実行」の境界になる。
 beforeEach(() => {
   root = realpathSync(mkdtempSync(join(tmpdir(), 'run-ledger-')));
   plan = join(root, 'qwen-review-pr-7-fetch.json');
@@ -76,12 +87,16 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
+// 【補足】sessionEntryCount は再開回数の上限（RESUME_MAX）の裏付けに使う件数。再開の許可（authorize）がなくても
+// 数えられること、不正な項目で上限枠を消費させられないこと、他の読み取りと同じ検査を通すことを検証する。
 describe('sessionEntryCount — the cap term the gate must not swallow', () => {
   it('counts every ledgered session without any authorization', () => {
     // The gate on `priorSessionEntries` protects evidence, and a session is
     // recorded as an authorized resume only after its ruling passes — so a
     // cap that read its ledger term through the gate always saw zero, and
     // deleting `resume.json` reset the very cap the ledger backstops.
+    // priorSessionEntries の検査は証拠を守るためのもので、セッションが許可済みの再開として記録されるのは判定に通った後。
+    // そのため上限の計算で台帳の件数をこの検査越しに読むと常に 0 になり、resume.json を消すだけで台帳が裏付けるはずの上限がリセットされていた。
     appendRunSession(plan, envOf('S1'));
     appendRunSession(plan, envOf('S2'));
     // No `authorize()` call anywhere: that is the point.
@@ -99,6 +114,8 @@ describe('sessionEntryCount — the cap term the gate must not swallow', () => {
     // `sessionEntryCount` reads 0 and the resume cap resets — the attack the
     // count exists to survive. The witness is the reviewer's own: junk
     // first, one valid entry last.
+    // 生データのまま上限で切ると、先頭に置いた 64 件の不正項目が本物をすべて隠し、sessionEntryCount が 0 になって再開の上限がリセットされる。
+    // それこそこの件数が耐えるべき攻撃である。再現方法はレビュー担当者が示したもので、不正項目を先に、有効な項目を 1 件だけ最後に置く。
     appendRunSession(plan, envOf('S1'));
     const raw = JSON.parse(
       readFileSync(runSessionsPath(plan), 'utf8'),
@@ -143,6 +160,8 @@ describe('sessionEntryCount — the cap term the gate must not swallow', () => {
   });
 });
 
+// 【補足】ledgerResumeCount は台帳から「元の実行より後のセッション数 = 再開回数」を数える。fetch-pr.ts の --resume 時に、
+// 再開マーカーが消されていても台帳側で上限を守るための補完（backstop）として使われる。
 describe('ledgerResumeCount — entries past the original, no double subtraction', () => {
   // The ledger's first entry is the original run's own session, which is
   // not a resume. The resuming session is excluded from the REMAINDER — and
@@ -204,6 +223,9 @@ describe('ledgerResumeCount — entries past the original, no double subtraction
   });
 });
 
+// 【補足】基本の追記と読み取り。セッション ID の文字種検査（`../` などで subagents/ の外へ出るパスを拒否）、
+// 計画ファイルの mtime による「前回の実行」の除外、再開許可前は過去セッションを読ませないこと、
+// 破損・欠損した台帳を空として読むことを検証する。
 describe('appendRunSession / priorSessionIds', () => {
   it('records a session and surfaces it to a LATER session as prior', () => {
     appendRunSession(plan, envOf('S1'));
@@ -376,6 +398,8 @@ describe('appendRunSession / priorSessionIds', () => {
   });
 });
 
+// 【補足】再開マーカー resume.json（再開の回数と、head 移動による再始動の記録）の読み書き。
+// 不在・破損・未知の schemaVersion・前回の実行の項目は、すべて「空の履歴」として読むことを検証する。
 describe('resume marker', () => {
   it('reads an absent marker as the empty history', () => {
     expect(readResumeMarker(plan)).toEqual({
@@ -448,6 +472,7 @@ describe('resume marker', () => {
   });
 });
 
+// 【補足】呼び出し側が同じ記録をリトライしても二重に数えないこと（同一セッションの再開は 1 回、同じ理由の再始動は 1 回）。
 describe('marker dedup — a caller retry must not double-count', () => {
   it('records one resume per session', () => {
     recordResume(plan, envOf('S2'));
@@ -468,6 +493,9 @@ describe('marker dedup — a caller retry must not double-count', () => {
   });
 });
 
+// 【補足】脅威モデル（改ざん・偽造・I/O 障害・時刻の誤差）の前提となる性質をまとめて固定するテスト群。
+// 例: `..` / `.` の拒否、読み取り時の重複排除、未来日時の項目の除外、通常ファイル以外の台帳パスの拒否、
+// 大きすぎる台帳を解析前に空とみなすこと、大小文字違いの ID を同一セッションとして畳むこと、シンボリックリンクを辿らない書き込み など。
 describe('the properties the threat model rests on', () => {
   it('refuses the bare traversal ids `..` and `.`', () => {
     // Today only the leading-alphanumeric rule stops these; pinning them
@@ -922,6 +950,8 @@ describe('the properties the threat model rests on', () => {
     // 64 valid hand-written duplicates at the front used to evict every
     // genuine entry, and the next append rewrote the file from the filtered
     // survivors — laundering the plant permanently.
+    // 以前は先頭に手書きの有効な重複項目を 64 件置くと本物の項目がすべて押し出され、次の追記が絞り込み後の残りからファイルを書き直していた。
+    // その結果、仕込まれた項目が恒久的に正規の記録として定着してしまった。
     const mtime = statSync(plan).mtimeMs;
     const now = Date.now();
     mkdirSync(join(root, 'qwen-review-pr-7-fetch-prompts'), {
@@ -1017,6 +1047,8 @@ describe('the properties the threat model rests on', () => {
   });
 });
 
+// 【補足】台帳やマーカーの位置に置かれた「仕込み（plant）」の扱い。正規にはあり得ない形（ディレクトリ、巨大ファイル等）は
+// 置き換えて記録を再開し（heal）、読めないだけの通常ファイルは既存記録を含み得るので残す、という境界を検証する。
 describe('plant shapes — heal what cannot be legitimate, preserve what can', () => {
   // The boundary the occupant classifier draws: a symlink, FIFO, directory
   // or oversize regular file CANNOT be legitimate ledger state (this module
@@ -1077,6 +1109,9 @@ describe('plant shapes — heal what cannot be legitimate, preserve what can', (
     // evicted the genuine newest entries — the running session's own entry
     // included, so its cost floor silently vanished — and the next append
     // rewrote the file from the filtered list, laundering the eviction.
+    // 上限で残すのは最も新しい側。以前は古い側を残していたため、日付をさかのぼらせた別々の ID を大量に置くと上限枠をすべて占められた。
+    // それらが先頭に並び、切り詰めで本物の新しい項目（実行中のセッション自身の項目を含み、その費用の下限が黙って消えた）が押し出され、
+    // 次の追記が絞り込み後の一覧でファイルを書き直して、押し出しを正規の状態として定着させていた。
     const past = new Date(Date.now() - 300_000);
     utimesSync(plan, past, past);
     const mtime = statSync(plan).mtimeMs;
