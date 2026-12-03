@@ -40,6 +40,19 @@ import {
 } from '@qwen-code/core';
 import { randomUUID } from 'node:crypto';
 
+// 【補足】このファイルの役割と全体の流れ:
+// 1. interactiveCli.tsx が createPermissionQueueStore() でストアを作り、askHandler を
+//    config.setPermissionAskHandler() で core の権限モジュールに登録する。
+// 2. core のツール実行で「ユーザー確認が必要（ask）」になると askHandler が呼ばれ、
+//    core の createAskHandler 経由で presenter.present() → enqueue() でキューに 1 件積まれる。
+//    askHandler が返す Promise はユーザーが回答するまで解決しないため、ツール実行はその間待機する。
+// 3. React 側（usePermissionQueue.ts）がキューの変化を検知して確認ダイアログを描画する。
+// 4. ユーザーの操作は settleFromOutcome.ts を経由して項目の approve/reject/abort を呼び、
+//    settle() で Promise が解決し、ツール実行が再開（または拒否）される。
+// 5. 結果がどう決まっても present() が返した後片付け関数で項目がキューから消える。
+// ほかに、リモートワーカーの確認要求を表示する presentProxied() と、
+// 同じツール呼び出しの繰り返し（doom loop）時に「続けますか？」を聞く createContinuationPresenter() もここにある。
+
 /** Listener callback for queue changes. */
 // キューの変更通知を受けるコールバック。
 export type QueueChangeListener = () => void;
@@ -51,6 +64,12 @@ export type QueueChangeListener = () => void;
  */
 // MCP の確認要求にはツール単位のルールとサーバー全体のワイルドカードが含まれる。
 // TUI の常時許可の選択肢はツールを対象に表記しているので、記憶する際にサーバー全体を暗黙に許可してはいけない。
+// 【補足】処理の手順:
+// 1. 対象の MCP ツール名を決める。ツール名自体が 'mcp__' で始まればそれ、そうでなければ入力の toolName が
+//    'mcp__' で始まればそれ（MCP ツールを間接的に呼ぶツールの場合【推測】）。どちらでもなければ MCP ではない。
+// 2. MCP でなければ、提案（suggestions）をそのまま使う。提案がなければ「このツールをセッション中許可」を作る。
+// 3. MCP なら、提案のうち「その 1 ツールだけを許可するルール」に絞る（サーバー全体のワイルドカードを除外）。
+// 4. 該当する提案がなければ、保存先だけ既存の提案から借りて（なければ localSettings）1 ツール分のルールを作る。
 function suggestionsToRemember(prompt: AskPrompt): PermissionUpdate[] {
   const inputToolName = prompt.input['toolName'];
   const target = prompt.toolName.startsWith('mcp__')
@@ -103,6 +122,8 @@ function suggestionsToRemember(prompt: AskPrompt): PermissionUpdate[] {
 // 画面に出す確認要求と3通りの終わり方。
 // input はチェック側が用意した表示用の入力で、用意されている場合は UI が描いてよいのはその値だけ。
 // 生のツール入力を描くと、モデルが書いた回答がユーザー自身のもののように見えてしまう。
+// 【補足】`extends AskPrompt` なので、toolUseId・toolName・input・reason・suggestions などの元の確認要求の
+// 項目に、UI から呼ぶための 3 つの操作（approve/reject/abort）を足した形になっている。
 export interface QueuedPermissionPrompt extends AskPrompt {
   /**
    * A render payload built elsewhere, when the queue cannot build one itself.
@@ -160,6 +181,8 @@ export interface QueuedPermissionPrompt extends AskPrompt {
   abort(): void;
 }
 
+// 【補足】ストアの公開インターフェース。React 側は getSnapshot/subscribe（usePermissionQueue.ts）を、
+// core 側は askHandler を使う。同じオブジェクトが 2 つの世界の橋渡しをしている。
 export interface PermissionQueueStore {
   /** The handler to install on the permission module. */
   // 権限モジュールに設定するハンドラー。
@@ -258,6 +281,11 @@ export interface PermissionQueueStoreOptions {
   askFacts?: AskFactsStore;
 }
 
+// 【補足】クラスではなく「関数 + クロージャー」でオブジェクトを作るファクトリー。items・snapshot・listeners は
+// この関数のローカル変数で、外からは直接触れない（Java の private フィールドに相当）。
+// - items: 現在のキューの実体（変更可能な配列）
+// - snapshot: React に見せる読み取り専用のコピー。変更のたびに新しい配列に差し替える
+// - listeners: 変更通知を受けるコールバックの集合
 export function createPermissionQueueStore(
   options: PermissionQueueStoreOptions = {},
 ): PermissionQueueStore {
@@ -297,6 +325,10 @@ export function createPermissionQueueStore(
     }
   }
 
+  // 【補足】確認要求を 1 件キューに積む。各操作（approve/reject/abort）は settle を閉じ込めたクロージャーで、
+  // UI から呼ばれると core 側で待っている Promise を解決する。
+  // settle に渡す AskSettlement は kind が 'approved' | 'rejected' | 'aborted' のいずれかの判別共用体（discriminated union）。
+  // キューからの削除はここではなく、present() が返す後片付け関数（removeById）が core 側から呼ばれて行う。
   function enqueue(
     prompt: AskPrompt,
     settle: (result: AskSettlement) => void,
@@ -331,6 +363,8 @@ export function createPermissionQueueStore(
     notify();
   }
 
+  // 【補足】core の createAskHandler に渡す「表示担当」。present は表示開始、refresh は再チェックで
+  // 理由や提案が変わったときの表示更新を担う。
   const presenter: AskPresenter = {
     present(prompt, settle) {
       enqueue(prompt, settle);
@@ -388,6 +422,8 @@ export function createPermissionQueueStore(
   return {
     askHandler,
 
+    // 【補足】ローカルの権限判定（createAskHandler）を通さず、渡された settlements をそのまま approve/reject/abort にする。
+    // 後片付けは呼び出し側が戻り値の関数を呼んで行う（下の createContinuationPresenter がその例）。
     presentProxied(prompt, settlements, confirmationDetails) {
       items.push({
         ...prompt,
@@ -421,6 +457,7 @@ export function createPermissionQueueStore(
       };
     },
 
+    // 【補足】`get size()` はゲッター。呼び出し側は store.size とプロパティのように読める（Java の getSize() に相当）。
     get size(): number {
       return items.length;
     },
@@ -444,6 +481,13 @@ export function createPermissionQueueStore(
 export function createContinuationPresenter(
   store: PermissionQueueStore,
 ): ConfirmContinuation {
+  // 【補足】処理の流れ:
+  // 1. ランダムな toolUseId を作り、presentProxied() で repeated_tool_call 用の詳細付きの確認をキューに積む。
+  // 2. ユーザーの回答を ContinuationDecision に変換して Promise を解決する:
+  //    承認（セッション範囲）→ 'session'、承認（それ以外）→ 'once'、拒否 → 'deny'、中止 → 'deny'（reason: 'aborted'）。
+  // 3. request.signal（AbortSignal）が中断されたら、未回答でも確認を取り下げて 'deny' で解決する。
+  // settled フラグは、回答と中断がほぼ同時に起きても Promise の解決・後片付けを 1 回だけにするためのもの。
+  // 呼び出し元: interactiveCli.tsx で config.confirmContinuation に設定され、core の繰り返し検知ガードから呼ばれる。
   return (request: ContinuationRequest): Promise<ContinuationDecision> => {
     const toolUseId = randomUUID();
     return new Promise<ContinuationDecision>((resolve) => {

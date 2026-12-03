@@ -28,6 +28,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 // ケースが実行するすべてのターンで、Harness Session の実際のイベントストリームをストアの公開射影に
 // 中継する。射影と追記は本番経路を使い、FG6e と同様にループだけをテストが制御する。
 // ドライバーが状態を確認するときは JDBC で確定状態を返す。
+// 【補足】このファイルの役割: HostedMonitorRunFaultGatesIT が生成し、Node 側ドライバー
+// integration-tests/helpers/hosted-monitor-run-fault-driver.ts から HTTP（/fg8/<sessionId>/<操作>）で操作される検査器。
+// 操作の一覧:
+// - relay-start / relay-stop : Harness のイベントストリームを公開イベントへ中継するループの開始・停止
+// - state   : ツール実行行・monitor_run / child_run の拡張レコード・ツール結果リソース・中継の生存状況
+// - ledger  : セッションの公開イベント（ma_public_event）の全行
+// - workers : この JVM 直下で動いている managed-runtime-worker プロセスの PID 一覧
+// - runtime : バインディング・スロット・Runtime Session・実行行の世代や喪失情報
+// ドライバーはこれらの「確定した事実（ground truth）」と API の見え方を比べて、障害時の整合性を判定する。
 final class HostedMonitorRunProbe implements AutoCloseable {
     private static final ObjectMapper JSON = new ObjectMapper();
     private final JdbcTemplate jdbc;
@@ -39,6 +48,9 @@ final class HostedMonitorRunProbe implements AutoCloseable {
     // the next case's relay-start never reads it as still active.
     // リレーは各ケースに一つ。relay-start ごとにラッチと失敗記録を作り直し、relay-stop は完了した
     // Future を null に戻す。次のケースの relay-start が前のリレーを稼働中と誤認しないようにする。
+    // 【補足】stopRelay は「停止が要求された」ことを示すフラグ代わりの CountDownLatch（カウント 0 = 停止要求済み）。
+    // 停止要求後にストリームが閉じられて起きる例外を、異常ではなく正常終了として扱うために使う。
+    // activeStream は relay-stop / close() から読み取り中のストリームを閉じてブロックを解くための参照。
     private volatile CountDownLatch stopRelay = new CountDownLatch(1);
     private final AtomicReference<Throwable> failure = new AtomicReference<>();
     private final AtomicReference<HarnessEventStream> activeStream =
@@ -52,6 +64,9 @@ final class HostedMonitorRunProbe implements AutoCloseable {
         this.tenant = tenant;
         this.store = store;
         this.projector = projector;
+        // 【補足】/fg8/<sessionId>/<操作> を受け付けるハンドラ。成功時は結果を JSON で 200 応答、
+        // 失敗時は最初の例外を failure に記録して 500 応答を返す（ドライバー側でテスト失敗として扱われる）。
+        // switch 式の yield は Java 14+ の構文で、case ブロックの値を返す。
         server.createContext("/fg8/", exchange -> {
             try {
                 assertThat(exchange.getRequestMethod()).isEqualTo("POST");
@@ -70,6 +85,7 @@ final class HostedMonitorRunProbe implements AutoCloseable {
                         failure.set(null);
                         JsonNode request = JSON.readTree(
                                 exchange.getRequestBody());
+                        // 【補足】中継ループは別スレッド（共通 ForkJoinPool）で非同期に走らせ、HTTP 応答はすぐ返す。
                         relay = CompletableFuture.runAsync(
                                 () -> relay(sessionId, request));
                         yield Map.of();
@@ -119,6 +135,8 @@ final class HostedMonitorRunProbe implements AutoCloseable {
         try (var relayStream = HostedGateTestSupport.openRelayStream(request,
                 sessionId, "FG8 actual POST /session response")) {
             activeStream.set(relayStream.stream());
+            // 【補足】イベントを 1 件ずつ読み、所属ターン（promptId）付きで本番と同じ projector により公開イベントへ変換し、
+            // ストアに追記する。変換対象外のイベント（null）は読み飛ばす。ストリーム終端（null）で終了する。
             while (true) {
                 com.alibaba.qwen.code.daemon.DaemonEvent event;
                 try {
@@ -150,6 +168,7 @@ final class HostedMonitorRunProbe implements AutoCloseable {
         }
     }
 
+    // 【補足】ドライバーが進行判定に使う現在状態のスナップショットを返す（"state" 操作）。
     private Map<String, Object> state(String sessionId) {
         var executions = jdbc.queryForList(
                 "SELECT execution_call_id, execution_state, execution_status"
@@ -254,6 +273,7 @@ final class HostedMonitorRunProbe implements AutoCloseable {
                 sessionId);
     }
 
+    // 【補足】テスト終了時に中継ループを確実に止める（停止要求 → ストリームを閉じる → 最大 10 秒待つ）。
     @Override
     public void close() throws Exception {
         stopRelay.countDown();

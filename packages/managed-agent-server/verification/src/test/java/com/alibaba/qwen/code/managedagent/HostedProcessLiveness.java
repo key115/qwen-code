@@ -15,12 +15,19 @@ import static org.assertj.core.api.Assertions.assertThat;
 // Hosted の統合テストと検査で共有する、ゾンビプロセスを考慮した生存判定（#15049）。
 // 待機にはポーリングを使う。onExit() の Future は共通の ForkJoinPool で完了するため、全 Hosted*IT
 // クラスが共有するフォークでプールが繁忙だと、プロセスが消えていてもタイムアウトし得る。
+// 【補足】このファイルの役割: テスト中に起動した子プロセス（Node の Runtime やワーカーなど）が本当に止まったかを
+// 判定・待機するユーティリティ。HostedOperatorRecoveryProbe、HostedProcessCrashIT などから使われる。
+// Java の ProcessHandle.isAlive() は、終了したが親に回収（reap）されていないゾンビ（Linux の状態 'Z'）も
+// 「生きている」と返す。コンテナ内では PID 1 がゾンビを回収しないことがあり、isAlive() だけで待つと
+// 永遠に終わらない。そこで /proc/<pid>/stat の状態文字を読み、ゾンビを停止済みとみなす。
 final class HostedProcessLiveness {
     private static final Path PROC = Path.of("/proc");
 
     private HostedProcessLiveness() {
     }
 
+    // 【補足】process が停止するまで 20ms 間隔でポーリングし、timeout を過ぎたら AssertionError で失敗させる。
+    // 失敗メッセージには what（呼び出し側が付けるラベル）と、PID・親 PID・状態・コマンドラインを含める。
     static void awaitStopped(ProcessHandle process, Duration timeout, String what) throws InterruptedException {
         long deadline = System.nanoTime() + timeout.toNanos();
         while (running(process)) {
@@ -60,6 +67,8 @@ final class HostedProcessLiveness {
         }
     }
 
+    // 【補足】/proc/<pid>/stat は「pid (comm) state ...」の形式。comm（コマンド名）には ')' や空白が含まれうるため、
+    // 最後の ')' を探し、その 2 文字後（") " の直後）を状態文字として読む。'Z'（ゾンビ）以外なら実行中とみなす。
     static boolean statRunning(ProcessHandle process, Path stat) throws IOException {
         try {
             String value = Files.readString(stat);

@@ -5,6 +5,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: CLI UI の翻訳辞書のうち、モデル選択（/model）画面の文言（簡体字中国語）。
+// 主なキーの分類:
+// - models.local.*: ローカル（ユーザー定義）モデル設定の編集画面
+// - models.options.* / models.effort.*: モデルのオプションや推論の強さ（effort）設定
+// - models.tab.* / models.tag.* / models.security.* など: タブ名・タグ・セキュリティ注意書き
+// 各キーの意味は英語版 locales/en/models.ts の同じキーの値を参照（内容は同じで言語だけが違う）。
+// 末尾の `satisfies Record<keyof typeof ...>` により、英語版と同じキーがすべて揃っていることを
+// コンパイル時に検査する（キーの不足・余分があると型エラー）。{name} 形式のプレースホルダー名も
+// 英語版と一致している必要があり、それは catalog.test.ts で検査される。
 import type { enModels } from '../en/models.js';
 
 export const zhCNModels = {

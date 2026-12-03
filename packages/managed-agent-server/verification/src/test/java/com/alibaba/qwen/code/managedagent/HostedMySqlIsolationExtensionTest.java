@@ -30,6 +30,13 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: HostedMySqlIsolationExtension（テストクラス開始前に ma_* テーブルを TRUNCATE する
+// JUnit 拡張）の安全装置と後片付けを、実 DB なしで検証する単体テスト。
+// - 設定スイッチが無い / @Nested クラスのときは何もしないこと
+// - URL・ユーザーが不正なら DB に触る前に拒否すること
+// - TRUNCATE や外部キー検査の復元が失敗しても、どの例外を表に出すかとリソースのクローズ順が正しいこと
+// mysql.url / mysql.user はシステムプロパティ（JVM 全体で共有されるグローバル値）なので、
+// withMysql() で一時的に差し替え、必ず元に戻す。
 class HostedMySqlIsolationExtensionTest {
     // Valid shape, closed port: a guard that fails to return reaches
     // DriverManager and throws instead of silently truncating a live catalog.
@@ -40,6 +47,8 @@ class HostedMySqlIsolationExtensionTest {
     private static final String REQUIRED =
             "Hosted isolation requires a disposable mysql.url and mysql.user";
 
+    // 【補足】拡張は自動検出で全テストに付くが、qwen.hosted.mysql.isolation が無ければ何もしないことを確認する。
+    // モックの getConfigurationParameter() は既定で null ではなく Optional.empty() を返す（Mockito の既定値）。
     @Test
     void remainsInactiveWhenOnlyServiceDiscoveryIsEnabled() throws Throwable {
         var context = mock(ExtensionContext.class);
@@ -48,6 +57,8 @@ class HostedMySqlIsolationExtensionTest {
                         .doesNotThrowAnyException());
     }
 
+    // 【補足】親コンテキストにテストクラスがある（= @Nested の内側）場合、有効でも DB に接続しないことを確認する。
+    // 接続しようとすれば到達不能 URL で例外になるので、「例外なし」で早期 return を証明できる。
     @Test
     void nestedClassSetupDoesNotRequireOrClearTheDatabase() throws Throwable {
         var context = mock(ExtensionContext.class);
@@ -61,6 +72,8 @@ class HostedMySqlIsolationExtensionTest {
                         .doesNotThrowAnyException());
     }
 
+    // 【補足】URL が無い・H2・"jdbc:mysql:replication:" のように "jdbc:mysql://" で始まらない場合は
+    // 接続前に IllegalArgumentException で拒否することを、パラメーター化テストでまとめて確認する。
     @ParameterizedTest
     @NullSource
     @ValueSource(strings = {
@@ -74,6 +87,7 @@ class HostedMySqlIsolationExtensionTest {
                         .hasMessage(REQUIRED));
     }
 
+    // 【補足】URL が正しくても mysql.user が無ければ同じく拒否することを確認する。
     @Test
     void refusesMissingUserWhenEnabled() throws Throwable {
         var context = enabledContext();
@@ -87,6 +101,14 @@ class HostedMySqlIsolationExtensionTest {
     @CsvSource({"true, true", "true, false", "false, true", "false, false"})
     void preservesCleanupFailureAndClosesResources(boolean truncateFails, boolean restoreFails)
             throws Throwable {
+        // 【補足】TRUNCATE 失敗 / 復元（SET FOREIGN_KEY_CHECKS = 1）失敗の 4 通りの組み合わせで、
+        // 1. TRUNCATE が失敗したら、その例外がそのまま投げられ、復元の失敗は suppressed（付随例外）に入る
+        // 2. 復元だけ失敗したら、その例外が投げられる
+        // 3. どちらも成功なら例外なし
+        // を検証し、さらにどの場合でも ResultSet → Statement → Connection が正しい順で close されることを確かめる。
+        // JDBC の各オブジェクトは Mockito のモックで、DriverManager.getConnection() は mockStatic で差し替える。
+        // sql_mode の問い合わせ（modeQuery / modes）は ManagedSchema.requireApplicationCatalog() 内の確認に応答するためのもの。
+        // テーブル一覧には ma_sessions と unrelated_table を返し、ma_ で始まるものだけが TRUNCATE されることも確認する。
         var connection = mock(Connection.class);
         var metadata = mock(DatabaseMetaData.class);
         var modeQuery = mock(PreparedStatement.class);
@@ -161,6 +183,7 @@ class HostedMySqlIsolationExtensionTest {
         return context;
     }
 
+    // 【補足】mysql.url / mysql.user を指定値（null なら削除）に差し替えて body を実行し、finally で元に戻すヘルパー。
     private static void withMysql(String url, String user, ThrowingCallable body) throws Throwable {
         String originalUrl = System.getProperty("mysql.url");
         String originalUser = System.getProperty("mysql.user");

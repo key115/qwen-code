@@ -18,6 +18,13 @@ import type {
 } from '../components/shared/text-buffer.js';
 import { usePromptStash } from './usePromptStash.js';
 
+// 【補足】このファイルの役割: usePromptStash.ts の単体テスト。
+// usePromptStash は Ctrl+S で入力中の下書きを一時退避（stash）し、もう一度押すと取り出すフック
+// （InputStateProvider.tsx で保持され、InputPrompt.tsx から操作される）。
+// toggleStash() の戻り値 'push'（退避）/ 'pop'（復元）/ 'noop'（何もしない）と、
+// 送信後に退避内容を自動で戻す markRestorePending() の予約挙動を中心に検証する。
+// persistentStateMock は、ディスクに永続化される小さな状態（ヒント表示済みフラグ等）の偽物。
+
 /**
  * Minimal buffer stand-in: the stash only needs text, a snapshot round trip and
  * a clear, so a fake keeps these tests off the ink render path.
@@ -49,6 +56,8 @@ function createFakeBuffer(initialText = ''): TextBuffer {
   return fake as unknown as TextBuffer;
 }
 
+// 【補足】フックを Provider 付き（UIStateContext 等が必要なため）で描画するヘルパー。
+// bufferRef は「最新のバッファーを参照する ref」で、非同期処理後でも現在の入力欄を触れるようにフックへ渡す。
 async function renderStash(buffer: TextBuffer) {
   const bufferRef: MutableRefObject<TextBuffer | null> = { current: buffer };
   const rendered = await renderHookWithProviders(() =>
@@ -63,6 +72,8 @@ describe('usePromptStash()', () => {
     persistentStateMock.setData({});
   });
 
+  // 【補足】下書きがある状態で toggle すると退避（push）され、入力欄（composer）が空になること。
+  // let outcome を act の外で宣言しているのは、act 内で得た戻り値を後で検証するため。
   it('pushes the draft and clears the composer', async () => {
     const buffer = createFakeBuffer('a long enough draft');
     const { result } = await renderStash(buffer);
@@ -77,6 +88,7 @@ describe('usePromptStash()', () => {
     expect(result.current.hasStash).toBe(true);
   });
 
+  // 【補足】入力欄が空で退避内容がある状態で toggle すると、下書きが戻る（pop）こと。
   it('pops the draft back when the composer is empty', async () => {
     const buffer = createFakeBuffer('draft to park');
     const { result } = await renderStash(buffer);
@@ -94,6 +106,7 @@ describe('usePromptStash()', () => {
     expect(result.current.hasStash).toBe(false);
   });
 
+  // 【補足】入力欄も退避内容も空なら何もしない（noop）こと。
   it('reports noop and changes nothing on an empty composer with no stash', async () => {
     const buffer = createFakeBuffer('');
     const { result } = await renderStash(buffer);
@@ -108,6 +121,7 @@ describe('usePromptStash()', () => {
     expect(result.current.hasStash).toBe(false);
   });
 
+  // 【補足】空白だけの入力は「空」とみなし、空白を退避せずに下書きを戻すこと。
   it('treats a whitespace-only composer as empty', async () => {
     const buffer = createFakeBuffer('parked');
     const { result } = await renderStash(buffer);
@@ -125,6 +139,8 @@ describe('usePromptStash()', () => {
     expect(buffer.text).toBe('parked');
   });
 
+  // 【補足】退避中に別の内容を送信した場合（送信で入力欄が空になる）、予約（markRestorePending）により
+  // 退避していた下書きが自動で入力欄に戻ること。waitUntilReady は effect の実行完了を待つヘルパー。
   it('restores the draft after a submit clears the composer', async () => {
     const buffer = createFakeBuffer('parked draft');
     const { result, waitUntilReady } = await renderStash(buffer);
@@ -145,6 +161,7 @@ describe('usePromptStash()', () => {
     expect(result.current.hasStash).toBe(false);
   });
 
+  // 【補足】復元時に入力欄に別の文字があるなら、ユーザーの入力を上書きせず退避内容を保持し続けること。
   it('keeps the stash when the user typed a new draft before the restore', async () => {
     const buffer = createFakeBuffer('parked draft');
     const { result, waitUntilReady } = await renderStash(buffer);
@@ -185,6 +202,7 @@ describe('usePromptStash()', () => {
     expect(result.current.hasStash).toBe(true);
   });
 
+  // 【補足】復元予約は 1 回で使い切りであること（次の退避内容が即座に戻されないこと）。
   it('clears the pending flag after a successful restore', async () => {
     const buffer = createFakeBuffer('first draft');
     const { result, waitUntilReady } = await renderStash(buffer);
@@ -210,6 +228,8 @@ describe('usePromptStash()', () => {
     expect(result.current.hasStash).toBe(true);
   });
 
+  // 【補足】一度でも退避機能を使えば、「Ctrl+S で退避できます」という案内ヒントは表示済み扱いになり、
+  // 以後表示されないこと（persistentState の 'promptStashHintShown' が true）。
   it('marks the hint as seen once a draft has been stashed', async () => {
     const buffer = createFakeBuffer('a long enough draft');
     const { result } = await renderStash(buffer);

@@ -13,10 +13,23 @@ import {
   type RecentSessionEntry,
 } from './RecentSessions';
 
+// 【補足】このファイルの役割: RecentSessions.tsx（サイドバーの「最近のセッション」セクション）のテスト。
+// このコンポーネントは信頼済みワークスペースごとのセッション一覧とスタンドアロン（ワークスペース無し）の一覧を
+// デーモン API からページ単位で取得し、新しい順に統合して表示する。10 秒ごとに再取得（ポーリング）もする。
+// 検証の柱:
+// 1. 複数ソースの統合・除外条件（ピン留め・アーカイブ・子セッション等）・重複除去・ページ送り
+// 2. スコープ変更やセッション切り替え時に古いデータを表示しない／古いレスポンスを捨てる（競合状態対策）
+// 3. 折りたたみ状態の永続化と、折りたたみ中のポーリング停止
+// 4. 一部ソースの失敗時の部分表示と再試行、「さらに表示」の段階的展開（最大 20 件）
+// デーモンクライアントは本物を使わず、list*SessionsPage をモック関数にした偽オブジェクトを渡している。
+
+// 【補足】i18n をモックし、t(key) が翻訳キーそのものを返すようにする（言語に依存しない検証のため）。
 const { t } = vi.hoisted(() => ({ t: vi.fn((key: string) => key) }));
 vi.mock('../../i18n', () => ({ useI18n: () => ({ t }) }));
+// 【補足】React に act() を使うテスト環境であることを知らせるフラグ。
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
+// 【補足】セッション要約のテストデータを作るファクトリ。既定のワークスペースは '/project'。
 const session = (
   sessionId: string,
   updatedAt: string,
@@ -31,11 +44,19 @@ const session = (
 
 let root: Root;
 let container: HTMLDivElement;
+// 【補足】デーモン API のモック。listWorkspaceSessionsPage(cwd, options) はワークスペース別、
+// listStandaloneSessionsPage はスタンドアロンセッションの一覧を 1 ページ分返す。
+// stableClient は再描画のたびに同じクライアントオブジェクトを渡すために保持する（参照が変わると再取得が走るため）。
 let listWorkspaceSessionsPage: ReturnType<typeof vi.fn>;
 let listStandaloneSessionsPage: ReturnType<typeof vi.fn>;
 let stableClient: DaemonClient | undefined;
 let onOpen: ReturnType<typeof vi.fn>;
 
+// 【補足】コンポーネントを描画するヘルパー。引数で現在のセッション・更新一時停止・行の描画関数・並び順・
+// 対象スコープ（ワークスペース一覧とスタンドアロンを含めるか）を変えられる。
+// 既定のワークスペースは /project・/other（信頼済み）と /untrusted（未信頼。取得対象外のはず）の 3 つ。
+// `??=` は「左辺が null/undefined のときだけ代入する」演算子で、初回だけクライアントを作るために使っている。
+// 既定の行描画は「名前 · ワークスペース名」を title に持つボタンで、クリックすると onOpen(entry) が呼ばれる。
 async function render(
   currentSessionId = 'standalone',
   refreshPaused = false,
@@ -90,6 +111,7 @@ async function render(
     ),
   );
 }
+// 【補足】セッション行のボタンだけを取得する（title あり・aria-label なし。見出しや操作ボタンを除外するための条件）。
 function buttons() {
   return [
     ...container.querySelectorAll<HTMLButtonElement>(
@@ -101,6 +123,8 @@ async function click(button: HTMLButtonElement) {
   await act(async () => button.click());
 }
 
+// 【補足】各テスト前に、クライアント・localStorage（折りたたみ状態の保存先）・モックを初期化する。
+// 既定ではどの一覧 API も空のページを返す。
 beforeEach(() => {
   stableClient = undefined;
   t.mockClear();
@@ -119,6 +143,9 @@ afterEach(async () => {
 });
 
 describe('recent sessions', () => {
+  // 【補足】ワークスペース 2 つとスタンドアロンの一覧を更新時刻順に統合すること（同じ sessionId でもワークスペースが違えば別行）。
+  // 未信頼ワークスペース（/untrusted）は取得しないこと、一覧取得時に「通常・アクティブ（未アーカイブ）・整理済みビュー・全グループ」の
+  // 条件を渡していること、行をクリックすると正しいワークスペース（スタンドアロンなら undefined）で開くことも確認する。
   it('merges independent workspace and standalone catalogs by activity and opens each scope', async () => {
     listWorkspaceSessionsPage.mockImplementation(async (cwd: string) => ({
       sessions: [
@@ -159,6 +186,10 @@ describe('recent sessions', () => {
     expect(onOpen.mock.lastCall?.[0].workspaceCwd).toBeUndefined();
   });
 
+  // 【補足】1 ページ目が除外対象（子セッション・ピン留め・アーカイブ・チャンネル由来・リアルタイム音声）だけでも、
+  // nextCursor を使って 2 ページ目まで読み進め、表示できるセッションを見つけること。
+  // 2 ページ目の重複（同じ 'valid' が 2 件）は 1 件にまとめること。
+  // 【推測】ピン留めは別セクションに表示されるため「最近」から除外していると思われる。
   it('continues past pages containing only excluded sessions and deduplicates', async () => {
     listWorkspaceSessionsPage.mockImplementation(
       async (cwd: string, options: { cursor?: string }) => {
@@ -192,6 +223,9 @@ describe('recent sessions', () => {
     );
   });
 
+  // 【補足】対象スコープを /other のみ（スタンドアロン無し）に変えた直後、新しい取得が完了していない間でも
+  // 旧スコープの行（/project やスタンドアロン）を描画しないこと。
+  // new Promise(() => {}) は永遠に完了しない Promise で、「取得中のまま」の状態を作るためのテクニック。
   it('does not render stale rows while the workspace scope changes', async () => {
     listWorkspaceSessionsPage.mockImplementation(async (cwd: string) => ({
       sessions: [session(`${cwd}-row`, '2026-10-20T12:00:00Z')],
@@ -220,6 +254,8 @@ describe('recent sessions', () => {
     expect(renderedScopes).not.toContain(undefined);
   });
 
+  // 【補足】現在のセッションを切り替えて再取得が保留中の間も、既存の行の DOM 要素がそのまま残る（作り直されない）こと。
+  // 読み込み中表示（role="status"）も出さず、切り替えのたびに一覧がちらつくのを防ぐ。
   it('keeps existing row nodes visible while a session switch refresh is pending', async () => {
     listStandaloneSessionsPage.mockResolvedValue({
       sessions: [session('chat', '2026-10-20')],
@@ -232,6 +268,11 @@ describe('recent sessions', () => {
     expect(container.querySelector('[role="status"]')).toBeNull();
   });
 
+  // 【補足】競合状態の検証。手順:
+  // 1. 10 秒進めてポーリングの再取得を開始させ、その応答は手動で resolve するまで保留
+  // 2. その間にセッションを切り替え、refreshPaused=true（更新一時停止）にする
+  // 3. 保留していた古い応答（空一覧）が届いても破棄され、既存の行は残る。一時停止中は追加のポーリングもしない
+  // 4. 一時停止を解除すると再取得され、新しい一覧（next-chat）が表示される
   it('keeps rows while switching and discards an obsolete in-flight catalog response', async () => {
     vi.useFakeTimers();
     listStandaloneSessionsPage.mockResolvedValue({
@@ -261,6 +302,9 @@ describe('recent sessions', () => {
     expect(buttons()[0].textContent).toBe('next-chat');
   });
 
+  // 【補足】展開/折りたたみ状態を localStorage に保存し、再マウント後も復元されること。
+  // 折りたたみ状態で開いた場合はデーモンへの一覧取得を一切しない（不要な通信を避ける）こと、
+  // 展開すると取得が始まること（ワークスペース 2 回 = 信頼済み 2 つ分、スタンドアロン 1 回）も確認する。
   it('persists an expanded-to-collapsed-to-expanded round trip across remounts', async () => {
     const key = 'qwen.web-shell.sidebar.workspace-expanded:recent-sessions';
     window.localStorage.setItem(key, 'true');
@@ -297,6 +341,8 @@ describe('recent sessions', () => {
     expect(listStandaloneSessionsPage).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】折りたたみ中は 30 秒経ってもポーリングしない（見えないデータを取りに行かない）こと、
+  // 展開した瞬間に再取得することを、偽タイマーで時間を進めて確認する。
   it('stops polling while collapsed and reads again when expanded', async () => {
     vi.useFakeTimers();
     await render();
@@ -311,6 +357,8 @@ describe('recent sessions', () => {
     expect(listStandaloneSessionsPage).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】ワークスペース側の取得が失敗しても、成功したスタンドアロン側の行は表示し続けること（部分的な失敗で全体を消さない）。
+  // 「読み込み失敗」ボタンで再試行すると、回復したワークスペースの行が加わりエラー表示が消えること。
   it('keeps successful sources visible when another fails and supports retry', async () => {
     listWorkspaceSessionsPage.mockRejectedValue(
       new Error('workspace unavailable'),
@@ -335,6 +383,9 @@ describe('recent sessions', () => {
     expect(container.textContent).not.toContain('sidebar.loadFailed');
   });
 
+  // 【補足】25 件あっても、初期表示 5 件 →「さらに表示」で 15 件 → 20 件（上限 LIMIT）で打ち止めになり、ボタンが消えること。
+  // さらに 10 秒後のポーリングで新しいセッションが来たら先頭に表示される（活動順が更新される）こと。
+  // 日付は padStart(2, '0') で 2 桁にゼロ埋めしている（例: 1 → '01'）。
   it('shows five previews, expands in steps to twenty, and refreshes activity order', async () => {
     vi.useFakeTimers();
     listStandaloneSessionsPage.mockResolvedValue({
@@ -362,6 +413,7 @@ describe('recent sessions', () => {
     expect(buttons()[0].title).toBe('newest · sidebar.noWorkspace');
   });
 
+  // 【補足】「さらに表示」で 15 件にした後、セクションを折りたたんで再展開すると初期の 5 件表示に戻ること。
   it('resets the expansion when the Recent section collapses', async () => {
     vi.useFakeTimers();
     listStandaloneSessionsPage.mockResolvedValue({
@@ -385,6 +437,7 @@ describe('recent sessions', () => {
     expect(expand()).toBeDefined();
   });
 
+  // 【補足】並び順を変えたときも展開状態を 5 件表示にリセットすること（並びが変わると表示中の内容の意味が変わるため）。
   it('resets the expansion when the sort changes', async () => {
     vi.useFakeTimers();
     listStandaloneSessionsPage.mockResolvedValue({
@@ -406,6 +459,8 @@ describe('recent sessions', () => {
     expect(expand()).toBeDefined();
   });
 
+  // 【補足】renderSession が null を返す（描画しない）行は件数に数えないこと。
+  // 6 件中 1 件が描画されない場合、実際に隠れている描画可能な行は 0 件なので「さらに表示」を出さない。
   it('omits the expand button when no renderable row is hidden', async () => {
     listStandaloneSessionsPage.mockResolvedValue({
       sessions: Array.from({ length: 6 }, (_, i) =>
@@ -430,6 +485,8 @@ describe('recent sessions', () => {
     ).toBe(false);
   });
 
+  // 【補足】「さらに N 件表示」の N は、生のエントリ数ではなく描画可能な残り件数であること。
+  // 8 件中 1 件が描画されないので、5 件表示時の残りは 2 件（3 ではない）。展開後は 7 件でボタンが消える。
   it('labels the renderable remainder, not the raw entry count', async () => {
     listStandaloneSessionsPage.mockResolvedValue({
       sessions: Array.from({ length: 8 }, (_, i) =>
@@ -458,6 +515,9 @@ describe('recent sessions', () => {
   });
 });
 
+// 【補足】sortRecentSessions（純粋関数）の検証:
+// - 'lastUserPromptAt' 指定時は質問時刻の新しい順で、質問時刻が無いものは更新時刻で代用せず（fallback しない）最後に回す
+// - 既定（更新時刻順）では、更新が最も新しい 'unknown' が先頭になる
 it('merges global recent candidates by question time without activity fallback', () => {
   const entries = [
     {

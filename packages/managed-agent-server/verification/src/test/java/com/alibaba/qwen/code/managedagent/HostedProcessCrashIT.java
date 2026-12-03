@@ -55,14 +55,34 @@ import java.util.function.Predicate;
 import static com.alibaba.qwen.code.managedagent.HostedGateTestSupport.reservePort;
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: FG6C（プロセス障害ゲート）の結合テスト。Spring Boot サーバー（コーディネーター）・
+// Harness（エージェント実行側）・ランタイムワーカー（ツールを実際に実行する Node プロセス）を
+// それぞれ別プロセスとして起動し、途中で SIGKILL / SIGSTOP などでプロセスを落としても
+// 「ホストされたツール（hosted tool）が二重に実行されない（replay しない）」「ターンが正しく復旧・決着する」ことを
+// 実 MySQL 上で検証する。
+// 主な登場人物:
+// - HostedProcessCrashFixtureMain : 別 JVM で Spring サーバーを起動するエントリーポイント（fault 名で構成を切替）
+// - integration-tests/helpers/hosted-process-crash-driver.ts / hosted-coordinator-restart-driver.ts :
+//   Node 側ドライバー（偽モデル・Harness の起動、障害注入のタイミング制御）
+// - HostedLifecycleRelay / HostedEventStreamRelay : Store・Harness との通信を中継し、障害を差し込む中継器
+// Fixture は CASES の各障害シナリオ用、CoordinatorRestartFixture はコーディネーター再起動・イベント取り込み（ingest）系用。
+// 実行には -Dmysql.url / -Dqwen.cli.entry / -Dnode.executable が必要（required() 参照）。
 class HostedProcessCrashIT {
     private static final ObjectMapper JSON = new ObjectMapper();
+    // 【補足】障害シナリオ名の一覧。harness-* は Harness 側の各段階（prepare / start / 不明 / result）での障害、
+    // spring-kill はコーディネーター JVM の強制終了、worker-kill / worker-stop はワーカーの SIGKILL / SIGSTOP、
+    // recovery-settlement は常駐 Broker を別プロセスにした状態でのコーディネーター再起動と決着処理。
+    // -Dqwen.fg6c.case=<名前> で 1 つだけ実行できる。
     private static final List<String> CASES = List.of("harness-prepare", "harness-start", "harness-unknown",
             "harness-result", "spring-kill", "worker-kill", "worker-stop", "recovery-settlement");
+    // 【補足】イベント配送方式。STREAM = Java が Harness のイベントストリームを読みに行く方式、
+    // INGEST = Harness が Store に events:ingest でイベントを押し込む方式、CANCEL = INGEST 中にキャンセルする検証。
     private enum EventDelivery { STREAM, INGEST, CANCEL }
     @TempDir(cleanup = CleanupMode.ON_SUCCESS)
     private Path temporary;
 
+    // 【補足】メインのテスト。DB が MySQL/MariaDB であることを確かめたうえで、CASES の各障害を順に
+    // Fixture で実行する。どのシナリオでも「ツール実行の記録は 1 件、副作用（proof.txt への追記）は高々 1 回」を検証する。
     @Test
     @Timeout(420)
     void processCrashesNeverReplayHostedToolsOnMySql() throws Exception {
@@ -96,6 +116,8 @@ class HostedProcessCrashIT {
         }
     }
 
+    // 【補足】コーディネーター（Spring）を SIGKILL して再起動しても、Harness 上で進行中のターンに
+    // 新しいコーディネーターが再接続し、モデルを呼び直さずに出力を完成させられることを検証する（issue #13327）。
     @Test
     @Timeout(180)
     void coordinatorRestartReattachesTheResidentTurnOnMySql() throws Exception {
@@ -118,6 +140,9 @@ class HostedProcessCrashIT {
         }
     }
 
+    // 【補足】イベント取り込み（ingest）方式でも、ingest を受け付けた Java が死んで ACK が失われた後に、
+    // 別レプリカ経由で公開 SSE が続きから再開でき、その結果がストリーム方式と完全に一致することを検証する。
+    // retract=true では最初の試行の出力を取り消して再生成するケース（stream.reconciled）も確かめる。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     @DisabledIfSystemProperty(named = "qwen.fg6c.case", matches = ".+")
@@ -133,6 +158,8 @@ class HostedProcessCrashIT {
         }
     }
 
+    // 【補足】ingest を受け付けた Java が死んだ後でも、別レプリカからのキャンセルが Harness 所有のターンに
+    // ちょうど 1 回だけ効き、turn.cancelled で終わることを検証する。
     @Test
     @DisabledIfSystemProperty(named = "qwen.fg6c.case", matches = ".+")
     @Timeout(150)
@@ -142,6 +169,9 @@ class HostedProcessCrashIT {
         }
     }
 
+    // 【補足】Harness プロセスが死んだ場合、後継 Harness がターンを復旧し、古い Harness（旧書き手）からの
+    // 遅延 ingest は writer_generation の不一致で 409 拒否されることを検証する。
+    // beforeIngest=true は「出力イベントが Store に届く前に死んだ」、false は「届いた後に死んだ」ケース。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     @DisabledIfSystemProperty(named = "qwen.fg6c.case", matches = ".+")
@@ -152,6 +182,8 @@ class HostedProcessCrashIT {
         }
     }
 
+    // 【補足】決着（settleTurn）の DB 書き込みを MySQL トリガーで強制的に失敗させ、復旧がブロックされた状態
+    // （hosted_harness_recovery_blocked）の公開イベントが、ingest 方式とストリーム方式で同じになることを検証する。
     @Test
     @DisabledIfSystemProperty(named = "qwen.fg6c.case", matches = ".+")
     @Timeout(160)
@@ -166,6 +198,8 @@ class HostedProcessCrashIT {
         }
     }
 
+    // 【補足】性能計測用（-Dqwen.p4.measure=true のときだけ実行）。同じ負荷で ingest 方式とストリーム方式の
+    // Store リクエスト数・行ロック待ち・最初のテキストが届くまでの時間（p50/p95）を測り、P4_MATCHED_LOAD 行で出力する。
     @Test
     @EnabledIfSystemProperty(named = "qwen.p4.measure", matches = "true")
     @Timeout(180)
@@ -178,6 +212,7 @@ class HostedProcessCrashIT {
         }
     }
 
+    // 【補足】ingest 系テスト用の JdbcTemplate。MySQL 8.4 系であることを前提として確認する。
     private JdbcTemplate eventIngestDatabase() {
         var source = new DriverManagerDataSource(required("mysql.url"), required("mysql.user"),
                 System.getProperty("mysql.password", ""));
@@ -187,6 +222,11 @@ class HostedProcessCrashIT {
         return jdbc;
     }
 
+    // 【補足】コーディネーター再起動・イベント配送系テスト用の環境一式。
+    // Node ドライバー（偽モデルと Harness）、1 つ以上の Spring プロセス（HostedProcessCrashFixtureMain の coordinator-only）、
+    // Store への通信を中継する HostedLifecycleRelay、Harness のイベントストリームを中継する HostedEventStreamRelay を持つ。
+    // store.backend(...) で中継先を切り替えることで「Store を別レプリカにフェイルオーバーした」状況を作る。
+    // close() で起動した全プロセスを確実に止める（AutoCloseable なので try-with-resources で使う）。
     private final class CoordinatorRestartFixture implements AutoCloseable {
         private final JdbcTemplate jdbc;
         private final Path root;
@@ -212,6 +252,8 @@ class HostedProcessCrashIT {
             port = reservePort();
         }
 
+        // 【補足】P4（イベント取り込み）系の共通起動: ドライバー → 中継器 → 1 台目の Spring（A）の順に起動する。
+        // Spring は Harness に直接ではなく harnessStream 中継器経由で接続し、Store も store 中継器経由で使う。
         private void startP4(boolean ingest, boolean retract) throws Exception {
             startDriver(retract);
             store = new HostedLifecycleRelay();
@@ -224,11 +266,23 @@ class HostedProcessCrashIT {
             return startReplica(replicaPort, ingest, "100ms");
         }
 
+        // 【補足】同じ DB を共有する 2 台目の Spring（レプリカ B）を起動する。scanDelay を長く（5m）すると、
+        // B の定期スキャンが初回ディスパッチを横取りせず、A に任せる状況を作れる。
         private Process startReplica(int replicaPort, boolean ingest, String scanDelay) throws Exception {
             return startSpring(Files.createDirectory(root.resolve("replica")), replicaPort,
                     "http://127.0.0.1:" + harnessStream.port(), store.uri(), ingest, scanDelay);
         }
 
+        // 【補足】イベント配送のフェイルオーバー検証。流れ:
+        // 1. A と B を起動し、セッションとターン（COORDINATOR_ONLY）を A に投入する。
+        // 2. 公開 SSE で "RESTART_" の出力が見えるまで読む（prefix）。
+        // 3. ingest 方式では、"RESTART_" を含む ingest がコミットされた直後に応答（ACK）を握りつぶし、
+        //    A を SIGKILL、Store の中継先を B に切り替えてから同じバッチを再送させる（retried）。
+        //    再送後もターンの dispatch_owner（Harness 側の所有者）は変わらないことを確認する。
+        // 4. さらに、欠落を埋める前に後続部分だけを送ると 409 cursor_mismatch で拒否されることも確認する（reorder）。
+        // 5. B から SSE を続きから読み（suffix）、シーケンスが昇順・重複なし、終端イベントがちょうど 1 つ、
+        //    出力テキストが期待どおり（モデル呼び出しは retract でなければ 1 回）であることを検証する。
+        // 戻り値は比較可能な形にした公開イベント列で、方式間の同一性比較に使う。
         private List<JsonNode> runEventDelivery(EventDelivery delivery, boolean retract) throws Exception {
             boolean ingest = delivery != EventDelivery.STREAM;
             boolean cancel = delivery == EventDelivery.CANCEL;
@@ -247,6 +301,8 @@ class HostedProcessCrashIT {
             var gapRejected = new AtomicBoolean();
             var cutover = new CountDownLatch(1);
             if (ingest) {
+                // 【補足】Store への中継に障害フックを仕込む。before() は転送前、after() は転送後に呼ばれ、
+                // false を返すとその応答を呼び出し元（Harness）に返さない（＝ACK 喪失を再現する）。
                 store.fault(new HostedLifecycleRelay.Fault() {
                     @Override
                     public boolean before(HostedLifecycleRelay.Request request) throws Exception {
@@ -374,6 +430,9 @@ class HostedProcessCrashIT {
             }
         }
 
+        // 【補足】記録済みの ingest リクエストを、本文だけ差し替えて指定レプリカへ直接送る。
+        // テナント ID と書き手トークン（X-Qwen-Managed-Writer-Token）ヘッダーを引き継ぐので、
+        // 「同じ書き手からのリクエスト」として扱われる。順序入れ替えや旧書き手の再送の検証に使う。
         private HttpResponse<String> sendIngest(URI replica, HostedLifecycleRelay.Request recorded, JsonNode body)
                 throws Exception {
             var request = HttpRequest.newBuilder(replica.resolve(recorded.path())).timeout(Duration.ofSeconds(10))
@@ -387,6 +446,11 @@ class HostedProcessCrashIT {
             return http.send(request.build(), HttpResponse.BodyHandlers.ofString());
         }
 
+        // 【補足】Harness 死亡からの復旧検証。流れ:
+        // 1. 元の Harness が "RESTART_" を含む ingest を送る時点を捕まえる（beforeIngest なら転送せず捨てる）。
+        // 2. ターンのリースが有効なまま、ドライバーに /replace-harness で Harness を別プロセスに置き換えさせる。
+        // 3. 後継 Harness がターンを完了させ（出力は REPLAY_OK のみ、終端 1 つ）、writer_generation が増えることを確認する。
+        // 4. 捕まえておいた旧 Harness の ingest を再送し、managed_session_writer_conflict（409）で拒否されることを確認する。
         private void runHarnessRecovery(boolean beforeIngest) throws Exception {
             recoverHarness = true;
             startP4(true, false);
@@ -479,6 +543,11 @@ class HostedProcessCrashIT {
             assertThat(store.failure()).isNull();
         }
 
+        // 【補足】決着失敗による「復旧ブロック」状態の検証。MySQL の BEFORE INSERT トリガーで
+        // このセッションの settleTurn ジャーナル書き込みだけを SIGNAL（エラー送出）させ、ターンが
+        // RUNNING・所有者なし・error_code=hosted_harness_recovery_blocked で止まることを確認する。
+        // ingest 方式では recovery_blocked マーカーのバッチが Store に受理されることも確認する。
+        // テナント ID・セッション ID は SQL に直接埋め込むため、事前に UUID 形式であることを確かめている。
         private List<JsonNode> runRecoveryBlock(boolean ingest) throws Exception {
             startP4(ingest, false);
             int replicaPort = reservePort();
@@ -543,6 +612,9 @@ class HostedProcessCrashIT {
             }
         }
 
+        // 【補足】負荷計測。A と B に交互に書き込み・読み出しを割り当てたセッションを並列（6 本 × 2 波）で実行し、
+        // CountDownLatch で一斉にスタートさせる。計測区間の Store リクエスト数と、MySQL のグローバル統計
+        // （Innodb_row_lock_waits / time）の差分を取る。
         private void measureEventDelivery(boolean ingest) throws Exception {
             startP4(ingest, false);
             int replicaPort = reservePort();
@@ -642,6 +714,8 @@ class HostedProcessCrashIT {
                     """, 202).path("id").asText();
         }
 
+        // 【補足】writer レプリカにターンを投入し、reader レプリカの SSE で最初のテキスト到着までの時間を測る。
+        // 出力は偽モデルが返す固定列 "L0|...|L7|" であることも確認する。
         private long measureTurn(int writer, int reader, String session) throws Exception {
             String route = "/v1/agents/sessions/" + session + "/events";
             long started = System.nanoTime();
@@ -665,6 +739,9 @@ class HostedProcessCrashIT {
             return TimeUnit.NANOSECONDS.toMillis(firstText.get());
         }
 
+        // 【補足】公開 SSE（Server-Sent Events）を読み、stop 条件を満たすフレームまでを返す。
+        // SSE は "id:" / "event:" / "data:" 行の組で 1 イベントを表す。Last-Event-ID ヘッダーに cursor を渡すと
+        // そのシーケンスより後から再開できる。id と JSON 内の sequence、event と type が一致することも検証する。
         private List<JsonNode> publicSse(int replica, String route, long cursor,
                 Predicate<JsonNode> stop) throws Exception {
             var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + replica + route))
@@ -698,6 +775,12 @@ class HostedProcessCrashIT {
             }
         }
 
+        // 【補足】coordinatorRestartReattachesTheResidentTurnOnMySql の本体。手順:
+        // 1. ドライバーと Spring を起動し、ターンを投入。最初のモデル出力チャンクが DB に永続化されるまで待つ。
+        // 2. Spring を SIGKILL（終了コード 137 = 128 + 9）。Harness は生きたまま、モデル呼び出しは 1 回のまま。
+        // 3. Spring を再起動し、新しいコーディネーターがターンを取り直し（dispatch_owner が変わる）、Harness を再ロードするのを待つ。
+        // 4. ドライバーに /release でモデル応答の続きを流させ、ターンが COMPLETED、出力が "RESTART_OK"、終端 1 つであることを確認する。
+        // 5. 続けて次のターン（FOLLOW_UP）も普通に完了することを確認する（再起動後もセッションが使える）。
         private void run() throws Exception {
             startDriver();
             startSpring();
@@ -801,6 +884,8 @@ class HostedProcessCrashIT {
             startDriver(false);
         }
 
+        // 【補足】Node 側の hosted-coordinator-restart-driver.ts を tsx で起動し、ready ファイルが出来るまで待つ。
+        // ready には Harness の URL や制御用 URL（controlUrl）が書かれており、以降 driverReady から参照する。
         private void startDriver(boolean retract) throws Exception {
             Path config = root.resolve("coordinator-driver.json");
             Path ready = root.resolve("coordinator-driver-ready.json");
@@ -821,6 +906,9 @@ class HostedProcessCrashIT {
             spring = startSpring(root, port, driverReady.path("harnessUrl").asText(), null, false, "100ms");
         }
 
+        // 【補足】HostedProcessCrashFixtureMain を別 JVM（同じクラスパス）で coordinator-only として起動する。
+        // MySQL 接続情報と各種設定は環境変数 FG6C_* で渡す。ready.json が書かれるまで最大 90 秒待ち、
+        // そこに書かれた storeUrl が指定ポートと一致することを確認する。
         private Process startSpring(Path directory, int serverPort, String harnessUrl, URI store, boolean ingest, String scanDelay)
                 throws Exception {
             Path readiness = directory.resolve("ready.json");
@@ -854,6 +942,8 @@ class HostedProcessCrashIT {
             return api(port, method, route, idempotencyKey, body, expected);
         }
 
+        // 【補足】公開 API を呼ぶヘルパー。テナント・アクター ID ヘッダーと、必要なら Idempotency-Key（冪等キー）を付け、
+        // 期待するステータスコードでなければ失敗させる。
         private JsonNode api(int serverPort, String method, String route, String idempotencyKey,
                 String body, int expected) {
             try {
@@ -913,6 +1003,7 @@ class HostedProcessCrashIT {
             return control("GET", "/state");
         }
 
+        // 【補足】Node ドライバーの制御エンドポイント（/state, /release, /replace-harness, /stop など）を呼ぶ。
         private JsonNode control(String method, String route) {
             try {
                 HttpRequest request = HttpRequest.newBuilder(URI.create(driverReady.path("controlUrl").asText() + route))
@@ -960,6 +1051,10 @@ class HostedProcessCrashIT {
         }
     }
 
+    // 【補足】CASES の各障害シナリオ用の環境。Spring（＋ recovery-settlement では常駐 Broker サイドカー）を
+    // 別プロセスで起動し、Java 側に制御用 HTTP サーバー（controller）を立てて Node ドライバー
+    // （hosted-process-crash-driver.ts）に渡す。ドライバーはツール実行の途中で controller の /<fault> を呼び、
+    // Java 側がそのタイミングで実際にプロセスを kill / stop する（control() 参照）。
     private final class Fixture implements AutoCloseable {
         private final JdbcTemplate jdbc;
         private final String fault;
@@ -1005,6 +1100,11 @@ class HostedProcessCrashIT {
             assertThat(cli).isRegularFile();
         }
 
+        // 【補足】シナリオの実行。手順:
+        // 1. （recovery-settlement なら常駐 Broker を先に起動し）Spring を起動、ワークスペースのストレージを登録する。
+        // 2. 制御サーバーを起動して URL を driver.json に書き、ドライバーを実行して終了（最大 150 秒）を待つ。
+        // 3. ドライバーの出力に HOSTED_PROCESS_CRASH_OK があり、障害注入回数・Spring 起動回数が期待どおりか確認する。
+        // 4. 結果ファイル（driver.json.results）と DB の実行記録・ジャーナルを突き合わせる（assertLedger など）。
         private void run() throws Exception {
             if (fault.equals("recovery-settlement")) {
                 startBrokerSidecar();
@@ -1021,6 +1121,8 @@ class HostedProcessCrashIT {
                         new org.springframework.jdbc.datasource.DataSourceTransactionManager(jdbc.getDataSource()), storageRegistrationProperties, new com.alibaba.qwen.code.runtimebroker.provisioning.NativeStorageIdentityReader())
                         .register(tenant, "storage", UUID.randomUUID().toString());
             }
+            // 【補足】ドライバーからの障害注入要求を受ける制御サーバー。ハンドラ内の例外は controlFailure に保存し、
+            // 最後にテストスレッドで検査する（HTTP ハンドラのスレッドで投げてもテストは失敗しないため）。
             controller = HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
             controller.createContext("/", exchange -> {
                 try {
@@ -1085,6 +1187,8 @@ class HostedProcessCrashIT {
             }
         }
 
+        // 【補足】障害シナリオ用 Spring を別 JVM で起動する（ポートは springPort / harnessProxyPort / brokerPort）。
+        // 再起動時は ready.json の sessionId が前回と同じ（同じセッションを引き継いでいる）ことを確認する。
         private void startSpring() throws Exception {
             Path readiness = root.resolve("ready.json");
             Files.deleteIfExists(readiness);
@@ -1110,6 +1214,8 @@ class HostedProcessCrashIT {
             ready = next;
         }
 
+        // 【補足】recovery-settlement 用に、Runtime Broker だけを持つ Spring を独立プロセスで起動する。
+        // コーディネーターを再起動しても、ワーカーを所有する Broker は生き続ける構成を再現するため。
         private void startBrokerSidecar() throws Exception {
             Path log = root.resolve("broker-sidecar.log");
             String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
@@ -1129,6 +1235,8 @@ class HostedProcessCrashIT {
                     .isEqualTo("http://127.0.0.1:" + brokerPort);
         }
 
+        // 【補足】常駐 Broker が生きていて、ワーカーを所有しているのは Broker（コーディネーターではない）であり、
+        // そのワーカーが最初と同じ PID のまま動いていることを確認する。
         private void assertResidentExecution() {
             assertThat(brokerSidecar.isAlive()).as("resident Broker survived coordinator restart").isTrue();
             assertThat(spring.children().toList()).as("coordinator must not provision a worker").isEmpty();
@@ -1142,6 +1250,15 @@ class HostedProcessCrashIT {
             assertThat(HostedProcessLiveness.running(residentWorker)).isTrue();
         }
 
+        // 【補足】ドライバーからの制御要求の処理。route ごとの動作:
+        // - /recovery-pending : 復旧待ち（RUNNING かつ RUNTIME_RECOVERY_BLOCKED）の状態を検査して返す
+        // - /evidence         : 現在の実行記録の状態を返し、初回なら所有者情報を記録する
+        // - /<fault>          : ちょうど 1 回だけ障害を注入する。実行中（EXECUTING）・ディスパッチ 1 回・所有者不変を確認後、
+        //     recovery-settlement → Spring を SIGKILL して再起動（常駐 Broker とワーカーは生存）
+        //     spring-kill        → Spring を SIGKILL、ワーカーは生存。8 秒待って Harness の書き込みリースを切らせてから再起動し、
+        //                           再起動後に代わりのワーカーを起動しないことを確認
+        //     worker-kill        → ワーカーを SIGKILL
+        //     worker-stop        → kill -STOP でワーカーを一時停止（応答しないが生きている状態）
         private Map<String, Object> control(String route) throws Exception {
             if (route.equals("/recovery-pending")) {
                 assertResidentExecution();
@@ -1225,11 +1342,13 @@ class HostedProcessCrashIT {
             return Map.of("pid", worker.pid(), "signal", "SIGSTOP");
         }
 
+        // 【補足】このセッションのツール実行行（ma_tool_execution）を取得する。
         private List<Map<String, Object>> executions() {
             return jdbc.queryForList("SELECT " + ManagedSchemaProjection.TOOL_EXECUTION.columns() + " FROM ma_tool_execution WHERE harness_session_id = ?",
                     ready.path("sessionId").asText());
         }
 
+        // 【補足】ワークスペースのストレージの物理所有者行（ma_storage_owner）を取得する。
         private Map<String, Object> owner() throws Exception {
             return jdbc.queryForMap("SELECT " + ManagedSchemaProjection.STORAGE_OWNER.columns("o") + " FROM ma_storage_owner o JOIN ma_storage s ON s.physical_id = o.physical_id WHERE s.tenant_id = ? AND s.storage_id = ?",
                     tenant, "storage");
@@ -1242,6 +1361,11 @@ class HostedProcessCrashIT {
             assertOwner(execution);
         }
 
+        // 【補足】障害の前後でストレージ所有者が変わっていないことを確認する。2 つの形がある:
+        // - holder_id が null（共有ワークスペース方式）: 所有者行は空で、代わりに ma_runtime_session の実行メンバーが
+        //   1 件だけあり、その主要列が最初と同一。さらに binding / session / storage の整合を 1 本の JOIN で確認する。
+        // - holder_id あり（外部ワークスペース保持者方式）: 所有者行が実行記録の binding・世代・ランタイムセッションと一致し、
+        //   holder_id がそれらから導出される参照値に等しい。
         private void assertOwner(Map<String, Object> execution) throws Exception {
             var owner = owner();
             assertThat(originalOwner).as("owner captured before crash").isNotNull();
@@ -1304,6 +1428,11 @@ class HostedProcessCrashIT {
                     execution.get("runtime_session_id").toString()));
         }
 
+        // 【補足】障害後の「台帳（ledger）」の検証。シナリオごとの期待状態:
+        // - harness-prepare : PREPARED、ディスパッチ 0 回、proof.txt = "x"（ツール未実行）
+        // - harness-start / result / unknown : SETTLED・success、proof.txt = "xx"（ちょうど 1 回実行）
+        // - spring-kill : EXECUTING のまま、worker-kill / worker-stop : UNKNOWN（結果不明として再実行しない）
+        // いずれもモデル呼び出しは 1 回、実行行は 1 件、親ディレクトリに proof.txt が漏れていないことを確認する。
         private void assertLedger(JsonNode report) throws Exception {
             assertThat(report.path("fault").asText()).isEqualTo(fault);
             assertThat(report.path("modelCalls").asInt()).isEqualTo(1);
@@ -1340,6 +1469,11 @@ class HostedProcessCrashIT {
             assertJournal(report, prepared);
         }
 
+        // 【補足】セッションのジャーナル（ma_session_journal_tx）を検証する:
+        // - リビジョンが 1 から連番、トランザクション ID・イベント ID が重複しない、イベント sequence も連番
+        // - ヘッドのリビジョン・コミット済み sequence が最後と一致し、チェックポイントの継続フェーズが期待どおり
+        // - tool.intent は prepared 以外で 1 回、turn.settled やツール結果メッセージはまだ無い（決着していない）
+        // - ドライバーが復元したトランザクション（restoreTransactions）が DB の内容とバイト単位で一致する
         private void assertJournal(JsonNode report, boolean prepared) throws Exception {
             String session = ready.path("sessionId").asText();
             var journal = jdbc.queryForList("SELECT " + ManagedSchemaProjection.SESSION_JOURNAL_TX.columns() + " FROM ma_session_journal_tx WHERE tenant_id = ? AND session_id = ? ORDER BY journal_revision", tenant, session);
@@ -1436,6 +1570,7 @@ class HostedProcessCrashIT {
         }
     }
 
+    // 【補足】ps の STAT 列が 'T'（停止中）で始まるかで、SIGSTOP が効いたかを判定する。
     private static boolean stopped(ProcessHandle worker) {
         try {
             Process ps = new ProcessBuilder("ps", "-o", "stat=", "-p", Long.toString(worker.pid())).start();
@@ -1449,6 +1584,7 @@ class HostedProcessCrashIT {
         }
     }
 
+    // 【補足】条件が真になるまで 20ms 間隔でポーリングし、期限を過ぎたら description 付きで失敗させる。
     private static void await(BooleanSupplier condition, int seconds, String description) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
         while (!condition.getAsBoolean()) {
@@ -1457,6 +1593,7 @@ class HostedProcessCrashIT {
         }
     }
 
+    // 【補足】必須のシステムプロパティ（-Dkey=value）を取得する。無ければ「-D で渡せ」というメッセージで失敗する。
     private static String required(String key) {
         String value = System.getProperty(key);
         assertThat(value).as("Pass -D%s", key).isNotBlank();

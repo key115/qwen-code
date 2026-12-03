@@ -21,6 +21,14 @@ import {
   MainControls,
 } from '../components/MainControls.js';
 
+// 【補足】このファイルの役割: 対話モード（TUI）のメイン画面の骨組みを組み立てる React コンポーネント。
+// ui/App.tsx から描画され、次のどれを表示するかを UIState（UIStateContext）に応じて切り替える。
+// 1. 全画面ダイアログ（fullScreenDialog）があれば、それだけを表示する。
+// 2. それ以外は会話履歴（MainContent）の下に、
+//    終了中のメッセージ（QuittingDisplay）／トランスクリプト表示中の案内／通常の入力欄など（MainControls）のいずれかを置く。
+// 描画には Ink（React でターミナル UI を作るライブラリ。<Box> は flexbox レイアウトの箱、<Text> は文字列）を使う。
+
+// 【補足】モジュール読み込み時に 1 回だけ計算する（ユーザー設定ではなく既定の割り当てから求めた表示文字列）。
 const transcriptToggleKey = formatCommand(Command.SHOW_MORE_LINES);
 
 export const DefaultAppLayout: React.FC = () => {
@@ -28,6 +36,8 @@ export const DefaultAppLayout: React.FC = () => {
   const i18n = useI18nService();
   const isAlternateBuffer = useAlternateBuffer();
 
+  // 【補足】useFlickerDetector は描画結果が端末の高さを超えて画面がちらつく状態を検出するフック【推測】。
+  // rootUiRef はルートの <Box> への参照（ref）で、描画後の実際の高さを測るのに使われる。
   const { rootUiRef, terminalHeight } = uiState;
   useFlickerDetector(rootUiRef, terminalHeight);
 
@@ -54,6 +64,9 @@ export const DefaultAppLayout: React.FC = () => {
   // If in alternate buffer mode, need to leave room to draw the scrollbar on
   // the right side of the terminal.
   // 代替画面バッファを使うときは、端末の右側にスクロールバーを描画する余白を確保する。
+  // 【補足】代替画面バッファ（alternate buffer）は vim や less のように、通常のスクロール履歴とは別の画面を使うモード。
+  // そのモードでは高さを端末の高さに固定し、そうでなければ高さを指定せず（undefined）内容に合わせて伸ばす。
+  // 下部の三項演算子の連鎖は「終了中 → 終了メッセージ、トランスクリプト表示中 → 案内文、それ以外 → 入力欄など」の if-else と同じ。
   return (
     <Box
       flexDirection="column"

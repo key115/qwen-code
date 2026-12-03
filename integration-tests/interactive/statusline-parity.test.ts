@@ -3,6 +3,16 @@
  * Copyright 2026 Qwen
  * SPDX-License-Identifier: Apache-2.0
  */
+// 【補足】このファイルの役割:
+// ステータスライン（入力欄の下に出る 1〜2 行の情報表示）の「設定 → 表示」の一連の流れが、
+// 実際の CLI と端末で正しく動くことを確認する E2E テスト（レンダラー移行時に Ink と OpenTUI で
+// 同じ挙動になること＝parity の確認用）。2 種類の設定を it.each で試す:
+// - 'command': 外部コマンド（../helpers/statusline-command.mjs）を実行し、その出力をステータスラインに表示する。
+//   コマンドには stdin でセッション情報（JSON。型は StatusLineCommandInput）が渡される。
+//   色（24 ビット RGB）の保持、2 行までの切り詰め、トークン数の更新、設定ファイルを書き換えないことを検証する。
+// - 'preset': 組み込み項目（model など）を選ぶ方式。/statusline ダイアログでの選択・保存・キャンセル・
+//   再起動後の保持を検証する。
+// 証跡（各画面・入出力・ハッシュ）は .qwen/e2e-tests/tui-migration/（または QWEN_TUI_ACCEPTANCE_OUT）に保存する。
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -33,9 +43,12 @@ const hash = (value: string | Buffer) =>
   createHash('sha256').update(value).digest('hex');
 const json = (file: string, value: unknown) =>
   writeFileSync(file, JSON.stringify(value, null, 2) + '\n');
+// 【補足】POSIX シェル用に単一引用符で囲む（中の ' は '\'' にエスケープ）。コマンド文字列を安全に組み立てるため。
 const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// 【補足】ディレクトリ配下の全ファイルを [相対パス, SHA-256] の組で名前順に列挙する。
+// テスト開始時と終了時の dist/ を比べ、テスト中にビルド成果物が書き換わっていないことを確認するのに使う。
 function artifactFiles(
   directory: string,
   prefix = '',
@@ -51,14 +64,19 @@ function artifactFiles(
     });
 }
 
+// 【補足】条件が満たされるまで 50ms 間隔で待つ関数（./wait.ts）。待ち時間はローカル 20 秒、CI では 3 倍。
 const until = createUntil(20_000);
 
+// 【補足】ステータスラインのコマンドが 1 回実行されるごとにログ（JSONL）へ書く 1 行。
+// pid と起動時刻（ps の lstart）、CLI から stdin で受け取った入力 JSON を含む。
 interface CommandRecord {
   pid: number;
   started: string;
   input: StatusLineCommandInput;
 }
 
+// 【補足】記録されたプロセスがまだ生きていて、かつ同一のコマンドか（PID は再利用されうるので、
+// 起動時刻とコマンドライン引数も一致するかで判定する）。ps が失敗＝プロセスが存在しない場合は false。
 function sameCommand(record: CommandRecord, script: string): boolean {
   try {
     const started = execFileSync(
@@ -81,6 +99,11 @@ describe.skipIf(process.platform === 'win32')(
     it.each(['command', 'preset'] as const)(
       'preserves the real %s configuration-to-display cycle',
       async (kind) => {
+        // 【補足】準備する主なパス:
+        // - scratch: 一時ディレクトリ（realpathSync でシンボリックリンクを解決し、CLI が報告するパスと比較できるようにする）
+        // - settings / system / defaults: ユーザー設定・システム設定・システム既定値。最後に内容が変わっていないかを比べる
+        // - control: ステータスラインのコマンドが読むフェーズ（A / B）。テストが書き換えて表示の更新を確かめる
+        // - log: コマンドの実行記録（JSONL）
         const out =
           process.env['QWEN_TUI_ACCEPTANCE_OUT'] ??
           join(root, '.qwen/e2e-tests/tui-migration');
@@ -111,6 +134,18 @@ describe.skipIf(process.platform === 'win32')(
         let server:
           | Awaited<ReturnType<typeof startFakeOpenAIServer>>
           | undefined;
+        // 【補足】以下はテスト内で使う小さなヘルパー群:
+        // - records: コマンド実行記録を読む。split 後の最後の要素（末尾改行の後ろ、または書き込み途中の行）は
+        //   slice(0, -1) で捨て、壊れた JSON を読まないようにする。
+        // - snapshot: 4 つの設定ファイルの現在の中身（無ければ null）。設定が勝手に書き換わっていないかの比較用。
+        // - current: 起動中のセッションを返す（無ければ例外）。
+        // - visible: 画面の見えている範囲に文字列が現れるまで待つ。待つ間 CLI が終了していないことも確認し、
+        //   最後の画面を frames に保存する（証跡用）。
+        // - press / type: 出力が落ち着くのを待ってからキーを送る（type は 1 文字ずつ、Enter なし）。
+        // - launch: 親の環境を引き継がない最小限の env で CLI を起動し、入力欄が出るまで待つ。
+        // - quit: /quit で終了し、終了コード 0 と出力ログを記録してから閉じる。
+        // - open: /statusline ダイアログを開く（このときモデルへのリクエストが発生していないことも確認）。
+        // - selected: ダイアログの "[x]" / "[ ]" 付きの行を探し、指定項目のチェック状態を検査する。
         const records = (): CommandRecord[] =>
           existsSync(log)
             ? readFileSync(log, 'utf8')

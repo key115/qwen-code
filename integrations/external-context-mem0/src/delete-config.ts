@@ -20,6 +20,14 @@ import {
 } from './schemas.js';
 import type { DeleteRuntimeConfiguration } from './types.js';
 
+// 【補足】このファイルの役割: 削除サーバー（delete-main.ts）用の設定を読み込み、検証する。
+// 手順は write-config.ts とほぼ同じ:
+//   1. QWEN_EXTERNAL_CONTEXT_MEM0_DELETE_CONFIG から v5 インスタンスファイルを読み込み・検証
+//   2. 削除ダイアレクトを読み込み・検証
+//   3. endpoint・basePath・record.pathPrefix を検証（scope が 1 つ以上あることは JSON Schema の minProperties: 1 で検証済み）
+//   4. repositoryRoot を正規化し、プロセスの cwd がその配下にあることを確認
+//   5. すべて通ってから資格情報（読み取りと削除の両方ができるもの）を環境変数から読む
+// options.env / options.cwd はテスト用の差し替え口。
 export async function loadDeleteRuntimeConfiguration(
   options: { env?: NodeJS.ProcessEnv; cwd?: string } = {},
 ): Promise<DeleteRuntimeConfiguration> {

@@ -5,6 +5,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: CLI UI の翻訳辞書のうち、入力欄まわりのステータス表示の文言（英語・基準言語）。
+// 主なキーの分類:
+// - status.permission.*: 権限モード名（permissionText.ts から参照）
+// - status.codeMode.* / status.summary.*: コードモードやツール実行のサマリー表示。
+//   末尾 .one / .many は単数形・複数形の出し分け（呼び出し側が件数で選ぶ）
+// - status.hook.* / status.mcp.* / status.toast.* / composer.placeholder.*: フック・MCP 状態、通知、入力欄のプレースホルダー
+// 英語辞書がキー集合の「正」であり、types.ts の UiMessageKey はこの辞書群のキーから自動生成される。
+// 値の中の {name} はプレースホルダーで、表示時に i18n.get(key, { name: ... }) の引数で置き換わる。
+// `as const` により各値が文字列リテラル型として固定され、キー名も型として利用できる。
+// locales/en/index.ts で他の辞書と 1 つにマージされる。中国語版は locales/zh-CN/status.ts。
 export const enStatus = {
   'status.codeMode.stillRunning': 'Script still running',
   'status.codeMode.completed': 'Completed',

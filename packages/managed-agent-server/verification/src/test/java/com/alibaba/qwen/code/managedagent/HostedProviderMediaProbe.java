@@ -32,7 +32,25 @@ import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: HostedWorkspaceToolTurnIT の provider-media シナリオ（M4）で使う Java 側の検査器（probe）。
+// Node 側ドライバー integration-tests/helpers/hosted-provider-media-driver.ts と組になり、
+// read_file が返す画像・PDF などのメディア結果が「一度だけ実行され、DB に不変のまま記録され、
+// 応答喪失や Runtime Broker の再起動を経ても同じ結果が返る」ことを検証する。
+// 仕組みは 2 つの HTTP コンテキスト（gateServer 上）で構成される:
+// 1. "/"       : Broker → ワーカー（managed-runtime-worker）への HTTP をこのサーバー経由のプロキシにし、
+//                execute 呼び出しの回数・参照（reference）を記録する。lost-execute ケースでは応答を 1 回だけ捨てる。
+// 2. "/media/" : ドライバーが /media/<sessionId>/<phase> を呼ぶと、その時点の MySQL 上の状態を検査して JSON で返す。
+// さらにワーカー起動コマンドに provider-media-read-probe.mjs を --import で差し込み、
+// ファイル読み取り回数（.provider-media-reads.json）を記録させる。
+// 内部フィールドの差し替えは ReflectionTestUtils（Spring のテスト用リフレクションヘルパー）で行う。
 final class HostedProviderMediaProbe implements AutoCloseable {
+    // 【補足】主な状態:
+    // - dispatches / executed : ランタイムセッション ID ごとの、プロキシを通った execute の回数と参照 JSON
+    // - references / hashes / lengths : prepared / settled 時点で記録した値。以降のフェーズで不変かを比べる
+    // - processes : 後片付けで止めるワーカープロセス群、finished : execute 応答が返った Harness セッション
+    // - failure : HTTP ハンドラ内で起きた最初の失敗（ハンドラのスレッドでは例外がテストに届かないため保存する）
+    // - dropped : lost-execute で捨てた応答の数（1 回だけ捨てる）
+    // スレッドをまたいで読み書きされるため ConcurrentHashMap / volatile を使っている。
     private static final ObjectMapper JSON = new ObjectMapper();
     private final JdbcTemplate jdbc;
     private final String tenant;
@@ -63,6 +81,12 @@ final class HostedProviderMediaProbe implements AutoCloseable {
         this.sessions = sessions;
         original = broker;
         this.restart = restart;
+        // 【補足】コンストラクターの処理:
+        // 1. HTTP サーバーのハンドラを仮想スレッド（Java 21 の軽量スレッド）で実行させる。
+        // 2. ワーカー起動コマンドに読み取り計測プローブを差し込む（injectReadProbe）。
+        // 3. Broker の HTTP トランスポートを「このサーバーを HTTP プロキシとして使うクライアント」に差し替える。
+        //    これで Broker → ワーカーの全リクエストが下の "/" ハンドラ（forward）を通る。
+        // 4. "/" と "/media/" のハンドラを登録する。
         server.setExecutor(executor);
         Object service = ReflectionTestUtils.getField(broker, "service");
         Object transport = ReflectionTestUtils.getField(service, "transport");
@@ -102,6 +126,10 @@ final class HostedProviderMediaProbe implements AutoCloseable {
         });
     }
 
+    // 【補足】ローカルプロセス用プロビジョナーの起動コマンド [node, <cli.js>, managed-runtime-worker] を
+    // [node, --import, <read-probe.mjs の file URL>, <cli.js>, managed-runtime-worker] に書き換える。
+    // read-probe.mjs のパスは cli.js（<repo>/dist/cli.js）の 2 階層上＝リポジトリルートから解決する。
+    // Broker 再起動後も新しいプロビジョナーに同じ差し込みが必要なので、check("restart") からも呼ばれる。
     private Object injectReadProbe(EmbeddedRuntimeBroker broker) {
         Object service = ReflectionTestUtils.getField(broker, "service");
         Object provisioner = ReflectionTestUtils.getField(ReflectionTestUtils.getField(service, "provisioner"), "delegate");
@@ -115,6 +143,8 @@ final class HostedProviderMediaProbe implements AutoCloseable {
         return provisioner;
     }
 
+    // 【補足】失敗を最初の 1 件だけ保存し、標準エラーにも出す。メッセージには例外の型とこのクラス内の
+    // 発生メソッド・行番号だけを含め、ペイロード（メディアの中身など）は含めない。
     private void recordFailure(Throwable cause, String stage) {
         String site = Arrays.stream(cause.getStackTrace())
                 .filter(frame -> frame.getClassName().equals(HostedProviderMediaProbe.class.getName()))
@@ -125,6 +155,13 @@ final class HostedProviderMediaProbe implements AutoCloseable {
         }
     }
 
+    // 【補足】プロキシとして受けたリクエストを本来の宛先へ転送し、応答を返す。
+    // - v2 API が使われていないこと、provider 制御エンドポイントならプロトコル名が正しいことを確認する。
+    // - execute の場合は、参照（7 フィールド）を記録し実行回数を数え、ワーカープロセスを捕捉する。
+    // - 認証・リース関連ヘッダー（Authorization, X-Qwen-Managed-Lease-*）だけを引き継いで転送する。
+    // - execute 応答には responseParts が無く result.llmContent があることを確認する（メディアの載せ方の契約）。
+    // - lost-execute ケースの初回は、ディスク上の proof.pdf を別内容に差し替えたうえで応答を返さずに捨てる。
+    //   再試行時に再実行されていれば内容が変わって検出できる（＝結果が DB から再生されたかを判別できる）。
     private void forward(HttpExchange exchange) throws Exception {
         assertThat(exchange.getRequestMethod()).isEqualTo("POST");
         assertThat(exchange.getRequestURI().getHost()).isEqualTo("127.0.0.1");
@@ -179,6 +216,7 @@ final class HostedProviderMediaProbe implements AutoCloseable {
         exchange.getResponseBody().write(response.body());
     }
 
+    // 【補足】ma_tool_execution からこのセッションのツール実行行を取得する。各セッションで実行は 1 回だけのはず。
     private Map<String, Object> execution(Map<String, Object> session) {
         var rows = jdbc.queryForList("SELECT * FROM ma_tool_execution WHERE harness_session_id = ?",
                 session.get("sessionId"));
@@ -186,6 +224,15 @@ final class HostedProviderMediaProbe implements AutoCloseable {
         return rows.getFirst();
     }
 
+    // 【補足】ドライバーから /media/<sessionId>/<phase> で呼ばれる検査本体。phase ごとの意味:
+    // - worker-done : execute 応答がプロキシを通過したか（待機用）
+    // - dropped     : lost-execute の応答を捨て終えたか
+    // - restart     : 全セッションが released であることを確かめてから、元の Broker を閉じ、ワーカー停止を待ち、
+    //                 Spring アプリを再起動して新しい Broker の URL を返す
+    // - prepared    : 実行前（PREPARED、dispatch_generation=0、execute 0 回）で参照が記録どおり
+    // - settled 以降: SETTLED・execute ちょうど 1 回・結果 JSON の SHA-256 とバイト長が初回と同一
+    // - released / restarted : ランタイムセッションが RELEASED で実行ストレージの紐付けが外れていること。
+    //                 さらに再起動後もファイル読み取り回数が増えていない（＝メディアを読み直していない）こと
     private Map<String, Object> check(Map<String, Object> session, String phase, JsonNode fields) throws Exception {
         String harness = session.get("sessionId").toString();
         if (phase.equals("worker-done")) {
@@ -275,6 +322,8 @@ final class HostedProviderMediaProbe implements AutoCloseable {
 
     private final Map<String, String> readCounts = new ConcurrentHashMap<>();
 
+    // 【補足】ドライバーの最終レポートを受けて、プローブ内部で失敗が起きていないこと、再起動後の状態、
+    // 応答を 1 回だけ捨てたことを確認し、ログに M4_MEDIA_LEDGER 行を出す。HostedWorkspaceToolTurnIT から呼ばれる。
     void assertReport(Map<String, Object> session, JsonNode report) throws Exception {
         assertThat(failure.get()).as("M4 probe").isNull();
         check(session, "restarted", report);
@@ -283,6 +332,8 @@ final class HostedProviderMediaProbe implements AutoCloseable {
         System.out.println("M4_MEDIA_LEDGER " + session.get("fault") + " dispatch=1 restarted=true owner=released");
     }
 
+    // 【補足】プロビジョナーが所有するワーカープロセス（とその子孫）を記録する。生きているものは
+    // --import 付きで、パッケージ済みの dist/cli.js から起動されていることも確認する。
     private void captureProcesses() {
         for (Object value : ((Map<?, ?>) ReflectionTestUtils.getField(provisioner, "owned")).values()) {
             Process process = (Process) ReflectionTestUtils.getField(value, "process");
@@ -297,6 +348,8 @@ final class HostedProviderMediaProbe implements AutoCloseable {
         }
     }
 
+    // 【補足】テスト終了時の後片付け: スレッドプール・再起動した Spring・HTTP クライアントを閉じ、
+    // 記録したワーカープロセスを強制終了して終了を待つ。
     @Override
     public void close() throws Exception {
         executor.shutdownNow();

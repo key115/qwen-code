@@ -19,6 +19,15 @@
 // ToolConfirmationOutcome の五つの値には「実行を認めるか」と「どの範囲で記憶するか」が含まれる。
 // モジュールが問い合わせるのは前者だけなので二つに分け、後者はストアの onRemember に渡す。
 // 他のチャネルと同じ方法で、そのプロンプトの候補一覧全体に範囲を適用する。
+// 【補足】このファイルの役割: 確認ダイアログの押されたボタン（ToolConfirmationOutcome）を、
+// キュー項目の approve/reject（permissionQueueStore.ts の QueuedPermissionPrompt）呼び出しに変換する。
+// 呼び出し元: ui/contexts/ToolActionsContext.tsx（ダイアログからの確定操作を受け取る箇所）。
+// 変換の対応:
+//   Cancel          → reject(ユーザーが入力した拒否理由)
+//   ProceedOnce     → approve()                    （記憶しない）
+//   ProceedSession  → approve({ scope: 'session' })（このセッション中は記憶）
+//   ProceedPersist  → approve({ scope: 'persist' })（設定ファイルに保存）
+//   ModifyWithEditor→ approve()                    （編集は呼び出し内容側に反映済み）
 
 import {
   runLogger,
@@ -63,6 +72,8 @@ export function settlePromptFromOutcome(
   outcome: ToolConfirmationOutcome,
   payload?: ToolConfirmationPayload,
 ): void {
+  // 【補足】デバッグ用の実行ログ。payload の中身ではなくキー名だけを記録するのは、
+  // ユーザーの回答内容などをログに残さないためと考えられる【推測】。
   const payloadKeys =
     payload && typeof payload === 'object' && !Array.isArray(payload)
       ? Object.keys(payload).join(',')
@@ -95,6 +106,9 @@ export function settlePromptFromOutcome(
       ? (payload as unknown as Record<string, unknown>)
       : undefined;
 
+  // 【補足】`...(条件 ? { key } : {})` は「条件が真のときだけプロパティを足す」TypeScript/JavaScript の定番パターン。
+  // input は元の入力に回答（answered）を上書きマージしたもの。approve 後に core 側でこの入力に対して
+  // 権限チェックがやり直されるので、回答で入力を書き換えても権限ルールをすり抜けることはできない。
   prompt.approve({
     ...(scope === 'session' || scope === 'persist' ? { scope } : {}),
     ...(answered ? { input: { ...prompt.input, ...answered } } : {}),

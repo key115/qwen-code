@@ -310,6 +310,12 @@ describe('Mid-turn submit', () => {
     // same turn and would leave this assertion untouched too (measured). The
     // gate's verdict is pinned in the app-shell units; what this case adds is
     // the drain half below.
+    //
+    // 日本語
+    // 止めているターンがまだ実行中の間は、2 つ目のリクエストが開かれてはならない。ただし、これは保留の判定
+    // （ゲート）そのものの検査ではない。ゲートを素通りした入力は同じターンへの割り込み（steering）として扱われ、
+    // その場合もこのアサーションには影響しない（実測済み）。ゲートの判定は app-shell のユニットテストで固定済みで、
+    // このケースが追加で確認するのは下の「保留分を後で流す（drain）」側である。
     await sleep(3000);
     expect(
       requestBodies(),
@@ -324,6 +330,9 @@ describe('Mid-turn submit', () => {
     expect(drained, 'The held-back slash command never ran').toBe(true);
     // It ran as a command: the prompt body the registry expands from the command
     // file, in a single extra turn, never the typed invocation as prompt text.
+    // コマンドとして実行されたこと: コマンド登録機構がコマンドファイルから展開したプロンプト本文が、
+    // 追加の 1 ターンだけで送られており、入力した呼び出し文（/defer-probe ...）がそのままプロンプトとして
+    // 送られてはいないこと。
     expect(fakeServer!.requests).toHaveLength(2);
     expect(JSON.stringify(fakeServer!.requests[1].body)).toContain(
       'fold the readiness hop in',
@@ -334,6 +343,10 @@ describe('Mid-turn submit', () => {
     await session.promise;
   });
 
+  // 【補足】最初のターンは read_file のツール呼び出しを含み、途中で止まる。その間にユーザーが
+  // "@notes.txt Also fold in ..." を送ると、それは割り込み指示（steering）として扱われ、
+  // ツール結果を送り返す 2 回目のリクエスト（continuation）に、@notes.txt の中身を展開した形で
+  // 追加されることを確認する。最初のリクエストには混入しないこと、展開されずに送られていないことも検査する。
   it('expands a steered @file mention into the tool continuation request', async () => {
     await rigSetup('mid-turn-steered-file');
     const toolFile = rig.createFile('tool-result.txt', TOOL_RESULT_CANARY);
@@ -348,6 +361,8 @@ describe('Mid-turn submit', () => {
 
     // Typed while the first turn still streams: this mention can only reach the
     // model through the steering hop, never through the composer.
+    // 最初のターンがまだストリーミング中に入力する。このため、この @ 参照がモデルに届く経路は
+    // 割り込み（steering）経由しかなく、通常の入力欄（composer）からの送信経路は通らない。
     await type(session.ptyProcess, STEER_TEXT);
     await type(session.ptyProcess, '\r');
     held.release();

@@ -25,6 +25,8 @@ import { useState, useEffect, useRef } from 'react';
 export const useTimer = (isActive: boolean, resetKey: unknown) => {
   const [elapsedTime, setElapsedTime] = useState(0);
   const timerRef = useRef<NodeJS.Timeout | null>(null);
+  // 【補足】timerRef: 実行中の setInterval の ID。prevResetKeyRef: 前回の resetKey（変化の検出用）。
+  // 一時停止中（isActive=false）でも elapsedTime は保持され、再開すると続きから数える。
   const prevResetKeyRef = useRef(resetKey);
 
   useEffect(() => {
@@ -43,6 +45,8 @@ export const useTimer = (isActive: boolean, resetKey: unknown) => {
       if (timerRef.current) {
         clearInterval(timerRef.current);
       }
+      // 【補足】setElapsedTime((prev) => prev + 1) と関数で更新するのは、setInterval のコールバックが
+      // 作成時点の古い elapsedTime を閉じ込めて（クロージャー）しまっても、常に最新値から 1 増やせるようにするため。
       timerRef.current = setInterval(() => {
         setElapsedTime((prev) => prev + 1);
       }, 1000);

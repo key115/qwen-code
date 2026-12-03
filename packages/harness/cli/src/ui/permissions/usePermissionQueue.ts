@@ -15,6 +15,13 @@
 // 権限キュー用の React フック。
 // useSyncExternalStore で PermissionQueueStore から一貫した状態を読む。
 // 変更のたびにスナップショットを新しい配列参照に置き換えるため、React が更新を検出できる。
+// 【補足】このファイルの役割: React の外にある普通のオブジェクト（PermissionQueueStore）の状態を、
+// React コンポーネントから「変わったら再描画される値」として読むためのフック群。
+// useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot) は React 18 以降の標準 API で、
+// 1. subscribe でストアに変更通知のリスナーを登録し、
+// 2. 通知を受けるたびに getSnapshot() を呼び、前回と参照が違えば（=== で比較）再描画する。
+// そのため、ストア側（permissionQueueStore.ts の notify()）は変更時に必ず新しい配列を作る必要がある。
+// 「tear-free（ちぎれない）」とは、1 回の描画の途中で値が変わって画面の一部だけ古い値になることを防ぐ、という意味。
 
 import { useSyncExternalStore } from 'react';
 import type {
@@ -45,6 +52,10 @@ const GET_EMPTY = (): readonly QueuedPermissionPrompt[] => EMPTY_SNAPSHOT;
  * @returns Current queue snapshot (readonly array of PermissionRequestItem)
  */
 // store に渡された PermissionQueueStore を購読し、現在のキューを PermissionRequestItem の読み取り専用配列として返す。
+// 【注意: 実装との差異】コメントでは要素型を PermissionRequestItem としているが、実際の戻り値の型は
+// QueuedPermissionPrompt の読み取り専用配列（PermissionRequestItem という型はこのファイルでは使われていない）。
+// 【補足】store.subscribe / store.getSnapshot をメソッド参照のまま渡しているが、ストアの実装は this を使わない
+// クロージャーなので、Java のメソッド参照のように切り離して渡しても問題なく動く。
 export function usePermissionQueue(
   store: PermissionQueueStore,
 ): readonly QueuedPermissionPrompt[] {
@@ -63,6 +74,9 @@ export function usePermissionQueue(
 // usePermissionQueue と同様だが、ストアに null も指定できる。
 // ストアがなければ空の配列を返す。
 // 無条件に呼んでもフックの規則に違反しない。
+// 【補足】React のフックには「条件分岐の中で呼んではいけない（毎回同じ順で呼ぶ）」という規則がある。
+// `if (store) usePermissionQueue(store)` とは書けないため、store がないときは空の購読関数・空配列を渡して
+// 必ず useSyncExternalStore を 1 回呼ぶ形にしている。主な利用先: ui/AppContainer.tsx。
 export function useOptionalPermissionQueue(
   store: PermissionQueueStore | null | undefined,
 ): readonly QueuedPermissionPrompt[] {
@@ -79,6 +93,8 @@ export function useOptionalPermissionQueue(
  */
 // 任意のストアをコンテキストから取得し、現在のキューのスナップショットを返す補助フック。
 // 常に無条件で呼べる。
+// 【補足】主な利用先: ui/components/MainControls.tsx、PendingToolConfirmationQueue.tsx、ui/hooks/useComposerStatus.ts。
+// 確認待ちがあるときに入力欄を隠してダイアログを出す、などの判断に使われる。
 export function usePermissionQueueItems(): readonly QueuedPermissionPrompt[] {
   const store = useOptionalPermissionQueueStore();
   return useOptionalPermissionQueue(store);

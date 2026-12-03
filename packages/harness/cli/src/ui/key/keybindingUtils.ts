@@ -13,6 +13,11 @@ import {
   defaultKeyBindingConfig,
 } from './keyBindings.js';
 
+// 【補足】このファイルの役割: キー割り当てを画面表示用の文字列（例: "Ctrl+C"、macOS なら "Option+V"）に整形する。
+// ヘルプ画面（ui/components/Help.tsx、ShortcutsHelp.tsx）や入力欄のヒント（InputPrompt.tsx）など、
+// 「このキーで○○できます」と表示する箇所から formatCommand() などが呼ばれる。
+// OS ごとに修飾キーの呼び方が違うため（Alt/Option、Cmd/Win/Super）、MODIFIER_MAPS で切り替える。
+
 /**
  * Maps internal key names to user-friendly display names.
  */
@@ -76,6 +81,8 @@ export function formatKeyBinding(
   binding: KeyBinding,
   platform?: string,
 ): string {
+  // 【補足】表示先の OS は、引数 platform → 環境変数 FORCE_GENERIC_KEYBINDING_HINTS（設定時は OS 非依存の表記）
+  // → 実行中の OS（process.platform）の順で決める。引数はテストで OS を固定するのに使える。
   const activePlatform =
     platform ??
     (process.env['FORCE_GENERIC_KEYBINDING_HINTS']
@@ -168,9 +175,12 @@ export function formatCommandAll(
     return true;
   });
 
+  // 【補足】すべて除外された場合（例: Cmd の割り当てしかない）は、空表示を避けるため先頭の割り当てをそのまま表示する。
   if (filtered.length === 0) {
     return formatKeyBinding(bindings[0], platform);
   }
+
+  // 【補足】`new Set` で重複を除く。整形後に同じ表示文字列になる割り当てが複数あっても、1 回だけ表示するため。
 
   return [...new Set(filtered.map((b) => formatKeyBinding(b, platform)))].join(
     separator,

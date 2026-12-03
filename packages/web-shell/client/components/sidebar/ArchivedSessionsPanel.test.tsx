@@ -14,7 +14,15 @@ import type {
   ArchivedSessionSort,
 } from './archived-session-sort';
 
+// 【補足】このファイルの役割: ArchivedSessionsPanel.tsx（アーカイブ済みセッション一覧パネル）のテスト。
+// このパネルは状態をほぼ持たない表示専用コンポーネントなので、テストでは props を与えて
+// 「表示が正しいか」「ユーザー操作で正しいコールバックが呼ばれるか」だけを検証する。
+// 検証項目: 検索欄のクリア（ボタン/Escape）、種類・並び順メニュー、ワークスペースごとのカード、
+// 「Load more」（ページ送り）、読み込みエラー、各種の空状態とリトライ。呼び出し元は WebShellSidebar.tsx。
+
+// 【補足】React に act() を使うテスト環境であることを知らせるフラグ。
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+// 【補足】jsdom に無い PointerEvent・ポインターキャプチャ・scrollIntoView を、Radix UI のメニューが使っても落ちないよう補う。
 if (!globalThis.PointerEvent) {
   globalThis.PointerEvent = MouseEvent as typeof PointerEvent;
 }
@@ -46,6 +54,7 @@ afterEach(async () => {
   document.body.innerHTML = '';
 });
 
+// 【補足】Radix UI のメニュー項目/トリガーは pointerdown → pointerup → click の順で反応するので、それを再現するヘルパー。
 function pointerClick(element: HTMLElement): void {
   element.dispatchEvent(
     new PointerEvent('pointerdown', { bubbles: true, button: 0 }),
@@ -54,6 +63,7 @@ function pointerClick(element: HTMLElement): void {
   element.click();
 }
 
+// 【補足】アーカイブ済み（isArchived: true）のセッション要約を作るテストデータ用ファクトリ。
 function makeSession(
   sessionId: string,
   displayName: string,
@@ -67,6 +77,7 @@ function makeSession(
   };
 }
 
+// 【補足】ワークスペース 1 つ分のグループ。hasMore: true は「サーバー側にまだ続きがある」（Load more を表示する）状態。
 function makeGroups(): ArchivedWorkspaceGroup[] {
   return [
     {
@@ -82,6 +93,9 @@ function makeGroups(): ArchivedWorkspaceGroup[] {
   ];
 }
 
+// 【補足】パネルを描画するヘルパー。Partial<{...}> は「全プロパティを省略可能にした型」（TypeScript のユーティリティ型）で、
+// テストごとに必要な props だけ上書きできる。コールバックは未指定なら vi.fn() を使い、戻り値で返して検証に使えるようにする。
+// renderSession は各セッション行の描画を親から差し込む関数（render prop）で、ここでは名前を出すだけの簡易版。
 async function renderPanel(
   overrides: Partial<{
     searchQuery: string;
@@ -181,6 +195,9 @@ async function renderPanel(
 }
 
 describe('ArchivedSessionsPanel', () => {
+  // 【補足】検索語があるときは Escape またはクリアボタンで検索語を空にし、Escape は外側（body）へ伝播させないこと
+  // （伝播するとサイドバーやダイアログ自体まで閉じてしまうため）。
+  // 検索語が空のときはクリアボタンを出さず、Escape は外側へ伝播させる（外側の「閉じる」操作を妨げない）ことも確認する。
   it('clears non-empty search on clear button or Escape without propagating', async () => {
     const onSearchQueryChange = vi.fn();
     const outerKeyDown = vi.fn();
@@ -236,6 +253,10 @@ describe('ArchivedSessionsPanel', () => {
     }
   });
 
+  // 【補足】フィルタ/並べ替えメニューの検証:
+  // 1. 種類の選択肢が 1 つしかないときは「種類」セクションを省略し、ボタンには並び順（Updated）だけを表示する
+  // 2. 種類が複数あるときは種類 3 つ + 並び順 4 つのラジオ項目が並び、ボタンには現在の種類を表示する
+  // 3. 「Channels」を選ぶと onTypeFilterChange('channels')、再度開いて「Alphabetical」を選ぶと onSortByChange が呼ばれる
   it('omits Type section when only one type exists and switches Type/Sort when populated', async () => {
     await renderPanel({
       typeOptions: [{ value: 'all', label: 'All conversations' }],
@@ -306,6 +327,12 @@ describe('ArchivedSessionsPanel', () => {
     expect(onSortByChange).toHaveBeenCalledWith('alphabetical');
   });
 
+  // 【補足】まとめて確認する項目:
+  // 1. showWorkspaceFilter=false でワークスペース選択を隠す
+  // 2. 続きがあるグループは件数を「1+ conversations」と表示し、並び順が読み込み済み分にしか効かない旨の注意書きを出す
+  // 3. 続きの読み込みエラー（Cursor expired）を role="alert" で表示し、「Load more」で onLoadMoreWorkspace(cwd) を呼ぶ
+  // 4. 空状態 'filtered' → 「フィルタをクリア」、'workspace' → 「全ワークスペースを表示」、
+  //    'retry' → 本文とフッターの 2 か所に再試行ボタン、のように状態ごとに適切な次の操作を提示する
   it('toggles workspace selector visibility and handles group cards, Load more, errors, and empty states', async () => {
     const onLoadMoreWorkspace = vi.fn();
     await renderPanel({

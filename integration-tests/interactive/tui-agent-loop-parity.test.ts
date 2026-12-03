@@ -1299,8 +1299,12 @@ describeTui(SUITE, () => {
     {
       // The second response repeats the first call's provider id and
       // arguments next to a fresh call, so the batch answers the replay.
+      // 2 回目の応答は、1 回目の呼び出しと同じ provider ID・引数の呼び出しを新しい呼び出しと並べて返す。
+      // バッチは再送（replay）された呼び出しには「処理済み」と答える。
+      // 【補足】モデルが同じツール呼び出しを重複して返しても二重実行しないことを確かめるシナリオ。
       name: 'a replayed call next to a fresh one',
       // OpenTUI's current path runs the replay again; the batch answers it.
+      // OpenTUI の従来経路は再送分をもう一度実行するが、共有ループのバッチは「処理済み」と答える（意図的な差分）。
       openTuiSends: 'was already handled',
       requests: 3,
       rounds: 3,
@@ -1323,6 +1327,7 @@ describeTui(SUITE, () => {
     },
     {
       // Declining the second approval cancels its call and ends the turn.
+      // 2 回目の承認を拒否すると、その呼び出しはキャンセルされターンが終わる（3 回目のリクエストは飛ばない）。
       name: 'an approved write, then a declined one',
       requests: 2,
       rounds: 2,
@@ -1351,6 +1356,9 @@ describeTui(SUITE, () => {
     {
       // A foreground subagent's write waits for approval; the TUI answers it
       // from outside the subagent's frames, which the approval restores.
+      // フォアグラウンドのサブエージェントによる書き込みは承認待ちになる。TUI はサブエージェントの
+      // 実行フレームの外側からそれに答え、承認によってサブエージェントの実行状態が復元される。
+      // 【補足】requests=4 はリーダー 2 回 + ヘルパー 2 回。agent でリーダー/ヘルパー別に比較する。
       name: "a subagent's write approved in the TUI",
       requests: 4,
       rounds: 2,
@@ -1392,6 +1400,7 @@ describeTui(SUITE, () => {
     },
     {
       // Esc while the command runs cancels it and ends the turn.
+      // コマンド実行中に Esc を押すとキャンセルされ、ターンが終わる（結果をモデルへ返す 2 回目のリクエストは飛ばない）。
       name: 'a shell command cancelled while it runs',
       requests: 1,
       rounds: 1,
@@ -1415,6 +1424,9 @@ describeTui(SUITE, () => {
     {
       name: 'an edit cut off by the output limit',
       // The client asks again for the cut-off call inside its round.
+      // 出力上限（finishReason: 'length'）で途中切れになった呼び出しは、クライアントが同じラウンド内で
+      // もう一度モデルに求める。そのため rounds=2 に対して requests=3 になる。
+      // 【補足】arguments の JSON が閉じていない（壊れた）ツール呼び出しを返して再現している。
       requests: 3,
       rounds: 2,
       batches: 1,
@@ -1437,6 +1449,8 @@ describeTui(SUITE, () => {
           : { content: 'Understood.' },
     },
     {
+      // 【補足】ストリームが途中で切断され、クライアントが自動再試行するシナリオ。再試行は同じラウンド内なので
+      // rounds=1, requests=2。再試行リクエストには「接続が途中で切れた」旨の文言が含まれる（sent で確認）。
       name: 'a stream that drops and is retried',
       sent: 'The connection dropped mid-response.',
       requests: 2,
@@ -1466,6 +1480,7 @@ describeTui(SUITE, () => {
       reply: () => ({ errorContent: 'upstream exploded' }),
     },
     {
+      // 【補足】モデルエラー後にユーザーが Ctrl+Y で再試行するシナリオ。手動の再試行は新しいラウンドとして数える。
       name: 'a retry after a model error',
       requests: 2,
       rounds: 2,
@@ -1494,6 +1509,8 @@ describeTui(SUITE, () => {
     {
       // The retried tool-result round calls another tool, whose batch the
       // retry's turn runs and continues.
+      // 再試行したツール結果のラウンドが別のツールを呼ぶ。そのバッチは再試行のターンが実行し、続行する。
+      // 【補足】流れ: a を読む → 結果を返すラウンドでエラー → Ctrl+Y → b を読む → 完了。
       name: 'a retried tool-result round that calls a tool',
       requests: 4,
       rounds: 4,
@@ -1513,6 +1530,7 @@ describeTui(SUITE, () => {
     },
     {
       // Input submitted while a tool runs goes out with its result.
+      // ツール実行中に送信した入力は、そのツール結果と一緒にモデルへ送られる。
       name: 'input queued while a tool runs',
       requests: 2,
       rounds: 2,
@@ -1542,6 +1560,10 @@ describeTui(SUITE, () => {
       // The first continuation stops on its own; the second reads the
       // forecast and then proposes that the Goal is complete, which the
       // check accepts.
+      // 1 回目の継続は自分で止まり、2 回目の継続が予報を読んでから Goal の完了を提案し、
+      // 達成判定（Goal check）がそれを受け入れる。
+      // 【補足】/goal は目標を設定し、達成するまでセッションが自動でターンを続ける機能。
+      // 判定は非ストリーミングのサイドリクエスト（sideReply）で偽サーバーが accept を返す。
       name: 'a Goal its second continuation completes',
       recorded: 'verifier_accept',
       requests: 3,
@@ -1573,11 +1595,14 @@ describeTui(SUITE, () => {
             }
           : undefined,
       // When the Goal was set and last changed.
+      // Goal を設定した時刻と最後に更新した時刻（実行ごとに変わるので除外）。
       volatile: { keys: ['createdAt', 'updatedAt'] },
     },
     {
       // The job outlasts the prompt, so its result starts a turn of its own,
       // which reads the job's log.
+      // ジョブはプロンプトのターンより長く続くので、その結果が独自のターン（通知ターン）を始め、
+      // そこでジョブのログを読む。
       name: 'a background shell whose result starts a notification turn',
       sent: '<task-notification>',
       requests: 4,
@@ -1589,6 +1614,8 @@ describeTui(SUITE, () => {
       recorded: 'The job is done.',
       // The job's task id, its process, the project's runtime directory and
       // the launch text's byte counts, which the process id's width sets.
+      // ジョブのタスク ID、プロセス ID、プロジェクトのランタイムディレクトリ、
+      // そしてプロセス ID の桁数で決まる起動メッセージのバイト数（いずれも実行ごとに変わる）。
       volatile: BACKGROUND_SHELL_VOLATILE,
       reply: (_messages, dir, index) =>
         index === 0
@@ -1615,9 +1642,15 @@ describeTui(SUITE, () => {
       // The job fires once, soon after the prompt, and its turn reads a file.
       // A fire during the prompt's turn waits for it to end, as any
       // notification does.
+      // ジョブはプロンプトの直後に 1 回だけ発火し、そのターンでファイルを読む。
+      // プロンプトのターン中に発火した場合は、他の通知と同様にターンの終了を待ってから始まる。
+      // 【補足】env で cron を有効化し、QWEN_CODE_TEST_CRON_FAST / DELAY_MS で
+      // 「1 秒後に発火」するテスト用の高速モードにしている（cron 式自体は年 1 回の値）。
       name: 'a cron job whose turn reads a file',
       // The fired prompt as a user message; the model's own call carries it
       // only as escaped arguments.
+      // 発火したプロンプトが user メッセージとして送られたことを確認する。モデル自身の
+      // ツール呼び出しにはエスケープされた引数としてしか現れないので、この形で区別できる。
       sent: '"text":"Read the readme."',
       requests: 4,
       rounds: 4,
@@ -1632,6 +1665,7 @@ describeTui(SUITE, () => {
       laterTurns: true,
       recorded: 'It says readme body.',
       // The job's id.
+      // ジョブの ID（実行ごとに変わるので <CRON> に置換）。
       volatile: {
         text: [
           [/(Scheduled (?:one-shot task )?)[0-9a-z]{8}(?= \()/g, '$1<CRON>'],
@@ -1661,6 +1695,11 @@ describeTui(SUITE, () => {
     {
       // A teammate's final answer reaches the leader once its turn ended,
       // and starts a teammate turn, which reads a file.
+      // チームメイト（ヘルパー）の最終回答は、リーダーのターンが終わった後にリーダーへ届き、
+      // チームメイトターンを開始させる。そのターンでファイルを読む。
+      // 【補足】リーダーの流れ: team_create → agent でヘルパー起動 → 「Waiting for the helper.」で
+      // いったん終了 → ヘルパーの報告（HELPER REPORT）を受けて weather.txt を読み → 回答。
+      // requests=6 はリーダー 5 回 + ヘルパー 1 回、rounds=5 はリーダーのラウンド数。
       name: 'a teammate report that starts a teammate turn',
       sent: '<teammate_message',
       requests: 6,
@@ -1677,6 +1716,10 @@ describeTui(SUITE, () => {
           // Sending the leader's last request does not order the two replies.
           // Wait for its recorded answer before releasing the helper so the
           // strict transcript comparison has a deterministic causal order.
+          // リーダーの最後のリクエストを送っただけでは、2 つの応答の順序は決まらない。
+          // 厳密な記録比較のため因果順序を決定的にしたいので、リーダーの待機回答が記録に
+          // 書かれるのを待ってからヘルパーを解放する。
+          // 【補足】これが前述の「ヘルパー用ゲート」。上限は HELPER_GATE_BUDGET（超えると until が例外）。
           return leaderWaiting.promise.then(async () => {
             await until(
               () =>
@@ -1729,6 +1772,8 @@ describeTui(SUITE, () => {
       },
     },
     {
+      // 【補足】プロンプト送信時のフックが block を返すと、モデルへは何も送られない（requests=0）。
+      // 送信も記録もないので、画面に理由（'not today'）が出ることだけを確認する。
       name: 'a UserPromptSubmit hook that blocks',
       requests: 0,
       rounds: 1,
@@ -1743,6 +1788,8 @@ describeTui(SUITE, () => {
       reply: () => ({ content: 'Should not be asked.' }),
     },
     {
+      // 【補足】ターン終了時の Stop フックが 1 回だけ block を返し、モデルにもう 1 回答えさせるシナリオ。
+      // フックはマーカーファイルで 2 回目以降を素通りさせる。継続は同じラウンド内なので rounds=1, requests=2。
       name: 'a Stop hook that blocks once',
       requests: 2,
       rounds: 1,
@@ -1767,6 +1814,8 @@ describeTui(SUITE, () => {
 
   // OpenTUI does not start turns of its own yet: no Goal continuation,
   // background notification, cron or teammate turn.
+  // OpenTUI はまだ自発的なターン（Goal の継続、バックグラウンド通知、cron、チームメイトのターン）を
+  // 始めないので、laterTurns のシナリオは Ink でのみ実行する。
   const scenarios = allScenarios.filter(
     (scenario) => renderer === 'ink' || !scenario.laterTurns,
   );
@@ -1774,6 +1823,9 @@ describeTui(SUITE, () => {
   // The byte-count case pins the constant; this pins each scenario's use of
   // it, which the parity run alone only notices when the two pids differ in
   // width.
+  // バイト数のテスト（describe('normalize')）は定数そのものを固定し、こちらは各シナリオが
+  // その定数を使っていることを固定する。パリティ実行だけでは、2 つの pid の桁数が違ったときにしか
+  // 設定漏れに気づけないため。
   it('uses the normalizer the byte-count case pins', () => {
     const background = allScenarios.find(
       (candidate) =>
@@ -1791,11 +1843,22 @@ describeTui(SUITE, () => {
   // into the 500-and-retry the parity count rejects, and no ceiling at all
   // lets a wedged leader hang the case to its timeout. The literal pin keeps
   // a mutation of the constant from moving the gate and this test together.
+  //
+  // 日本語
+  // 上限の両端を確認する。短くしすぎると、停滞したリーダーがゲートを期限切れにして 500 → 再試行となり、
+  // パリティのリクエスト数で失敗する。上限がまったく無いと、固まったリーダーがケースをタイムアウトまで
+  // ハングさせる。リテラル値で固定しているのは、定数を書き換えたときにゲートとこのテストが
+  // 一緒に動いてしまう（テストが気づかない）のを防ぐため。
+  // 【補足】偽タイマー（vi.useFakeTimers）で時間を進め、実際に 90 秒待たずに次を確認する:
+  //   1. リーダーの記録が無いまま上限直前まではヘルパーの応答が保留されている。
+  //   2. 上限を過ぎると 'the leader records its waiting answer' で reject される。
+  //   3. 記録ファイルに待機回答を書けば、ヘルパーは HELPER REPORT を返す。
   it('gives the helper gate the cross-turn budget', async () => {
     expect(HELPER_GATE_BUDGET).toBe(90_000);
     expect(TURN_BUDGET).toBeGreaterThan(HELPER_GATE_BUDGET);
     // The later-turns wait runs once per arm, and the case ceiling has to
     // cover all three arms plus the rest of the case.
+    // 後続ターンの待機は実行（arm）ごとに 1 回走るので、ケース上限は 3 回分とその他の処理をカバーする必要がある。
     expect(LATER_TURN_BUDGET).toBe(150_000);
     expect(PARITY_CASE_OPTIONS.timeout).toBe(600_000);
     expect(PARITY_CASE_OPTIONS.timeout).toBeGreaterThanOrEqual(
@@ -1850,11 +1913,18 @@ describeTui(SUITE, () => {
     }
   });
 
+  // 【補足】本体のパリティテスト。it.each でシナリオごとに 1 ケース生成し（'$name' はシナリオ名に置換）、
+  // 同じシナリオを current（従来）/ shared（共有ループ）/ kernel（イベントバス）の 3 通りで実行して比較する:
+  //   1. デバッグログの集計で、各実行が想定どおりの経路を通ったことを確認する。
+  //   2. kernel と shared のリクエスト・記録が完全一致すること。
+  //   3. 各実行のリクエスト数・画面・記録・送信内容がシナリオの期待どおりであること。
+  //   4. shared と current のリクエスト・記録が完全一致すること（OpenTUI の意図的差分は例外扱い）。
   it.each(scenarios)('$name', PARITY_CASE_OPTIONS, async (scenario) => {
     const current = await run(scenario, false);
     const shared = await run(scenario, true);
     const kernel = await run(scenario, true, true);
     // Only the run with the setting on sends its rounds on the shared loop.
+    // 共有ループでラウンドを送るのは、設定を有効にした実行だけである。
     expect(current.sharedRounds).toBe(0);
     expect(shared.sharedRounds).toBe(scenario.rounds);
     expect(current.sharedBatches).toBe(0);
@@ -1865,6 +1935,7 @@ describeTui(SUITE, () => {
     expect(shared.kernelRounds).toBe(0);
     // Each round also runs on the event-bus kernel, which must send and
     // record what the shared loop does.
+    // 各ラウンドはイベントバス・カーネル上でも実行され、共有ループと同じものを送信・記録しなければならない。
     expect(kernel.kernelRounds).toBe(scenario.rounds);
     expect(kernel.sharedRounds).toBe(shared.sharedRounds);
     expect(kernel.sharedBatches).toBe(shared.sharedBatches);
@@ -1882,6 +1953,7 @@ describeTui(SUITE, () => {
       if (scenario.sent)
         expect(JSON.stringify(run.requests)).toContain(scenario.sent);
     }
+    // 【補足】OpenTUI の意図的な差分があるシナリオは、shared だけがその文言を送ることを確認して終える。
     if (renderer === 'opentui' && scenario.openTuiSends) {
       expect(JSON.stringify(shared.requests)).toContain(scenario.openTuiSends);
       expect(JSON.stringify(current.requests)).not.toContain(

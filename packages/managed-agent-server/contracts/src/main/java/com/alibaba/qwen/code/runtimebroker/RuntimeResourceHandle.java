@@ -4,7 +4,13 @@ import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.Objects;
 
-/** Versioned scheduler-owned identity without credential material. */
+// 【補足】このファイルの役割: Runtime を動かしている実体リソース（例: コンテナ、プロセス、リモートノード）を
+// スケジューラー（プロビジョナー）が識別するためのハンドル。kind（種類）＋ version（形式の版）＋ value（JSON）で表す。
+// DB に JSON 文字列として保存され、Runtime の停止・回収（RuntimeProvisioner の停止系メソッド）や
+// RuntimeDrainReceipt / RuntimeRecoveryEvidence の照合に使われる。
+// 認証情報（パスワードやトークン）は含めない設計。64 KiB を超える値は拒否する。
+
+/** Versioned scheduler-owned identity without credential material. （スケジューラーが所有する、バージョン付きの識別情報。認証情報は含まない） */
 public final class RuntimeResourceHandle {
     private static final int MAXIMUM_BYTES = 64 * 1024;
     private final String kind;
@@ -21,6 +27,7 @@ public final class RuntimeResourceHandle {
         if (value == null) {
             throw new IllegalArgumentException("value is required");
         }
+        // 【補足】不変 Map にコピーしたうえで JSON 化し、そのサイズを検査する。JSON 文字列は equals の比較にも使う。
         this.value = BrokerValues.immutableMap(value);
         byte[] encoded = JsonCodec.encode(this.value);
         if (encoded.length == 0 || encoded.length > MAXIMUM_BYTES) {
@@ -57,6 +64,8 @@ public final class RuntimeResourceHandle {
                         "Runtime resource handle"));
     }
 
+    // 【補足】equals/hashCode は kind・version・JSON 文字列で比較する（値オブジェクトとしての等価性）。
+    // Map をそのまま比較せず JSON 文字列を使うので、数値の型違い（Integer と Long）などの差も区別される。
     @Override
     public boolean equals(Object candidate) {
         if (this == candidate) {

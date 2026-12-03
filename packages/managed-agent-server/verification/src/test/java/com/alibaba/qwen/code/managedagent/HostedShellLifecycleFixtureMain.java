@@ -17,19 +17,38 @@ import java.nio.file.StandardCopyOption;
 import java.security.Principal;
 import java.util.ArrayList;
 
+// 【補足】このファイルの役割: HostedShellLifecycleRecoveryIT が「別プロセス（子 JVM）」として起動する
+// Spring 制御プレーン（ManagedAgentServerApplication）の起動用 main クラス。
+// 子プロセスにしているのは、テストから SIGKILL（Process.destroyForcibly()）で Spring だけを殺し、
+// 再起動して復旧できるかを検証するため（同じ JVM 内ではプロセスごと強制終了できない）。
+// 起動時に次の 2 つをテスト用に差し替える:
+//   1. 認証: X-G0-Fixture-Actor ヘッダーの値をそのままログインユーザー（AuthenticatedTenantActor）とみなすフィルター。
+//   2. オブジェクトストレージ（Aliyun OSS）: Mockito で作った偽 OSS。実体はローカルディレクトリ（objects）への読み書き。
+// 起動完了後、pid とポートを ready ファイルに書き出し、親テストはそのファイルの出現を待つ。
 public final class HostedShellLifecycleFixtureMain {
     private HostedShellLifecycleFixtureMain() { }
 
+    // 【補足】args[0] は親テスト（HostedShellLifecycleRecoveryIT.startSpring()）が書いた設定 JSON のパス。
+    // JSON の中身: tenant（テナント ID）、objects（偽 OSS の保存先ディレクトリ）、
+    // properties（Spring のプロパティ一式）、ready（起動完了を知らせるファイルのパス）。
     public static void main(String[] args) throws Exception {
         var json = new ObjectMapper();
         var config = json.readTree(Files.readString(Path.of(args[0])));
         String tenant = config.path("tenant").asText();
         Path objects = Path.of(config.path("objects").asText());
+        // 【補足】properties を "--key=value" 形式のコマンドライン引数に変換して Spring Boot に渡す
+        // （Spring Boot はコマンドライン引数を最優先のプロパティソースとして扱う）。
         var arguments = new ArrayList<String>();
         config.path("properties").fields().forEachRemaining(entry ->
                 arguments.add("--" + entry.getKey() + "=" + entry.getValue().asText()));
         var spring = (ServletWebServerApplicationContext) new SpringApplicationBuilder(ManagedAgentServerApplication.class)
                 .initializers(context -> {
+                    // 【補足】ApplicationContextInitializer: Bean 定義の読み込み前に呼ばれるフック。
+                    // ここで登録した Bean は、本番の自動設定より先に存在するため本番の Bean を置き換えられる。
+                    // 以下は認証フィルター（Servlet Filter）。リクエストを HttpServletRequestWrapper で包み、
+                    // getUserPrincipal() が X-G0-Fixture-Actor ヘッダーの値を actorId とする
+                    // AuthenticatedTenantActor を返すようにする。ヘッダーが無ければ未認証（null）。
+                    // 本番の認証基盤を用意せずに「テナント内の特定ユーザーとして API を叩く」ための仕掛け。
                     var authentication = new FilterRegistrationBean<Filter>((request, response, chain) ->
                             chain.doFilter(new HttpServletRequestWrapper((HttpServletRequest) request) {
                                 @Override
@@ -42,6 +61,8 @@ public final class HostedShellLifecycleFixtureMain {
                                     };
                                 }
                             }, response));
+                    // 【補足】最優先で実行し、非同期リクエスト（SSE など）にも適用し、
+                    // 公開 API（/v1/agents/*）と Web Shell API の両方に掛ける。
                     authentication.setOrder(Ordered.HIGHEST_PRECEDENCE);
                     authentication.setAsyncSupported(true);
                     authentication.addUrlPatterns("/v1/agents/*", "/api/agent/web-shell/v1/*");
@@ -49,6 +70,13 @@ public final class HostedShellLifecycleFixtureMain {
                     // Object bytes must survive the Spring SIGKILL/restart recovery cut.
                     // オブジェクトのバイト列は、Spring を SIGKILL して再起動する復旧区間を越えて保持されなけれ
                     // ばならない。
+                    // 【補足】そのため偽 OSS はメモリではなくディスク（objects ディレクトリ）に保存する。
+                    // Mockito.mock の第 2 引数は既定応答（Answer）で、呼ばれたメソッド名ごとに switch 式で振る舞いを決める。
+                    //   - getBucketVersioning / getBucketAcl: 起動時の検査用。バージョニング無し・非公開（Private）バケットを装う。
+                    //   - putObject: CREATE_NEW で書き込み、既に存在すれば OSS と同じ「FileAlreadyExists」例外を投げる（上書き禁止の検証）。
+                    //   - getObject: ファイルを読み出す。無ければ OSS の「NoSuchKey」例外。
+                    //   - deleteObject: ファイル削除（GC がオブジェクトを消したかをテストがディスク上で確認できる）。
+                    //   - それ以外の呼び出しは想定外として AssertionError にし、未知の I/O を見逃さない。
                     var acl = new com.aliyun.oss.model.AccessControlList();
                     acl.setCannedACL(com.aliyun.oss.model.CannedAccessControlList.Private);
                     var oss = org.mockito.Mockito.mock(com.aliyun.oss.OSS.class, invocation -> switch (invocation.getMethod().getName()) {
@@ -84,8 +112,12 @@ public final class HostedShellLifecycleFixtureMain {
                         case "toString" -> "l4-publication-fixture";
                         default -> throw new AssertionError("Unexpected object I/O: " + invocation.getMethod().getName());
                     });
+                    // 【補足】本番では AliyunToolPublicationStorageAutoConfiguration が同名 Bean "toolPublicationOss"
+                    // を作るが、ここで先に登録して偽 OSS をラップした AliyunObjectStoreClient に差し替える。
                     context.addBeanFactoryPostProcessor(factory -> factory.registerSingleton("toolPublicationOss", new AliyunObjectStoreClient(oss)));
                 }).run(arguments.toArray(String[]::new));
+        // 【補足】起動完了の通知。一時ファイル（.tmp）に書いてから ATOMIC_MOVE で改名するので、
+        // 親テストが書きかけの JSON を読んでしまうことがない。親は pid が自分の起動したプロセスと一致するかも確認する。
         Path ready = Path.of(config.path("ready").asText());
         Path writing = ready.resolveSibling(ready.getFileName() + ".tmp");
         json.writeValue(writing.toFile(), java.util.Map.of("pid", ProcessHandle.current().pid(),

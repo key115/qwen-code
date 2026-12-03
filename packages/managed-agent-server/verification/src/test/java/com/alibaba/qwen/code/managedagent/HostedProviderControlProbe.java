@@ -30,6 +30,15 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: HostedWorkspaceToolTurnIT の provider-control シナリオ（FG6F）で使う Java 側の検査器。
+// Node 側ドライバー integration-tests/helpers/hosted-provider-control-driver.ts と組になり、
+// ツール実行のライフサイクル（prepare → start/execute → settled → release → 非活性化）を通して
+// 「物理的な実行はちょうど 1 回」「実行中はストレージ所有者が変わらない」「release 応答を失っても解放が完了する」
+// ことを MySQL の記録とワーカーへの実通信の両面から検証する。
+// 構成は HostedProviderMediaProbe と同様で、gateServer 上に
+// - "/"          : Broker → ワーカーの HTTP を中継するプロキシ（呼び出し回数を数え、release-reply では応答を捨てる）
+// - "/provider/" : ドライバーが /provider/<sessionId>/<phase> で呼ぶ検査エンドポイント
+// を登録する。ケース（session の fault）は start-retry / raw-contract / release-reply。
 final class HostedProviderControlProbe implements AutoCloseable {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String PROVIDER_PATH = "/internal/managed-runtime/provider/v1/control";
@@ -39,6 +48,10 @@ final class HostedProviderControlProbe implements AutoCloseable {
     private final Object provisioner;
     private final HttpClient upstream = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
     private final HttpClient forwarded;
+    // 【補足】ランタイムセッション ID（または Harness セッション ID）ごとの記録:
+    // owners = prepared 時点のストレージ所有者情報、references = prepared 時点の実行参照、
+    // executions / releases / deactivations = プロキシを通った execute・release・非活性化（v3/activation release）の回数。
+    // loseReleaseReply が true の間、release-reply ケースの release 応答を捨てる（resume フェーズで false になる）。
     private final Map<String, Map<String, Object>> owners = new HashMap<>();
     private final Map<String, JsonNode> references = new HashMap<>();
     private final Map<String, Integer> executions = new HashMap<>();
@@ -54,6 +67,8 @@ final class HostedProviderControlProbe implements AutoCloseable {
         this.jdbc = jdbc;
         this.tenant = tenant;
         this.sessions = sessions;
+        // 【補足】Broker 内部の HTTP トランスポートを「gateServer をプロキシとして使うクライアント」に差し替え、
+        // Broker → ワーカーのすべての通信を下の forward() に通す。provisioner はワーカープロセスの捕捉に使う。
         Object service = ReflectionTestUtils.getField(broker, "service");
         Object transport = ReflectionTestUtils.getField(service, "transport");
         provisioner = ReflectionTestUtils.getField(ReflectionTestUtils.getField(service, "provisioner"), "delegate");
@@ -92,6 +107,8 @@ final class HostedProviderControlProbe implements AutoCloseable {
         });
     }
 
+    // 【補足】元のリクエストと同じ URL へ、必要なヘッダー（認証・リース ID/エポック）だけを付けて送り直す。
+    // 宛先がローカルホスト以外でないことも確認する（外部へ漏れていないことの保証）。
     private HttpResponse<byte[]> send(HttpExchange exchange, byte[] body) throws Exception {
         assertThat(exchange.getRequestURI().getHost()).isEqualTo("127.0.0.1");
         HttpRequest.Builder request = HttpRequest.newBuilder(exchange.getRequestURI())
@@ -103,6 +120,16 @@ final class HostedProviderControlProbe implements AutoCloseable {
         return upstream.send(request.build(), HttpResponse.BodyHandlers.ofByteArray());
     }
 
+    // 【補足】プロキシの本体。手順:
+    // 1. リクエストを読み、ランタイムセッション ID と操作種別（execute / release など）を特定して回数を数える。
+    // 2. v3/activation の release（非活性化）は、ワーカーへの release（クローズ）より後でなければならない。
+    // 3. 実際に転送する。release の場合は応答を確認したうえで、追加の検証リクエストを直接ワーカーに送る:
+    //    - acquire を送ると 409「Managed Runtime Session is closed.」で拒否される（受付が閉じている）
+    //    - raw-contract 以外では status 問い合わせで、実行結果が settled / success のまま取得できる
+    //    - ワーカーが応答する前の時点で、DB の所有者情報が prepared 時から変わっていない
+    // 4. release-reply ケースかつ loseReleaseReply の間は、DB が RELEASING であることを確認して応答を捨てる
+    //    （Broker 側には応答喪失に見え、再試行の経路を通る）。
+    // 5. それ以外は応答をそのまま返す。
     private void forward(HttpExchange exchange) throws Exception {
         assertThat(exchange.getRequestMethod()).isEqualTo("POST");
         byte[] body = exchange.getRequestBody().readAllBytes();
@@ -163,12 +190,15 @@ final class HostedProviderControlProbe implements AutoCloseable {
         exchange.getResponseBody().write(response.body());
     }
 
+    // 【補足】ma_tool_execution の行（ManagedSchemaProjection で定義された列だけ）を取得する。1 セッション 1 行の前提。
     private Map<String, Object> execution(Map<String, Object> session) {
         var rows = jdbc.queryForList("SELECT " + ManagedSchemaProjection.TOOL_EXECUTION.columns() + " FROM ma_tool_execution WHERE harness_session_id = ?", session.get("sessionId"));
         assertThat(rows).hasSize(1);
         return rows.getFirst();
     }
 
+    // 【補足】ストレージの物理所有者（ma_storage_owner）と、ランタイムセッションの紐付け情報をまとめて返す。
+    // prepared 時と比較して「実行中に所有者・世代が入れ替わっていない」ことを確認するために使う。
     private Map<String, Object> owner(Map<String, Object> session) throws Exception {
         String storage = "storage-" + sessions.indexOf(session);
         var physical = jdbc.queryForMap("SELECT " + ManagedSchemaProjection.STORAGE_OWNER.columns("o") + " FROM ma_storage_owner o JOIN ma_storage s ON s.physical_id = o.physical_id WHERE s.tenant_id = ? AND s.storage_id = ?",
@@ -193,6 +223,14 @@ final class HostedProviderControlProbe implements AutoCloseable {
         }
     }
 
+    // 【補足】ドライバーが /provider/<sessionId>/<phase> で呼ぶ検査。phase は prepared / settled / uncertain / resume / released。
+    // - 初回（prepared）: 所有者と参照を記録。参照は raw-contract なら 5 項目、それ以外は 7 項目で、
+    //   toolName や input（ツール引数そのもの）を含まない（参照はダイジェストだけを持つ）ことを確認する。
+    // - 共通: 参照は不変、prepared なら PREPARED・ディスパッチ 0 回・proof.txt="x"、
+    //   それ以外は SETTLED・ディスパッチちょうど 1 回・proof.txt="xx"（副作用が 1 回だけ起きた証拠）。
+    // - released: release の転送回数（release-reply は捨てた回数 + 1）、所有者の解除、非活性化 1 回、RELEASED を確認。
+    // - それ以外: 所有者は不変、非活性化はまだ 0 回、状態は uncertain/resume なら RELEASING、他は READY。
+    // - resume が来たら以後の release 応答は捨てない。
     private void check(Map<String, Object> session, String phase) throws Exception {
         captureProcesses();
         var row = execution(session);
@@ -245,6 +283,8 @@ final class HostedProviderControlProbe implements AutoCloseable {
         }
     }
 
+    // 【補足】ドライバーの最終レポート（executionCallId・参照・予約時の冪等キー）を DB の記録と突き合わせ、
+    // ログに FG6F_PROVIDER_LEDGER 行を出す。raw-contract では DB 側に dispatchMode=deferred が追加される点を補正して比較する。
     void assertReport(Map<String, Object> session, JsonNode report) throws Exception {
         assertThat(failure.get()).as("provider proxy/probe").isNull();
         check(session, "released");
@@ -260,6 +300,7 @@ final class HostedProviderControlProbe implements AutoCloseable {
                 + " dispatch=1 effect=once owner=released");
     }
 
+    // 【補足】HTTP クライアントを閉じ、捕捉したワーカープロセスをすべて強制終了し、停止したことを確認する。
     @Override
     public void close() throws Exception {
         forwarded.shutdownNow();

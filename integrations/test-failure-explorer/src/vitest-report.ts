@@ -17,6 +17,16 @@ import {
   type ReportItem,
 } from './contracts.js';
 
+// 【補足】このファイルの役割: Vitest 3.2 の JSON レポーター出力（`--reporter=json` で生成される JSON）を
+// 検証し、このツール独自の正規化形式 NormalizedReport（contracts.ts）に変換する。
+// report-store.ts の ReportStore.importReport() から parseVitestReport() が呼ばれる。
+// 変換時に「レポートが申告する集計値」と「中身から数え直した値」を比較し、食い違いを警告として残す。
+//
+// 【補足】failFastArray: 配列要素を 1 つずつ検証し、最初の不正要素で即座に失敗する配列スキーマを作る。
+// 通常の z.array() は全要素を検証してすべてのエラーを集めるため、数万件の不正データだと
+// エラー収集だけで重くなる。ここでは最初のエラー 1 件だけ記録して打ち切る。
+// `z.unknown().transform(...)` は「何でも受け取り、変換関数内で自前検証する」書き方で、
+// ctx.addIssue() + z.NEVER を返すと検証失敗扱いになる。<T> はジェネリクス（Java と同様）。
 function failFastArray<T>(element: z.ZodType<T>) {
   return z.unknown().transform((value, ctx): T[] => {
     if (!Array.isArray(value)) {
@@ -39,6 +49,12 @@ function failFastArray<T>(element: z.ZodType<T>) {
   });
 }
 
+// 【補足】Vitest JSON の 1 アサーション（テストケース）の形。ancestorTitles は親 describe 名の配列、
+// failureMessages は失敗時のメッセージ（スタックトレース含む）の配列。nullish は null または undefined 可。
+// sourceSchema はレポート全体の形: トップレベルの集計値（reportedSchema）+ testResults（ファイルごとの結果）。
+// message はファイル単位のエラーメッセージ（import 失敗など）。
+// `.strip()` は未知のプロパティを黙って捨てる指定（Vitest が追加フィールドを出しても受け付けるため。
+// contracts.ts 側の `.strict()` とは逆の方針）。
 const optionalTime = z.number().finite().nonnegative().nullish();
 const assertionSchema = z.object({
   ancestorTitles: failFastArray(z.string()),
@@ -69,6 +85,9 @@ const sourceSchema = reportedSchema
   })
   .strip();
 
+// 【補足】スキーマ検証の前に、ファイル数とアサーション総数だけを軽くチェックする。
+// 巨大なレポートをフル検証する前に REPORT_TOO_LARGE で早期に拒否するため。
+// 形が想定外のときは何もせず return し、判定は後続のスキーマ検証に任せる。
 function checkCollectionLimits(value: unknown): void {
   if (
     value === null ||
@@ -100,6 +119,16 @@ function checkCollectionLimits(value: unknown): void {
   }
 }
 
+// 【補足】Vitest JSON を NormalizedReport に変換する。手順:
+// 1. 件数上限チェック → スキーマ検証（不正なら INVALID_REPORT）
+// 2. 分割代入で testResults とそれ以外（= 申告値 reported）に分ける
+// 3. ファイルごとに、各アサーションを itemId "f<i>:a<j>" の項目に変換しつつステータス別件数を数える
+//    （diagnostics は failureMessages を空行区切りで連結）
+// 4. ファイルにメッセージがある、または失敗なのに失敗アサーションが無い場合は "f<i>:error" の
+//    file-error 項目を追加する（例: import エラーでケースが 1 件も実行されなかったファイル）
+// 5. ファイル単位・全体の矛盾（passed なのに失敗証拠あり、終了時刻 < 開始時刻、件数不一致、
+//    success=true なのに失敗あり）を consistencyWarnings に追加する
+// 申告値は修正せずそのまま残し、判断は利用者や LLM に委ねる。
 export function parseVitestReport(value: unknown): NormalizedReport {
   checkCollectionLimits(value);
   const result = sourceSchema.safeParse(value);
@@ -189,6 +218,9 @@ export function parseVitestReport(value: unknown): NormalizedReport {
       items,
     };
   });
+  // 【補足】申告値と単純比較できる項目だけを並べ、1 つずつ比較する。
+  // `Object.keys(...) as Array<keyof typeof comparable>` は、Object.keys の戻り値が string[] になってしまう
+  // TypeScript の仕様を補うための型アサーション（キャスト）。
   const comparable = {
     numTotalTests: computed.assertions,
     numPassedTests: computed.statuses.passed,
@@ -203,6 +235,8 @@ export function parseVitestReport(value: unknown): NormalizedReport {
     }
   }
   // Pending totals include skipped and unfinished tests, not only skipped tests.
+  // （訳）Vitest の numPendingTests は skipped だけでなく未完了（pending）のテストも含む合計値。
+  // 【補足】disabled が 1 件でもあると内訳の対応が確定できないため、その場合は比較しない【推測】。
   if (computed.statuses.disabled === 0) {
     const pending = computed.statuses.pending + computed.statuses.skipped;
     if (reported.numPendingTests !== pending) {

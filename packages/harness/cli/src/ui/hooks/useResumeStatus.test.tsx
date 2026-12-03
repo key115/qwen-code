@@ -26,11 +26,19 @@ import { renderHookWithProviders } from '../../test-utils/render.js';
 import { useResumeStatus } from './useResumeStatus.js';
 import { createMockSettings } from '../../test-utils/settings.js';
 
+// 【補足】このファイルの役割: useResumeStatus.ts の単体テスト。
+// useResumeStatus は StatusRow.tsx から呼ばれ、セッション再開中のステータス文言
+// （例: "Resuming session... (Connecting to MCP servers... (1/5) - Waiting for: ...)"）を返す。
+// MCP サーバーの接続進捗は coreEvents の McpClientUpdate イベントで受け取る。
+
 describe('useResumeStatus', () => {
   let listener: ((clients?: Map<string, McpClient>) => void) | undefined;
   let onSpy: MockInstance<EventEmitter['on']>;
   let offSpy: MockInstance<EventEmitter['off']>;
 
+  // 【補足】coreEvents.on/off をスパイして本物の購読を止め、McpClientUpdate 用に登録されたリスナーを
+  // 変数 listener に捕まえる。テストは listener(...) を直接呼んで MCP 状態の更新を再現する。
+  // MockInstance<EventEmitter['on']> は「EventEmitter の on メソッドと同じシグネチャのスパイ」という型指定。
   beforeEach(() => {
     listener = undefined;
     onSpy = vi
@@ -52,6 +60,8 @@ describe('useResumeStatus', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】active=false の間はイベントを購読せず、true で購読、false に戻ると購読解除すること。
+  // 再開中以外に無駄なイベント処理・再描画をしないため。文言自体は常に "Resuming session..." を返す。
   it('subscribes only while resume status is active', async () => {
     const { result, rerender, unmount } = await renderHookWithProviders(
       ({ active }: { active: boolean }) => useResumeStatus(active),
@@ -79,6 +89,8 @@ describe('useResumeStatus', () => {
     unmount();
   });
 
+  // 【補足】接続済み数/総数を表示し、待機中のサーバー名は最大 3 件まで列挙して残りは "+1 more" にまとめること。
+  // 全サーバー接続済みになれば待機リストは消える。
   it('reports MCP progress and limits the waiting-server list', async () => {
     const { result, unmount } = await renderHookWithProviders(
       () => useResumeStatus(true),
@@ -115,6 +127,7 @@ describe('useResumeStatus', () => {
     unmount();
   });
 
+  // 【補足】UI 言語を中国語（zh-CN）にした場合、文言は翻訳されるが、サーバー名や件数はそのまま埋め込まれること（i18n の確認）。
   it('localizes resume and MCP progress while preserving server names and counters', async () => {
     const settings = createMockSettings({
       user: {
@@ -153,6 +166,8 @@ describe('useResumeStatus', () => {
     unmount();
   });
 
+  // 【補足】McpClientManager は同じ Map オブジェクトを中身だけ変えて再送することがある。
+  // React は参照が同じだと変化なしとみなしがちなので、同一 Map でも状態を再計算して表示が更新されることを確認する。
   it('updates progress when the manager mutates and re-emits the same client map', async () => {
     const { result, unmount } = await renderHookWithProviders(
       () => useResumeStatus(true),

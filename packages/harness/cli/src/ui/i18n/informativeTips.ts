@@ -13,6 +13,11 @@ import {
 } from '@qwen-code/core';
 import { SHIFT_TAB_DISPLAY } from '../constants/shortcuts.js';
 
+// 【補足】このファイルの役割: LLM の応答待ち中にローディング表示と一緒に出す「ヒント（tips）」の一覧と、
+// それを現在の言語で取り出す関数を提供する。
+// 呼び出し元: packages/harness/cli/src/ui/hooks/usePhraseCycler.ts（ヒントを順に切り替えて表示する）。
+// 他の UI 文言（locales/<言語>/*.ts の辞書）とは別管理で、1 件ごとに en / zhCN の両訳を並べて持つ。
+
 /**
  * Brand placeholders use the product constants selected at process startup.
  */
@@ -20,6 +25,10 @@ import { SHIFT_TAB_DISPLAY } from '../constants/shortcuts.js';
 const BRAND_PLACEHOLDER = '{brand}';
 const CLI_NAME_PLACEHOLDER = '{cli}';
 
+// 【補足】ヒント文中の {brand} を製品名（例: Qwen Code）、{cli} を CLI コマンド名に置き換える。
+// 製品のブランド差し替え（別名ビルド）に対応するため、文中に製品名を直書きしていない。
+// なお ${BRAND_IGNORE_FILE} のようなテンプレートリテラル埋め込みはモジュール読み込み時に確定するが、
+// {brand} はこの関数で表示時に置換される。
 export function applyBrandPlaceholders(text: string): string {
   return text
     .replaceAll(BRAND_PLACEHOLDER, BRAND_NAME)
@@ -702,12 +711,16 @@ export const INFORMATIVE_TIP_CATALOG = [
   },
 ] as const;
 
+// 【補足】全ヒント ID のユニオン型。配列が `as const` で宣言されているため、
+// (typeof 配列)[number]['id'] で「要素の id プロパティのリテラル型の集合」を取り出せる。
 export type InformativeTipId = (typeof INFORMATIVE_TIP_CATALOG)[number]['id'];
 
+// 【補足】ID から高速に引くための Map（モジュール読み込み時に 1 回だけ構築）。
 const INFORMATIVE_TIPS_BY_ID = new Map(
   INFORMATIVE_TIP_CATALOG.map((tip) => [tip.id, tip] as const),
 );
 
+// 【補足】ID とロケールからヒント文を返す。zh-CN 以外はすべて英語。未知の ID なら undefined。
 export function getLocalizedInformativeTip(
   locale: UiLocale,
   id: InformativeTipId,
@@ -717,6 +730,8 @@ export function getLocalizedInformativeTip(
   return applyBrandPlaceholders(locale === 'zh-CN' ? tip.zhCN : tip.en);
 }
 
+// 【補足】カタログの健全性チェック（テスト用）: ID の重複が無い（Map のサイズ = 配列長）こと、
+// かつ全項目の id / en / zhCN が空でないことを確認する。
 export function hasCompleteInformativeTipCatalog(): boolean {
   return (
     INFORMATIVE_TIPS_BY_ID.size === INFORMATIVE_TIP_CATALOG.length &&

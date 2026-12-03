@@ -17,6 +17,14 @@ import {
   type UseCrossfadeRotationOptions,
 } from './useRotatingGroups.js';
 
+// 【補足】このファイルの役割: useRotatingGroups.ts の 2 つのフックの単体テスト。
+//   - useRotatingGroups: 一定間隔（既定 4000 ミリ秒）でインデックスを 0→1→…→0 と巡回させる
+//   - useCrossfadeRotation: フェード演出付きで巡回させる（グループごとに表示時間を変えられる）
+// 情報行に複数の情報を順番に表示する用途のフック。フェイクタイマーで時間を早送りし、
+// Ink で描画したテキスト "index:N" からインデックスを読み取って検証する。
+
+// 【補足】フックの戻り値を "index:N" として描画するテスト用コンポーネント。
+// onIndex を渡すと、インデックスが変わるたびに useEffect 経由で通知される（描画結果を介さず値を追跡したいテスト用）。
 const TestComponent = ({
   groupCount,
   options,
@@ -33,6 +41,7 @@ const TestComponent = ({
   return <Text>{`index:${index}`}</Text>;
 };
 
+// 【補足】useCrossfadeRotation 用の同様のテストコンポーネント。戻り値オブジェクトから index だけを使う。
 const CrossfadeComponent = ({
   groupCount,
   options,
@@ -49,6 +58,7 @@ const CrossfadeComponent = ({
   return <Text>{`index:${index}`}</Text>;
 };
 
+// 【補足】描画結果の文字列 "index:N" から数値 N を取り出すヘルパー。
 const readIndex = (frame: string): number =>
   Number(frame.trim().replace('index:', ''));
 
@@ -71,6 +81,8 @@ describe('useRotatingGroups', () => {
     unmount();
   });
 
+  // 【補足】1 周期（+100 ミリ秒の余裕）ごとに 0→1→2→0 と進み、末尾の次は先頭に戻ること。
+  // advanceTimersByTimeAsync は、タイマー発火に伴う Promise 処理も待つ非同期版の早送り。
   it('advances the index after each interval and wraps around', async () => {
     const { lastFrame, waitUntilReady, unmount } = await render(
       <TestComponent groupCount={3} />,
@@ -98,6 +110,7 @@ describe('useRotatingGroups', () => {
     unmount();
   });
 
+  // 【補足】グループが 1 つ以下なら切り替える意味がないので、時間が経っても 0 のままであること。
   it('does not rotate when there is at most one group', async () => {
     const { lastFrame, waitUntilReady, unmount } = await render(
       <TestComponent groupCount={1} />,
@@ -110,6 +123,7 @@ describe('useRotatingGroups', () => {
     unmount();
   });
 
+  // 【補足】enabled: false のときはインデックス 0 で固定されること。
   it('does not rotate when disabled', async () => {
     const { lastFrame, waitUntilReady, unmount } = await render(
       <TestComponent groupCount={3} options={{ enabled: false }} />,
@@ -122,6 +136,8 @@ describe('useRotatingGroups', () => {
     unmount();
   });
 
+  // 【補足】paused: true の間は現在位置（1）で止まり、0 に戻さないこと。再開後はそこから 2 へ進むこと。
+  // enabled: false（0 に固定）との違いを確認している。
   it('pauses on the current index without resetting it', async () => {
     let currentIndex = -1;
     const onIndex = (index: number) => {
@@ -219,6 +235,7 @@ describe('useRotatingGroups', () => {
     unmount();
   });
 
+  // 【補足】アンマウント時に clearInterval でタイマーを止めること（止めないと破棄後も setState が走り続ける）。
   it('clears the timer on unmount', async () => {
     const clearSpy = vi.spyOn(globalThis, 'clearInterval');
     const { waitUntilReady, unmount } = await render(
@@ -240,6 +257,8 @@ describe('useCrossfadeRotation', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】itemDurations（グループごとの表示時間）の要素数が groupCount と一致すれば、
+  // それぞれの時間（1000/2000/3000 ミリ秒）だけ表示してから次へ進むこと。animate: false でフェード演出を無効化している。
   it('holds each group for its own duration when itemDurations matches groupCount', async () => {
     const { lastFrame, waitUntilReady, unmount } = await render(
       <CrossfadeComponent
@@ -282,6 +301,7 @@ describe('useCrossfadeRotation', () => {
     unmount();
   });
 
+  // 【補足】itemDurations の要素数が合わない設定ミスの場合は、それを無視して intervalMs を使うこと。
   it('falls back to intervalMs when itemDurations length mismatches groupCount', async () => {
     const { lastFrame, waitUntilReady, unmount } = await render(
       <CrossfadeComponent
@@ -309,6 +329,7 @@ describe('useCrossfadeRotation', () => {
     unmount();
   });
 
+  // 【補足】useCrossfadeRotation でも paused 中は現在位置を保持し、再開後に続きから進むこと。
   it('pauses on the current crossfade index without resetting it', async () => {
     let currentIndex = -1;
     const onIndex = (index: number) => {

@@ -32,6 +32,12 @@ import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: Issue #13533 の A2（「復旧ブロック中の Session が 1 つあると、同じ Hosted Harness
+// デーモン上の他 Session のターンまで止まる（wedge）」）が再発していないかを確かめる回帰ゲート（gate）テスト。
+// Spring 制御プレーンをこの JVM 内で起動し、実際の操作は TypeScript のドライバー
+// integration-tests/helpers/hosted-recovery-blocked-wedge-driver.ts（別プロセス）が行う。
+// Java 側とドライバーは設定 JSON と「phase」「cleared」ファイルで連携する（下の本文参照）。
+// 通常のテストでは実行されず、-Dqwen.wedge.probe=true のときだけ動く（Maven の hosted-harness-gates プロファイル）。
 /**
  * Issue #13533 finding A2: one recovery-blocked session wedges later turns of
  * other sessions on the same hosted harness daemon.
@@ -62,6 +68,29 @@ import static org.assertj.core.api.Assertions.assertThat;
  * flag. The H3 domains are enabled upstream (#13856), so no bundle patch
  * or test switch is needed. Run with -Dqwen.wedge.control=true for the
  * no-fault control run.
+ *
+ * 日本語
+ * Issue #13533 の指摘 A2: 復旧ブロック（recovery-blocked）状態の Session が 1 つあると、同じ
+ * Hosted Harness デーモン上の他 Session の後続ターンが止まって（wedge して）しまう問題。
+ *
+ * <p>Session α を、A1 の連鎖が残したのと同じ復旧ブロック状態にする（受け付け済みのバックグラウンド開始
+ * → 予約（reserve）失敗 → キャンセル → {@code close_not_started} → 復旧ブロックされたターン、
+ * Session はリースを更新し続ける）。A1 の修正でバックグラウンドの Shell/Monitor 系が公開契約に
+ * 含まれたため、元の 400 の連鎖はもうエンドポイントでは起きない。そこで代わりに、ドライバーの中継で
+ * α のバックグラウンド開始に対する予約拒否を 1 回だけ注入し、修正前サーバーと同じ 400
+ * {@code invalid_request} を返す。以降の手順（キャンセル、クローズ、復旧ブロック）はすべて本番コードが
+ * 実行し、残る状態は A1 が作ったものと一致する。この代替手段は本 Issue の再現レポートに記載されている。
+ *
+ * <p>その後 Session β（任意で γ。-Dqwen.wedge.preloaded 指定時は β を事前読み込み済み Session として）が
+ * 同じデーモンでターンを実行する。このツリーでの回帰期待値は「wedge が起きないこと」、つまり全検査ターンが
+ * 完了すること。もし再び止まったら、このテストは JVM のスレッドダンプ（managed-agent-server は同一プロセスで動く）、
+ * MariaDB のトランザクション/ロック状態、Session 行を採取し、α の Store 行を削除して検査ターンが回復することを
+ * 確認したうえで、A2 の回帰として失敗させる。
+ *
+ * <p>コレクター不要: {@code hosted-harness-gates} プロファイル
+ * （{@code mvn -Phosted-harness-gates -Dmysql.url=... -Dnode.executable=...}）で実行する。このプロファイルは
+ * {@code Hosted*Gate} テストクラスを含め、probe フラグを設定する。H3 ドメインは上流で有効化済み（#13856）なので、
+ * バンドルのパッチやテスト用スイッチは不要。障害なしの対照実行（control run）は -Dqwen.wedge.control=true で行う。
  */
 public class HostedRecoveryWedgeGate {
     @TempDir
@@ -69,6 +98,12 @@ public class HostedRecoveryWedgeGate {
 
     @Test
     @Timeout(1800)
+    // 【補足】テスト全体の流れ:
+    //   1. 前提確認（probe フラグ・Linux・MySQL・node・CLI）と証跡ディレクトリの初期化。
+    //   2. 3 つのワークスペース（alpha/beta/gamma）と、Node.js の診断レポートを出せる node ラッパーを用意する。
+    //   3. Spring を同一 JVM で起動し、DB にワークスペース・権限・Session を直接作る。
+    //   4. 設定 JSON を書いてドライバー（TypeScript）を起動し、phase ファイルを監視する。
+    //   5. wedge しなければ成功。wedge したら証跡を採取 → α の行を削除 → 回復を確認 → A2 回帰として失敗。
     public void recoveryBlockedSessionMustNotWedgeOtherSessionTurns()
             throws Exception {
         org.junit.jupiter.api.Assumptions.assumeTrue(
@@ -126,6 +161,9 @@ public class HostedRecoveryWedgeGate {
             Files.setLastModifiedTime(dir, FileTime.fromMillis(1));
             workspaces.add(dir);
         }
+        // 【補足】node をそのまま使わずシェルラッパー経由で起動する。SIGUSR2 を送ると Node.js が診断レポート
+        // （--report-on-signal: スタック・ハンドル等の JSON）を reportsDir に出すようにし、wedge 時の
+        // worker 側の状態を採取できるようにするため。パスに引用符や改行があるとスクリプトが壊れるので事前に拒否する。
         Path wrapper = temporary.resolve("node-report-wrapper.sh");
         for (String path : List.of(node, reportsDir.toString())) {
             assertThat(path).as("wrapper paths must not contain a quote or newline")
@@ -148,6 +186,11 @@ public class HostedRecoveryWedgeGate {
                 // stores are registered programmatically below with a stub
                 // object store (A1's reserve is refused before any object
                 // call), with only the entry-concurrency property bound.
+                // OSS を使う条件付きの公開（publication）スタックは、準備済みの検証環境以外では起動できない。
+                // そこで本物のコントローラーとストアは、下でスタブのオブジェクトストアと一緒にプログラムから
+                // 登録する（A1 の予約はオブジェクト呼び出しより前に拒否されるのでスタブで足りる）。
+                // プロパティとして束縛するのは entry-concurrency だけ。
+                // 【補足】プログラムからの登録は PublicationProbeWiring（下の SpringApplicationBuilder に渡すクラス）が行う。
                 "--qwen.managed-agent.tool-publication.entry-concurrency=32",
                 "--qwen.managed-agent.harness.enabled=false",
                 "--qwen.managed-agent.harness.capability-digest=sha256:" + "a".repeat(64),
@@ -180,6 +223,8 @@ public class HostedRecoveryWedgeGate {
                     .containsAnyOf("mysql", "mariadb");
             ManagedAgentStore store = spring.getBean(ManagedAgentStore.class);
             var sessions = new ArrayList<Map<String, Object>>();
+            // 【補足】α は Shell 用プロファイル、β/γ は Files 用プロファイル。DB にワークスペースと
+            // OPERATOR 権限を直接 INSERT し、Session はストア API（insertWorkspaceSessionCommand）で作る。
             String[] profiles = {"hosted-workspace-shell/1", "hosted-workspace-files/1",
                     "hosted-workspace-files/1"};
             for (int index = 0; index < 3; index++) {
@@ -207,6 +252,8 @@ public class HostedRecoveryWedgeGate {
                         "toolProfile", profiles[index],
                         // α's admitted background start is quick-exit, so the
                         // leftover execution is cheap to leave unresolved.
+                        // α で受け付けるバックグラウンド開始はすぐ終わるコマンドなので、未解決のまま残る実行が
+                        // あっても負荷は小さい。β/γ は PROBE_OK を出力するだけの検査コマンド。
                         "shellCommand", index == 0 ? "sleep 2" : "printf PROBE_OK\\n"));
             }
             var registration = new ManagedAgentProperties();
@@ -222,13 +269,18 @@ public class HostedRecoveryWedgeGate {
             for (int index = 0; index < workspaces.size(); index++) {
                 guard.register(tenant, "storage-" + index, UUID.randomUUID().toString());
             }
+            // 【補足】ドライバーとの連携用ファイル:
+            //   phaseFile  : ドライバーが進行状況を書く。"B_WEDGED_CONFIRMED" なら β のターンが止まったことを意味する。
+            //   clearedFile: Java 側が α の行を削除し終えたら書く。ドライバーはこれを見て回復確認に進む。
+            //   wire.jsonl : ドライバーの中継が記録した通信ログ。
+            // storeUrl/brokerUrl はどちらもこの JVM の Spring（Session Store と Runtime Broker を兼ねる）。
             Path phaseFile = temporary.resolve("phase");
             Path clearedFile = temporary.resolve("cleared");
             Path config = temporary.resolve("driver.json");
             var driverConfig = new java.util.LinkedHashMap<String, Object>();
             driverConfig.put("tenantId", tenant);
-            driverConfig.put("storeUrl", "http://127.0.0.1:" + spring.getWebServer().getPort());
-            driverConfig.put("brokerUrl", "http://127.0.0.1:" + spring.getWebServer().getPort());
+            driverConfig.put("storeUrl", "http://127.0.0.1:" + spring.getWebServer().getPort()); // 【補足】server.port=0 で割り当てられた実ポート
+            driverConfig.put("brokerUrl", "http://127.0.0.1:" + spring.getWebServer().getPort()); // 【補足】同じ Spring が Broker も兼ねる
             driverConfig.put("cliEntry", cli.toString());
             driverConfig.put("driveFault", !control);
             driverConfig.put("control", control);
@@ -248,6 +300,7 @@ public class HostedRecoveryWedgeGate {
             driverConfig.put("sessions", sessions);
             new ObjectMapper().writeValue(config.toFile(), driverConfig);
             Path driverLog = temporary.resolve("driver.log");
+            // 【補足】ドライバーは tsx（TypeScript をそのまま実行するローダー）でリポジトリのルートから起動する。
             Process driver = new ProcessBuilder(node, "--import", "tsx",
                     "integration-tests/helpers/hosted-recovery-blocked-wedge-driver.ts",
                     config.toString())
@@ -258,6 +311,7 @@ public class HostedRecoveryWedgeGate {
                             + "\nbeta=" + sessions.get(1).get("sessionId")
                             + "\ngamma=" + sessions.get(2).get("sessionId") + "\n");
             try {
+                // 【補足】対照実行: 障害を注入しないので、ドライバーが正常終了し HOSTED_WEDGE_CONTROL_OK を出せば成功。
                 if (control) {
                     assertThat(driver.waitFor(300, TimeUnit.SECONDS))
                             .as("Control driver timeout:\n%s", Files.readString(driverLog)).isTrue();
@@ -270,6 +324,7 @@ public class HostedRecoveryWedgeGate {
                     assertThat(controlLog).contains("HOSTED_WEDGE_CONTROL_OK");
                     return;
                 }
+                // 【補足】最大 15 分、phase ファイルを 0.4 秒間隔で監視する。wedge 確認かドライバー終了で抜ける。
                 boolean wedged = false;
                 long watchDeadline = System.currentTimeMillis() + 900_000;
                 while (System.currentTimeMillis() < watchDeadline) {
@@ -319,6 +374,8 @@ public class HostedRecoveryWedgeGate {
                 dumpAll(jdbc, evidence, sessions, tenant, "before-clear");
 
                 // --- Clear session α's store rows, like the rig operator did ---
+                // 検証環境のオペレーターが行ったのと同じように、Session α の Store 行を削除する。
+                // 【補足】削除が済んだら clearedFile を書き、ドライバーに回復確認を始めさせる。
                 String alpha = sessions.get(0).get("sessionId").toString();
                 String clearReport = clearSessionRows(jdbc, alpha);
                 Files.writeString(evidence.resolve("clear-alpha.txt"), clearReport);
@@ -329,6 +386,10 @@ public class HostedRecoveryWedgeGate {
                 // windows plus a 30 s transcript fetch; exceeding it turns a
                 // legitimate recovery into an opaque timeout and discards the
                 // clear-and-recover evidence this witness exists to collect.
+                // ドライバーの削除後の持ち時間は、順に実行する 240 秒の待機枠 2 つと 30 秒のトランスクリプト取得。
+                // これを超える待ち時間にしないと、正当な回復が原因不明のタイムアウトに変わり、この検証が集めるべき
+                // 「削除して回復した」証跡が失われる。
+                // 【補足】ここまで来たら回復したかどうかに関わらず A2 は再現しているので、最後は必ず失敗させる。
                 assertThat(driver.waitFor(600, TimeUnit.SECONDS))
                         .as("Driver timeout:\n%s", Files.readString(driverLog)).isTrue();
                 Files.copy(driverLog, evidence.resolve("driver-final.log"),
@@ -341,6 +402,7 @@ public class HostedRecoveryWedgeGate {
                                 + " completed after α's rows were cleared. See " + evidence
                                 + " and driver log:\n" + log);
             } finally {
+                // 【補足】ドライバーとその子孫（Harness や worker）を確実に強制終了し、プロセスを残さない。
                 driver.descendants().forEach(ProcessHandle::destroyForcibly);
                 if (driver.isAlive()) {
                     driver.destroyForcibly();
@@ -349,6 +411,8 @@ public class HostedRecoveryWedgeGate {
         }
     }
 
+    // 【補足】この JVM（Spring が同居）の全スレッドのスタックと保持ロックを文字列化する。
+    // wedge 時に Java 側のどこで待っているか（ロック待ち・DB 待ちなど）を後から調べるため。
     private static String threadDump() {
         ThreadMXBean bean = ManagementFactory.getThreadMXBean();
         StringBuilder out = new StringBuilder();
@@ -373,6 +437,9 @@ public class HostedRecoveryWedgeGate {
         return out.toString();
     }
 
+    // 【補足】DB 側の証跡を db-<tag>.txt に書く: 接続一覧、InnoDB のトランザクション・行ロック・メタデータロック、
+    // 各 Session のジャーナルヘッド・直近のジャーナルトランザクション・出力キャプチャー、Session に紐づく全テーブル行。
+    // MySQL と MariaDB でテーブルの有無が違うため、各クエリは失敗しても記録して続行する（query() 参照）。
     private void dumpAll(JdbcTemplate jdbc, Path evidence, List<Map<String, Object>> sessions,
             String tenant, String tag) throws Exception {
         StringBuilder out = new StringBuilder();
@@ -463,6 +530,8 @@ public class HostedRecoveryWedgeGate {
         }
     }
 
+    // 【補足】information_schema からスキーマを調べ、session_id / harness_session_id 列を持つテーブルを列挙する。
+    // テーブル名を決め打ちしないので、スキーマが増えても漏れなく採取・削除できる。
     private static List<String> sessionTables(JdbcTemplate jdbc) {
         return jdbc.queryForList(
                 "SELECT DISTINCT table_name FROM information_schema.columns"
@@ -479,6 +548,8 @@ public class HostedRecoveryWedgeGate {
                 String.class, table);
     }
 
+    // 【補足】α の行を全テーブルから削除する。外部キー制約の順序で失敗するテーブルがあり得るため、
+    // エラーが 0 になるまで最大 8 ラウンド繰り返す（削除順を事前に決めなくて済む）。結果は報告文字列で返す。
     private static String clearSessionRows(JdbcTemplate jdbc, String sessionId) throws Exception {
         StringBuilder out = new StringBuilder();
         String database;

@@ -5,6 +5,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: CLI UI の翻訳辞書のうち、スラッシュコマンド関連の文言（簡体字中国語）。
+// 主なキーの分類:
+// - commands.builtin.<名前>.description: 組み込みコマンドの説明文（commandText.ts の BUILTIN_COMMAND_DESCRIPTION_KEYS から参照）
+// - commands.btw.*: /btw（作業中に割り込んで質問する脇道の質問）表示用の文言
+// - commands.kind.* / commands.title など: コマンド一覧画面の種別名・見出し・検索表示
+// 各キーの意味は英語版 locales/en/commands.ts の同じキーの値を参照（内容は同じで言語だけが違う）。
+// 末尾の `satisfies Record<keyof typeof ...>` により、英語版と同じキーがすべて揃っていることを
+// コンパイル時に検査する（キーの不足・余分があると型エラー）。{name} 形式のプレースホルダー名も
+// 英語版と一致している必要があり、それは catalog.test.ts で検査される。
 import type { enCommands } from '../en/commands.js';
 
 export const zhCNCommands = {

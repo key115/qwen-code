@@ -13,8 +13,18 @@ import { LocalManagedSessionResourceStore } from '@qwen-code/qwen-code-core/mana
 import { openManagedSession } from '@qwen-code/qwen-code-core/managed-runtime/managed-session-assembly.js';
 import { HostedTextDeltaStream } from './hosted-text-deltas.js';
 
+// 【補足】このファイルの役割: hosted-text-deltas.ts の HostedTextDeltaStream のテスト。
+// このクラスは、モデルがストリーミングで返すテキスト差分（delta）を、その都度セッションの
+// ジャーナルへ `message.delta` イベントとしてコミットする（クライアントが逐次表示でき、
+// プロセスが落ちても公開済み部分が残る）。やり直し時は `message.retracted` で撤回する。
+// 実物のセッション（JSONL ジャーナル）を一時ディレクトリに作り、コミットされたイベントを直接読んで、
+// 分割（3072 バイト上限）・文字化けしない分割・ID の割り当て・撤回の記録を検証する。
+
 const SESSION_ID = '22222222-2222-4222-8222-222222222222';
 
+// 【補足】一時ディレクトリに新規のマネージドセッションを作るヘルパー。ジャーナルは
+// `<root>/<SESSION_ID>.jsonl` に書かれ、テストによってはこのファイルを直接読んで検証する。
+// requireNew: true で、既存セッションを誤って開かないようにしている。
 async function openSession(root: string) {
   const sessionKey = {
     tenantId: 'tenant',
@@ -67,6 +77,9 @@ describe('HostedTextDeltaStream', () => {
     await rm(root, { recursive: true, force: true });
   });
 
+  // 【補足】delta 1 回ごとに 1 イベントがコミットされ、すべて同じ messageId・turnId を持ち、
+  // 現在のアクティベーション（セッションの実行権を持つ実体）に紐づく（subject.type = 'activation'）こと。
+  // takeMessageId() は ID を 1 回だけ取り出し、取り出した後は undefined（次のメッセージ用にリセット）。
   it('commits every chunk as an activation-scoped message.delta event', async () => {
     const session = await openSession(root);
     try {
@@ -99,6 +112,8 @@ describe('HostedTextDeltaStream', () => {
     }
   });
 
+  // 【補足】ジャーナルのテキスト上限（3072 バイト）を超える delta は複数イベントに分割され、
+  // 連結すると元の文字列に戻ること。
   it('splits chunks beyond the journal text limit', async () => {
     const session = await openSession(root);
     try {
@@ -119,6 +134,8 @@ describe('HostedTextDeltaStream', () => {
     }
   });
 
+  // 【補足】上限は文字数でなく UTF-8 のバイト数。'好'（3 バイト）2000 個 = 6000 バイトでも、
+  // 各チャンクが 3072 バイト以下で、連結すると正確に元に戻ること。
   it('splits multi-byte chunks within the byte cap and rejoins exactly', async () => {
     const session = await openSession(root);
     try {
@@ -140,6 +157,7 @@ describe('HostedTextDeltaStream', () => {
     }
   });
 
+  // 【補足】改行・タブ・CRLF などの制御文字も加工せずそのまま保存すること。
   it('commits model text with newlines and tabs verbatim', async () => {
     const session = await openSession(root);
     try {
@@ -157,6 +175,7 @@ describe('HostedTextDeltaStream', () => {
     }
   });
 
+  // 【補足】takeMessageId() でメッセージを区切ると、次の delta には新しい messageId が付くこと。
   it('assigns a fresh messageId per model message', async () => {
     const session = await openSession(root);
     try {
@@ -178,6 +197,9 @@ describe('HostedTextDeltaStream', () => {
     }
   });
 
+  // 【補足】turnId が長い場合（ウェイク回復用の 'wake-recovery:' + 64 文字など）でも、ジャーナルの
+  // コマンド ID（'assistant-' で始まる）は 128 文字以内に収め（ハッシュ等で短縮）、かつ互いに重複しない
+  // こと。messageId 自体は変えない。delta 2 回 + retractOriginal 1 回で 3 つのコマンド ID になる。
   it('bounds wake command identities without changing message identities', async () => {
     const session = await openSession(root);
     try {
@@ -224,6 +246,9 @@ describe('HostedTextDeltaStream', () => {
     }
   });
 
+  // 【補足】retract() は公開済み delta を撤回する `message.retracted` イベントを、最初の delta の
+  // シーケンス番号（fromSequence）付きで追記する。撤回後の再生成は新しい messageId で公開されること
+  // （撤回済みの ID と混ざらないように）。
   it('journals a retraction keyed by the first delta sequence and resets', async () => {
     const session = await openSession(root);
     try {
@@ -250,6 +275,7 @@ describe('HostedTextDeltaStream', () => {
       expect(retractions[0]!.subject?.type).toBe('activation');
 
       // The replay publishes under a fresh identity.
+      // やり直し（再生）は新しい ID で公開される。
       await stream.delta('recovered');
       const recoveredId = stream.takeMessageId();
       expect(recoveredId).toBeDefined();
@@ -259,6 +285,7 @@ describe('HostedTextDeltaStream', () => {
     }
   });
 
+  // 【補足】何も公開していなければ撤回イベントも書かない（空の撤回でジャーナルを汚さない）。
   it('retracts nothing when nothing was published', async () => {
     const session = await openSession(root);
     try {
@@ -283,6 +310,11 @@ describe('HostedTextDeltaStream surrogate safety', () => {
     await rm(root, { recursive: true, force: true });
   });
 
+  // 【補足】JavaScript の文字列は UTF-16 なので、絵文字 '😀' は 2 つのコード単位
+  // （上位サロゲート 0xD800–0xDBFF + 下位サロゲート 0xDC00–0xDFFF）で表される。
+  // 'a' を 3069 個置いて、ちょうど分割位置に絵文字が来るようにし、チャンクの末尾が上位サロゲート、
+  // 先頭が下位サロゲートにならない（ペアを分断しない）ことを確認する。分断すると各チャンク単体が
+  // 不正な文字列になり、表示側で文字化けする。
   it('never splits a surrogate pair across durable chunks', async () => {
     const session = await openSession(root);
     try {

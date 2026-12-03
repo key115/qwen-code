@@ -36,10 +36,21 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: HostedProviderMediaProbe（M4 provider-media シナリオの検査器）自体が正しく
+// 判定できることを、実ワーカーや MySQL なしで確かめる単体テスト。検査器のバグで本番の IT が
+// 「通るべきでないのに通る」状態になるのを防ぐ。
+// probe は mock(..., CALLS_REAL_METHODS) で作る。これはコンストラクター（Spring や実 Broker が必要）を
+// 実行せずに実メソッドだけ呼べるようにする Mockito の技法で、必要なフィールドは ReflectionTestUtils で手動設定する。
 class HostedProviderMediaProbeTest {
     @TempDir
     Path directory;
 
+    // 【補足】「dropped（応答を捨てた）」の証拠は、実際に lost-execute の注入が 1 回だけ起きたときにのみ成立することを確認する。
+    // 1. 注入前は check("dropped") が done=false を返す。
+    // 2. 偽ワーカー（HttpServer）に execute を 1 回転送すると、ワーカーは呼ばれるが応答は返されず
+    //    （sendResponseHeaders 未呼び出し・本文 0 バイト）、proof.pdf は差し替え内容になり、done=true になる。
+    // 3. 2 回目（再試行）は普通に応答が中継され、dropped は 1 のまま増えない。
+    // HttpExchange は Mockito のモックで、リクエスト本文と応答の書き込み先だけを用意している。
     @Test
     @Timeout(10)
     void droppedEvidenceRequiresTheActualSingleLostExecuteInjection() throws Exception {
@@ -112,6 +123,14 @@ class HostedProviderMediaProbeTest {
         }
     }
 
+    // 【補足】check() が本番と同じスキーマ（H2 の MySQL 互換モードに ManagedSchema.initialize() で作成）上で、
+    // 実行記録とランタイムセッションの紐付けを正しく検査することを確認する。
+    // まず正常な prepared 状態を作って成功させ、その後 1 項目ずつ壊して、期待どおりのメッセージで失敗するかを見る:
+    // - execution_storage_id が別の物理 ID → "physical execution membership"
+    // - binding_id が違う → "original runtime binding"、runtime_generation が違う → "original runtime generation"
+    // - is_rewind_pending=TRUE → "shared execution membership"
+    // 最後に settled、released（RELEASED なのにストレージ紐付けが残っていれば失敗、外せば成功）を確認する。
+    // テナント名に非 ASCII 文字（"租户"）を使い、文字コードの扱いも同時に確かめている。
     @Test
     void mediaEvidenceUsesTheCanonicalSchemaAndPhysicalExecutionMembership() throws Exception {
         JdbcDataSource source = new JdbcDataSource();
@@ -187,6 +206,7 @@ class HostedProviderMediaProbeTest {
                 .containsEntry("checked", "released");
     }
 
+    // 【補足】captureProcesses() が参照する provisioner.owned の代わり。空 Map なのでプロセス捕捉は何もしない。
     private static class EmptyOwned {
         private final Map<String, Object> owned = Map.of();
     }

@@ -28,6 +28,7 @@ class HostedProcessLivenessTest {
     @TempDir
     private Path temporary;
 
+    // 【補足】すでに終了・回収済みのプロセスなら、タイムアウト 0 でも即座に戻ることを確認する。
     @Test
     void returnsOnceTheProcessHasExited() throws Exception {
         Process exited = new ProcessBuilder("/bin/sleep", "0").start();
@@ -35,6 +36,8 @@ class HostedProcessLivenessTest {
         awaitStopped(exited.toHandle(), Duration.ZERO, "Exited");
     }
 
+    // 【補足】本物のゾンビを作り、isAlive() は true のままでも awaitStopped() が停止扱いで戻ることを確認する。
+    // このクラスの存在理由（コンテナでゾンビが回収されず待機がハングする問題）を直接再現するテスト。
     @Test
     @EnabledOnOs(OS.LINUX)
     void treatsAnUnreapedZombieAsStopped() throws Exception {
@@ -58,6 +61,8 @@ class HostedProcessLivenessTest {
         }
     }
 
+    // 【補足】期限内に止まらないプロセスでは、失敗メッセージにラベル・PID・親 PID・状態（S = sleep）・
+    // コマンドラインが入ることを確認する。CI でハングしたとき原因プロセスを特定できるようにするため。
     @Test
     @EnabledOnOs(OS.LINUX)
     void namesAProcessThatOutlivesTheDeadline() throws Exception {
@@ -74,6 +79,9 @@ class HostedProcessLivenessTest {
         }
     }
 
+    // 【補足】以下 2 つは statRunning() の読み取り失敗時の分岐。ディレクトリを stat ファイルとして渡して読み取りを失敗させ、
+    // プロセスが死んでいれば false（回収済みとみなす）、生きていれば IOException をそのまま投げることを確認する。
+    // ProcessHandle は Mockito のモックで、isAlive() の戻り値だけを制御している。
     @Test
     void treatsAReapedProcessAsNotRunningWhenTheStatReadFails() throws Exception {
         ProcessHandle reaped = mock(ProcessHandle.class);
@@ -90,6 +98,8 @@ class HostedProcessLivenessTest {
         assertThatThrownBy(() -> statRunning(alive, unreadable)).isInstanceOf(IOException.class);
     }
 
+    // 【補足】実際のカーネル出力を使い、状態文字を「最後の ')' の 2 文字後」から読むことを確認する。
+    // comm に ')' や ") Z (" のような紛らわしい文字列を含むケースで、先頭側の ')' を使う誤実装を検出する。
     @Test
     void readsTheStateAfterTheLastParenthesisOfTheCommand() throws Exception {
         ProcessHandle alive = mock(ProcessHandle.class);
@@ -113,6 +123,7 @@ class HostedProcessLivenessTest {
         assertThat(statRunning(alive, stat)).as("sleeper whose comm spells ') Z ('").isTrue();
     }
 
+    // 【補足】procfs が無い環境（macOS など）では isAlive() の結果だけに従うことを確認する。
     @Test
     void treatsALiveProcessAsRunningWithoutProcfs() {
         ProcessHandle alive = mock(ProcessHandle.class);
@@ -120,6 +131,7 @@ class HostedProcessLivenessTest {
         assertThat(running(alive, temporary.resolve("no-procfs"))).isTrue();
     }
 
+    // 【補足】running() 経由では、生存中プロセスの読み取り失敗が UncheckedIOException に包まれて表に出ることを確認する。
     @Test
     void surfacesAnUnrelatedStatFailureOnALiveProcess() throws Exception {
         ProcessHandle alive = mock(ProcessHandle.class);
@@ -133,6 +145,7 @@ class HostedProcessLivenessTest {
                 .isInstanceOf(UncheckedIOException.class).hasCauseInstanceOf(IOException.class);
     }
 
+    // 【補足】running(process, proc) が <proc>/<pid>/stat を正しく組み立てて読むことを、偽の procfs ディレクトリで確認する。
     @Test
     void readsTheStatOfThatPidUnderTheProcRoot() throws Exception {
         ProcessHandle alive = mock(ProcessHandle.class);
@@ -145,6 +158,7 @@ class HostedProcessLivenessTest {
         assertThat(running(alive, temporary.resolve("proc"))).as("sleeper").isTrue();
     }
 
+    // 【補足】テスト用の簡易判定。親 sh の子のうち、状態がゾンビになったものを探すために使う。
     private static boolean zombie(ProcessHandle process) {
         try {
             return Files.readString(Path.of("/proc", Long.toString(process.pid()), "stat")).contains(") Z ");

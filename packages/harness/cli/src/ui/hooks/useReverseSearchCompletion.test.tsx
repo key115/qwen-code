@@ -11,6 +11,12 @@ import { renderHookWithProviders } from '../../test-utils/render.js';
 import { useReverseSearchCompletion } from './useReverseSearchCompletion.js';
 import { useTextBuffer } from '../components/shared/text-buffer.js';
 
+// 【補足】このファイルの役割: useReverseSearchCompletion.tsx の単体テスト。
+// このフックは Ctrl+R による履歴の逆方向検索（bash の reverse-i-search に相当）で、
+// 入力中の文字列を含む過去のコマンドを候補として並べ、上下キーで選択できるようにする。
+// useHistorySearch.ts から呼ばれる。第 3 引数は逆検索モードが有効かどうか。
+// ここでは候補の絞り込み、上下移動（端で反対側に回り込む wrap-around）、表示範囲のスクロールを検証する。
+
 describe('useReverseSearchCompletion', () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -20,6 +26,8 @@ describe('useReverseSearchCompletion', () => {
     vi.useRealTimers();
   });
 
+  // 【補足】本物の useTextBuffer（入力欄のテキスト状態）を、指定テキスト・カーソル末尾で作るテスト用フック。
+  // フックはコンポーネント（またはフック）の中でしか呼べないため、renderHook のコールバック内で使う。
   function useTextBufferForTest(text: string) {
     return useTextBuffer({
       initialText: text,
@@ -31,6 +39,7 @@ describe('useReverseSearchCompletion', () => {
 
   describe('Core Hook Behavior', () => {
     describe('State Management', () => {
+      // 【補足】逆検索モードが無効なら候補は空で、選択位置は -1（未選択）であること。
       it('should initialize with default state', async () => {
         const mockShellHistory = ['echo hello'];
 
@@ -109,6 +118,7 @@ describe('useReverseSearchCompletion', () => {
           expect(result.current.activeSuggestionIndex).toBe(-1);
         });
 
+        // 【補足】'echo' を含む候補は 2 件。先頭（0）から上へ移動すると末尾（1）に回り込むこと。
         it('should navigate up through suggestions with wrap-around', async () => {
           const mockShellHistory = [
             'ls -l',
@@ -211,6 +221,8 @@ describe('useReverseSearchCompletion', () => {
           expect(result.current.activeSuggestionIndex).toBe(4);
         });
 
+        // 【補足】候補が 15 件あり一度に 8 件しか表示しない場合、先頭から上へ回り込んで末尾（14）を選ぶと、
+        // 表示開始位置（visibleStartIndex）が 15 - 8 = 7 にスクロールすること。
         it('should handle navigation with large suggestion lists and scrolling', async () => {
           const largeMockCommands = Array.from(
             { length: 15 },
@@ -256,6 +268,7 @@ describe('useReverseSearchCompletion', () => {
       expect(result.current.showSuggestions).toBe(true);
     });
 
+    // 【補足】一致する履歴が無ければ候補一覧を表示しないこと（非 ASCII 文字 'γ' でも問題ないことも兼ねる）。
     it('hides suggestions when there are no matches', async () => {
       const history = ['alpha', 'beta'];
       const { result } = await renderHookWithProviders(() =>

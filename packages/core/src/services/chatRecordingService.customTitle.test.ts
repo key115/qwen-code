@@ -19,6 +19,23 @@ import {
 import * as jsonl from '../utils/jsonl-utils.js';
 import type { SessionWriterLease } from './session-writer-lease.js';
 
+// 【補足】このファイルの役割: ChatRecordingService（chatRecordingService.ts）の
+// recordCustomTitle()（セッションにユーザーが付けたタイトルを記録する処理）と、
+// タイトルをトランスクリプト（JSONL ファイル）の「末尾付近」に保ち続ける仕組みを検証するテスト。
+// 背景: セッション選択画面（picker）はファイル全体ではなく末尾 64KB だけを読んでタイトルを探す。
+// そのため会話が長くなると、昔書いたタイトルが読まれなくなってしまう。これを防ぐため
+//   1. finalize()（セッション終了等のライフサイクル）時に最新タイトルを末尾へ再追記する
+//   2. タイトル以外の書き込みが 32KB を超えたら、その時点でタイトルを再追記（re-anchor）する
+// という 2 つの仕組みがあり、本テストはその正しさ・順序・失敗時挙動を確認する。
+// 呼び出し元の例: /rename 系コマンドやセッション自動命名から recordCustomTitle() が呼ばれる【推測】。
+// 実ファイルには書かず、jsonl.writeLine をモックして「何が何回書かれたか」で検証する。
+
+// 【補足】vi.mock() は Vitest のモジュール差し替え。import より先に巻き上げ（hoist）られて実行され、
+// 以降このテスト内でそのモジュールを import するとモック版が返る（Java の Mockito の static mock に近い）。
+// - node:path: パス計算を '/' 連結の単純な実装に置き換え、OS 差を排除する（beforeEach で実装を設定）。
+// - node:child_process: git ブランチ取得（execFileSync）を固定値 'main' にする。
+// - node:crypto: randomUUID を連番にして UUID を予測可能にし、createHash も固定値を返す。
+// - jsonl-utils: 実ディスク書き込みを防ぎ、書かれたレコードを mock.calls で検査する。
 vi.mock('node:path');
 vi.mock('node:child_process');
 vi.mock('node:crypto', () => ({
@@ -46,6 +63,11 @@ vi.mock('./session-archive-write-fence.js', () => ({
   withSessionArchiveWriteLockSync: vi.fn((_path, run) => run()),
 }));
 
+// 【補足】「過去にタイトル付きで保存されたセッションを再開（resume）した」状態のデータを作るヘルパー。
+// Config.getResumedSessionData() の戻り値の形を、custom_title レコード 1 件だけで再現する。
+// source を省略すると titleSource を持たない旧形式（legacy）のレコードになる。
+// 戻り値型 `NonNullable<ReturnType<Config['getResumedSessionData']>>` は
+// 「そのメソッドの戻り値型から null/undefined を除いた型」を型演算で取り出す TypeScript 固有の書き方。
 function resumedSessionWithTitle(
   title: string,
   source?: 'manual' | 'auto',
@@ -85,6 +107,10 @@ describe('ChatRecordingService - recordCustomTitle', () => {
 
   let uuidCounter = 0;
 
+  // 【補足】各テスト前に、Config スタブ・各モックの実装・書き込みリース（SessionWriterLease）を用意し、
+  // 記録を有効化した ChatRecordingService を作り直す。
+  // SessionWriterLease は「このプロセスがセッションファイルへの書き込み権を持っている」ことを表すリースで、
+  // appendJsonLine() で 1 行追記する。ここではモックの jsonl.writeLine に流すだけにしている。
   beforeEach(() => {
     uuidCounter = 0;
 
@@ -150,6 +176,9 @@ describe('ChatRecordingService - recordCustomTitle', () => {
     );
   });
 
+  // 【補足】サービスにリースを渡して記録を開始（activate）させるヘルパー。
+  // 再開データがあり conversation が無い場合は空のメッセージ列で補う。
+  // 再開データの有無で finalize() 時のタイトル再追記の判断が変わるため、テストごとに使い分ける。
   function activateRecording(
     service: ChatRecordingService,
   ): ChatRecordingService {
@@ -170,6 +199,8 @@ describe('ChatRecordingService - recordCustomTitle', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】タイトルは type='system' / subtype='custom_title' のレコードとして書かれ、
+  // 手動設定なので titleSource='manual' が付くことを確認する。
   it('should record a custom title as a system record', async () => {
     await chatRecordingService.recordCustomTitle('my-feature');
 
@@ -186,6 +217,8 @@ describe('ChatRecordingService - recordCustomTitle', () => {
     expect(writtenRecord.sessionId).toBe('test-session-id');
   });
 
+  // 【補足】各レコードは parentUuid で直前のレコードを指す連結リスト（親チェーン）になっている。
+  // タイトルレコードもこの鎖に正しくつながることを確認する（会話の再構成に必要）。
   it('should maintain parent chain when recording title after other records', async () => {
     chatRecordingService.recordUserMessage([{ text: 'hello' }]);
     await chatRecordingService.recordCustomTitle('my-feature');
@@ -200,6 +233,7 @@ describe('ChatRecordingService - recordCustomTitle', () => {
     expect(titleRecord.parentUuid).toBe(userRecord.uuid);
   });
 
+  // 【補足】cwd・CLI バージョン・git ブランチ（モックの 'main'）など共通メタデータが付くこと。
   it('should include correct metadata in the record', async () => {
     await chatRecordingService.recordCustomTitle('test-title');
 
@@ -213,6 +247,12 @@ describe('ChatRecordingService - recordCustomTitle', () => {
     expect(writtenRecord.timestamp).toBeDefined();
   });
 
+  // 【補足】書き込みが完了（Promise が resolve）するまでは、成功を返さず、現在タイトルも更新せず、
+  // コールバック（UI 等への通知）も呼ばないことを確認する。「ディスクに書けてから反映」の保証。
+  // 手順: 1) writeLine を未完了の Promise にする 2) 途中状態を確認
+  //       3) セッション ID を変えてから完了させ、通知には「記録開始時の」ID が使われることも確認する。
+  // `let resolveWrite!: () => void;` の `!` は確定代入アサーション（definite assignment）で、
+  // 「後で必ず代入される」とコンパイラに伝えて未初期化エラーを抑える。
   it('does not report success or update observers before the title lands', async () => {
     let resolveWrite!: () => void;
     vi.mocked(jsonl.writeLine).mockReturnValueOnce(
@@ -246,6 +286,8 @@ describe('ChatRecordingService - recordCustomTitle', () => {
     );
   });
 
+  // 【補足】非同期の書き込みが失敗したら false を返し、失敗リスナーへ 1 回だけ通知する。
+  // その後のタイトル記録は書き込みを試みずに false を返す（壊れた記録を続けない「恒久的失敗」状態）。
   it('returns false after an async failure and permanently rejects later titles', async () => {
     const failureListener = vi.fn();
     const service = activateRecording(
@@ -267,6 +309,7 @@ describe('ChatRecordingService - recordCustomTitle', () => {
     expect(failureListener).toHaveBeenCalledOnce();
   });
 
+  // 【補足】改名に失敗しても、直前に永続化済みのタイトルが「現在のタイトル」として残ること。
   it('keeps the last durable title when a later rename fails', async () => {
     await expect(
       chatRecordingService.recordCustomTitle('durable-title'),
@@ -281,6 +324,9 @@ describe('ChatRecordingService - recordCustomTitle', () => {
     expect(chatRecordingService.getCurrentTitleSource()).toBe('manual');
   });
 
+  // 【補足】第 3 引数 false でリースを使わない旧来（legacy）モードのサービスを作る。
+  // 会話ファイル作成（同期の fs.writeFileSync）が EACCES で失敗した場合は、
+  // 非同期失敗と違って恒久的失敗にはならず、次回の呼び出しで再試行できることを確認する。
   it('allows legacy retry after a synchronous conversation-file failure', async () => {
     const service = new ChatRecordingService(mockConfig, undefined, false);
     vi.mocked(fs.writeFileSync).mockImplementationOnce(() => {
@@ -296,6 +342,9 @@ describe('ChatRecordingService - recordCustomTitle', () => {
     expect(service.getCurrentCustomTitle()).toBe('retry-title');
   });
 
+  // 【補足】await せずに 2 回続けて改名した場合でも、書き込みは直列化され、
+  // 呼び出し順（first → second）に確定・通知されることを確認する。
+  // 1 回目の書き込みが終わるまで 2 回目は writeLine に到達しない（toHaveBeenCalledOnce）点がポイント。
   it('serializes concurrent explicit titles and commits them in call order', async () => {
     let resolveFirst!: () => void;
     vi.mocked(jsonl.writeLine).mockReturnValueOnce(
@@ -322,6 +371,7 @@ describe('ChatRecordingService - recordCustomTitle', () => {
     expect(chatRecordingService.getCurrentCustomTitle()).toBe('second-title');
   });
 
+  // 【補足】通知先のコールバックが例外を投げても、ディスクへの記録自体は成功扱いのままであること。
   it('keeps durable success when the title observer throws', async () => {
     chatRecordingService.setTitleRecordedCallback(() => {
       throw new Error('observer failed');
@@ -333,6 +383,9 @@ describe('ChatRecordingService - recordCustomTitle', () => {
     expect(chatRecordingService.getCurrentCustomTitle()).toBe('durable-title');
   });
 
+  // 【補足】改名の書き込みが未完了の間に finalize() が走っても、
+  // 古いタイトル（old-title）を末尾に再追記してはいけない（後から読むと古い名前に戻ってしまうため）。
+  // 書かれたタイトルが new-title の 1 件だけであることを確認する。
   it('does not let finalize re-append a stale title behind a pending rename', async () => {
     await chatRecordingService.recordCustomTitle('old-title');
     chatRecordingService.recordUserMessage([{ text: 'new work' }]);
@@ -368,6 +421,8 @@ describe('ChatRecordingService - recordCustomTitle', () => {
     expect(writtenTitles).toEqual(['new-title']);
   });
 
+  // 【補足】タイトル書き込み待ちの後ろに並んだレコード（queued descendant）も「タイトル後の新しい内容」
+  // として数えられ、後の finalize() でタイトルが末尾へ再追記されることを確認する。
   it('tracks records queued behind a pending title for later finalization', async () => {
     let resolveTitle!: () => void;
     vi.mocked(jsonl.writeLine).mockReturnValueOnce(
@@ -395,6 +450,8 @@ describe('ChatRecordingService - recordCustomTitle', () => {
     });
   });
 
+  // 【補足】改名待ちの後ろに 40,000 文字（閾値 32KB 超）のメッセージが並んだ場合、
+  // 再追記（re-anchor）されるのは旧タイトルではなく新タイトルであることを確認する（new-title が 2 回）。
   it('re-anchors the new title when queued descendants cross the threshold', async () => {
     await chatRecordingService.recordCustomTitle('old-title');
     vi.mocked(jsonl.writeLine).mockClear();
@@ -428,6 +485,8 @@ describe('ChatRecordingService - recordCustomTitle', () => {
     expect(writtenTitles).toEqual(['new-title', 'new-title']);
   });
 
+  // 【補足】finalize() はセッション終了などのタイミングで呼ばれ、必要な場合だけ
+  // 最新タイトルをファイル末尾へ再追記する。不要な書き込みをしない条件も併せて検証する。
   describe('finalize', () => {
     it('should re-append cached custom title to EOF after new content', async () => {
       await chatRecordingService.recordCustomTitle('my-feature');
@@ -465,6 +524,8 @@ describe('ChatRecordingService - recordCustomTitle', () => {
       expect(jsonl.writeLine).not.toHaveBeenCalled();
     });
 
+    // 【補足】再開したセッションで何も新しい内容を書いていなければ、タイトルはすでに末尾付近にあるので
+    // 再追記しない。getSessionService() は Config 型に定義が無いため、二段キャストで後付けしている。
     it('should not re-append a resumed title without new content', async () => {
       vi.mocked(mockConfig.getResumedSessionData).mockReturnValue({
         ...resumedSessionWithTitle('resumed-title', 'manual'),
@@ -507,6 +568,9 @@ describe('ChatRecordingService - recordCustomTitle', () => {
     });
   });
 
+  // 【補足】不変条件（invariant）:「タイトル設定後、タイトル以外のレコードが 32KB を超えて溜まったら
+  // タイトルを末尾へ再追記し、picker が読む末尾 64KB 内に常にタイトルが入るようにする」。
+  // 32KB は 64KB の半分なので、再追記の間隔がこれ以下ならタイトルは必ず窓内に収まる。
   describe('title re-anchor invariant', () => {
     it('re-anchors the title once enough non-title bytes accumulate', async () => {
       // Write a title, then keep appending bulky messages until the
@@ -558,6 +622,9 @@ describe('ChatRecordingService - recordCustomTitle', () => {
       });
     });
 
+    // 【補足】再追記されたタイトルレコードは会話の親チェーンに割り込んではいけない。
+    // 次のユーザーメッセージの parentUuid は、再追記を引き起こした直前のユーザーメッセージを指し、
+    // タイトルレコードを指さないことを確認する（会話ツリーの再構成を壊さないため）。
     it('does not let threshold re-anchor records become the active parent tail', async () => {
       await chatRecordingService.recordCustomTitle('long-running-task');
       vi.mocked(jsonl.writeLine).mockClear();

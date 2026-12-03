@@ -5,6 +5,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 簡体字中国語の画面別辞書を 1 つのオブジェクト zhCNCatalog に統合する。
+// `satisfies Record<UiMessageKey, string>` により、英語辞書の全キーが漏れなく揃っていることを
+// コンパイル時に保証している。register.ts で英語辞書と一緒に DefaultI18nCatalog へ登録される。
 import type { UiMessageKey } from '../../types.js';
 import { zhCNCommon } from './common.js';
 import { zhCNCommands } from './commands.js';

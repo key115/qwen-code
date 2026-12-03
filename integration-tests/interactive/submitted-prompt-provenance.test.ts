@@ -18,6 +18,16 @@ import {
   fakeServerHostOptions,
 } from '../test-helper.js';
 
+// 【補足】このファイルの役割:
+// UserPromptSubmit フック（ユーザーがプロンプトを送信したときに走るフック）に渡される入力 JSON の
+// 「出所（provenance）」に関する E2E テスト。フック入力には 2 種類のプロンプトが入る:
+// - prompt: @ファイル参照などを展開した後の、実際にモデルへ送る内容
+// - submitted_prompt: ユーザーが入力したままの文（展開前）
+// 外部連携（例: integrations/external-context の auto-recall）は submitted_prompt を検索クエリに使うので、
+// そこにファイルの中身が混ざると外部へ漏れてしまう。また、ツール実行後の続きのリクエストは新しい
+// ユーザー入力ではないため、フックは 1 回のユーザー入力につき 1 回だけ実行されるべき。この 2 点を確かめる。
+
+// 【補足】フックが受け取った入力のうち、このテストで検査するフィールド。値の型は検証しないので unknown。
 interface CapturedHookInput {
   hook_event_name?: unknown;
   prompt?: unknown;
@@ -31,6 +41,7 @@ describe('submitted prompt provenance', () => {
   let savedTrustedFoldersPath: string | undefined;
   let restoreNoProxy: () => void;
 
+  // 【補足】テスト中に書き換える環境変数（QWEN_HOME と信頼済みフォルダー設定の場所）を保存し、afterEach で戻す。
   beforeEach(() => {
     rig = new TestRig();
     savedQwenHome = process.env['QWEN_HOME'];
@@ -55,6 +66,12 @@ describe('submitted prompt provenance', () => {
     }
   });
 
+  // 【補足】テストの流れ:
+  // 1. テスト用 QWEN_HOME の settings.json に、UserPromptSubmit フックとして capture-hook-input.mjs を登録する
+  //    （trustedFolders.json でテストディレクトリを信頼済みにしないとフックは実行されない）。
+  // 2. capture-hook-input.mjs は stdin で受け取ったフック入力を hook-inputs.jsonl に追記し、'{}'（何も変更しない）を返す。
+  // 3. 偽モデルは 1 回目に read_file ツール呼び出しを返し、2 回目（ツール結果を受けた続き）で完了の目印を返す。
+  // 4. "@context.txt ..." を送信し、フック入力の記録を検査する。
   it('keeps expanded file content out of submitted_prompt and runs once per user message', async () => {
     const submittedPrompt = '@context.txt Inspect this context.';
     const fileCanary = 'EXPANDED_FILE_CANARY_7585';
@@ -149,6 +166,8 @@ describe('submitted prompt provenance', () => {
       const completed = await rig.waitForText('PROVENANCE_E2E_DONE', 30_000);
       expect(completed, 'Fake model turn did not complete').toBe(true);
 
+      // 【補足】フックは別プロセスで動くので、記録ファイルに中身が書かれるまで最大 15 秒待つ
+      // （ファイルがまだ無い間は readFile が例外を投げるので false 扱い）。
       const capturedPrompt = await rig.poll(
         () => {
           try {
@@ -171,6 +190,9 @@ describe('submitted prompt provenance', () => {
 
       // The tool continuation is not a fresh user message, so the hook runs
       // once for this turn.
+      // ツール実行後の続きのリクエストは新しいユーザーメッセージではないので、このターンでフックは 1 回だけ実行される。
+      // 【補足】続く検査: submitted_prompt は入力したままの文と一致し、prompt 側には展開されたファイル内容
+      // （fileCanary）が含まれるが、submitted_prompt 側には含まれない。
       expect(inputs).toHaveLength(1);
       expect(inputs[0]).toMatchObject({
         hook_event_name: 'UserPromptSubmit',

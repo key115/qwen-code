@@ -22,6 +22,15 @@
 // 続いて KEYBOARD_CONTEXTS の宣言順で後にあるものを優先する。
 // 優先度を示す数値は持たない。
 // 同時に有効になると競合するコンテキストは、登録側の isActive で排他にする。
+//
+// 【補足】このファイルの役割: 「今押されたキーをどのアクションとして扱うか」を決める中核ロジック。
+// - 例: ダイアログ表示中に Enter を押した場合、Dialog コンテキストと Input コンテキストの両方に
+//   Enter の割り当てがあり得る。どちらを先に試すかをここで決める。
+// - 主な呼び出し元: ui/hooks/useContextRouting.ts が resolveAll() を使い、一致した順に
+//   各コンテキストのハンドラーを試す（処理されなければ次へ回す「カスケード」方式）。
+// - 割り当て表は ./contextBindings.ts（さらに元は ./keyBindings.ts）、コンテキストの宣言順は
+//   ../contexts/KeyboardContextRegistry.ts の CONTEXT_DECLARATION_ORDER が持つ。
+// - React に依存しない純粋関数なので、contextResolver.test.ts で単体テストしやすい。
 
 import type { Key } from '../contexts/KeypressContext.js';
 import type { KeyboardContextName } from '../contexts/KeyboardContextRegistry.js';
@@ -55,6 +64,8 @@ export interface ResolveResult {
 // Pre-compute default binding index
 // ---------------------------------------------------------------------------
 // 既定のキー割り当ての索引をあらかじめ作る。
+// 【補足】モジュール読み込み時（import 時）に 1 回だけ計算し、キー入力のたびに作り直さない。
+// Map<コンテキスト名, そのコンテキストの割り当て配列> の形。
 
 const defaultBindingIndex = indexBindingsByContext(defaultParsedBindings);
 
@@ -84,6 +95,12 @@ const defaultBindingIndex = indexBindingsByContext(defaultParsedBindings);
 // 次に有効なコンテキストを宣言順の降順に並べ、各コンテキストの割り当てを順に調べる。
 // 最初に一致したアクションとコンテキストを返し、一致がなければ null を返す。
 // コンテキスト別の索引を省略すると既定のものを使い、テストでは独自の割り当てを渡せる。
+// 【補足】`bindingIndex = defaultBindingIndex` は TypeScript の既定引数（Java にはない構文で、
+// オーバーロードを書かずに省略可能な引数を作れる）。`ReadonlySet` は読み取り専用の Set 型で、
+// この関数が呼び出し元の集合を書き換えないことを型で示している。
+// 【補足】「penetrate（貫通）」とは、上位のコンテキストより先に必ず判定される Global の割り当て。
+// 例: Ctrl+D（終了）や Ctrl+Z（一時停止）は contextBindings.ts で penetrate: true になっており、
+// どの画面にいても効く。逆に Ctrl+C や Esc は penetrate: false で、Dialog や Chat が先に処理できる。
 export function resolve(
   key: Key,
   activeContexts: ReadonlySet<KeyboardContextName>,
@@ -117,6 +134,8 @@ export function resolve(
   // 手順2。
   // Global 以外の有効なコンテキストを宣言順の降順に並べる。
   // Global の通常の割り当ては、その本来の優先順位で調べる。
+  // 【補足】sort の比較関数は「b - a」なので降順（宣言順の値が大きい＝後で宣言されたものが先頭）。
+  // `?? 0` は値が undefined/null のときだけ 0 を使う null 合体演算子（Java の Objects.requireNonNullElse に近い）。
   const sortedContexts = Array.from(activeContexts)
     .filter((ctx) => ctx !== 'Global')
     .sort(
@@ -178,6 +197,9 @@ export function resolve(
 // 指定したキーイベントに一致するすべてのコンテキストを優先順に返す。
 // resolve() は宣言順で最も後の一致だけを返すが、こちらは上位のコンテキストで処理されなかったイベントを次のコンテキストにも渡せる。
 // Global の最優先の割り当て、KEYBOARD_CONTEXTS の宣言順の降順、Global の通常の割り当ての順で返す。
+// 【補足】判定の手順は resolve() と同じだが、最初の一致で return せず配列に貯めていく点だけが違う。
+// 1 コンテキストにつき最大 1 件（findMatchingBinding が最初の一致だけを返す）なので、
+// 結果の件数は「一致したコンテキスト数」と同じになる。
 export function resolveAll(
   key: Key,
   activeContexts: ReadonlySet<KeyboardContextName>,
@@ -258,7 +280,7 @@ export function resolveAll(
 // ---------------------------------------------------------------------------
 // Utilities
 // ---------------------------------------------------------------------------
-// 補助関数。
+// 補助関数（ユーティリティ）をまとめる。
 
 /**
  * Create a custom binding index by merging user overrides on top of defaults.
@@ -276,11 +298,16 @@ export function resolveAll(
 // 新しいコンテキスト・キー・アクションの組み合わせを追加でき、同じコンテキストとキーには別のアクションを割り当てられる。
 // 削除を示す null は parseContextBindings で処理し、ここに来る前に該当アクションが除かれる。
 // 解析済みのユーザー設定を受け取り、統合後の索引を返す。
+// 【補足】既定の索引（defaultBindingIndex）は共有されているので直接書き換えず、コピーを作ってから上書きする。
+// 戻り値は resolve()/resolveAll() の bindingIndex 引数に渡して使う想定。
 export function mergeBindingIndex(
   userBindings: ParsedContextBinding[],
 ): Map<KeyboardContextName, ParsedContextBinding[]> {
   // Start with a deep copy of defaults
   // 既定の割り当てを深くコピーしてから処理する。
+  // 【注意: 実装との差異】実際にコピーしているのはコンテキストごとの配列だけ（`[...bindings]` は
+  // 配列の浅いコピー）で、配列内の割り当てオブジェクト自体は既定の索引と共有している。
+  // ただしこの関数は要素の置き換え・追加しかせず要素を変更しないので、既定の索引は汚れない。
   const merged = new Map<KeyboardContextName, ParsedContextBinding[]>();
   for (const [ctx, bindings] of defaultBindingIndex) {
     merged.set(ctx, [...bindings]);
@@ -308,6 +335,7 @@ export function mergeBindingIndex(
     } else {
       // Prepend (user bindings take precedence)
       // ユーザーの割り当てを優先するため、先頭に追加する。
+      // 【補足】findMatchingBinding は配列の先頭から探すので、先頭に置いたものが先に一致する。
       list.unshift(userBinding);
     }
   }

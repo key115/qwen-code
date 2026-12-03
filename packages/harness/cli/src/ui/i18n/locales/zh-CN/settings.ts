@@ -5,6 +5,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: CLI UI の翻訳辞書のうち、設定ダイアログ（/settings）の文言（簡体字中国語）。
+// 主なキーの分類:
+// - settings.<設定パス>.label / .description: 各設定項目の表示名と説明（settingText.ts から参照）
+// - settings.<設定パス>.option.*: 選択肢の表示名（settingText.ts の SETTING_OPTION_KEYS から参照）
+// - settings.scope.*: ユーザー設定／プロジェクト設定のスコープ表示と「上書きされています」等の注記
+// 各キーの意味は英語版 locales/en/settings.ts の同じキーの値を参照（内容は同じで言語だけが違う）。
+// 末尾の `satisfies Record<keyof typeof ...>` により、英語版と同じキーがすべて揃っていることを
+// コンパイル時に検査する（キーの不足・余分があると型エラー）。{name} 形式のプレースホルダー名も
+// 英語版と一致している必要があり、それは catalog.test.ts で検査される。
 import type { enSettings } from '../en/settings.js';
 
 export const zhCNSettings = {

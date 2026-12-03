@@ -22,8 +22,23 @@ import {
   writeSessionArtifactSummarySidecar,
 } from './session-artifact-summary-sidecar.js';
 
+// 【補足】このファイルの役割: ChatRecordingService（chatRecordingService.ts）が
+// アーティファクト（artifact: セッション中に作られたリンクやファイル等の成果物）の
+// イベント／スナップショットをジャーナル（<sessionId>.jsonl）へ記録する際に、
+// 派生キャッシュである「件数サイドカー」（<sessionId>.artifacts.json、
+// session-artifact-summary-sidecar.ts）も正しく更新するかを検証するテスト。
+// サイドカーは packages/cli/src/serve/server/session-list.ts のセッション一覧が
+// ジャーナル全体を読まずに件数を表示するために使う。
+// 検証の柱は 2 つ:
+//   1. 件数の反映（イベントの artifactCount / スナップショットの配列長）
+//   2. 書き込み順序（ジャーナル追記が失敗したらサイドカーを書かない＝正本より先に派生を書かない）
+// モックは使わず、実際の一時ディレクトリ（mkdtempSync）に書き込む結合寄りのテスト。
+
+// 【補足】テスト用の固定セッション ID（UUID 形式）。ファイル名 <SESSION_ID>.jsonl などに使われる。
 const SESSION_ID = '550e8400-e29b-41d4-a716-446655440000';
 
+// 【補足】永続化されたアーティファクト 1 件分のテストデータを作るヘルパー。
+// スナップショットの artifacts 配列に入れ、その長さがサイドカーの件数になる。
 function persistedArtifact(id: string): PersistedSessionArtifact {
   return {
     id,
@@ -40,6 +55,10 @@ function persistedArtifact(id: string): PersistedSessionArtifact {
   };
 }
 
+// 【補足】アーティファクト変更イベントのペイロードを作るヘルパー。
+// artifactCount を省略すると「件数を持たない旧形式（legacy）のイベント」を再現する。
+// `...(cond ? { artifactCount } : {})` は条件付きでプロパティを足す TypeScript/JS の定番イディオムで、
+// undefined を明示的に入れるのではなく「キー自体を持たない」オブジェクトにしている。
 const eventPayload = (
   artifactCount?: number,
 ): SessionArtifactEventRecordPayload => ({
@@ -51,6 +70,7 @@ const eventPayload = (
   ...(artifactCount !== undefined ? { artifactCount } : {}),
 });
 
+// 【補足】スナップショット（その時点のアーティファクト一覧全体）のペイロードを作るヘルパー。
 const snapshotPayload = (
   artifacts: PersistedSessionArtifact[],
 ): SessionArtifactSnapshotRecordPayload => ({
@@ -70,6 +90,10 @@ describe('ChatRecordingService - artifact summary sidecar', () => {
   let sidecarPath: string;
   let service: ChatRecordingService;
 
+  // 【補足】ChatRecordingService が参照する Config のメソッドだけを持つ簡易スタブ。
+  // `as unknown as Config` は「一旦 unknown にしてから任意の型へ」変換する二段キャストで、
+  // Java のような実装クラスを用意せずに必要最小限のメソッドだけでテストできるようにしている
+  // （型安全性はテスト内でのみ緩める）。storage.getProjectDir() が chats ディレクトリの親になる。
   function makeConfig(): Config {
     return {
       getSessionId: () => SESSION_ID,
@@ -89,6 +113,8 @@ describe('ChatRecordingService - artifact summary sidecar', () => {
     } as unknown as Config;
   }
 
+  // 【補足】各テストごとに新しい一時ディレクトリを作り、<root>/.qwen/projects/test-project/chats を用意する。
+  // テスト間でファイルが残らないよう afterEach で丸ごと削除する。
   beforeEach(() => {
     root = mkdtempSync(path.join(tmpdir(), 'qwen-recording-artifacts-'));
     projectDir = path.join(root, '.qwen', 'projects', 'test-project');
@@ -102,6 +128,7 @@ describe('ChatRecordingService - artifact summary sidecar', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  // 【補足】イベントに artifactCount があれば、その値がそのままサイドカーに書かれることを確認する。
   it('refreshes the sidecar from the event payload count', async () => {
     await service.recordSessionArtifactEvent(eventPayload(3));
     expect(readSessionArtifactSummarySidecar(sidecarPath)?.artifactCount).toBe(
@@ -109,6 +136,7 @@ describe('ChatRecordingService - artifact summary sidecar', () => {
     );
   });
 
+  // 【補足】0 件は「件数なし（undefined）」とは別物。全削除後に 0 を書かないと一覧に古い件数が残るため検証する。
   it('writes a zero count when the event reports all artifacts removed', async () => {
     await service.recordSessionArtifactEvent(eventPayload(0));
     expect(readSessionArtifactSummarySidecar(sidecarPath)?.artifactCount).toBe(
@@ -116,6 +144,7 @@ describe('ChatRecordingService - artifact summary sidecar', () => {
     );
   });
 
+  // 【補足】件数を持たない旧形式イベントでは、件数が不明なのでサイドカーを新規作成しない。
   it('does not create a sidecar for legacy events without a count', async () => {
     await service.recordSessionArtifactEvent(eventPayload());
     expect(readSessionArtifactSummarySidecar(sidecarPath)).toBeUndefined();
@@ -135,6 +164,7 @@ describe('ChatRecordingService - artifact summary sidecar', () => {
     );
   });
 
+  // 【補足】スナップショットでは artifacts 配列の要素数（ここでは 2）が件数として書かれる。
   it('refreshes the sidecar from the snapshot artifact list', async () => {
     await service.recordSessionArtifactSnapshot(
       snapshotPayload([persistedArtifact('a'), persistedArtifact('b')]),
@@ -144,6 +174,8 @@ describe('ChatRecordingService - artifact summary sidecar', () => {
     );
   });
 
+  // 【補足】スナップショットで 2 件が書かれた後、後続イベントの件数（1）で上書きされること。
+  // 「最後に記録されたもの」が反映されることを確認する。
   it('lets a later event update the snapshot-seeded count', async () => {
     await service.recordSessionArtifactSnapshot(
       snapshotPayload([persistedArtifact('a'), persistedArtifact('b')]),
@@ -167,6 +199,8 @@ describe('ChatRecordingService - artifact summary sidecar', () => {
     // どちらの順で書き込んでも補助ファイルが作られず、ファイルの不在で順序を確認できないためです。
     // 順序を判別する下のフィクスチャーでは、
     // 補助ファイルのパスには書き込めるようにします。
+    // 【補足】chats ディレクトリを削除し、同名の「通常ファイル」を置く。
+    // これで chats 配下への書き込みはすべて失敗し、record* は reject（例外）になる。
     rmSync(chatsDir, { recursive: true, force: true });
     writeFileSync(chatsDir, 'not a directory');
     await expect(

@@ -11,7 +11,15 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 
+// 【補足】このファイルの役割: セッション作成時に API で指定できる「モデル接続設定」（どの LLM プロバイダーの
+// どのモデルに、どの URL と API キーでつなぐか、サンプリング設定は何か）を検証して保持する不変オブジェクト。
+// - 生成: server の PublicAgentController / WebShellAgentController が SessionModelConfig.parse(request.modelConfig()) を呼ぶ。
+// - 保存: persistence の ManagedSessionModelConfigs が digest() と暗号化した wireValue() を DB に保存し、
+//   Harness へは wireValue() の形で渡す。
+// - API キーを含むので、toString() は中身を出さない（ログへの秘密情報の漏えい防止）。
+// - 不正な値は全て 400 invalid_model_config（どの項目が悪いかは返さない）。
 public final class SessionModelConfig {
+    // 【補足】受け付けるトップレベルのキー、対応プロトコル（API 形式）、generation_config 内で許すサンプリング項目。
     private static final Set<String> FIELDS = Set.of("protocol", "model", "base_url", "api_key", "generation_config");
     private static final Set<String> PROTOCOLS = Set.of("openai", "openai-responses", "anthropic", "gemini");
     private static final Set<String> SAMPLING = Set.of("temperature", "top_p", "top_k", "max_tokens",
@@ -19,6 +27,8 @@ public final class SessionModelConfig {
     private static final RequestDigests DIGESTS = new RequestDigests();
     private final Value value;
 
+    // 【補足】コンストラクタは private。外部からは parse() でしか作れない（検証を必ず通すため）。
+    // 正規化 JSON が 8192 バイトを超える設定は拒否する。
     private SessionModelConfig(Value value) {
         this.value = value;
         if (DIGESTS.byteLength(wireValue()) > 8192) {
@@ -26,6 +36,7 @@ public final class SessionModelConfig {
         }
     }
 
+    // 【補足】record の既定の toString() は全フィールド（API キーを含む）を出力してしまうので、上書きして伏せる。
     private record Value(String protocol, String model, String baseUrl,
             String apiKey, Generation generation) {
         @Override
@@ -34,6 +45,7 @@ public final class SessionModelConfig {
         }
     }
 
+    // 【補足】サンプリング設定。指定されなかった項目は null。wireValue() は null を除いた snake_case のマップを返す。
     private record Generation(Double temperature, Double topP, Integer topK,
             Integer maxTokens, Double presencePenalty, Double frequencyPenalty,
             Integer seed) {
@@ -57,6 +69,13 @@ public final class SessionModelConfig {
         }
     }
 
+    // 【補足】API の JSON を検証して生成する。null（指定なし）なら null を返す。検証の手順:
+    //   1. オブジェクトであり、既知のキーだけを含む
+    //   2. protocol は openai / openai-responses / anthropic / gemini のいずれか
+    //   3. model は 128 文字以内、base_url は http(s) でホストがあり、ユーザー情報・クエリ・フラグメントを含まない
+    //      （URL に認証情報や余計なパラメータを紛れ込ませない）
+    //   4. generation_config の各値は有限の数値で範囲内（temperature 0〜2、top_p 0〜1、penalty -2〜2、
+    //      top_k / max_tokens は 1 以上の整数、seed は int 範囲の整数）
     public static SessionModelConfig parse(JsonNode node) {
         if (node == null) {
             return null;
@@ -134,6 +153,7 @@ public final class SessionModelConfig {
                 apiKey, generation));
     }
 
+    // 【補足】必須の文字列項目を取り出す。空白のみ・UTF-8 で maximumBytes 超過・制御文字を含むものは拒否する。
     private static String text(JsonNode node, String name, int maximumBytes) {
         JsonNode field = node.get(name);
         if (field == null || !field.isTextual() || field.textValue().isBlank()
@@ -148,10 +168,12 @@ public final class SessionModelConfig {
         return value.baseUrl();
     }
 
+    // 【補足】設定内容（API キー含む）の正規化ダイジェスト。同じ設定かどうかの比較に使い、DB にも保存される。
     public String digest() {
         return DIGESTS.digest(wireValue());
     }
 
+    // 【補足】Harness へ渡す（および暗号化して保存する）ときの形式。キーは snake_case、変更不可のマップ。
     public Map<String, Object> wireValue() {
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("protocol", value.protocol());

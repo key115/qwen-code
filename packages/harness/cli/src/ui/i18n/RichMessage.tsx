@@ -34,6 +34,9 @@ export function T({
   const i18n = useI18nService();
   const template = i18n.getTemplate(id);
 
+  // 【補足】getTemplate はプレースホルダーを置換していない生のテンプレートを返す（置換はこの下で行う）。
+  // 同じ名前が slots と values の両方にあれば slots（React 要素）が優先される。
+
   return tokenizeMessage(template).map((token, index) => {
     if (token.kind === 'text') return token.value;
     const slot = slots[token.name];

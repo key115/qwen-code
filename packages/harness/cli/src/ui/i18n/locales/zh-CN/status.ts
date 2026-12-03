@@ -5,6 +5,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: CLI UI の翻訳辞書のうち、入力欄まわりのステータス表示の文言（簡体字中国語）。
+// 主なキーの分類:
+// - status.permission.*: 権限モード名（permissionText.ts から参照）
+// - status.codeMode.* / status.summary.*: コードモードやツール実行のサマリー表示。
+//   末尾 .one / .many は単数形・複数形の出し分け（呼び出し側が件数で選ぶ）
+// - status.hook.* / status.mcp.* / status.toast.* / composer.placeholder.*: フック・MCP 状態、通知、入力欄のプレースホルダー
+// 各キーの意味は英語版 locales/en/status.ts の同じキーの値を参照（内容は同じで言語だけが違う）。
+// 末尾の `satisfies Record<keyof typeof ...>` により、英語版と同じキーがすべて揃っていることを
+// コンパイル時に検査する（キーの不足・余分があると型エラー）。{name} 形式のプレースホルダー名も
+// 英語版と一致している必要があり、それは catalog.test.ts で検査される。
 import type { enStatus } from '../en/status.js';
 
 export const zhCNStatus = {

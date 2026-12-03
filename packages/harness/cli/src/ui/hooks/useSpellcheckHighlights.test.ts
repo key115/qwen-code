@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 入力欄のスペルチェック（useSpellcheckHighlights.ts）のテスト。
+// 入力中のテキストを外部のスペルチェッカー（aspell などの別プロセス）に問い合わせ、綴り誤りの単語に下線（色付き）を付ける。
+// 呼び出し元は components/InputPrompt.tsx。テストは 4 つのまとまりに分かれる:
+//   1. normalizeSpellcheckColor: 設定に書かれた色を Ink の描画が理解できる形式に正規化する（不正値は undefined）。
+//   2. resolveSpellcheckColor: 設定の色が不正ならテーマの色にフォールバックする。
+//   3. splitTextBySpellcheckSpans: 1 行の文字列を「誤り部分」と「それ以外」に切り分ける（折り返し・画像プレースホルダー・絵文字に対応）。
+//   4. useSpellcheckHighlights フック本体: チェッカープロセスの起動タイミング・保持・破棄。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderHook } from '../../test-utils/render.js';
 import type { TextBuffer } from '../components/shared/text-buffer.js';
@@ -21,6 +28,8 @@ import {
   useSpellcheckHighlights,
 } from './useSpellcheckHighlights.js';
 
+// 【補足】色指定の正規化。色名は 'ansi:red' 形式に、16 進は小文字に、rgb()/ansi256() は空白を詰める。
+// ANSI 16 色に無い色名（gray）は 16 進に変換し、範囲外や意味不明な値は undefined（＝使えない）にする。
 describe('normalizeSpellcheckColor', () => {
   it('turns a bare name into the form the renderer paints', () => {
     // `<Text color="red">` renders unstyled; `ansi:red` is the real form.
@@ -57,6 +66,8 @@ describe('normalizeSpellcheckColor', () => {
   });
 });
 
+// 【補足】最終的な下線色の決定: 第 1 引数＝設定の色、第 2 引数＝テーマの色。設定が有効ならそれを、無効ならテーマ色を使う。
+// resetSpellcheckColorWarningForTesting は「不正な色の警告は 1 回だけ出す」ためのフラグをテストごとに戻す関数。
 describe('resolveSpellcheckColor', () => {
   beforeEach(() => {
     resetSpellcheckColorWarningForTesting();
@@ -81,6 +92,9 @@ describe('resolveSpellcheckColor', () => {
   });
 });
 
+// 【補足】引数は (表示する文字列, その文字列が行内で始まる列, 変換後→論理列の対応表, 誤り範囲[開始,終了) の配列)。
+// 入力欄では、長い貼り付けや画像が '[Img]' のような短いプレースホルダーに置き換えて表示されるため、
+// 「画面上の列（変換後）」と「元テキストの列（論理）」がずれる。対応表を使ってそのずれを吸収できるかを検証する。
 describe('splitTextBySpellcheckSpans', () => {
   it('leaves text alone when nothing on the line is misspelled', () => {
     expect(splitTextBySpellcheckSpans('hello there', 0, undefined, [])).toEqual(
@@ -132,6 +146,8 @@ describe('splitTextBySpellcheckSpans', () => {
     ]);
   });
 
+  // 【補足】JavaScript の文字列長は UTF-16 単位なので、絵文字 '🙂' は length 2 になる。
+  // ここでは列をコードポイント単位（絵文字も 1 文字）で数えることを確認する。ずれると下線位置が 1 文字ずれる。
   it('measures in code points, not UTF-16 units', () => {
     expect(
       splitTextBySpellcheckSpans('🙂 helo', 0, undefined, [[2, 6]]),
@@ -145,6 +161,8 @@ describe('splitTextBySpellcheckSpans', () => {
 // --- the hook itself ------------------------------------------------------
 // フック本体のテストです。
 
+// 【補足】以下 3 つはテスト用データのヘルパー。settingsFile / settingsSource は user・project・local・flag の
+// 各スコープの設定ファイルを模したもので、spellcheck 設定は user スコープにだけ入れる。fakeBuffer は入力欄のバッファの最小限の偽物。
 function settingsFile(spellcheck?: Settings['spellcheck']): SettingsFile {
   return {
     path: '/settings.json',
@@ -172,6 +190,7 @@ function fakeBuffer(text: string, cursor: [number, number]): TextBuffer {
   } as unknown as TextBuffer;
 }
 
+// 【補足】子プロセス起動（child_process.spawn）をモックにし、実際に aspell を起動せずに「起動されたか」だけを観測する。
 const spawnFn = vi.hoisted(() => vi.fn());
 
 vi.mock('node:child_process', async (importOriginal) => {
@@ -180,6 +199,7 @@ vi.mock('node:child_process', async (importOriginal) => {
 });
 
 describe('useSpellcheckHighlights', () => {
+  // 【補足】チェッカーはモジュール単位で保持される（セッション全体で 1 プロセス）ため、テストごとにリセットして独立させる。
   beforeEach(() => {
     vi.useFakeTimers();
     spawnFn.mockClear();
@@ -193,6 +213,7 @@ describe('useSpellcheckHighlights', () => {
     vi.useRealTimers();
   });
 
+  // 【補足】設定が無効（既定）なら、下線も出さずプロセスも起動しないことを確認する。
   it('does nothing at all while the setting is off', async () => {
     const { result } = await renderHook(() =>
       useSpellcheckHighlights({
@@ -227,6 +248,7 @@ describe('useSpellcheckHighlights', () => {
     expect(spawnFn).not.toHaveBeenCalled();
   });
 
+  // 【補足】チェッカーからの判定（verdict）が返るまでは下線を出さない。推測で下線を引くとちらつくため。
   it('produces no spans until verdicts come back', async () => {
     const { result } = await renderHook(() =>
       useSpellcheckHighlights({
@@ -239,6 +261,7 @@ describe('useSpellcheckHighlights', () => {
     expect(result.current.spansByLine.size).toBe(0);
   });
 
+  // 【補足】設定した色がそのまま返り値の color に反映されることを確認する。
   it('uses the configured color', async () => {
     const { result } = await renderHook(() =>
       useSpellcheckHighlights({
@@ -251,6 +274,7 @@ describe('useSpellcheckHighlights', () => {
     expect(result.current.color).toBe('ansi256(93)');
   });
 
+  // 【補足】active=false（例: シェルモードなど、文章を書く場所でなくなった）になると、下線も色も消えることを確認する。
   it('goes quiet when the prompt stops being a place for prose', async () => {
     const { result, rerender } = await renderHook(
       ({ active }: { active: boolean }) =>
@@ -267,6 +291,8 @@ describe('useSpellcheckHighlights', () => {
     expect(result.current.color).toBeUndefined();
   });
 
+  // 【補足】入力のたびに即問い合わせず、少し待ってから（デバウンス: debounce）まとめて問い合わせる。
+  // アンマウント時にその待機中の問い合わせを取り消さないと、消えた入力欄のためにチェッカーが動いてしまう。
   it('cancels its pending request on unmount', async () => {
     const { unmount } = await renderHook(() =>
       useSpellcheckHighlights({
@@ -317,6 +343,7 @@ describe('useSpellcheckHighlights', () => {
     remounted.unmount();
   });
 
+  // 【補足】言語（辞書）設定が en_US → en_GB に変わると、チェッカーを新しいものに作り直すことを確認する。
   it('replaces the checker when the dictionary changes', async () => {
     const { rerender } = await renderHook(
       ({ language }: { language: string }) =>
@@ -339,6 +366,7 @@ describe('useSpellcheckHighlights', () => {
     expect(second).not.toBeNull();
   });
 
+  // 【補足】設定を無効にしたらチェッカーを破棄（null）することを確認する。無効化後もプロセスが残り続けるのを防ぐ。
   it('drops the checker when the setting is turned off', async () => {
     const { rerender } = await renderHook(
       ({ enabled }: { enabled: boolean }) =>

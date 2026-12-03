@@ -5,6 +5,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: useWorkflowAgentTranscript フック（useWorkflowAgentTranscript.ts）の単体テスト。
+// ワークフロー（複数のサブエージェントをスクリプトで動かす機能）のパネル（components/WorkflowPanel.tsx）で、
+// 選択したエージェントの会話記録（トランスクリプト: JSONL ファイル）を読み込んで表示するためのフック。
+// 読み込み元は次の優先順で決まり、結果の source に記録される:
+//   1. 'transcriptPath': エージェント自身に記録ファイルのパスがあればそれを読む。
+//   2. 'agentId': パスが無い古い形式のエージェントは、親セッションのトランスクリプトから agentId で探す。
+//   3. 'manifest': agentId も無ければ、ワークフローの manifest.json で index → agentId を引いてから探す。
+//   4. 'none': どれも無い（まだ manifest が書かれていない等）か、読み込みに失敗した。
+// ほかに「キーが変わらなければ再読込しない」「切り替え中に前の記録を見せない」「失敗時はエラー状態」を検証する。
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -22,6 +31,8 @@ import { waitFor } from '../../test-utils/async.js';
 import { useWorkflowAgentTranscript } from './useWorkflowAgentTranscript.js';
 import type { WorkflowAgentView } from '../workflows/workflowPanelSelectors.js';
 
+// 【補足】記録ファイルの実読み込みを避けるため、親トランスクリプトからの検索（readSubagentTranscript）と
+// ファイル指定の読み込みクラス（TranscriptRepository）をモックにする。他の core の機能は本物を使う。
 vi.mock('@qwen-code/core', async () => {
   const actual = await vi.importActual<typeof import('@qwen-code/core')>(
     '@qwen-code/core',
@@ -36,6 +47,7 @@ vi.mock('@qwen-code/core', async () => {
 const mockReadSubagentTranscript = vi.mocked(readSubagentTranscript);
 const mockTranscriptRepository = vi.mocked(TranscriptRepository);
 
+// 【補足】トランスクリプト内の 1 メッセージ（ユーザー発言）のテスト用データを作る。
 function createMessage(text: string): Message {
   return {
     type: 'user',
@@ -48,6 +60,7 @@ function createMessage(text: string): Message {
   };
 }
 
+// 【補足】完了済みワークフロータスクのテスト用データを作る。transcriptDir は manifest.json を置く場所でもある。
 function createTask(projectRoot: string): WorkflowUnifiedTask {
   return {
     id: 'wf-task',
@@ -73,6 +86,7 @@ function createTask(projectRoot: string): WorkflowUnifiedTask {
   };
 }
 
+// 【補足】パネル上のエージェント表示用データ（WorkflowAgentView）を作る。overrides で agentId や transcriptPath を足す。
 function createAgent(
   overrides: Partial<WorkflowAgentView> = {},
 ): WorkflowAgentView {
@@ -86,6 +100,7 @@ function createAgent(
   };
 }
 
+// 【補足】TranscriptRepository を new すると、resolveSession() が指定メッセージを返す偽物が得られるように設定する。
 function mockTranscriptMessages(messages: Message[]): void {
   mockTranscriptRepository.mockImplementation(
     () =>
@@ -101,6 +116,7 @@ describe('useWorkflowAgentTranscript', () => {
     mockTranscriptRepository.mockReset();
   });
 
+  // 【補足】transcriptPath と agentId の両方がある場合、transcriptPath が優先され、agentId での検索は行われないことを確認する。
   it('loads transcriptPath before falling back to agent id', async () => {
     const projectRoot = mkdtempSync(path.join(tmpdir(), 'workflow-hook-'));
     try {
@@ -135,6 +151,9 @@ describe('useWorkflowAgentTranscript', () => {
     }
   });
 
+  // 【補足】transcriptPath が無い古い形式のエージェントは agentId で親トランスクリプトから探す。
+  // その際、worktree 設定やランタイムバインディング（registerSessionRuntimeBinding）で差し替えられた
+  // 「現在有効なセッションのトランスクリプト」（getActiveSessionTranscriptPath()）を使うことを確認する。
   it('loads a legacy agent from the selected parent transcript when its own path is missing', async () => {
     const projectRoot = mkdtempSync(path.join(tmpdir(), 'workflow-hook-'));
     const worktreeCwd = path.join(projectRoot, 'worktree');
@@ -192,6 +211,8 @@ describe('useWorkflowAgentTranscript', () => {
     }
   });
 
+  // 【補足】transcriptPath も agentId も無い場合は、transcriptDir の manifest.json から
+  // エージェントの index（1）に対応する agentId（'manifest-agent'）を引いて読み込むことを確認する。
   it('falls back to the terminal manifest agent index', async () => {
     const projectRoot = mkdtempSync(path.join(tmpdir(), 'workflow-hook-'));
     try {
@@ -239,6 +260,8 @@ describe('useWorkflowAgentTranscript', () => {
     }
   });
 
+  // 【補足】手がかりが何も無い（manifest もまだ無い）場合は、エラーではなく空の 'none' 状態を返すことを確認する。
+  // ワークフロー実行直後は manifest が未作成なのが普通なので、これをエラー表示にしないため。
   it('returns an empty none state when no manifest exists yet', async () => {
     const projectRoot = mkdtempSync(path.join(tmpdir(), 'workflow-hook-'));
     try {
@@ -268,6 +291,9 @@ describe('useWorkflowAgentTranscript', () => {
     }
   });
 
+  // 【補足】進捗更新などで task / agent が新しいオブジェクトになっても、読み込み先（キー）が同じなら
+  // 再読込しない（TranscriptRepository の生成が 1 回のまま）ことを確認する。
+  // ワークフロー実行中は頻繁にオブジェクトが作り直されるため、毎回読み直すとファイル I/O が無駄に増える。
   it('does not reload when task and agent identities change without transcript keys changing', async () => {
     const projectRoot = mkdtempSync(path.join(tmpdir(), 'workflow-hook-'));
     try {
@@ -313,6 +339,9 @@ describe('useWorkflowAgentTranscript', () => {
     }
   });
 
+  // 【補足】別のエージェントに切り替えた直後は、新しい記録の読み込みが終わるまで前のエージェントの記録を見せず、
+  // 空のメッセージ＋ loading=true にすることを確認する（別人の会話を一瞬表示する誤表示を防ぐ）。
+  // 2 回目の読み込みは resolveSecond を呼ぶまで完了しない Promise にして、「読み込み中」の瞬間を観測している。
   it('does not expose the previous transcript while a new source loads', async () => {
     const projectRoot = mkdtempSync(path.join(tmpdir(), 'workflow-hook-'));
     try {
@@ -380,6 +409,7 @@ describe('useWorkflowAgentTranscript', () => {
     }
   });
 
+  // 【補足】記録ファイルの読み込みで例外が出たら、error にメッセージを入れ、messages は空、source は 'none' になることを確認する。
   it('returns an error state when transcriptPath loading fails', async () => {
     const projectRoot = mkdtempSync(path.join(tmpdir(), 'workflow-hook-'));
     try {

@@ -7,6 +7,14 @@
 
 import type { ComponentType } from 'react';
 
+// 【補足】このファイルの役割: 「セッションゲート（session gate）」の型と初期値を定義する。
+// セッションゲートは、TUI を使い始める前に満たすべき条件（製品ごとに異なる確認。
+// 【推測】ログインや同意確認など）を扱うために、製品側が差し込める React コンポーネント。
+// 主な利用箇所: ui/AppContainer.tsx。props.SessionGate があれば INITIAL_SESSION_GATE、
+// なければ OPEN_SESSION_GATE で状態を初期化し、status が 'checking' の間は
+// 設定初期化後の起動処理（runAfterConfigInitializedStartup）を保留する。
+// コンポーネント自体は contexts/SessionGateContext.js 経由で画面に渡される。
+
 /**
  * Where a session gate stands:
  * - `checking`: its first check (or a retry) is still running;
@@ -15,6 +23,8 @@ import type { ComponentType } from 'react';
  */
 // セッション開始条件の状態。
 // checking は初回確認または再試行の途中、awaiting は続行にユーザー操作が必要、ready はセッションを利用できる状態。
+// 【補足】文字列リテラルのユニオン型（union type）。Java の enum に近いが、実体はただの文字列で、
+// この 3 つ以外の値を代入するとコンパイルエラーになる。
 export type SessionGateStatus = 'checking' | 'awaiting' | 'ready';
 
 export interface SessionGateState {
@@ -31,6 +41,7 @@ export interface SessionGateState {
 export interface SessionGateProps {
   /** Reports every change of the gate's state to the CLI. */
   // セッション開始条件の状態が変わるたびに CLI に通知する。
+  // 【補足】AppContainer.tsx では React の setState（setSessionGateState）がそのまま渡される。
   onStateChange(state: SessionGateState): void;
 }
 
@@ -51,6 +62,8 @@ export const OPEN_SESSION_GATE: SessionGateState = {
 
 /** The state a session gate starts from until it reports its own. */
 // 開始条件の確認側から最初の報告が来るまでの初期状態。
+// 【補足】status が 'checking' なので、ゲートが最初の状態を報告するまで起動処理は保留される。
+// visible は false なので、その間は通常の操作領域が表示されたままになる。
 export const INITIAL_SESSION_GATE: SessionGateState = {
   status: 'checking',
   visible: false,

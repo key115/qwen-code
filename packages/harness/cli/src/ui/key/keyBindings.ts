@@ -11,6 +11,15 @@ import { z } from 'zod';
 import { parse as parseIgnoringComments } from 'comment-json';
 import { isNodeError, Storage } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: CLI（ターミナル UI）のキーボードショートカット定義の大元。
+// 1. Command 列挙型 … 「確定」「1 単語左へ」などの操作 ID を列挙する。
+// 2. KeyBinding クラス … 'ctrl+shift+z' のような文字列を解析し、押されたキーと照合する。
+// 3. defaultKeyBindingConfig … Command → 既定キーの対応表（Map）。
+// 4. commandCategories / commandDescriptions … ヘルプ画面などで表示するための分類と説明文。
+// 5. loadCustomKeybindings() … ユーザーの keybindings.json を読み、既定表に上書き・追加・削除する。
+// 主な利用先: ./keyMatchers.ts（照合関数の生成）、./keybindingUtils.ts（表示用の整形）、
+// ./contextBindings.ts（コンテキスト別の新しい割り当て方式）、各 UI コンポーネントの Command 参照。
+
 /**
  * Command enum for all available keyboard shortcuts
  */
@@ -18,9 +27,12 @@ import { isNodeError, Storage } from '@qwen-code/core';
 import type { Key } from '../hooks/useKeypress.js';
 import { SHIFT_TAB_KEY } from '../constants/shortcuts.js';
 
+// 【補足】TypeScript の文字列 enum（Java の enum に近いが、各値が 'basic.confirm' のような文字列そのもの）。
+// この文字列はユーザーの keybindings.json の "command" に書く ID としても使われるので、
+// 値を変えるとユーザー設定との互換性が壊れる。
 export enum Command {
   // Basic Controls
-  // 基本操作
+  // 基本的な操作
   RETURN = 'basic.confirm',
   ESCAPE = 'basic.cancel',
   QUIT = 'basic.quit',
@@ -38,7 +50,7 @@ export enum Command {
   MOVE_WORD_RIGHT = 'cursor.wordRight',
 
   // Editing
-  // 編集
+  // 編集の操作
   KILL_LINE_RIGHT = 'edit.deleteRightAll',
   KILL_LINE_LEFT = 'edit.deleteLeftAll',
   CLEAR_INPUT = 'edit.clear',
@@ -67,7 +79,7 @@ export enum Command {
   ACCEPT_SUGGESTION_REVERSE_SEARCH = 'history.search.accept',
 
   // Navigation
-  // 移動
+  // 一覧やダイアログでの移動
   NAVIGATION_UP = 'nav.up',
   NAVIGATION_DOWN = 'nav.down',
   DIALOG_NAVIGATION_UP = 'nav.dialog.up',
@@ -164,6 +176,8 @@ export enum Command {
  * Data-driven key binding structure for user configuration
  */
 // ユーザーがデータとして設定できるキー割り当ての構造。
+// 【補足】1 つの KeyBinding は「キー名 + 修飾キー（Shift/Alt/Ctrl/Cmd）の組」を表す値オブジェクト。
+// 例: new KeyBinding('ctrl+shift+z') → name='z', ctrl=true, shift=true。
 export class KeyBinding {
   private static readonly VALID_LONG_KEYS = new Set([
     ...Array.from({ length: 35 }, (_, i) => `f${i + 1}`), // Function Keys（ファンクションキー。）
@@ -208,6 +222,12 @@ export class KeyBinding {
   readonly ctrl: boolean;
   readonly cmd: boolean;
 
+  // 【補足】コンストラクターの処理手順:
+  // 1. 先頭の 'ctrl+' / 'shift+' / 'alt+'（'option+'・'opt+' も Alt 扱い）/ 'cmd+'（'meta+' も Cmd 扱い）を
+  //    大文字小文字を区別せず、なくなるまで繰り返し取り除き、対応するフラグを立てる。
+  // 2. 残りがキー名。1 文字か VALID_LONG_KEYS（f1〜f35、矢印キーなど）以外なら例外を投げる。
+  //    この例外は loadCustomKeybindings() 側で捕まえ、エラーメッセージとして集める。
+  // 3. 1 文字のキーが大文字（例: 'A'）なら Shift が押されたものとみなす。
   constructor(pattern: string) {
     let remains = pattern.trim();
     let shift = false;
@@ -269,6 +289,9 @@ export class KeyBinding {
     this.cmd = cmd;
   }
 
+  // 【補足】実際に押されたキー（useKeypress が解析した Key）とこの割り当てが一致するか。
+  // 修飾キーは「押されていない」ことも含めて完全一致を要求する（Ctrl+A の割り当てに Ctrl+Shift+A は一致しない）。
+  // `!!` は undefined を false に変換する定番の書き方（Key 側のフラグが省略可能なため）。
   matches(key: Key): boolean {
     return (
       key.name === this.name &&
@@ -279,6 +302,8 @@ export class KeyBinding {
     );
   }
 
+  // 【補足】割り当て同士の比較。JavaScript の === はオブジェクトの同一性しか見ないため（Java の == と同じ）、
+  // 値として等しいかを判定する equals を用意している。上書き・削除時の重複判定に使う。
   equals(other: KeyBinding): boolean {
     return (
       this.name === other.name &&
@@ -294,7 +319,12 @@ export class KeyBinding {
  * Configuration type mapping commands to their key bindings
  */
 // 各コマンドとそのキー割り当てを対応付ける設定の型。
+// 【補足】1 つのコマンドに複数のキーを割り当てられる（例: HOME は Ctrl+A と Home）。
+// 配列の先頭が「主な割り当て」で、ヘルプなどの表示に使われる（keybindingUtils.ts の formatCommand）。
 export type KeyBindingConfig = Map<Command, readonly KeyBinding[]>;
+
+// 【補足】`as const` を付けると配列が読み取り専用のタプル型（readonly ['ctrl+v', 'cmd+v']）になり、
+// 要素の型も string ではなく具体的なリテラル型として扱われる（Java の不変リストに近い）。
 
 export const DEFAULT_TEXT_PASTE_KEY_PATTERNS = [
   'ctrl+v',
@@ -321,9 +351,12 @@ export function getDefaultTextPasteKeyPatterns(
  */
 // 既定のキー割り当て。
 // 以前コードに直接記述していた動作と一致する。
+// 【補足】同じキーが複数のコマンドに割り当てられている箇所がある（例: Ctrl+C は QUIT と CLEAR_INPUT、
+// Enter は RETURN・SUBMIT など）。どれが優先されるかは、各 UI コンポーネントがどの順に
+// keyMatchers[Command.X](key) を調べるかで決まり、この表自体は優先順位を持たない。
 export const defaultKeyBindingConfig: KeyBindingConfig = new Map([
   // Basic Controls
-  // 基本操作
+  // 基本的な操作
   [Command.RETURN, [new KeyBinding('enter')]],
   [Command.ESCAPE, [new KeyBinding('escape'), new KeyBinding('ctrl+[')]],
   [Command.QUIT, [new KeyBinding('ctrl+c')]],
@@ -355,7 +388,7 @@ export const defaultKeyBindingConfig: KeyBindingConfig = new Map([
   ],
 
   // Editing
-  // 編集
+  // 編集の操作
   [Command.KILL_LINE_RIGHT, [new KeyBinding('ctrl+k')]],
   [Command.KILL_LINE_LEFT, [new KeyBinding('ctrl+u')]],
   [Command.CLEAR_INPUT, [new KeyBinding('ctrl+c')]],
@@ -425,7 +458,7 @@ export const defaultKeyBindingConfig: KeyBindingConfig = new Map([
   [Command.ACCEPT_SUGGESTION_REVERSE_SEARCH, [new KeyBinding('tab')]],
 
   // Navigation
-  // 移動
+  // 一覧やダイアログでの移動
   [Command.NAVIGATION_UP, [new KeyBinding('up')]],
   [Command.NAVIGATION_DOWN, [new KeyBinding('down')]],
   // Navigation shortcuts for dialogs. Only arrow keys — j/k vim-style bindings
@@ -724,9 +757,11 @@ export const commandCategories: readonly CommandCategory[] = [
  * Human-readable descriptions for each command.
  */
 // 各コマンドの動作を人が読んで分かる形で説明する。
+// 【補足】`Readonly<Record<Command, string>>` は「Command のすべての値をキーに持つ読み取り専用オブジェクト」の型。
+// Command を追加したのに説明を書き忘れると型エラーになるため、記入漏れをコンパイル時に検出できる。
 export const commandDescriptions: Readonly<Record<Command, string>> = {
   // Basic Controls
-  // 基本操作
+  // 基本的な操作
   [Command.RETURN]: 'Confirm the current selection or choice.',
   [Command.ESCAPE]: 'Dismiss dialogs or cancel the current focus.',
   [Command.QUIT]:
@@ -745,7 +780,7 @@ export const commandDescriptions: Readonly<Record<Command, string>> = {
   [Command.MOVE_WORD_RIGHT]: 'Move the cursor one word to the right.',
 
   // Editing
-  // 編集
+  // 編集の操作
   [Command.KILL_LINE_RIGHT]: 'Delete from the cursor to the end of the line.',
   [Command.KILL_LINE_LEFT]: 'Delete from the cursor to the start of the line.',
   [Command.CLEAR_INPUT]: 'Clear all text in the input field.',
@@ -775,7 +810,7 @@ export const commandDescriptions: Readonly<Record<Command, string>> = {
     'Accept a suggestion while reverse searching.',
 
   // Navigation
-  // 移動
+  // 一覧やダイアログでの移動
   [Command.NAVIGATION_UP]: 'Move selection up in lists.',
   [Command.NAVIGATION_DOWN]: 'Move selection down in lists.',
   [Command.DIALOG_NAVIGATION_UP]:
@@ -890,6 +925,12 @@ export const commandDescriptions: Readonly<Record<Command, string>> = {
 import { KEYBOARD_CONTEXTS } from '../contexts/KeyboardContextRegistry.js';
 import type { KeyboardContextName } from '../contexts/KeyboardContextRegistry.js';
 
+// 【補足】keybindings.json の検証スキーマ（zod ライブラリ。Java の Bean Validation に近い役割を宣言的に書く）。
+// 期待する JSON の例:
+//   [ { "command": "input.submit", "key": "ctrl+s" },
+//     { "command": "-input.submit", "key": "enter" },            // 先頭の '-' は「この割り当てを削除」
+//     { "command": "input.submit", "key": "ctrl+s", "context": "Chat" } ]  // context 付きは新方式へ
+// command 文字列は transform で { command: Command, negate: boolean } に変換し、未知の ID はエラーにする。
 const keybindingsSchema = z.array(
   z
     .object({
@@ -937,6 +978,10 @@ import type { ContextBindingBlock } from './contextBindings.js';
 // ユーザーの keybindings.json から独自のキー割り当てを読み、既定値と統合する。
 // context がある項目は新しい振り分け用の contextOverrides に集める。
 // context がない項目は従来の2要素の形式で処理する。
+// 【補足】呼び出し元: ./keyMatchers.ts の loadKeyMatchers()（さらに interactiveCli.tsx の起動処理から呼ばれる）。
+// 戻り値の errors は例外として投げずに配列で返すので、設定ファイルに誤りがあっても CLI は起動でき、
+// 呼び出し側でエラーを表示できる。ファイルの読み込みは Node.js の非同期 API（fs/promises）を使うため async 関数になっている。
+// 【補足】comment-json の parse を使うので、keybindings.json には // コメントを書いてもよい。
 export async function loadCustomKeybindings(): Promise<{
   config: KeyBindingConfig;
   contextOverrides: ContextBindingBlock[];
@@ -960,6 +1005,7 @@ export async function loadCustomKeybindings(): Promise<{
     const result = keybindingsSchema.safeParse(parsedJson);
 
     if (result.success) {
+      // 【補足】既定の Map を直接書き換えると全体の既定値が壊れるため、コピーしてから変更する。
       config = new Map(defaultKeyBindingConfig);
       for (const { commandEntry, key, context } of result.data) {
         const { command, negate } = commandEntry;
@@ -1017,6 +1063,8 @@ export async function loadCustomKeybindings(): Promise<{
       );
     }
   } catch (error) {
+    // 【補足】ENOENT は Node.js の「ファイルが存在しない」エラーコード。ユーザーが設定ファイルを作っていないのは
+    // 正常なケースなので、エラーとして報告しない。
     if (isNodeError(error) && error.code === 'ENOENT') {
       // File doesn't exist, use default bindings
       // 設定ファイルが存在しない場合は、既定の割り当てを使う。

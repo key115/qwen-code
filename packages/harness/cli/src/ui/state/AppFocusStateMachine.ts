@@ -40,6 +40,16 @@
 // getActiveContexts() が現在の状態から有効なキーボードコンテキストを一意に決めるため、個々のコンポーネントに判定は要らない。
 // モーダルとダイアログはベースビューに重ね、取り除けば元のビューに戻る。
 // 図のとおり、最上段のオーバーレイ、またはベースビューが実際にフォーカスを持ち、キーボードコンテキストの有効化とカーソルや枠の描画に反映される。
+//
+// 【補足】このファイルの役割: TUI 全体の「いまどの画面がキー入力を受け取るか」を決める状態機械（state machine）。
+// React に依存しない素の TypeScript クラスで、React からは state/AppFocusContext.tsx の
+// AppFocusProvider / useAppFocus / useAppFocusMachine 経由で使う。
+// 主な利用箇所:
+//  - ui/state/AppFocusContext.tsx の useAppFocusContextSync(): subscribe で変更を監視し、
+//    getActiveContexts() の結果を KeyboardContextRegistry に登録・解除する。
+//  - ui/AppContainer.tsx: 全画面表示の有無に合わせて pushFullscreen() / popFullscreen() を呼ぶ。
+// 例: Chat 画面でダイアログを開くと overlayStack が ['Dialog'] になり、有効なコンテキストは
+// {Global, Dialog} となる（Chat のキー操作は止まる）。ダイアログを閉じると {Global, Chat} に戻る。
 
 // ---------------------------------------------------------------------------
 // Focus states
@@ -71,6 +81,11 @@ export type EffectiveFocus = BaseFocus | OverlayFocus;
 // ---------------------------------------------------------------------------
 // 状態遷移を表すイベント。
 
+// 【補足】判別可能なユニオン型（discriminated union）。type プロパティの値で種類を区別し、
+// send() の switch (event.type) で分岐すると、各 case 内で event の型が自動的に絞り込まれる
+// （PUSH_OVERLAY の case では event.overlay が使える）。Java の sealed interface + パターンマッチに近い。
+// 【注意: 実装との差異】下のコメントは「最上段の入れ替え（replace top）」にも触れているが、
+// 実際に定義されているのは全解除の CLEAR_OVERLAYS だけで、入れ替え用のイベントはない。
 export type AppFocusEvent =
   // Base focus transitions
   // 基本のフォーカスの遷移。
@@ -194,6 +209,8 @@ export class AppFocusStateMachine {
 
     // Chat context is active when no blocking overlay is present
     // 入力を遮るオーバーレイがないときは Chat コンテキストが有効。
+    // 【補足】Dialog はチャット入力をふさぐ（blocking）が、Fullscreen はふさがない。
+    // そのため Fullscreen だけが積まれているときは Chat と Fullscreen の両方が有効になる。
     const hasBlockingOverlay = this._overlayStack.includes('Dialog');
 
     if (!hasBlockingOverlay) {
@@ -223,13 +240,19 @@ export class AppFocusStateMachine {
   }
 
   // ── Transitions ──────────────────────────────────────────────────────
-  // 状態遷移。
+  // 状態遷移を行うメソッド群。
 
   /**
    * Send an event to the state machine.
    * Returns the new snapshot.
    */
   // 状態機械にイベントを送り、更新後のスナップショットを返す。
+  // 【補足】処理の流れ:
+  //  1. 変更前のスナップショット（キャッシュ）を prev として控える。
+  //  2. イベントの種類に応じて _baseFocus / _overlayStack を書き換える。
+  //  3. 新しいスナップショットを作り、prev と中身を比較する。
+  //  4. 変化があったときだけキャッシュを差し替えてリスナーに通知する。変化がなければ
+  //     キャッシュ（同じ参照）を返すので、React の不要な再描画が起きない。
   send(event: AppFocusEvent): AppFocusSnapshot {
     const prev = this._cachedSnapshot;
 
@@ -248,6 +271,8 @@ export class AppFocusStateMachine {
       }
 
       case 'POP_OVERLAY': {
+        // 【補足】最上段に限らず、指定した種類のオーバーレイをスタックの途中からでも取り除く。
+        // 積んでいなければ何もしない。
         const idx = this._overlayStack.indexOf(event.overlay);
         if (idx !== -1) {
           this._overlayStack.splice(idx, 1);
@@ -306,6 +331,7 @@ export class AppFocusStateMachine {
   // ── Subscription ──────────────────────────────────────────────────
   // 状態変化の購読。
 
+  // 【補足】リスナーを登録し、登録解除用の関数を返す（React の useEffect のクリーンアップでそのまま使える形）。
   subscribe(listener: FocusChangeListener): () => void {
     this._listeners.add(listener);
     return () => {

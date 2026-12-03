@@ -132,6 +132,9 @@ function compactItem(source: ExternalContextItem): ExternalContextItem {
   return item;
 }
 
+// 【補足】最後に追加した項目を、全体が上限に収まるまで削る。
+// score → updatedAt → title → uri の順に任意フィールドを削除し、それでも超えるなら
+// content を二分探索（binary search）で収まる最大長まで切り詰める。1 文字も入らなければ false。
 function fitNewestItem(items: ExternalContextItem[]): boolean {
   const item = items.at(-1);
   if (!item) return false;
@@ -173,12 +176,14 @@ function envelope(items: readonly ExternalContextItem[]) {
   };
 }
 
+// 【補足】JSON 化し、`<` と `>` を Unicode エスケープに置き換える（タグ風文字列によるプロンプト構造の偽装を防ぐ）。
 function serialize(value: unknown): string {
   return JSON.stringify(value)
     .replaceAll('<', '\\u003c')
     .replaceAll('>', '\\u003e');
 }
 
+// 【補足】コードポイント単位で切り詰める（サロゲートペアを途中で切らないため）。
 function truncate(value: string, maximumCharacters: number): string {
   return Array.from(value).slice(0, maximumCharacters).join('');
 }

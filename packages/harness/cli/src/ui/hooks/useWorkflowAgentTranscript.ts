@@ -17,6 +17,13 @@ import {
 import type { WorkflowAgentView } from '../workflows/workflowPanelSelectors.js';
 import { useConfig } from '../contexts/ConfigContext.js';
 
+// 【補足】このファイルの役割: ワークフロー（複数のエージェントを段階的に動かすスクリプト）の実行パネルで、
+// 選択中のエージェント 1 体の会話記録（transcript）をファイルから読み込んで返すフック。
+// 呼び出し元: ui/components/WorkflowPanel.tsx（エージェント詳細の表示部分）。
+// transcript の場所は情報の揃い具合によって 3 通りの方法で探す（下の loadWorkflowAgentTranscript を参照）。
+
+// 【補足】フックの戻り値。messages: 読み込んだメッセージ、loading: 読み込み中か、error: 失敗時のメッセージ、
+// source: どの方法で見つけたか（transcriptPath / agentId / manifest / none）。
 export interface WorkflowAgentTranscriptState {
   messages: Message[];
   loading: boolean;
@@ -24,11 +31,15 @@ export interface WorkflowAgentTranscriptState {
   source?: 'transcriptPath' | 'agentId' | 'manifest' | 'none';
 }
 
+// 【補足】内部で保持する状態。transcriptKey は「どのエージェントの記録か」を表すキーで、
+// 選択が切り替わった直後に前のエージェントの記録を誤って表示しないための照合に使う。
 interface StoredWorkflowAgentTranscriptState
   extends WorkflowAgentTranscriptState {
   transcriptKey: string;
 }
 
+// 【補足】ワークフローの transcript ディレクトリにある manifest.json の型（必要な部分だけ）。
+// agents 配列に、各エージェントの番号（index）と transcript の場所などが記録されている。
 interface WorkflowManifestAgentIndex {
   index: number;
   transcriptPath?: string;
@@ -51,6 +62,7 @@ export function useWorkflowAgentTranscript(params: {
   const agentIndex = agent?.index;
   const agentId = agent?.agentId;
   const transcriptPath = agent?.transcriptPath;
+  // 【補足】記録の特定に関わる値をすべて ':' でつないだ文字列をキーにする。どれか 1 つでも変われば読み直す。
   const transcriptKey = [
     sessionId,
     sessionTranscriptPath,
@@ -77,6 +89,10 @@ export function useWorkflowAgentTranscript(params: {
       return;
     }
 
+    // 【補足】cancelled フラグは、非同期の読み込み中に選択が変わったりアンマウントされたりした場合に、
+    // 古い読み込み結果で状態を上書きしないためのもの（クリーンアップ関数で true にする）。
+    // Java の Future.cancel() のように処理自体を止めるのではなく、結果を捨てるだけの簡易的な方法。
+    // 同じキーの再読み込みなら表示中のメッセージを残したまま loading だけを true にし、ちらつきを防ぐ。
     let cancelled = false;
     setState((previous) =>
       previous.transcriptKey === transcriptKey
@@ -125,6 +141,8 @@ export function useWorkflowAgentTranscript(params: {
     transcriptPath,
   ]);
 
+  // 【補足】effect が動く前の描画（選択が変わった直後）では state がまだ前のキーのままなので、
+  // キーが一致しなければ空の状態を返す。こうしないと一瞬だけ別エージェントの記録が表示される。
   return state.transcriptKey === transcriptKey
     ? state
     : {
@@ -134,6 +152,11 @@ export function useWorkflowAgentTranscript(params: {
       };
 }
 
+// 【補足】エージェントの transcript を次の優先順で探して読み込む。
+// 1. transcriptPath が分かっていれば、そのファイルを直接読む（source: 'transcriptPath'）。
+// 2. agentId が分かっていれば、現在のセッションのサブエージェント記録から探す（source: 'agentId'）。
+// 3. どちらも無ければ manifest.json からエージェント番号で探し、そこに書かれたパスか agentId で読む（source: 'manifest'）。
+// どれでも見つからなければ空のメッセージを返す（source: 'none'）。
 async function loadWorkflowAgentTranscript(params: {
   sessionId: string;
   sessionTranscriptPath: string;
@@ -190,6 +213,7 @@ async function loadWorkflowAgentTranscript(params: {
   return { messages: [], loading: false, source: 'none' };
 }
 
+// 【補足】manifest.json が存在しなければ（まだ書かれていない等）undefined を返し、それ以外の読み込みエラーは投げ直す。
 async function readManifestAgent(
   transcriptDir: string,
   agentIndex: number,
@@ -206,11 +230,15 @@ async function readManifestAgent(
   return manifest.agents?.find((agent) => agent.index === agentIndex);
 }
 
+// 【補足】transcript ファイル（JSONL 形式の会話記録）を TranscriptRepository で解析してメッセージ配列を返す。
+// [...配列] はコピーを作るスプレッド構文で、読み取り専用の配列を通常の配列として返すため。
 async function readTranscriptPath(filePath: string): Promise<Message[]> {
   const session = await new TranscriptRepository().resolveSession(filePath);
   return [...(session?.messages ?? [])];
 }
 
+// 【補足】Node.js のファイル操作エラーで code が 'ENOENT'（ファイルやディレクトリが存在しない）かを判定する。
+// error は unknown 型なので、オブジェクトであることを確認してから code を読む（型ガードの代わり）。
 function isFileNotFoundError(error: unknown): boolean {
   return (
     typeof error === 'object' &&

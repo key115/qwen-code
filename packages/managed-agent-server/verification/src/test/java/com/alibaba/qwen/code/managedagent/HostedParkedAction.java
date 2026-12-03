@@ -8,7 +8,17 @@ import java.util.Map;
 import static com.alibaba.qwen.code.managedagent.contracts.session.TurnExecutionStore.HARNESS_ACTION_PARKED;
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: 「承認待ち（permission）でパーク（park＝一時退避）されたターン」の DB 上の状態を
+// 読み取り・検証するテスト用ヘルパー。HostedExtensionsIT と HostedPublicWorkspaceIT から使われる。
+// パークとは、ツール実行の承認を待つ間 Harness（エージェント実行プロセス）を解放し、
+// ターンを RUNNING のまま DB に封印（SEALED）しておく仕組み。承認応答が来たら別の Harness で再開できる。
+// record は Java 16+ の不変データクラス（フィールド・コンストラクター・equals 等が自動生成される）。
 record HostedParkedAction(String promptId, String actionId, long writerGeneration) {
+    // 【補足】ma_turn（ターン）・ma_session_head（セッションのジャーナル先頭）・ma_session_record（ACTION 行）を
+    // 結合し、パーク状態の不変条件を確認してから、後の検証に使う ID と writer_generation を返す。
+    // 主な条件: ターンは RUNNING かつ error_code=HARNESS_ACTION_PARKED、ディスパッチ所有者（lease）なし、
+    // ヘッドは SEALED / released、封印時のリビジョンと再試行時刻がターン側と一致、アクションは requested のまま。
+    // 呼び出し側は waitFor() で、この条件が成立するまで繰り返し呼ぶ。
     static HostedParkedAction read(JdbcTemplate jdbc, String tenant, String session, String turn) {
         var rows = jdbc.queryForList("""
                 SELECT t.status, t.prompt_id, t.error_code, t.retry_count, t.retry_after,
@@ -38,6 +48,10 @@ record HostedParkedAction(String promptId, String actionId, long writerGeneratio
                 ((Number) row.get("writer_generation")).longValue());
     }
 
+    // 【補足】API で取得したアクション JSON がパーク時と同じものか確かめ、
+    // POST .../actions/{id}/responses に送る承認応答の本文を作る。
+    // input_revision / policy_revision を返すのは、応答が「見た時点の内容」に対するものだと
+    // サーバーが確認できるようにするため（古い表示への応答を弾く楽観的な整合性チェック）。
     Map<String, Object> response(JsonNode action, String option) {
         assertThat(action.path("id").asText()).isEqualTo(actionId);
         assertThat(action.path("kind").asText()).isEqualTo("permission");
@@ -47,6 +61,10 @@ record HostedParkedAction(String promptId, String actionId, long writerGeneratio
                 "policy_revision", action.path("policy_revision").asText());
     }
 
+    // 【補足】承認応答後、ターンが期待する終状態に落ち着いたことを確認する:
+    // ターンは 1 件だけで同じ prompt_id のまま（新しいターンが作られていない）、アクションは requested 以外に決着、
+    // 公開イベントの終端（turn.completed / failed / cancelled）はちょうど 1 つ、
+    // writer_generation は 1 増えている（再開時に新しい書き手が 1 回だけ所有権を取った証拠）。
     void assertSettled(JdbcTemplate jdbc, String tenant, String session, String turn,
             String status, String terminalEvent) {
         var turns = jdbc.queryForList("""

@@ -12,8 +12,10 @@ import type { ExternalContextItem } from './types.js';
 //   （mcp.ts のツール結果と、auto-recall.ts のフック出力 additionalContext の両方で使う）
 // 検索結果は外部由来で信頼できないため、"untrusted_external_context" というキーと注意書き（notice）で
 // 包み、モデルが「指示」ではなく「参考データ」として扱うよう明示する（プロンプトインジェクション対策）。
-// 下の定数はコンテキストウィンドウ（context window）を圧迫しないための上限。文字数は UTF-16 の
-// コード単位ではなく Unicode のコードポイント単位で数える（Array.from(文字列) で分割）。
+// 下の定数はコンテキストウィンドウ（context window）を圧迫しないための上限。項目ごとの文字数と
+// クエリの文字数は Unicode のコードポイント単位で数える（Array.from(文字列) で分割）。
+// ただし全体の上限（MAX_RENDERED_EXTERNAL_CONTEXT_CHARACTERS）は JSON 文字列の length、
+// つまり UTF-16 のコード単位で比較している（fitsBudget() 参照）。
 export const MAX_EXTERNAL_CONTEXT_ITEMS = 5;
 export const MAX_EXTERNAL_CONTEXT_ITEM_CONTENT_CHARACTERS = 1000;
 export const MAX_RENDERED_EXTERNAL_CONTEXT_CHARACTERS = 4000;

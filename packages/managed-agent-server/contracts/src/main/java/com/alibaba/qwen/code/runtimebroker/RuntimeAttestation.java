@@ -2,7 +2,16 @@ package com.alibaba.qwen.code.runtimebroker;
 
 import com.alibaba.qwen.code.runtimebroker.protocol.ManagedContextProtocol;
 
-/** Private Runtime proof returned before a restored endpoint is used. */
+// 【補足】このファイルの役割: Runtime（ワーカープロセス）が「自分は確かにこの払い出し要求で作られた、
+// このスコープ用の Runtime である」と名乗る証明（attestation）。永続化済みのエンドポイントを
+// 再利用（復元）する前に Runtime から返され、Broker は RuntimeProvisionSeed 等と突き合わせて
+// 取り違え（別テナントの Runtime に接続してしまう等）を防ぐ。
+// - runtimeInstanceId / runtimeIncarnation: Runtime の ID と、その起動ごとの「生まれ変わり」識別子
+//   （同じ ID でもプロセスが再起動すれば incarnation が変わる）
+// - leaseId / epoch: RuntimeLease と同じフェンシング識別子
+// - provisionRequestId: どの払い出し要求で作られたか、storageId: managed context 用のストレージ ID（任意）
+
+/** Private Runtime proof returned before a restored endpoint is used. （復元したエンドポイントを使う前に返される、Runtime 内部向けの証明） */
 public final class RuntimeAttestation {
     private final String runtimeInstanceId;
     private final String runtimeIncarnation;
@@ -12,6 +21,7 @@ public final class RuntimeAttestation {
     private final String provisionRequestId;
     private final String storageId;
 
+    // 【補足】storageId を持たない（managed context でない）場合の補助コンストラクタ。
     public RuntimeAttestation(String runtimeInstanceId,
             String runtimeIncarnation, String leaseId, long epoch,
             RuntimeScope scope, String provisionRequestId) {

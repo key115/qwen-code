@@ -15,6 +15,19 @@ import type {
 } from '../app-contract.js';
 import { analysisRequestText, type SendAnalysis } from './analysis-request.js';
 
+// 【補足】このファイルの役割: 失敗エクスプローラー UI の本体である React コンポーネント ReportApp。
+// app/main.tsx から、検証済みの表示データ（ShowData）と、サーバー問い合わせ関数 query・
+// 分析依頼送信関数 sendAnalysis（ホストが対応していなければ undefined）を props で受け取って描画する。
+// 主な機能:
+// - 失敗/全アサーション/ファイルエラーの一覧（検索・ステータス絞り込み・ページ送り）
+// - 選択した項目の詳細（diagnostics/path/title を分割読み込み）
+// - LLM 生成ビュー（ViewSpec）があればそのセクション構成で表示、無ければ固定レイアウト
+// - 失敗を最大 20 件選んで分析依頼を会話に送る（または依頼文を手動コピー）
+// query が無い（ホスト非対応・切断）場合も、保存済みの最初のページと初期詳細だけで読み取り専用表示できる。
+//
+// 【補足】型エイリアス: Query は main.tsx が作る問い合わせ関数の型。`ListData['collection']` のような
+// インデックスアクセス型で、既存の型から特定プロパティの型だけを取り出している。
+// Filters は一覧の現在の絞り込み条件、DetailPage は詳細の現在のページと「前へ」用の過去 offset 履歴。
 type Query = (query: ReportQuery, signal: AbortSignal) => Promise<QueryData>;
 type Collection = ListData['collection'];
 type Status = ItemHeader['status'];
@@ -46,6 +59,8 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'The query is unavailable.';
 }
 
+// 【補足】React の関数コンポーネント。引数は props を分割代入で受け取っている
+// （Java のクラスベース UI と違い、関数が呼ばれるたびに描画内容を返し、状態は useState フックで保持する）。
 export function ReportApp({
   report,
   query,
@@ -57,6 +72,8 @@ export function ReportApp({
   connectionNotice?: string;
   sendAnalysis?: SendAnalysis;
 }) {
+  // 【補足】生成ビュー（mode: 'generated'）なら view を使い、その中の failure-list / evidence セクションの
+  // 設定（初期フィルター・初期表示する失敗 ID）を初期状態に反映する。
   const { summary } = report;
   const view =
     report.viewResolution.mode === 'generated' ? report.view : undefined;
@@ -69,6 +86,15 @@ export function ReportApp({
   const initialText = listSection?.initialTextFilter ?? '';
   const initialDetail = report.initialDetail;
   const initialFailureId = evidenceSection?.initialFailureId;
+  // 【補足】状態（useState）の一覧:
+  // - filters: 実際に適用中の絞り込み、draftText / draftStatus: フォームに入力中で未適用の値
+  // - page / listOffset / listHistory: 表示中の一覧ページ、その offset、「前へ」用の過去 offset のスタック
+  // - listBusy / listError: 一覧の読み込み中フラグとエラー
+  // - item / field / detailPages: 詳細表示中の項目、選択中フィールド、フィールドごとの取得済みページ
+  // - detailRetry: 詳細取得失敗時に「再試行」で使う引数、detailOpen: 詳細ペインを開いているか
+  // - selectedIds / analysisStatus: 分析依頼用に選択した ID と送信状態
+  // 【補足】useRef は再描画をまたいで値を保持するが、変更しても再描画しない箱（Java のフィールドに近い）。
+  // *Request の ref は「世代番号（generation）+ AbortController」で、古いリクエストの結果を捨てるために使う。
   const [filters, setFilters] = useState<Filters>({
     collection: 'failures',
     text: initialText,
@@ -119,6 +145,9 @@ export function ReportApp({
   const requestText = useRef<HTMLTextAreaElement>(null);
   const wasDetailOpen = useRef(false);
 
+  // 【補足】useEffect(fn, []) はマウント時に 1 回実行され、戻り値の関数がアンマウント時に呼ばれる。
+  // ここではアンマウント時に世代番号を進め、進行中の一覧・詳細・分析依頼をすべて中断する
+  // （画面が消えた後に setState が呼ばれるのを防ぐ）。
   useEffect(() => {
     const list = listRequest.current;
     const detail = detailRequest.current;
@@ -134,6 +163,9 @@ export function ReportApp({
   }, []);
 
   useEffect(() => {
+    // 【補足】query が無くなった（切断・ホスト非対応）ら、進行中の問い合わせを止め、一覧の状態を
+    // 保存済みの最初のページと初期フィルターに戻す（以降はサーバーに問い合わせられないため）。
+    // 生成ビューなら詳細も初期状態（保存済み initialDetail）に戻す。
     if (!query) {
       listRequest.current.generation += 1;
       detailRequest.current.generation += 1;
@@ -163,6 +195,8 @@ export function ReportApp({
   }, [query, report.firstPage, initialText, initialDetail, view]);
 
   useEffect(() => {
+    // 【補足】分析依頼の送信中に sendAnalysis が無くなった（切断など）場合、送信を中断し、
+    // 「受理されたかは不明」と表示する（二重送信を避けるため、会話を確認するよう促す）。
     const current = analysisRequest.current;
     if (!sendAnalysis && current.controller) {
       current.generation += 1;
@@ -176,11 +210,17 @@ export function ReportApp({
   }, [sendAnalysis]);
 
   useEffect(() => {
+    // 【補足】アクセシビリティ: 詳細を開いたら詳細見出しへ、閉じたら一覧見出しへキーボードフォーカスを移す。
     if (detailOpen) detailHeading.current?.focus();
     else if (wasDetailOpen.current) listHeading.current?.focus();
     wasDetailOpen.current = detailOpen;
   }, [detailOpen, item?.itemId]);
 
+  // 【補足】一覧を取得する。「最新のリクエストだけを反映する」ための定番パターン:
+  // 1. 前のリクエストを abort し、世代番号を 1 進めて自分の番号を覚える
+  // 2. 画面状態（フィルター・offset・履歴）を先に更新し、読み込み中表示にする
+  // 3. 応答が返ったとき、世代番号が変わっていれば（後から別のリクエストが来た）結果を捨てる
+  // finally でも世代が同じときだけ busy を解除する。query が無ければ何もしない。
   async function loadList(
     nextFilters: Filters,
     offset: number,
@@ -218,6 +258,10 @@ export function ReportApp({
     }
   }
 
+  // 【補足】詳細（1 項目の 1 フィールドの、offset から始まる断片）を取得する。仕組みは loadList と同じ。
+  // 取得結果はフィールドごとに detailPages に保存するので、フィールドを切り替えて戻っても再取得しない。
+  // useCallback は関数の同一性を保つフック。依存（query）が変わらない限り同じ関数を返すので、
+  // 下の useEffect の依存配列に入れても無限ループにならない。
   const loadDetail = useCallback(
     async (
       itemId: string,
@@ -259,6 +303,8 @@ export function ReportApp({
     [query],
   );
 
+  // 【補足】生成ビューで initialFailureId が指定されたが保存データに initialDetail が無い場合
+  // （結果サイズの都合で省かれた場合など）、接続後に 1 回だけ詳細を取りに行く。
   useEffect(() => {
     if (
       !query ||
@@ -272,6 +318,7 @@ export function ReportApp({
     void loadDetail(initialFailureId, 'diagnostics', 0, []);
   }, [query, initialFailureId, initialDetail, loadDetail]);
 
+  // 【補足】一覧の項目をクリックしたとき: 詳細を開き、別項目なら diagnostics から読み込み直す。
   function openItem(nextItem: ItemHeader) {
     setDetailOpen(true);
     if (item?.itemId === nextItem.itemId) return;
@@ -281,6 +328,7 @@ export function ReportApp({
     void loadDetail(nextItem.itemId, 'diagnostics', 0, []);
   }
 
+  // 【補足】詳細フィールドを切り替える。進行中の詳細取得は破棄し、未取得のフィールドだけ読み込む。
   function changeField(nextField: Field) {
     detailRequest.current.generation += 1;
     detailRequest.current.controller?.abort();
@@ -292,6 +340,8 @@ export function ReportApp({
     }
   }
 
+  // 【補足】一覧の種類（failures/assertions/file-errors）を切り替える。テキストと仮説グループの
+  // failureIds 絞り込みは維持し、ステータスは種類によって有効な値が違うためリセットする。
   function changeCollection(collection: Collection) {
     setDraftText(filters.text);
     setDraftStatus('all');
@@ -306,6 +356,11 @@ export function ReportApp({
     );
   }
 
+  // 【補足】選択した失敗の分析依頼を送る。送信中は二重送信しない。ホスト側で利用者の承認が必要なため、
+  // 送信直後は「ホストで確認してください」と表示する。結果の state:
+  // - accepted: ホストが受理した（分析の完了ではない）
+  // - unconfirmed: エラー・タイムアウト・中断などで受理されたか不明
+  // どの場合も「会話を確認してから再送して」と案内し、重複依頼を避ける。
   async function requestAnalysis() {
     const current = analysisRequest.current;
     if (!sendAnalysis || current.controller || selectedIds.length === 0) return;
@@ -343,6 +398,7 @@ export function ReportApp({
     }
   }
 
+  // 【補足】送信中の依頼を中断する。既にホストへ届いている可能性があるため状態は「不明」とする。
   function cancelAnalysis() {
     const current = analysisRequest.current;
     if (!current.controller) return;
@@ -355,6 +411,9 @@ export function ReportApp({
     });
   }
 
+  // 【補足】ここから描画用の値を計算する。total は選択中の種類の総数（computed の値）、
+  // availableStatuses は種類ごとに選べるステータス（report-query.ts のサーバー側チェックと同じ制約）、
+  // emptyMessage は 0 件時の説明、selectionText は手動コピー用の依頼文。
   const total =
     filters.collection === 'failures'
       ? summary.computed.failures
@@ -383,6 +442,10 @@ export function ReportApp({
       ? analysisRequestText(report.reportId, selectedIds)
       : '';
 
+  // 【補足】以下は画面の部品を JSX 要素として変数に入れたもの（固定ビューと生成ビューで使い回すため）:
+  // - computedCounts: 中身から数え直した件数、statusCounts: ステータス別件数
+  // - reportedCounts: レポートが申告した件数（折りたたみ）、integrityWarnings: 整合性警告
+  // - controls: 種類切り替え・検索フォーム（入力中の値は送信ボタンで初めて適用される）
   const computedCounts = (
     <div className="computed-counts">
       <span className="eyebrow">Computed</span>
@@ -518,6 +581,9 @@ export function ReportApp({
     </>
   );
 
+  // 【補足】一覧の各項目を描画する。チェックボックスは失敗項目のみ選択可能で、最大 20 件。
+  // 生成ビューの failure-list に columns 指定があればその列だけを表示し、無ければ title と path を表示する。
+  // query が無い場合も、既に詳細を表示中の項目のボタンだけは押せる。
   function renderEntries(items: ItemHeader[]) {
     return (
       <ul className="entry-list">
@@ -607,6 +673,9 @@ export function ReportApp({
     );
   }
 
+  // 【補足】一覧ペイン。読み込み中・エラー（再試行ボタン）・最初のページ無し（読み込みボタン）・0 件の
+  // 各状態を表示し、groupBy が 'file' なら itemId の "f<番号>" 部分でファイルごとにまとめて表示する
+  // （Map で順序を保ってグループ化）。下部の Previous/Next は listHistory スタックで前ページへ戻る。
   const listPane = (
     <section
       className="list-pane"
@@ -727,6 +796,10 @@ export function ReportApp({
       </div>
     </section>
   );
+  // 【補足】詳細ペイン。テキストは terminal-safe 化済みのプレーンテキストを <pre> で表示する
+  // （React は文字列を自動エスケープするので、レポート内の HTML が実行されることはない）。
+  // Previous/Next は previousOffsets スタックと nextOffset で断片を行き来する。
+  // 項目未選択時は、生成ビューの initialFailureId があればその読み込みボタンを出す。
   const detailPane = (
     <section
       className="detail-pane"
@@ -893,6 +966,15 @@ export function ReportApp({
     </section>
   );
 
+  // 【補足】全体レイアウト:
+  // 1. ヘッダー: 取り込み元パス・SHA-256 先頭 12 桁・取り込み日時と、出所情報（終了コード等は不明）を常に表示
+  // 2. 固定ビューなら件数サマリー、生成ビューなら警告だけを上部に表示。接続状態や固定ビューへの
+  //    フォールバック理由（reason）も表示する
+  // 3. 生成ビュー: ViewSpec のセクション順に描画（モデルの提案であることを明示）。「All failures」で
+  //    絞り込みを解除でき、仮説グループのボタンでそのグループの failureIds に一覧を絞り込める。
+  //    evidence セクションが無い場合は、failure-list の直後に詳細ペインを出す
+  // 4. 固定ビュー: 検索コントロール + 一覧ペイン + 詳細ペイン
+  // 5. フッター: 選択件数、選択解除・分析依頼・取消ボタンと、手動コピー用の依頼文
   return (
     <main className="explorer" aria-label="Test failure explorer">
       <header className="report-header">

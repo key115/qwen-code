@@ -12,8 +12,16 @@ import { describe, expect, it, vi } from 'vitest';
 import { I18nProvider } from '../../i18n';
 import { SessionRenameEditor } from './SessionRenameEditor';
 
+// 【補足】このファイルの役割: SessionRenameEditor.tsx（サイドバーでセッション名をその場で編集する入力欄）のテスト。
+// 入力のたびに下書き（draft）を親へ通知すること、送信で確定（onCommit）、Escape やフォーカス喪失で
+// 取り消し（onCancel）すること、再マウント後に下書きを復元できることを確認する。
+// 実際の利用箇所は WebShellSidebar.tsx のセッション行。
+
+// 【補足】React に act() を使うテスト環境であることを知らせるフラグ（未設定だと警告が出る）。
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
+// 【補足】エディタを実 DOM（jsdom）に描画するヘルパー。コールバックは未指定なら vi.fn()（呼び出しを記録するモック関数）。
+// 戻り値の unmount で後片付けする。初期表示名は initialName（下書き）があればそれ、なければ label。
 function renderEditor(
   overrides: {
     label?: string;
@@ -57,6 +65,9 @@ function renderEditor(
   };
 }
 
+// 【補足】入力欄への文字入力を模擬するヘルパー。React は input.value への直接代入を検知できないため、
+// HTMLInputElement.prototype の value セッター（setter）を直接呼んでから 'input' イベントを発火させる。
+// こうすると React の onChange が本物のユーザー入力と同じように呼ばれる（React Testing Library の定番手法）。
 function type(input: HTMLInputElement, value: string): void {
   Object.getOwnPropertyDescriptor(
     HTMLInputElement.prototype,
@@ -66,6 +77,7 @@ function type(input: HTMLInputElement, value: string): void {
 }
 
 describe('SessionRenameEditor', () => {
+  // 【補足】入力のたびに onDraftChange が呼ばれるが、確定（onCommit）はフォーム送信まで行われないこと。
   it('records the draft on every edit and commits it on submit', () => {
     const { container, input, onDraftChange, onCommit, unmount } =
       renderEditor();
@@ -75,6 +87,8 @@ describe('SessionRenameEditor', () => {
     expect(input.value).toBe('Renamed session');
     // The draft is recorded outside the editor so a remount can restore it;
     // the rename itself is not committed until submit.
+    // 下書きはエディタの外側に記録され、再マウントされても復元できる。
+    // 名前変更そのものは送信（submit）されるまで確定しない。
     expect(onDraftChange).toHaveBeenCalledWith('Renamed session');
     expect(onCommit).not.toHaveBeenCalled();
 
@@ -89,6 +103,8 @@ describe('SessionRenameEditor', () => {
     unmount();
   });
 
+  // 【補足】一度アンマウントしても、親が保持していた下書きを initialName で渡せば入力途中の値が復元されること。
+  // （例: サイドバーの再描画やリスト並べ替えでエディタが作り直されても、入力内容を失わないため）
   it('restores an in-progress draft after a remount', () => {
     const first = renderEditor({ initialName: 'My unsaved draft' });
     expect(first.input.value).toBe('My unsaved draft');
@@ -99,6 +115,7 @@ describe('SessionRenameEditor', () => {
     second.unmount();
   });
 
+  // 【補足】Escape キーで取り消し（onCancel）され、確定（onCommit）は呼ばれないこと。
   it('cancels on Escape without committing', () => {
     const { input, onCancel, onCommit, unmount } = renderEditor();
 
@@ -112,6 +129,7 @@ describe('SessionRenameEditor', () => {
     unmount();
   });
 
+  // 【補足】入力欄からフォーカスが外れた（focusout）ときも取り消し扱いになること（他所クリックで編集終了）。
   it('cancels when the input loses focus', () => {
     const { input, onCancel, unmount } = renderEditor();
 

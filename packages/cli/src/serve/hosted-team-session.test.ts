@@ -10,6 +10,23 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+// 【補足】このファイルの役割: hosted-team-session.ts の HostedTeamSession（Hosted リードセッションの
+// チーム機能）のテスト。リード（チームを率いる親エージェント）が team_create / team_delete /
+// request_shutdown / task_create / task_update / task_list / team_plan_approval ツールで
+// チーム・メンバー（子エージェント）・タスクボード・計画（plan）承認を操作する。
+// 全テストで実物のマネージドセッション（永続ジャーナル）を使い、主に次を検証する:
+// - 同じツール呼び出し（callKey）の再生（replay）が二重にコミットせず、同じ答えを返すこと（冪等性）
+// - 途中で止まった操作を、後続の呼び出しや再生が正しく完了・回復できること
+// - メンバーの状態（実行中・完了・失敗・停止要求中）に応じた拒否（HostedTeamRefusal）と文言
+// - 機能ゲート（team_plan ドメインの有効/無効）の切り替えに対する安全性
+// 用語: run = 子エージェントの 1 回の実行、継続（continuation）= 完了したメンバーへ追加指示して
+// 起動する次の run。メンバーは run の継続チェーンとして表され、最新の run を head と呼ぶ。
+
+// 【補足】team_plan ドメイン（計画承認機能）の有効/無効を切り替えるためのフラグ。
+// vi.hoisted() で作るのは、vi.mock() のファクトリがファイル先頭へ巻き上げられ（hoist）、
+// 通常の変数宣言より先に実行されるため。モック側は planGate.enabled が true の時だけ
+// team_plan の有効性チェックを素通しし、それ以外は本物の判定に委ねる。
+// これにより「機能ゲートが途中でオフ/オンになった」状況をテストで再現できる。
 const planGate = vi.hoisted(() => ({ enabled: false }));
 vi.mock(
   '@qwen-code/qwen-code-core/managed-runtime/managed-session-records.js',
@@ -56,6 +73,8 @@ import {
   type HostedTeamStore,
 } from './hosted-team-session.js';
 
+// 【補足】各テストで作り直す共有状態。children は子エージェント（メンバー）の実行記録を管理する
+// HostedChildAgentSession、teams はテスト対象。両者は同じ永続ストアを共有する。
 let root: string;
 let session: ManagedSession;
 let children: HostedChildAgentSession;
@@ -105,6 +124,8 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
+// 【補足】子エージェントの run を 1 件受け付ける（admit）ヘルパー。実際には起動せず、
+// 永続記録上で「起動を受け付けた」状態を作るだけ。
 async function launch(childRunId: string): Promise<void> {
   await children.admit({
     childRunId,
@@ -124,6 +145,8 @@ async function launch(childRunId: string): Promise<void> {
   });
 }
 
+// 【補足】run を「起動 → セッションに接続 → 正常完了」まで進めて決着（settle）させるヘルパー。
+// メンバーが仕事を終えた状態を作るのに使う。
 async function settle(childRunId: string): Promise<void> {
   await children.dispatchStarted(childRunId, {
     dispatchId: `dispatch-${childRunId}`,
@@ -136,6 +159,8 @@ async function settle(childRunId: string): Promise<void> {
   });
 }
 
+// 【補足】処理が HostedTeamRefusal（利用者向けの拒否。モデルにツールエラーとして返る）で
+// 失敗することを確認し、その文言を返すヘルパー。想定外の例外型なら expect が失敗する。
 async function refusal(work: Promise<unknown>): Promise<string> {
   const error = await work.then(
     () => undefined,
@@ -149,7 +174,8 @@ async function createTeam(callKey = 'prompt:call-team'): Promise<void> {
   await teams.run('team_create', { team_name: 'Review' }, callKey);
 }
 
-/** A member launched and joined, as the agent tool does it. */
+/** A member launched and joined, as the agent tool does it. （agent ツールと同じ手順で、メンバーを起動しチームに参加させる。） */
+// 【補足】手順: admitMember で名前を確保 → launch で run を受け付け → join で名簿に参加。
 async function addMember(name: string, childRunId = `run-${name}`) {
   const member = teams.admitMember(name);
   await launch(childRunId);
@@ -158,11 +184,16 @@ async function addMember(name: string, childRunId = `run-${name}`) {
   });
 }
 
+// 【補足】指定レコードのリビジョン番号（コミット回数）を返す。二重コミットが無いことの確認に使う。
 function revisions(domain: 'team_state' | 'team_task', recordId: string) {
   return session.authority.extensionRecord(domain, recordId)?.revision;
 }
 
-/** A team_delete stopped after it closed the team, before it deleted it. */
+/** A team_delete stopped after it closed the team, before it deleted it. （チームを closing にした後、deleted にする前で止まった team_delete を再現する。） */
+// 【補足】Object.create(session.authority, {...}) で、元の authority をプロトタイプにした
+// 派生オブジェクトを作り、commitExtensionRecord だけを上書きしている（Java の匿名サブクラスで
+// 1 メソッドだけ override するのに近い）。コマンド ID が ':deleted' で終わるコミットだけ失敗させ、
+// 「ストア障害で削除が途中停止した」状態を作る。
 async function stopDeleteAtClosing(callKey: string): Promise<void> {
   const store = {
     authority: session.authority,
@@ -193,7 +224,11 @@ async function stopDeleteAtClosing(callKey: string): Promise<void> {
   );
 }
 
+// 【補足】計画（plan）承認フローのテスト。plan モード必須のメンバーは作業前に計画を提出
+// （submitPlan）し、リードが team_plan_approval で approve/reject する。決定はメンバーの
+// 継続（次の run）としてメンバーへ届けられる。
 describe('team plans', () => {
+  // 【補足】計画ゲートを有効にし、チームを作って plan モード必須のメンバー alice を参加させる準備。
   async function member() {
     planGate.enabled = true;
     await createTeam();
@@ -206,6 +241,11 @@ describe('team plans', () => {
     });
   }
 
+  // 【補足】メンバーの run が起動前に失敗すると、待機中の計画は取り下げ（withdrawn / cancelled）になる。
+  // その後の承認呼び出しは「取り下げ済み」と答える。ハーネス交代後の回復
+  // （answerCommittedTurnCalls）でも、コミット済みの承認呼び出しにだけ同じ答えを補い、
+  // 無関係な呼び出し（'unrelated'）を自分の記録とみなさないこと。計画ゲートが回復時に
+  // オン/オフどちらでも同じ結果になることも確認する。
   it.each([true, false])(
     'recovers approval withdrawal with plan gate %s',
     async (enabled) => {
@@ -285,6 +325,9 @@ describe('team plans', () => {
     },
   );
 
+  // 【補足】最初の team_delete（ゲートオフ）がチームを closing にして停止し、2 回目の team_delete
+  // （ゲートオン）も止まった場合でも、計画は取り下げられ、2 回目の呼び出しがそれを
+  // コミットしたと認識されること。
   it('recognizes deletion withdrawal after another call closed the team', async () => {
     await member();
     await teams.submitPlan('submit-1', 'run-alice', 'read');
@@ -298,6 +341,13 @@ describe('team plans', () => {
     expect(teams.committedBy('team_delete', 'unrelated')).toBe(false);
   });
 
+  // 【補足】計画フロー全体の正常系:
+  // 1. 提出（リビジョン 1）→ task_list と showPlan で見える
+  // 2. run が実行中の間は決定できない（'run settles' まで待てと拒否）
+  // 3. 完了後に reject → フィードバック付きで継続が起動し、plan モード必須のまま
+  //    （プロンプト内の `<` などは XML エスケープされる）
+  // 4. 再提出して approve → 継続のプロンプトに承認済み計画が入り、plan モードが解除される
+  // 5. planDecisionEvidence は呼び出しキーごとの証拠を返し、同じ提出の再生は同じ答えになる
   it('submits, reads, rejects and approves with call-keyed continuation evidence', async () => {
     await member();
     expect(
@@ -356,6 +406,12 @@ describe('team plans', () => {
     ).toContain('revision 1');
   });
 
+  // 【補足】新しい計画の提出は古い待機中計画を置き換える（supersede: 古い方を cancel）。
+  // その途中（古い計画の cancel をコミットした直後）で中断された場合の回復を 3 パターンで検証:
+  // - cut: 中断のみ → 再提出で置き換えを完了し、リビジョン 2 になる
+  // - settled: 中断の代わりに run が完了 → それでも置き換えは成立する
+  // - newer: 中断後、別の継続 run から新しい計画が出ている → 古い run からの新規提出は拒否、
+  //   中断された提出の再生は「置き換えられた」と答え、新しい計画には手を触れない
   it.each(['cut', 'settled', 'newer'] as const)(
     'recovers partial supersede: %s',
     async (scenario) => {
@@ -434,6 +490,9 @@ describe('team plans', () => {
     },
   );
 
+  // 【補足】計画本文をリソースとして公開（publish）している最中に、メンバーの head が別の run に
+  // 進み新しい計画が出された競合。古い run からの提出は拒否し、新しい計画を巻き添えで
+  // cancel しないこと。publish をフックして割り込ませることで競合を再現している。
   it('refuses a fresh submission whose head changes while publishing without cancelling the newer plan', async () => {
     await member();
     await teams.submitPlan('original', 'run-alice', 'first');
@@ -478,6 +537,9 @@ describe('team plans', () => {
     expect(teams.plan('stale')).toBeUndefined();
   });
 
+  // 【補足】同じ run からの再提出は前の計画を cancel する。完了済みメンバーを request_shutdown で
+  // 止めると待機中の計画も取り下げられる。最初の提出の再生は元のリビジョン 1 を答えるだけで、
+  // 計画を増やさない。
   it('supersedes only from the current run and withdraws on finished-member shutdown', async () => {
     await member();
     await teams.submitPlan('submit-1', 'run-alice', 'first');
@@ -492,6 +554,11 @@ describe('team plans', () => {
     expect(teams.plans()).toHaveLength(2);
   });
 
+  // 【補足】決定の届け方の 2 段階を検証する。
+  // - closing: true（チーム閉鎖中）の呼び出しは、決定をコミットする前の事前確認（preflight）で
+  //   失敗し、計画は waiting のまま。
+  // - sendToChild が本送信だけ拒否する（容量変化など）場合、決定（approved）はコミット済みだが
+  //   継続は起動していない。答えは「alice の継続前に停止した」となり、再生も同じ答えを返す。
   it('preflights closing before settlement and recovers an undelivered decision', async () => {
     await member();
     await teams.submitPlan('submit-1', 'run-alice', 'read');
@@ -537,6 +604,9 @@ describe('team plans', () => {
     expect(children.record('split')).toBeUndefined();
   });
 
+  // 【補足】承認で起動した継続 run が、実際には一度も起動しなかったと証明された
+  // （not_started_proven）ケース。回復後の答えは「継続は起動しなかった、send_message で
+  // 再送を」と案内し、子 run を新たに起動し直さない（child_run レコードが増えない）こと。
   it('recovers a real never-started plan continuation without launching it again', async () => {
     await member();
     await teams.submitPlan('never-started-plan', 'run-alice', 'read');
@@ -574,6 +644,8 @@ describe('team plans', () => {
     );
   });
 
+  // 【補足】事前確認（preflight）の後、本送信の前に別の指示でメンバーの head が進んだ競合。
+  // 古い head 宛ての決定は届けず（継続 'stale' もメッセージも作られない）、決定の記録だけ残す。
   it('does not deliver a stale decision after the head changes following preflight', async () => {
     await member();
     await teams.submitPlan('race-plan', 'run-alice', 'read');
@@ -614,6 +686,10 @@ describe('team plans', () => {
     expect(teams.plan('race-plan')?.decision).toBe('approved');
   });
 
+  // 【補足】計画ゲートがオフでも、過去に提出された待機中計画が request_shutdown / team_delete を
+  // 妨げないこと（機能を止めたせいでチームを片付けられなくなるのを防ぐ）。ゲートオフ中は
+  // 新規提出できず、後でゲートを戻して承認しても、計画は取り下げ済み/チーム非アクティブとして
+  // 扱われ、継続は起動しない。
   it.each(['request_shutdown', 'team_delete'] as const)(
     'allows %s with historical waiting plans while the plan gate is off',
     async (tool) => {
@@ -646,6 +722,9 @@ describe('team plans', () => {
     },
   );
 
+  // 【補足】ゲートオフ中に、待機中計画を持つ完了済みメンバーを止めようとすると、計画を
+  // 取り下げる必要があるが team_plan が無効なので拒否する。その際に副作用（child_run の変更や
+  // コミット記録）を一切残さず、ゲートを戻せば通常どおり承認できること。
   it('refuses gate-off shutdown of a completed member with a waiting plan without effects', async () => {
     await member();
     await teams.submitPlan('historical', 'run-alice', 'read');
@@ -671,6 +750,8 @@ describe('team plans', () => {
     expect(children.record('after-refusal')).toBeDefined();
   });
 
+  // 【補足】停止要求（requestStop）の最中に run が正常完了して競合（ManagedSessionConflictError）
+  // した場合も、上と同じくゲートオフの拒否になり、停止フラグも記録も残さないこと。
   it('refuses gate-off shutdown if normal completion outraces its stop', async () => {
     await member();
     await teams.submitPlan('race-shutdown-plan', 'run-alice', 'read');
@@ -695,6 +776,8 @@ describe('team plans', () => {
     expect(racing.committedBy('request_shutdown', 'race-shutdown')).toBe(false);
   });
 
+  // 【補足】完了済みメンバーへの request_shutdown は run への停止コミットを行わず、計画の取り下げだけを
+  // コミットする。それでも回復後に、その呼び出しが「コミット済み」と認識されること。
   it('recognizes only the shutdown call that durably withdrew a completed member plan', async () => {
     await member();
     await teams.submitPlan('historical', 'run-alice', 'read');
@@ -717,6 +800,8 @@ describe('team plans', () => {
     expect(recovered.committedBy('request_shutdown', 'unrelated')).toBe(false);
   });
 
+  // 【補足】計画本文はエスケープ後のサイズで上限判定し、書き込む前に拒否する
+  // （'<' 7000 個は '&lt;' に膨らんで超過）。フィードバックは 4096 バイト上限。
   it('bounds escaped plans and feedback before writing', async () => {
     await member();
     await expect(
@@ -732,6 +817,8 @@ describe('team plans', () => {
     ).toContain('4096');
   });
 
+  // 【補足】拒否メッセージに「必要バイト数」と「入る残り容量」を正確に示すこと。
+  // 残り容量 +1 バイトは拒否、ちょうど残り容量なら受理される境界値も確認する。
   it('names the escaped plan size and the room left, exact at the bound', async () => {
     await member();
     const sizes = (message: string) => {
@@ -744,6 +831,8 @@ describe('team plans', () => {
     };
     // UTF-8 bytes once escaped: '<' is '&lt;' (4), '界' 3, '😀' 4 and the
     // newline JSON-encodes as '\n' (2) — 13, though only 9 UTF-16 units.
+    // エスケープ後の UTF-8 バイト数: '<' は '&lt;'（4）、'界' は 3、'😀' は 4、改行は JSON で
+    // '\n'（2）になり合計 13 バイト。UTF-16 の単位数では 9 しかない（文字数で数えると過小評価する）。
     const first = sizes(
       await refusal(
         teams.submitPlan('big-1', 'run-alice', '<界😀\n'.repeat(2000)),
@@ -769,7 +858,11 @@ describe('team plans', () => {
   });
 });
 
+// 【補足】チームの作成・削除（ライフサイクル: active → closing → deleted）のテスト。
 describe('team lifecycle', () => {
+  // 【補足】チーム名は従来（Legacy）実装と同じ規則で正規化される（'Code Review!' → 'code-review'）。
+  // チーム ID は作成したツール呼び出しのキー。同時に存在できるアクティブなチームは 1 つだけで、
+  // 正規化後に空になる名前は拒否する。
   it('opens one team named in the Legacy form, keyed by its call', async () => {
     expect(
       await teams.run(
@@ -785,6 +878,7 @@ describe('team lifecycle', () => {
       members: [],
     });
     // The replay of the same call finds its team instead of a second one.
+    // 同じ呼び出しの再生は、2 つ目のチームを作らず、既に作ったチームを見つける。
     expect(
       await teams.run(
         'team_create',
@@ -807,6 +901,8 @@ describe('team lifecycle', () => {
     ).toBe('Team name is required.');
   });
 
+  // 【補足】実行中のメンバーがいる間は削除を拒否し、完了後に削除できること。削除は再生しても
+  // リビジョンが増えず、別の呼び出しには「削除対象なし」。削除後は新しいチームを作れる。
   it('refuses team_delete while a member runs, then closes and deletes', async () => {
     await createTeam();
     await addMember('alice');
@@ -822,9 +918,11 @@ describe('team lifecycle', () => {
     expect(deleted).toMatchObject({ lifecycle: 'deleted' });
     expect(deleted.run.state).toBe('cancelled');
     // Opening, join, closing, deleted.
+    // 作成・参加・closing・deleted の 4 回のコミット。
     expect(revisions('team_state', 'prompt:call-team')).toBe(4);
     expect(teams.openTeam()).toBeUndefined();
     // The replay answers what its call committed; another call finds no team.
+    // 再生は自分の呼び出しがコミットした結果を答え、別の呼び出しは対象のチームを見つけられない。
     expect(await teams.run('team_delete', {}, 'prompt:del-2')).toBe(
       'Team "review" deleted.',
     );
@@ -836,18 +934,22 @@ describe('team lifecycle', () => {
     expect(teams.openTeam()?.name).toBe('next');
   });
 
+  // 【補足】途中で止まった team_delete がチームを closing のまま残した場合: closing 中は新メンバーを
+  // 受け付けず、後の team_delete が削除を完了させる。止まった元の呼び出しの再生も「削除済み」と答える。
   it('finishes a team that a stopped team_delete left closing', async () => {
     await createTeam();
     await stopDeleteAtClosing('prompt:del');
     expect(teams.openTeam()?.lifecycle).toBe('closing');
     expect(teams.admitMember.bind(teams, 'bob')).toThrow(/closing/);
     // A later team_delete finishes it, and that call's replay answers so.
+    // 後の team_delete が削除を完了し、その呼び出しの再生も同じく完了を答える。
     for (let attempt = 0; attempt < 2; attempt++)
       expect(await teams.run('team_delete', {}, 'prompt:del-later')).toBe(
         'Team "review" deleted.',
       );
     expect(revisions('team_state', 'prompt:call-team')).toBe(3);
     // The stopped call's own replay finds the team it closed now deleted.
+    // 止まった呼び出し自身の再生は、自分が closing にしたチームが今は削除済みであることを見つける。
     expect(await teams.run('team_delete', {}, 'prompt:del')).toBe(
       'Team "review" deleted.',
     );
@@ -855,8 +957,12 @@ describe('team lifecycle', () => {
   });
 });
 
+// 【補足】メンバーの受け入れ・参加・検索のテスト。
 describe('members', () => {
   // send_message reads the open-team answer; a result's label reads any team.
+  // send_message は「開いているチーム」での検索結果を使い、結果のラベル付けはどのチームでも参照する。
+  // 【補足】そのため、削除後は hostedOpenTeamChainMember では見つからないが、
+  // hostedTeamMembership では（削除済みチームの）所属として引き続き見つかる。
   it('finds a member among open teams until its team is deleted', async () => {
     await createTeam();
     await addMember('alice');
@@ -864,6 +970,7 @@ describe('members', () => {
     const records = () =>
       session.authority.extensionRecordsInDomain('team_state');
     // H4e-b2: the open-team answer reads the run's chain root.
+    // H4e-b2: 開いているチームでの検索は、その run が属するチェーンの根（最初の run）を見る。
     const openMember = () =>
       hostedOpenTeamChainMember(
         records(),
@@ -884,6 +991,8 @@ describe('members', () => {
     expect(hostedTeamMembership(records(), 'run-bob')).toBeUndefined();
   });
 
+  // 【補足】メンバー名の規則: チームが無ければ拒否、名前は正規化（'Alice Smith' → 'alice-smith'）、
+  // 予約名（Leader）・正規化後に空・65 文字以上・大文字小文字違いの重複を拒否する。
   it('admits a member only into an active team, by a free sanitized name', async () => {
     expect(() => teams.admitMember('alice')).toThrow(/team_create first/);
     await createTeam();
@@ -901,6 +1010,7 @@ describe('members', () => {
     );
   });
 
+  // 【補足】上限 10 人は「同時」ではなくチームの生涯を通した延べ人数。完了済みでも数に入る。
   it('counts members over the team life against the cap of 10', async () => {
     await createTeam();
     for (let index = 0; index < 10; index++) {
@@ -910,6 +1020,8 @@ describe('members', () => {
     expect(() => teams.admitMember('eleventh')).toThrow(/already has 10/);
   });
 
+  // 【補足】join の再呼び出しは冪等（リビジョンは 2 のまま）。参加前に run が終わってしまった
+  // メンバー（bob）は参加せず ended を返し、その名前は再び使えるようになる。
   it('joins once, and a run that ended first never joins', async () => {
     await createTeam();
     await addMember('alice');
@@ -942,7 +1054,11 @@ describe('members', () => {
   });
 });
 
+// 【補足】タスクボード（task_create / task_update / task_list）のテスト。
 describe('the board', () => {
+  // 【補足】タスク番号は削除済みも含めた最大値 + 1（番号の再利用で混乱しないように）。
+  // 作成の再生は新しいタスクを作らない。説明文は別リソースに JSON で保存される。
+  // 存在しない番号・数値でない ID は分かりやすい文言で拒否する。
   it('numbers tasks one past the highest, deleted ones included', async () => {
     await createTeam();
     for (const subject of ['one', 'two', 'three'])
@@ -966,6 +1082,7 @@ describe('the board', () => {
       ),
     ).toBe('Task #4 created: "four"');
     // A replay answers the task it created, not a fifth one.
+    // 再生は 5 つ目を作らず、自分が作ったタスクを答える。
     expect(
       await teams.run(
         'task_create',
@@ -993,6 +1110,12 @@ describe('the board', () => {
     ).toBe('Invalid task ID "three". Task IDs must be positive integers.');
   });
 
+  // 【補足】担当者（owner）の割り当て規則:
+  // - 担当者なしで in_progress にはできない / メンバーでない名前は拒否
+  // - 完了済みメンバー（bob）を未完了タスクの担当にはできず、「既に作業済みなら completed で記録、
+  //   そうでなければ send_message で仕事を渡してから」と次の手を具体的に案内する
+  // - 担当を付けても本人には通知されない（ボードの記録だけ）ことを応答で明示する
+  // - 'leader' はリード自身を表す予約名で、担当にできる
   it('assigns owners among the leader and running members', async () => {
     await createTeam();
     await addMember('alice');
@@ -1056,6 +1179,8 @@ describe('the board', () => {
     ).toBe('Task #1 updated (status: pending).');
   });
 
+  // 【補足】担当者が終了しても、既存の担当は保持される（リードがそのタスクを完了・編集・削除できるように）。
+  // ただし別の未完了ステータスへ動かすのは「新たに担当させる」のと同じなので拒否される。
   it('keeps an ended owner, so the lead completes, edits or deletes its task', async () => {
     await createTeam();
     await addMember('alice');
@@ -1074,6 +1199,8 @@ describe('the board', () => {
     await settle('run-alice');
     // Editing the open task keeps its ended owner; moving it to another
     // open status does not.
+    // 未完了タスクの内容編集では終了済みの担当者をそのまま保持するが、別の未完了ステータスへの
+    // 移動では保持しない（拒否される）。
     expect(
       await teams.run(
         'task_update',
@@ -1111,6 +1238,8 @@ describe('the board', () => {
     ).toBe('Task #2 deleted.');
     // A new owner must be running unless the task stays completed, so
     // the completed task can be handed back to its finished member.
+    // 新しい担当者は実行中でなければならないが、タスクが completed のままなら例外。
+    // そのため完了済みタスクは、作業を終えたメンバーに担当を戻せる。
     await teams.run(
       'task_update',
       { taskId: '1', owner: 'leader' },
@@ -1130,6 +1259,12 @@ describe('the board', () => {
   // member may be recorded on a task the call leaves completed; a member
   // that failed or was cancelled may not, and a new owner of an open task
   // must still be running.
+  //
+  // 日本語
+  // 実地で起きたケース: 一度きりのメンバーが、リードの割り当てが届く前に作業を終えてしまい、
+  // ボードにその名前を記録できなかった。完了済みメンバーは、呼び出しが completed にするタスクの
+  // 担当者としてなら記録できる。失敗またはキャンセルされたメンバーは記録できない（作業していないため）。
+  // 未完了タスクの新しい担当者は、引き続き実行中でなければならない。
   it('records a finished member on the task the call completes', async () => {
     await createTeam();
     await addMember('alice');
@@ -1173,6 +1308,8 @@ describe('the board', () => {
     ).toMatchObject({ status: 'completed', owner: 'alice' });
     // Reopening keeps the owner, so it is checked like a new one: the
     // finished member never lands on open work in two steps.
+    // 再オープンは担当者を保持するので、新しい担当者と同様に検査する。これにより
+    // 「completed で記録 → 再オープン」の 2 手で完了済みメンバーを未完了の仕事に載せる抜け道を塞ぐ。
     for (const status of ['in_progress', 'pending'])
       expect(
         await refusal(
@@ -1186,6 +1323,7 @@ describe('the board', () => {
         'Member "alice" cannot keep task #1 open: it has finished. If it already did this task\'s work, from its launch prompt or a message you sent it, set status "completed" with this owner once its report is in. Otherwise give it the work with send_message to "alice" first, which continues it, and then update the task in the same turn, or set owner "" to unassign it.',
       );
     // Naming the same owner again is still keeping it.
+    // 同じ担当者を改めて指定しても「保持」とみなされ、同じく拒否される。
     expect(
       await refusal(
         teams.run(
@@ -1240,6 +1378,7 @@ describe('the board', () => {
     ).toBe('Task #3 updated (status: completed, owner: alice).');
   });
 
+  // 【補足】何も変わらない更新は成功応答を返すが、新しいリビジョンをコミットしない（無駄な書き込みを避ける）。
   it('commits no revision for an update that changes nothing', async () => {
     await createTeam();
     await teams.run(
@@ -1257,6 +1396,9 @@ describe('the board', () => {
     expect(revisions('team_task', 'prompt:call-team#1')).toBe(1);
   });
 
+  // 【補足】metadata はキー単位でマージし、null を指定したキーは削除する。プロトタイプ汚染
+  // （prototype pollution）につながる __proto__ / constructor / prototype キーは捨てる。
+  // 全キーが消えれば metadataRef は null になり、32KiB を超えると拒否する。
   it('merges metadata by key and deletes a key set to null', async () => {
     await createTeam();
     await teams.run(
@@ -1269,6 +1411,8 @@ describe('the board', () => {
       {
         taskId: '1',
         // Parsed, as tool arguments are, so the unsafe keys are own keys.
+        // ツール引数と同じく JSON.parse で作るので、危険なキーも自身のプロパティ（own key）になる。
+        // 【補足】オブジェクトリテラルで __proto__ を書くとプロトタイプ設定になってしまい、検証にならない。
         metadata: JSON.parse(
           '{"b":null,"c":3,"__proto__":{"x":1},"constructor":1,"prototype":2}',
         ),
@@ -1302,6 +1446,11 @@ describe('the board', () => {
     ).toMatch(/^Task metadata is too large \(\d+ bytes; max 32768\)\.$/);
   });
 
+  // 【補足】依存関係（A が B をブロック）の扱い:
+  // - addBlocks / addBlockedBy のどちらで追加しても、ブロックされる側の blockedBy に 1 回だけ保存する
+  // - 自己参照・存在しないタスク・循環（#2 → #3 → #1 → #2）は拒否
+  // - task_list の「(blocked by ...)」表示は、未完了のブロッカーだけから導出する
+  // - ブロッカーを完了しても、ブロックされていた側のレコードには書き込まない（表示時に導出するため）
   it('stores each dependency once and derives what still blocks', async () => {
     await createTeam();
     for (const subject of ['one', 'two', 'three'])
@@ -1373,6 +1522,7 @@ describe('the board', () => {
       'prompt:done-1',
     );
     // Completing a blocker writes nothing to the task it blocked.
+    // ブロッカーを完了しても、それがブロックしていたタスクには何も書き込まない。
     expect(revisions('team_task', 'prompt:call-team#2')).toBe(
       dependentRevision,
     );
@@ -1388,6 +1538,8 @@ describe('the board', () => {
     );
   });
 
+  // 【補足】1 タスクのブロッカーは最大 64 個。どちらの方向（addBlockedBy / addBlocks）から増やす場合も
+  // 判定し、拒否時はどのタスクも更新しない。既に保存済みの依存を再指定しても二重には数えない。
   it('refuses a dependency that would grow a task past 64 blockers', async () => {
     await createTeam();
     for (let index = 1; index <= 67; index++)
@@ -1409,6 +1561,7 @@ describe('the board', () => {
     ).toBe('Cannot update task #1: task #1 would have more than 64 blockers.');
     // The addBlocks arm grows the other task: refused before task #67
     // itself is revised.
+    // addBlocks 側は相手のタスク（#1）を増やす: #67 自身を更新する前に拒否される。
     expect(
       await refusal(
         teams.run(
@@ -1420,6 +1573,7 @@ describe('the board', () => {
     ).toBe('Cannot update task #67: task #1 would have more than 64 blockers.');
     expect(revisions('team_task', 'prompt:call-team#67')).toBe(1);
     // An edge already stored is not counted twice.
+    // 既に保存済みの依存（辺）は二重に数えない。
     expect(
       await teams.run(
         'task_update',
@@ -1429,6 +1583,9 @@ describe('the board', () => {
     ).toContain('Task #1 updated');
   });
 
+  // 【補足】1 回の task_update が複数レコード（#1 本体、#2 と #3 の blockedBy）に書き込む途中、
+  // 2 回目のコミットで失敗させる。その後の再生で残りだけを完了し、もう一度再生しても
+  // 各リビジョンは増えない（二重追加しない）ことを確認する。
   it('finishes a call stopped part-way on replay without adding twice', async () => {
     await createTeam();
     for (const subject of ['one', 'two', 'three'])
@@ -1459,6 +1616,8 @@ describe('the board', () => {
     );
     // The description is a fresh resource on every computation, so a replay
     // that rebuilt the committed revision would conflict under its command.
+    // 説明文は計算のたびに新しいリソースになるため、再生がコミット済みリビジョンを作り直すと
+    // 同じコマンド ID の下で内容が食い違い競合になる。（つまり再生はコミット済み部分を作り直さず飛ばす必要がある）
     const call = {
       taskId: '1',
       subject: 'first',
@@ -1483,6 +1642,9 @@ describe('the board', () => {
     ).toEqual(['prompt:call-team#1']);
   });
 
+  // 【補足】task_list の出力形式: タスク一覧の後に名簿（roster）を出す。仕事を受けられるメンバー
+  // （実行中・継続可能な完了済み）はタスク ID を、失敗/キャンセルされたメンバーは停止理由を表示する。
+  // status / owner でのフィルタ（owner は名前を正規化して比較）と、正規化後に空の owner の拒否も検証する。
   it('lists the board with filters and the roster with run states, stop reasons and reachable task ids', async () => {
     await createTeam();
     await addMember('alice');
@@ -1520,10 +1682,14 @@ describe('the board', () => {
         '--- Team "review" members ---',
         // A member that can still take work, running or continuable,
         // shows its chain head's task id (H4e-b2 decision 2).
+        // まだ仕事を受けられるメンバー（実行中または継続可能）は、チェーン先頭のタスク ID を表示する
+        // （H4e-b2 の決定 2）。
         `alice: running — ${children.taskIdOf('run-alice')}`,
         `bob: completed — ${children.taskIdOf('run-bob')}`,
         // A failed run says why; a member the host never started reads
         // differently from one that failed its work.
+        // 失敗した run は理由を表示する。ホストが一度も起動しなかったメンバーは、
+        // 作業に失敗したメンバーとは異なる表示になる。
         'carol: failed (creation_failed)',
         'dave: cancelled (stop_requested)',
       ].join('\n'),
@@ -1541,6 +1707,10 @@ describe('the board', () => {
 
   // A well-formed number with no task is a refusal, never a crash:
   // existence is proved before the ownership probe reads the task.
+  // 形式は正しいが存在しないタスク番号は、クラッシュではなく拒否として扱う:
+  // 所有権の確認でタスクを読む前に、存在を確かめている。
+  // 【補足】memberTaskUpdate はメンバー（子エージェント）自身による task_update。
+  // メンバーは自分が担当するか担当者なしのタスクにだけ書き込める。
   it('refuses a well-formed addBlocks target that does not exist instead of crashing', async () => {
     await createTeam();
     await addMember('alice');
@@ -1563,6 +1733,12 @@ describe('the board', () => {
   // against the board as it stands now: the leader legally made task 2
   // block task 1 after the subject place committed, so the replayed
   // edge would close a cycle — it rides the receipt, never the fault.
+  //
+  // 日本語
+  // 一部だけコミットされた task_update は、残りの書き込み位置（place）を「現在のボード」に対して
+  // 再生する。subject の位置がコミットされた後、リードが正当に「タスク 2 がタスク 1 をブロック」と
+  // したため、再生される辺は循環を作ってしまう。これは例外（fault）にはせず、応答（receipt）に
+  // 「Not committed」として載せる。
   it('replays the remaining addBlocks places against the board as it stands now', async () => {
     await createTeam();
     await addMember('alice');
@@ -1577,6 +1753,7 @@ describe('the board', () => {
       'prompt:t2',
     );
     // The original call committed only the subject place.
+    // 元の呼び出しは subject の位置だけをコミットした（同じ commandId で subject だけ渡して再現）。
     await teams.memberTaskUpdate('alice', 'cmd_board', {
       taskId: '1',
       subject: 'renamed',
@@ -1603,6 +1780,8 @@ describe('the board', () => {
   // The blocker-count limit follows the same replay rule: the remaining
   // place is validated against the current board, so a crowded target
   // gets its Not-committed entry instead of a fault escaping execute.
+  // ブロッカー数の上限も同じ再生規則に従う: 残りの位置は現在のボードで検証されるので、
+  // 満杯の対象には、実行から例外が漏れる代わりに「Not committed」の項目が付く。
   it('replays a remaining addBlocks place by its blocker cap against the current board', async () => {
     await createTeam();
     await addMember('alice');
@@ -1617,11 +1796,13 @@ describe('the board', () => {
       'prompt:t2',
     );
     // The original call committed only the subject place.
+    // 元の呼び出しは subject の位置だけをコミットした。
     await teams.memberTaskUpdate('alice', 'cmd_cap', {
       taskId: '1',
       subject: 'renamed',
     });
     // The leader filled task 2 with the maximum since: 64 blockers.
+    // その後リードがタスク 2 のブロッカーを上限の 64 個まで埋めた。
     const blockers: string[] = [];
     for (let index = 0; index < 64; index += 1) {
       const number = index + 3;
@@ -1651,6 +1832,7 @@ describe('the board', () => {
     expect(two.blockedBy).toHaveLength(64);
   });
 
+  // 【補足】アクティブなチームが無ければ task_create / task_list は拒否する。
   it('opens new tasks only in an active team', async () => {
     expect(
       await refusal(
@@ -1663,7 +1845,11 @@ describe('the board', () => {
   });
 });
 
+// 【補足】ツール引数の形式検証（hostedTeamArgumentError）。モデルが送る引数は信用できないため、
+// 実行前に各ツールの引数を検査し、最初に見つけた不正な引数を名指しした文言を返す（正常なら undefined）。
 describe('argument shapes', () => {
+  // 【補足】未対応の引数・改行入り/長すぎる subject・長すぎる description・配列の metadata・
+  // 不正な status・配列でない addBlocks・文字列でない taskId などを検出する。
   it('names the first malformed argument of each tool', () => {
     expect(hostedTeamArgumentError('team_create', { team_name: 'a' })).toBe(
       undefined,
@@ -1706,6 +1892,8 @@ describe('argument shapes', () => {
   });
 });
 
+// 【補足】セッションを閉じて開き直しても（プロセス再起動相当）、チーム・名簿・タスクボードが
+// 永続ジャーナルから再構築され、同じ内容が読めること。状態をメモリだけに持っていないことの確認。
 it('rebuilds the team and its board from a reopened journal', async () => {
   await createTeam();
   await addMember('alice');
@@ -1731,6 +1919,8 @@ it('rebuilds the team and its board from a reopened journal', async () => {
     sessionKey,
     // The replaced session's funnel from beforeEach is closed with it, so
     // this one is rebuilt beside the reopened funnel, as the loader does.
+    // beforeEach で作った子エージェント用ファネルは閉じたセッションと一緒に閉じられているので、
+    // 実際のローダーと同じく、開き直したセッションに対して作り直す。
     new HostedChildAgentSession(
       { authority: session.authority, resources: session.resources },
       sessionKey,
@@ -1748,7 +1938,13 @@ it('rebuilds the team and its board from a reopened journal', async () => {
 // H4e-b3a (decision 10): the lead stops a member with request_shutdown,
 // committing the same stop an H4f cancel commits on the member's head, and
 // team_delete's refusal points here until the stop settles.
+//
+// 日本語
+// H4e-b3a（決定 10）: リードは request_shutdown でメンバーを停止させる。その際、H4f の
+// キャンセル（ユーザーによる中止）がメンバーの head に対してコミットするのと同じ停止をコミットする。
+// 停止が決着するまで、team_delete の拒否メッセージはこのツールを案内する。
 describe('request_shutdown (H4e-b3a)', () => {
+  // 【補足】引数 to が必須で、未知の引数は拒否されること。
   it('validates its argument in the batch', () => {
     expect(hostedTeamArgumentError('request_shutdown', {})).toBe(
       'to must be a string.',
@@ -1758,6 +1954,7 @@ describe('request_shutdown (H4e-b3a)', () => {
     ).toBe('Hosted request_shutdown received unsupported argument "kind".');
   });
 
+  // 【補足】チームなし・正規化後に空になる名前・メンバーでない名前を、それぞれの文言で拒否する。
   it('refuses no team, an empty name and a stranger', async () => {
     expect(
       await refusal(teams.run('request_shutdown', { to: 'alice' }, 'p:s')),
@@ -1773,6 +1970,8 @@ describe('request_shutdown (H4e-b3a)', () => {
     ).toBe('"bob" is not a member of team "review".');
   });
 
+  // 【補足】実行中メンバーへの停止要求はコミットされ（stopRequested = true）、再生では
+  // 「既に停止中」と答える。停止が決着するまで team_delete は拒否され、決着後に削除できる。
   it('commits the H4f stop on a running head, then reads it on replay', async () => {
     await createTeam();
     await addMember('alice');
@@ -1784,12 +1983,16 @@ describe('request_shutdown (H4e-b3a)', () => {
     expect(teams.committedBy('request_shutdown', 'p:stop')).toBe(true);
     // The stop evidence keys on the call, not the member: a call key that
     // never ran has committed nothing.
+    // 停止の証拠はメンバーではなく呼び出しをキーにする: 一度も実行されていない呼び出しキーは
+    // 何もコミットしていない。
     expect(teams.committedBy('request_shutdown', 'p:other')).toBe(false);
     // A re-driven call answers its committed stop from the records.
+    // 再実行された呼び出しは、コミット済みの停止を記録から読んで答える。
     expect(await teams.run('request_shutdown', { to: 'alice' }, 'p:stop')).toBe(
       'alice is already being stopped. Delete the team once task_list shows it ended.',
     );
     // team_delete still waits for the stop to settle.
+    // team_delete は引き続き停止の決着を待つ（拒否される）。
     expect(await refusal(teams.run('team_delete', {}, 'p:del'))).toContain(
       'still has running members',
     );
@@ -1799,6 +2002,8 @@ describe('request_shutdown (H4e-b3a)', () => {
     );
   });
 
+  // 【補足】まだ起動（attach）していない継続 run が停止要求を受けている場合、その継続は起動せずに
+  // 終わる可能性があり、その時メンバーは前の run に戻る。「終了した」と早合点しないよう案内する。
   it('says a continuation stopped before it attached may end without starting', async () => {
     await createTeam();
     await addMember('alice');
@@ -1817,6 +2022,7 @@ describe('request_shutdown (H4e-b3a)', () => {
     );
   });
 
+  // 【補足】完了済みメンバーは仕事を送らない限り動かないので、停止は不要。run には触れずその旨を答える。
   it('leaves a finished head untouched and says so', async () => {
     await createTeam();
     await addMember('alice');
@@ -1827,6 +2033,7 @@ describe('request_shutdown (H4e-b3a)', () => {
     expect(children.record('run-alice')!.stopRequested).toBe(false);
   });
 
+  // 【補足】停止要求後に（停止ではなく）正常完了した場合の文言。
   it('names a head that completed after a stop was requested', async () => {
     await createTeam();
     await addMember('alice');
@@ -1837,6 +2044,7 @@ describe('request_shutdown (H4e-b3a)', () => {
     );
   });
 
+  // 【補足】既に失敗で終わったメンバーには「止めるものはない」と答える。
   it('names an ended member', async () => {
     await createTeam();
     await addMember('alice');
@@ -1850,10 +2058,13 @@ describe('request_shutdown (H4e-b3a)', () => {
     );
   });
 
+  // 【補足】ユーザーのキャンセル（H4f）による停止を、この request_shutdown 呼び出しの成果として
+  // 誤って記録しないこと（committedBy は false のまま）。
   it('does not credit a user cancel to a call that never ran', async () => {
     await createTeam();
     await addMember('alice');
     // The H4f user cancel commits its stop under the revision-shaped id.
+    // H4f のユーザーキャンセルは、リビジョン形式の ID の下で停止をコミットする（呼び出しキーではない）。
     await children.requestStop('run-alice');
     expect(teams.committedBy('request_shutdown', 'p:new')).toBe(false);
     expect(await teams.run('request_shutdown', { to: 'alice' }, 'p:new')).toBe(
@@ -1862,6 +2073,8 @@ describe('request_shutdown (H4e-b3a)', () => {
     expect(teams.committedBy('request_shutdown', 'p:new')).toBe(false);
   });
 
+  // 【補足】停止した継続が起動せずに終わり、head が前の run に戻った後でも、呼び出しキー付きの
+  // 停止証拠により、その request_shutdown 呼び出しがコミットしたと認識されること。
   it('reads its keyed stop after the stopped continuation fell back', async () => {
     await createTeam();
     await addMember('alice');
@@ -1879,10 +2092,14 @@ describe('request_shutdown (H4e-b3a)', () => {
     );
     // The stopped continuation never starts and the head falls back, yet
     // the keyed stop evidence still credits the call that requested it.
+    // 停止した継続は起動せず head は前の run に戻るが、キー付きの停止証拠は依然として
+    // それを要求した呼び出しの成果として扱う。
     await children.settleCancelled('shut:more', { started: false });
     expect(teams.committedBy('request_shutdown', 'p:stop')).toBe(true);
   });
 
+  // 【補足】停止要求のコミットより先に run の決着（完了）がリビジョンを進めて競合した場合、
+  // 「完了済みなので停止不要」と答え、この呼び出しは何もコミットしていない扱いになること。
   it('answers the settled head when its settlement outraced the stop', async () => {
     await createTeam();
     await addMember('alice');
@@ -1892,6 +2109,7 @@ describe('request_shutdown (H4e-b3a)', () => {
       {
         requestStop: async (childRunId) => {
           // The settlement beat the stop commit to the head's revision.
+          // 決着の方が停止のコミットより先に head のリビジョンを更新した。
           await settle(childRunId);
           throw new ManagedSessionConflictError('the revision raced');
         },
@@ -1905,6 +2123,8 @@ describe('request_shutdown (H4e-b3a)', () => {
     expect(racing.committedBy('request_shutdown', 'p:stop')).toBe(false);
   });
 
+  // 【補足】子エージェント用ファネル（第 3 引数）を持たない HostedTeamSession からは停止を実行できない
+  // ため、明示的に拒否すること。
   it('refuses a stop on a lane that carries no child funnel', async () => {
     await createTeam();
     await addMember('alice');
@@ -1922,8 +2142,15 @@ describe('request_shutdown (H4e-b3a)', () => {
 
 // H4e-b2 decision 2: a member is its continuation chain; the roster names
 // the chain's first run and the member reads as its head.
+// H4e-b2 の決定 2: メンバーとはその継続チェーンのこと。名簿にはチェーン最初の run を記録し、
+// メンバーの状態はチェーン先頭（head）の run から読む。
+// 【補足】このグループでは、teams.run() の第 4 引数に「現在のターン（Turn）の呼び出しキー接頭辞」
+// （例: 'turn-1:'）を渡している。同じターン内で send_message により仕事を渡したかどうかで、
+// 完了済みメンバーを担当者にできるかの判定や応答文言が変わる。
 describe('members through their continuation chains', () => {
-  /** A send that continues or messages a member's chain, keyed by a call. */
+  /** A send that continues or messages a member's chain, keyed by a call. （呼び出しキーをキーにして、メンバーのチェーンへ継続を起動する、またはメッセージを送る send。） */
+  // 【補足】対象が完了済みなら継続（continuation）を、実行中ならメッセージ（message）を送る
+  // sendToChild の薄いラッパー。callKey から継続 run ID とメッセージ ID を作る。
   function sendTo(childRunId: string, text: string, callKey: string) {
     return children.sendToChild({
       taskId: children.taskIdOf(childRunId),
@@ -1935,11 +2162,16 @@ describe('members through their continuation chains', () => {
     });
   }
 
+  // 【補足】task_list の名簿部分から、指定メンバーの 1 行を取り出すヘルパー。
   async function line(name: string): Promise<string> {
     const listing = await teams.run('task_list', {}, 'turn:list');
     return listing.split('\n').find((each) => each.startsWith(`${name}: `))!;
   }
 
+  // 【補足】継続を送るとメンバーの head はその継続 run に移る（実行中として表示され、team_delete も拒否）。
+  // 次の継続が起動しないまま失敗すると head は直前の run に戻り、名簿には「最新の継続は起動せず、
+  // 運んでいた仕事とメッセージ 1 件は届かなかった」と表示する。その状態で担当にしようとすると、
+  // 同じターン内であっても「まず仕事を送り直せ」と拒否する。
   it('reads a member from its chain head, through a continuation that never started', async () => {
     await createTeam();
     await addMember('alice');
@@ -1956,6 +2188,7 @@ describe('members through their continuation chains', () => {
     ).toContain('still has running members: alice');
     await settle('turn-1:c1');
     // The next continuation is committed and messaged, then never starts.
+    // 次の継続がコミットされ、そこへメッセージも送られるが、結局起動しない。
     await sendTo('run-alice', 'and the docs', 'turn-2:c2');
     expect(
       await sendTo('turn-2:c2', 'also the changelog', 'turn-2:m1'),
@@ -1976,6 +2209,8 @@ describe('members through their continuation chains', () => {
     );
     // The work the never-started continuation carried did not arrive, so
     // the refusal has no branch that skips the send — even in its Turn.
+    // 起動しなかった継続が運んでいた仕事は届いていないので、拒否文には send を省略してよい
+    // 分岐がない。その継続を送ったターンの中であっても同じ。
     expect(
       await refusal(
         teams.run(
@@ -1990,6 +2225,9 @@ describe('members through their continuation chains', () => {
     );
   });
 
+  // 【補足】停止要求中のメンバーは名簿に「(stopping)」と出て、未完了タスクの担当にも、
+  // （まだ run を完了していないので）完了タスクの担当にもできない。停止要求後に完了した場合は
+  // 継続できないので未完了の担当にはできないが、作業済みとして completed の担当にはできる。
   it('shows stop requests and keeps a stopped member off open work', async () => {
     await createTeam();
     await addMember('bob');
@@ -2044,6 +2282,9 @@ describe('members through their continuation chains', () => {
     ).toBe('Task #1 updated (status: completed, owner: bob).');
   });
 
+  // 【補足】このターンで継続またはメッセージで仕事を渡した完了済みメンバーは、未完了タスクの担当に
+  // できる（応答には「このターンで仕事を渡したが、このタスクでなければ send_message で渡せ」と添える）。
+  // メッセージは実際に引き渡されて受理されたものだけを数える。後のターンでは仕事を渡していないので拒否。
   it('records a member that this Turn gave work, by a continuation or a message', async () => {
     await createTeam();
     await addMember('alice');
@@ -2057,6 +2298,7 @@ describe('members through their continuation chains', () => {
       );
     // A continuation from turn-1 gave alice work: it is recorded whether
     // the continuation still runs or has completed since.
+    // turn-1 の継続が alice に仕事を渡した: その継続が実行中でも、既に完了していても記録できる。
     await sendTo('run-alice', 'fix #1', 'turn-1:c1');
     await settle('turn-1:c1');
     expect(
@@ -2071,6 +2313,7 @@ describe('members through their continuation chains', () => {
     );
     // A message from turn-1 to running bob, handed over and read: bob is
     // recorded after it completed.
+    // turn-1 から実行中の bob へのメッセージが引き渡され、読まれた: bob は完了後でも記録できる。
     const messages = new HostedSessionMessageSession(
       { authority: session.authority, resources: session.resources },
       sessionKey,
@@ -2103,6 +2346,8 @@ describe('members through their continuation chains', () => {
     ).toContain('Task #2 updated (status: in_progress, owner: bob).');
     // A later Turn gave neither any work: one conditional refusal, which
     // never claims which task a past send carried.
+    // 後のターンではどちらにも仕事を渡していない: 条件付きの拒否を 1 つ返すだけで、
+    // 過去の送信がどのタスクを運んだかについては断定しない。
     await teams.run(
       'task_update',
       { taskId: '2', status: 'pending', owner: '' },
@@ -2123,6 +2368,8 @@ describe('members through their continuation chains', () => {
     );
   });
 
+  // 【補足】このターンで仕事を渡していても、その継続に停止要求が出ていれば担当にできない。
+  // 起動前・起動後・停止要求後の完了、の各段階で文言が変わることを確認する。
   it('keeps a stopped member off open work even after this Turn gave it work', async () => {
     await createTeam();
     await addMember('alice');
@@ -2146,6 +2393,8 @@ describe('members through their continuation chains', () => {
     ).toBe(
       // Stopped before it attached, the continuation may still end without
       // starting, which hands alice back to her first run.
+      // 起動（attach）前に停止されたので、継続は起動せずに終わるかもしれず、その場合 alice は
+      // 最初の run に戻る（= また仕事を受けられる）。
       'Member "alice" is being stopped before its latest continuation started. If that continuation ends without starting, the member can take work again: check task_list once it settles.',
     );
     await children.dispatchStarted('turn-1:c1', {
@@ -2181,6 +2430,8 @@ describe('members through their continuation chains', () => {
     ).toContain('completed after a stop was requested');
   });
 
+  // 【補足】担当者を変えずに（restate）更新した場合、担当者の再検査はしないが、継続が起動前に
+  // 停止中であることを応答で知らせ、決着後に task_list を確認するよう促す。
   it('reports a restated owner whose continuation is settling', async () => {
     await createTeam();
     await addMember('alice');
@@ -2215,6 +2466,9 @@ describe('members through their continuation chains', () => {
     );
   });
 
+  // 【補足】コミットを Promise で一時停止させ、その間に担当者の run を失敗させる競合を作る。
+  // 応答文はコミット前ではなくコミット後の最新状態（失敗済み）を反映すること。
+  // entered/release は手動で解決する Promise（Java の CountDownLatch に近い使い方）。
   it('refreshes the owner state after an update commit waits', async () => {
     await createTeam();
     await addMember('alice');
@@ -2271,6 +2525,8 @@ describe('members through their continuation chains', () => {
     );
   });
 
+  // 【補足】このターンで仕事を渡した完了済み担当者は、別の未完了ステータスへの移動でも保持できる。
+  // 仕事を渡していない後のターンでは拒否される。
   it('keeps a finished owner on a task this Turn gave it work for', async () => {
     await createTeam();
     await addMember('alice');
@@ -2289,6 +2545,8 @@ describe('members through their continuation chains', () => {
     await settle('turn-3:c1');
     // Moving the kept owner's task to another open status: accepted in
     // the Turn that gave the work, refused in a later one.
+    // 保持した担当者のタスクを別の未完了ステータスへ動かす: 仕事を渡したターンでは受理、
+    // 後のターンでは拒否。
     expect(
       await teams.run(
         'task_update',
@@ -2309,6 +2567,7 @@ describe('members through their continuation chains', () => {
     ).toContain('cannot keep task #1 open: it has finished');
   });
 
+  // 【補足】このターンのメッセージでも、キャンセルされたものは「仕事を渡した」に数えない。
   it('does not count a message of this Turn that was cancelled', async () => {
     await createTeam();
     await addMember('bob');
@@ -2347,6 +2606,7 @@ describe('members through their continuation chains', () => {
     ).toContain('Member "bob" has finished. If it already did');
   });
 
+  // 【補足】引き渡したが相手に拒否（rejected）されたメッセージも数えない。
   it('does not count a message of this Turn that its target rejected', async () => {
     await createTeam();
     await addMember('bob');
@@ -2386,10 +2646,13 @@ describe('members through their continuation chains', () => {
     ).toContain('Member "bob" has finished. If it already did');
   });
 
+  // 【補足】このターンでの起動（launch）自体は「仕事を渡した」に数えない。
   it('does not count the launch of this Turn as work given', async () => {
     // Decision 7 counts sends: a member launched and finished in this Turn
     // did the work its launch prompt carried, which the lead records as
     // completed once the report is in.
+    // 決定 7 は send（送信）だけを数える: このターンで起動して完了したメンバーは、起動プロンプトが
+    // 運んだ仕事を済ませているので、リードは報告を受け取り次第 completed として記録する。
     await createTeam();
     await addMember('carol', 'turn-1:carol');
     await settle('turn-1:carol');
@@ -2410,10 +2673,14 @@ describe('members through their continuation chains', () => {
     ).toContain('Member "carol" has finished. If it already did');
   });
 
+  // 【補足】チェーン内のいずれかの run が完了していれば、最新の継続が失敗・停止中でも、
+  // completed タスクの担当として記録できる。ただし再オープンには、仕事を受けられるメンバーが必要。
   it('records an ended member on the task the call completes when a run of its chain completed', async () => {
     // #13846 records who did the work: alice's first run did task #1, so a
     // later continuation that failed, or one being stopped, does not take
     // that away.
+    // #13846 は「誰が作業したか」を記録する: alice の最初の run がタスク #1 をこなしたので、
+    // 後の継続が失敗した、または停止中であっても、その事実は消えない。
     await createTeam();
     await addMember('alice');
     await addMember('bob');
@@ -2460,6 +2727,7 @@ describe('members through their continuation chains', () => {
       ),
     ).toBe('Task #2 updated (status: completed, owner: bob).');
     // Open work still needs a member that can take it.
+    // 未完了の仕事には、依然としてそれを受けられるメンバーが必要。
     expect(
       await refusal(
         teams.run(
@@ -2474,6 +2742,8 @@ describe('members through their continuation chains', () => {
     );
   });
 
+  // 【補足】担当者を据え置いた更新の応答は、メンバーが今受けられる状態に応じて変わる:
+  // 継続が起動しなかったなら「仕事は届いていないので送り直せ」、失敗済みなら「もう仕事を受けられない」。
   it('answers an update that restates its owner by what the member can take', async () => {
     await createTeam();
     await addMember('alice');
@@ -2488,6 +2758,8 @@ describe('members through their continuation chains', () => {
     // The send and the owner land together, then the continuation never
     // starts: restating the owner is not checked again, so the answer must
     // not suggest the work may already be there.
+    // 送信と担当付けが同時に済んだ後、継続が起動しなかった: 担当者の据え置きは再検査しないので、
+    // 応答は「仕事が既に届いているかもしれない」とほのめかしてはならない。
     await sendTo('run-alice', 'fix #1', 'turn-1:c1');
     await teams.run(
       'task_update',
@@ -2516,6 +2788,7 @@ describe('members through their continuation chains', () => {
       'Task #1 updated (status: in_progress, owner: alice). "alice" was not notified: task_update records the board only. Its latest continuation never started (creation_failed), so the work it carried did not arrive. Send that work again with send_message to "alice".',
     );
     // A member that ended is never pointed to a send.
+    // 終了したメンバーについては、決して send を勧めない（送っても受けられないため）。
     await teams.run(
       'task_update',
       { taskId: '2', status: 'in_progress', owner: 'bob' },
@@ -2539,6 +2812,7 @@ describe('members through their continuation chains', () => {
     );
   });
 
+  // 【補足】別メンバー（bob）に仕事を渡しても、alice に渡したことにはならない。
   it('counts only work given to the member itself', async () => {
     await createTeam();
     await addMember('alice');
@@ -2551,6 +2825,7 @@ describe('members through their continuation chains', () => {
     await settle('run-alice');
     await settle('run-bob');
     // This Turn gave bob work, not alice.
+    // このターンで仕事を渡したのは alice ではなく bob。
     await sendTo('run-bob', 'fix #1', 'turn-1:c1');
     expect(
       await refusal(
@@ -2564,6 +2839,7 @@ describe('members through their continuation chains', () => {
     ).toContain('Member "alice" has finished. If it already did');
   });
 
+  // 【補足】停止要求中でもまだ実行中なので、team_delete は拒否される。
   it('refuses team_delete while a member is being stopped', async () => {
     await createTeam();
     await addMember('alice');
@@ -2573,6 +2849,8 @@ describe('members through their continuation chains', () => {
     ).toContain('still has running members: alice');
   });
 
+  // 【補足】ユーザーが起動前にキャンセルした継続については、仕事は届いていないが、ユーザーの意思で
+  // 止めたものなので「まだ必要なら」送り直すよう条件付きで案内する。
   it('asks again for the work of a continuation a user cancelled before it started only if still wanted', async () => {
     await createTeam();
     await addMember('alice');

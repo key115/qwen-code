@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: シェルモード（入力欄で ! を打ってシェルコマンドを書くモード）の Tab 補完
+// （useShellCompletion.ts）で使う純粋なユーティリティ関数のテスト。フック本体は useCommandCompletion.tsx から使われる。
+//   - getTokenAtCursor: カーソル位置の単語（トークン）を切り出す。引用符やエスケープされた空白も 1 語として扱う。
+//   - escapeShellPath: 補完で挿入するパスの空白や括弧をバックスラッシュでエスケープする（Windows ではしない）。
+//   - resolvePathCompletions: 入力途中のパスから、ディレクトリ内の候補一覧を作る（一時ディレクトリを実際に作って検証）。
+//   - scanPathExecutables: 環境変数 PATH 上の実行ファイル名を集める（コマンド名の補完用）。
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import {
   getTokenAtCursor,
@@ -19,6 +25,9 @@ import {
 } from '@qwen-code/core/test-utils';
 
 describe('useShellCompletion utilities', () => {
+  // 【補足】返り値の各項目: token=カーソル位置の単語（引用符/エスケープ除去後）、start/end=その単語の行内の範囲、
+  // isFirstToken=先頭の単語（＝コマンド名）か、tokens=行全体の単語列、cursorIndex=何番目の単語か、commandToken=コマンド名。
+  // 先頭の単語ならコマンド名を、それ以外ならファイルパスやサブコマンドを補完する、という切り替えに使われる。
   describe('getTokenAtCursor', () => {
     it('should return empty token struct for empty line', () => {
       expect(getTokenAtCursor('', 0)).toEqual({
@@ -110,6 +119,7 @@ describe('useShellCompletion utilities', () => {
       });
     });
 
+    // 【補足】末尾が空白の場合は「次の単語を書き始める位置」とみなし、空の単語を追加する（ここで Tab を押すと引数の候補が出る）。
     it('should handle cursor past all tokens (trailing space)', () => {
       const result = getTokenAtCursor('git ', 4);
       expect(result).toEqual({
@@ -160,6 +170,8 @@ describe('useShellCompletion utilities', () => {
     });
   });
 
+  // 【補足】POSIX シェルでは空白や括弧などに \ を付けないと別の意味になるため、補完時にエスケープする。
+  // Windows のシェルではバックスラッシュがパス区切りなので、エスケープせずそのまま返す（期待値を OS で切り替えている）。
   describe('escapeShellPath', () => {
     const isWin = process.platform === 'win32';
 
@@ -198,6 +210,9 @@ describe('useShellCompletion utilities', () => {
     });
   });
 
+  // 【補足】第 1 引数＝入力途中のパス、第 2 引数＝基準ディレクトリ（作業ディレクトリ）。
+  // 前方一致・大文字小文字無視・ディレクトリ末尾の '/'・隠しファイル（. 始まり）の扱い・引用符の除去・~ の展開・
+  // ディレクトリ優先の並び順など、一般的なシェル補完と同じ使い勝手になっているかを確認する。
   describe('resolvePathCompletions', () => {
     let tmpDir: string;
 
@@ -282,6 +297,7 @@ describe('useShellCompletion utilities', () => {
       expect(labels).toContain('.hidden');
     });
 
+    // 【補足】'.' だけを入力したら、隠しファイルだけを候補にする（通常ファイルは出さない）。
     it('should show dotfiles in the current directory when query is exactly "."', async () => {
       const structure: FileSystemStructure = {
         '.hidden': '',

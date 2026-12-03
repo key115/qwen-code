@@ -721,7 +721,7 @@ describe('SharedTokenManager', () => {
         {},
       );
       mockFs.stat
-        .mockResolvedValueOnce({ mtimeMs: 2000 } as Stats) // For checkAndReloadIfNeeded （checkAndReloadIfNeeded 用）
+        .mockResolvedValueOnce({ mtimeMs: 2000 } as Stats) // For checkAndReloadIfNeeded （checkAndReloadIfNeeded で使う）
         .mockResolvedValue({ mtimeMs: 1000 } as Stats); // For later operations （以降の操作用）
       resolveFs('writeFile', 'rename', 'mkdir');
 

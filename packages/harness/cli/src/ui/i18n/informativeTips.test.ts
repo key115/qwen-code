@@ -12,6 +12,11 @@ import {
   getLocalizedInformativeTip,
 } from './informativeTips.js';
 
+// 【補足】このファイルの役割: informativeTips.ts（起動時などに表示する「ヒント」文言のカタログ）で、
+// ブランド名用プレースホルダー {brand}（製品名 BRAND_NAME）と {cli}（コマンド名 BRAND_CLI_NAME）が
+// それぞれ正しい定数で置き換えられることを検証する。製品名を差し替えたビルドでも文言が崩れないための確認。
+
+// 【補足】文言に {cli} を含むヒントの ID（ウィンドウタイトルにステータスを表示する設定の案内）。
 const WINDOW_TITLE_TIP_ID = 'settings.show-brand-cli-name-status-in-the';
 
 describe('informativeTips brand placeholders', () => {

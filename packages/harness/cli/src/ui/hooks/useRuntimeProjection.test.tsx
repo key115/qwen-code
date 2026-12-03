@@ -28,12 +28,35 @@ import {
   type HistoryItemToolGroup,
 } from '../types.js';
 
+// 【補足】このファイルの役割: useRuntimeProjection.ts（AppContainer.tsx から呼ばれる）の単体テスト。
+// useRuntimeProjection は、エージェントの 1 ターン（モデルのストリーミング応答・ツール呼び出し・取り消し）を
+// TUI 表示用のデータへ「投影（projection）」するフック。出力は主に 2 種類:
+//   - 確定履歴: addItem() で会話履歴に追加される項目（アシスタント本文 'gemini'、思考 'thinking'、ツール結果 'tool_group' など）
+//   - 未確定表示: pendingHistoryItems（ストリーミング中の本文や実行中のツール）
+// 返される controller（startTurn / handleRequestStart / handleStreamEvent / handleAssistantBlock /
+// finishTurn / cancelTurn など）は useLocalTuiSessionOrchestrator.ts から呼ばれる。
+// 主な検証観点:
+//   1. 取り消し（cancelTurn）時に実行中ツールを「取り消し済み」として履歴に残し、重複追加しないこと
+//   2. 取り消し後に遅れて届いた出力（late output）で履歴を汚さないこと
+//   3. ストリーム差分をフレーム間隔でまとめて描画回数を減らす「バッチ処理」の正しさ
+// テスト内の中国語文字列は、長文・マルチバイト出力を想定したテストデータ。
+
+// 【補足】ツールの状態管理を担う useToolScheduler をモックにし、各テストで「現在のツール呼び出し一覧」を自由に与える。
+// 戻り値は配列（タプル）で、[0] がツール呼び出し一覧、[2] が表示用の setter、[5] がツール呼び出しの破棄（retire）関数
+// として使われている（他の要素はこのテストでは使わないためダミー）。
 vi.mock('./useToolScheduler.js', () => ({
   useToolScheduler: vi.fn(),
 }));
 
 const mockedUseToolScheduler = vi.mocked(useToolScheduler);
 
+// 【補足】以下はテスト用のツール定義とツール呼び出しの生成関数。
+// - createAgentTool: サブエージェント起動ツール（Kind.Agent）
+// - createExecuteTool: シェル実行ツール（Kind.Execute）
+// - createTaskTool: タスク作成ツール（Kind.Edit）
+// - createRunning*Call: 実行中（Executing）状態のツール呼び出し
+// - createSuccessfulExecuteCall: 成功（Success）して結果を持つツール呼び出し
+// `as unknown as 型` は必要なプロパティだけを持つ偽オブジェクトを型に合わせるための二段キャスト。
 function createAgentTool(): AnyDeclarativeTool {
   return {
     name: 'invoke_subagent',
@@ -145,6 +168,8 @@ describe('useRuntimeProjection', () => {
     vi.clearAllMocks();
   });
 
+  // 【補足】cancelTurn を 2 回呼んでも「Request cancelled.」の通知は 1 回だけ履歴に追加されること（冪等性）。
+  // Ctrl+C の連打などで同じ通知が並ぶのを防ぐ。
   it('does not append duplicate cancellation notices when cancelTurn is called twice', async () => {
     const addItem = vi.fn();
     const setToolCallsForDisplay = vi.fn();
@@ -179,6 +204,7 @@ describe('useRuntimeProjection', () => {
     });
   });
 
+  // 【補足】実行中のサブエージェント呼び出しがあるときに取り消すと、それが消えずに「取り消し済み」として履歴に残ること。
   it('keeps running subagent tool calls as cancelled history items when the turn is cancelled', async () => {
     const addItem = vi.fn();
     const setToolCallsForDisplay = vi.fn();
@@ -236,6 +262,8 @@ describe('useRuntimeProjection', () => {
     });
   });
 
+  // 【補足】サブエージェント自体は完了済みだが親ツール呼び出しはまだ実行中、という状態で取り消した場合、
+  // サブエージェントの進捗表示（liveOutput）が失われず resultDisplay に引き継がれること。
   it('preserves completed subagent live output in cancelled history items', async () => {
     const addItem = vi.fn();
     const setToolCallsForDisplay = vi.fn();
@@ -310,6 +338,7 @@ describe('useRuntimeProjection', () => {
     });
   });
 
+  // 【補足】サブエージェント以外のツール（シェル等）は、単純に 'User cancelled.' という結果で取り消し済み表示になること。
   it('keeps running non-agent tools as plain cancelled history items', async () => {
     const addItem = vi.fn();
     const setToolCallsForDisplay = vi.fn();
@@ -342,6 +371,8 @@ describe('useRuntimeProjection', () => {
     expect(item.tools[0].resultDisplay).toBe('User cancelled.');
   });
 
+  // 【補足】完了済みツールは既に履歴に追加済み（1 回目の addItem）なので、取り消し時には実行中のものだけを追加し、
+  // 完了済みのものを二重に書かないこと。
   it('does not write already-pushed tool calls again when the turn is cancelled', async () => {
     const addItem = vi.fn();
     const setToolCallsForDisplay = vi.fn();
@@ -386,6 +417,8 @@ describe('useRuntimeProjection', () => {
     expect(cancelledItem.tools[0].status).toBe(CoreToolCallStatus.Cancelled);
   });
 
+  // 【補足】取り消し後に遅れてツール状態の更新（新しい実行中ツール）が来ても、表示上の状態は Idle（入力待ち）のままであること。
+  // これが崩れると、取り消したのに「応答中」表示が残りユーザーが入力できなくなる。
   it('keeps the projected streaming state idle after cancellation even if a late tool update arrives', async () => {
     const addItem = vi.fn();
     const setToolCallsForDisplay = vi.fn();
@@ -424,6 +457,11 @@ describe('useRuntimeProjection', () => {
     );
   });
 
+  // 【補足】isModelTurnActive（今モデルのターン中か）の遷移を検証する:
+  // 1. ツール実行中でも startTurn だけでは false、handleRequestStart（モデルへのリクエスト開始）で true
+  // 2. message_stop（1 回のモデル応答の終了）では true のまま。ツール実行後に次のリクエストが続くため
+  // 3. finishTurn / cancelTurn で false に戻る
+  // また getSnapshot() が返すスナップショットは不変（古いスナップショットの値は変わらない）ことも確認している。
   it('keeps model turn ownership while tools execute between requests', async () => {
     mockedUseToolScheduler.mockReturnValue([
       [createRunningExecuteCall('shell-call-running')],
@@ -488,6 +526,8 @@ describe('useRuntimeProjection', () => {
     );
   });
 
+  // 【補足】startTurn({ modelTurnActive: true }) で、リクエスト開始前からモデルのターン扱いにできること。
+  // handleInputResolved(false/true) は、入力（スラッシュコマンド等）がモデルに送られるかどうか確定した時点で状態を切り替える【推測】。
   it('uses input resolution to expose model ownership before request_start', async () => {
     mockedUseToolScheduler.mockReturnValue([
       [],
@@ -524,6 +564,7 @@ describe('useRuntimeProjection', () => {
     expect(result.current.isModelTurnActive).toBe(true);
   });
 
+  // 【補足】思考（thinking_delta）の表示 thought は、本文（text_delta）が始まるか新しいリクエストが始まった時点で消えること。
   it('projects active reasoning only until assistant text starts', async () => {
     mockedUseToolScheduler.mockReturnValue([
       [],
@@ -595,6 +636,7 @@ describe('useRuntimeProjection', () => {
   });
 
   describe('stream delta batching', () => {
+    // 【補足】ストリームイベントを作るヘルパー。text_delta は本文の差分、thinking_delta は思考（推論過程）の差分。
     const textDelta = (text: string): ModelStreamEvent => ({
       type: 'content_block_delta',
       index: 0,
@@ -609,6 +651,7 @@ describe('useRuntimeProjection', () => {
     // useRuntimeProjection.ts の FRAME_INTERVAL_MS / 2 に合わせる必要があります。
     const WINDOW_MS = 16;
 
+    // 【補足】各テスト共通の準備: フックを描画し、フェイクタイマーを有効化し、ターンとリクエストを開始した状態にする。
     async function setup(toolCalls: ExecutingToolCall[] = []) {
       const addItem = vi.fn();
       mockedUseToolScheduler.mockReturnValue([
@@ -648,6 +691,9 @@ describe('useRuntimeProjection', () => {
       vi.useRealTimers();
     });
 
+    // 【補足】スロットリング（throttling）の基本動作:
+    // 最初の差分は即座に表示（leading edge）、同じ 16 ミリ秒の期間内に来た差分は溜めておき、期間の終わり（trailing edge）でまとめて反映する。
+    // トークンごとに再描画すると端末描画が重くなるため。
     it('coalesces same-window text deltas into one update and flushes on the trailing edge', async () => {
       const { result } = await setup();
 
@@ -677,6 +723,8 @@ describe('useRuntimeProjection', () => {
       });
     });
 
+    // 【補足】思考→本文のように種類が切り替わるときは待たずに即反映し、前の思考（"A"）が次の思考ブロックに混ざらないこと。
+    // 思考は "**見出し**\n本文" 形式で、subject と description に分けて表示される。
     it('keeps kind transitions synchronous and does not leak stale thinking across a text block', async () => {
       const { result, addItem } = await setup();
 
@@ -716,6 +764,8 @@ describe('useRuntimeProjection', () => {
       expect(addItem).toHaveBeenCalledWith({ type: 'gemini', text: 'ok' });
     });
 
+    // 【補足】assistant_block（ブロック確定）が来たら溜めた差分を即座に履歴へ確定し、
+    // 保留中のタイマーが後から未確定表示を復活させないこと。
     it('flushes buffered deltas on assistant_block and cancels the trailing timer', async () => {
       const { result, addItem } = await setup();
 
@@ -747,6 +797,8 @@ describe('useRuntimeProjection', () => {
       expect(result.current.pendingHistoryItems).toHaveLength(0);
     });
 
+    // 【補足】取り消し時は溜まっていた末尾の差分も履歴に残し（ユーザーが見ていた途中までの出力を失わない）、
+    // 取り消し後に来た差分は無視すること。
     it('lands the buffered tail in history on cancelTurn and ignores post-cancel deltas', async () => {
       const { result, addItem } = await setup();
 
@@ -769,6 +821,9 @@ describe('useRuntimeProjection', () => {
       expect(result.current.pendingHistoryItems).toHaveLength(0);
     });
 
+    // 【補足】長い出力の途中で取り消した後に、遅れて確定ブロック／完成メッセージが届くケース。
+    // 取り消し通知が履歴の最後のままであること（遅れた本文が通知の後ろに重複追加されないこと）、
+    // さらに次のターンは通常どおり 1 回だけ本文が追加されることを確認する。%s には各パラメータが入る。
     it.each(['assistant_block', 'assistant'] as const)(
       'keeps the cancellation notice last when a late %s arrives after long output',
       async (eventType) => {
@@ -846,6 +901,8 @@ describe('useRuntimeProjection', () => {
       },
     );
 
+    // 【補足】出力前・思考中・ブロック確定後のそれぞれの段階で取り消した場合に、
+    // その後（finishTurn 後も含む）に届いた遅延出力が履歴・表示に一切反映されないこと。lastTurnEnd は 'cancelled'。
     it.each(['before-output', 'thinking', 'committed-block'] as const)(
       'ignores late assistant output after cancellation during %s, including after finishTurn',
       async (phase) => {
@@ -909,6 +966,8 @@ describe('useRuntimeProjection', () => {
       },
     );
 
+    // 【補足】取り消しの無い通常完了では、ストリーミングの有無やブロック確定の有無にかかわらず、
+    // 本文がちょうど 1 回だけ履歴に追加されること（重複防止の仕組みが正常系を壊していないかの確認）。
     it.each(['unstreamed', 'streamed', 'committed-block'] as const)(
       'preserves normal %s completion without duplicating text',
       async (mode) => {
@@ -948,6 +1007,8 @@ describe('useRuntimeProjection', () => {
       },
     );
 
+    // 【補足】ツール実行中に取り消した後、遅れてアシスタントメッセージが届いても、
+    // 既に履歴にある「本文」と「取り消し済みツールグループ」が変更・重複されないこと。
     it('preserves a cancelled tool group when late assistant messages arrive', async () => {
       const { result, addItem, unmount } = await setup([
         createRunningExecuteCall('cancelled-shell'),
@@ -987,6 +1048,7 @@ describe('useRuntimeProjection', () => {
       unmount();
     });
 
+    // 【補足】新しいリクエストが始まったら、スロットリング期間中でも最初の差分は即座に表示されること。
     it('gives the first delta after a request boundary the leading edge', async () => {
       const { result } = await setup();
 
@@ -1007,6 +1069,8 @@ describe('useRuntimeProjection', () => {
       });
     });
 
+    // 【補足】finishTurn 前に flushPendingToHistory で溜めた差分が履歴へ移ること、
+    // アンマウント後にタイマーが残らないこと（vi.getTimerCount() が 0）を確認する。
     it('discards buffered deltas on finishTurn and leaves no timer on unmount', async () => {
       const { result, unmount, addItem } = await setup();
 
@@ -1034,6 +1098,7 @@ describe('useRuntimeProjection', () => {
     });
   });
 
+  // 【補足】タスク作成ツールの実行中に、中身が空で下枠線（borderBottom）だけのツールグループを表示しないこと（表示崩れ防止）。
   it('does not project an empty closing border for a running task tool', async () => {
     mockedUseToolScheduler.mockReturnValue([
       [createRunningTaskCall('task-create-running')],
@@ -1062,6 +1127,10 @@ describe('useRuntimeProjection', () => {
     );
   });
 
+  // 【補足】モデル応答が拒否（refusal）で終わり、ツールが実行されたか不明な場合の「状態不明」結果の扱い:
+  // 同じ結果メッセージが 2 回届いても履歴への追加は 1 回だけで、ターン終了後も残ること。
+  // また、そのツール呼び出しは retireToolCalls で 1 回だけスケジューラーから破棄されること。
+  // `as never` はテスト用に型チェックを完全に回避するキャスト。
   it('renders a durable unknown tool result once and keeps it after the turn finishes', async () => {
     const addItem = vi.fn();
     const retireToolCalls = vi.fn();

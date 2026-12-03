@@ -13,6 +13,13 @@ import {
   loadCustomKeybindings,
 } from './keyBindings.js';
 
+// 【補足】このファイルの役割: keyBindings.ts の対応表（Command → KeyBinding[]）から、
+// 「Command ごとの照合関数」の表（KeyMatchers）を作る。UI コンポーネントは
+// `keyMatchers[Command.SUBMIT](key)` のように書くだけで、そのキーが送信操作かを判定できる。
+// - 起動時: interactiveCli.tsx が loadKeyMatchers() でユーザー設定込みの表を作る。
+// - 実行時: ui/hooks/useKeyMatchers.tsx の useKeyMatchers() フック経由で各コンポーネントが参照する
+//   （例: ui/components/shared/text-buffer.ts、ModelSelector.tsx）。
+
 /**
  * Checks if a key matches any of the bindings for a command
  */
@@ -37,6 +44,8 @@ type KeyMatcher = (key: Key) => boolean;
  * Type for key matchers mapped to Command enum
  */
 // Command の列挙値とキー照合関数を対応付ける型。
+// 【補足】`[C in Command]` は TypeScript のマップ型（mapped type）。Command の全値をキーとして持つ
+// オブジェクト型を自動生成する。Java でいえば EnumMap<Command, Predicate<Key>> を型レベルで表したもの。
 export type KeyMatchers = {
   readonly [C in Command]: KeyMatcher;
 };
@@ -48,6 +57,8 @@ export type KeyMatchers = {
 export function createKeyMatchers(
   config: KeyBindingConfig = defaultKeyBindingConfig,
 ): KeyMatchers {
+  // 【補足】空オブジェクトを `as` で型アサーション（キャスト）し、直後のループで全 Command 分を埋める。
+  // 各照合関数はクロージャーとして config を捕捉するため、後から設定を差し替えるには表ごと作り直す。
   const matchers = {} as { [C in Command]: KeyMatcher };
 
   for (const command of Object.values(Command)) {
@@ -78,6 +89,8 @@ export async function loadKeyMatchers(): Promise<{
   config: KeyBindingConfig;
   errors: string[];
 }> {
+  // 【補足】contextOverrides（コンテキスト別の新方式の割り当て）はここでは使わないため、
+  // 先頭が `_` の変数名に受けて「意図的に未使用」であることを示している。
   const {
     config,
     contextOverrides: _contextOverrides,

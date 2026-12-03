@@ -29,6 +29,9 @@ export const useStateAndRef = <
   const [state, setState] = React.useState<T>(initialValue);
   const ref = React.useRef<T>(initialValue);
 
+  // 【補足】React の setState と同じ使い方（値、または「前の値 → 新しい値」の関数）ができる setter を作る。
+  // 関数が渡されたときは ref.current（常に最新の値）を前の値として渡すので、同じ関数内で連続して呼んでも正しく積み上がる。
+  // useCallback の依存配列が [] なので、この setter は描画をまたいで同じ関数のまま（依存値に入れても再実行を招かない）。
   const setStateInternal = React.useCallback<typeof setState>(
     (newStateOrCallback) => {
       let newValue: T;

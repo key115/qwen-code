@@ -15,6 +15,12 @@ import {
   type Config as ActualConfigType,
 } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: usePermissionModeIndicator.ts（AppContainer.tsx から呼ばれる）の単体テスト。
+// このフックは現在の権限モード（PermissionMode: 'default' / 'acceptEdits' / 'yolo' / 'plan' など、
+// ツール実行時にユーザー確認をどこまで省略するか）を Config から読み取り、画面のインジケーター表示に使う値を返す。
+// 【注意: 実装との差異】下記のテストはすべて it.skip（スキップ）されており、現在は実行されない。
+
+// 【補足】Config クラス自体を vi.fn() に差し替え、new Config() でモックインスタンスが返るようにする。
 vi.mock('@qwen-code/core', async () => {
   const actualServerModule = await vi.importActual('@qwen-code/core');
   return {
@@ -23,6 +29,7 @@ vi.mock('@qwen-code/core', async () => {
   };
 });
 
+// 【補足】モック Config インスタンスが持つメソッドの型。Mock<() => T> は「T を返すモック関数」の型。
 interface MockConfigInstanceShape {
   getPermissionMode: Mock<() => PermissionMode>;
   setPermissionMode: Mock<(value: PermissionMode) => void>;
@@ -44,6 +51,8 @@ interface MockConfigInstanceShape {
 describe('usePermissionModeIndicator', () => {
   let mockConfigInstance: MockConfigInstanceShape;
 
+  // 【補足】毎回 Config のモック実装を設定し直す。setPermissionMode を呼ぶと getPermissionMode の戻り値も
+  // 変わるようにして、本物の Config に近い「設定→取得」の振る舞いを再現している。
   beforeEach(() => {
     vi.resetAllMocks();
 
@@ -99,6 +108,7 @@ describe('usePermissionModeIndicator', () => {
   });
 
   // skip: 现存失败
+  // （訳: スキップ理由 — 現状失敗しているため）
   it.skip('should initialize with acceptEdits if config.getPermissionMode returns acceptEdits', async () => {
     mockConfigInstance.getPermissionMode.mockReturnValue('acceptEdits');
     const { result } = await renderHook(() =>
@@ -111,6 +121,7 @@ describe('usePermissionModeIndicator', () => {
   });
 
   // skip: 现存失败
+  // （訳: スキップ理由 — 現状失敗しているため）
   it.skip('should initialize with default if config.getPermissionMode returns default', async () => {
     mockConfigInstance.getPermissionMode.mockReturnValue('default');
     const { result } = await renderHook(() =>
@@ -123,6 +134,7 @@ describe('usePermissionModeIndicator', () => {
   });
 
   // skip: 现存失败
+  // （訳: スキップ理由 — 現状失敗しているため）
   it.skip('should initialize with bypassPermissions if config.getPermissionMode returns bypassPermissions', async () => {
     mockConfigInstance.getPermissionMode.mockReturnValue('yolo');
     const { result } = await renderHook(() =>
@@ -135,6 +147,7 @@ describe('usePermissionModeIndicator', () => {
   });
 
   // skip: 现存失败
+  // （訳: スキップ理由 — 現状失敗しているため）
   it.skip('should update indicator when config value changes externally (useEffect dependency)', async () => {
     mockConfigInstance.getPermissionMode.mockReturnValue('default');
     const { result, rerender } = await renderHook(

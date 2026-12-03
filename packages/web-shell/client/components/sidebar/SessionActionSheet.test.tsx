@@ -11,10 +11,21 @@ import {
   type SessionActionSheetItem,
 } from './SessionActionSheet';
 
+// 【補足】このファイルの役割: SessionActionSheet.tsx（タッチ端末でセッション行から開く、下からせり上がる
+// アクションシート。vaul の Drawer ベース）のテスト。
+// 検証の柱:
+// 1. シートがポータルルート（WebShellPortalRootContext で指定した要素）内に描画され、セッション詳細とアクションが並ぶ
+// 2. 「グループ」アクションでシート内のサブページに遷移し、グループ/色を割り当てられる
+// 3. ダイアログを開くアクション（名前変更・削除）は、シートを閉じてから実行される（引き継ぎ handoff）
+// 4. Escape で閉じたときのフォーカス復帰、無効化理由の表示、閉じかけのシートがタップを横取りしない CSS 規則
+// 呼び出し元は WebShellSidebar.tsx。
+
+// 【補足】各テストで使う描画先。portalRoot は Web Shell のポータル描画先（Radix/vaul の portal container）を模したもの。
 let container: HTMLDivElement;
 let portalRoot: HTMLDivElement;
 let root: Root;
 
+// 【補足】詳細表示の検証に使うセッション要約。ワークスペース・ブランチ・PR 番号などを含む。
 const baseSession: DaemonSessionSummary = {
   sessionId: 'sess-mobile-001',
   workspaceCwd: '/repo/demo',
@@ -46,6 +57,9 @@ afterEach(() => {
   portalRoot.remove();
 });
 
+// 【補足】シートを描画するヘルパー。内側の Wrapper コンポーネントが open 状態を useState で持ち、
+// 実際のアプリと同じく「onOpenChange(false) で閉じる」制御されたコンポーネント（controlled component）として動かす。
+// WebShellPortalRootContext.Provider でポータル先を portalRoot に差し替えているので、シートは portalRoot 内に出る。
 function renderSheet(props: {
   open?: boolean;
   showDetails?: boolean;
@@ -82,6 +96,8 @@ function renderSheet(props: {
 }
 
 describe('SessionActionSheet', () => {
+  // 【補足】シートがポータルルート内に描画され、セッション名・ワークスペース・ブランチ・セッション ID・PR 番号、
+  // セッション ID のコピーボタンが含まれること、通常アクション（Pin）を押すと即座に onSelect が呼ばれることを確認する。
   it('renders embedded session details and action items inside the portal root', () => {
     const onPin = vi.fn();
     const onDelete = vi.fn();
@@ -121,6 +137,9 @@ describe('SessionActionSheet', () => {
     expect(onPin).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】opensGroupSubpage のアクションを押すと、シート内の「グループ選択」サブページに切り替わり、
+  // その際 onLoad（グループ一覧の読み込み）が 1 回呼ばれること、グループを選ぶと onAssignGroup('g1') が呼ばれることを確認する。
+  // onLoad は Promise を返すので、mockResolvedValue で「読み込み成功（true）」を返すモックにしている。
   it('navigates to the in-sheet group picker and assigns group or color', async () => {
     const onAssignGroup = vi.fn();
     const onAssignColor = vi.fn();
@@ -173,6 +192,10 @@ describe('SessionActionSheet', () => {
     expect(onAssignGroup).toHaveBeenCalledWith('g1');
   });
 
+  // 【補足】ダイアログを開くアクション（opensDialog: true）は、まずシートを閉じ（onOpenChange(false)）、
+  // タイマー経過後（閉じアニメーション後）に onSelect を実行すること。
+  // シートが開いたままダイアログを出すと、フォーカスやオーバーレイが競合してダイアログを操作できなくなるため。
+  // vi.useFakeTimers() で setTimeout を偽の時計に置き換え、vi.runAllTimers() で即座に進めている。
   it('hands off dialog-opening actions cleanly when closing', async () => {
     vi.useFakeTimers();
     try {
@@ -211,6 +234,9 @@ describe('SessionActionSheet', () => {
     }
   });
 
+  // 【補足】Escape で閉じたとき、フォーカスがシートを開いたボタン（trigger）に戻ること（アクセシビリティ要件）。
+  // 親が閉じると同時に returnFocusEl を null にする実装（Controlled コンポーネント）でも戻せることがポイント。
+  // また、シートに touch-action: pan-y が付いている（縦スクロールは許可しつつ横方向のジェスチャーを抑える）ことも確認する。
   it('restores focus to the triggering element on Escape even when returnFocusEl clears on close', async () => {
     const trigger = document.createElement('button');
     trigger.textContent = 'Trigger';
@@ -263,6 +289,8 @@ describe('SessionActionSheet', () => {
     trigger.remove();
   });
 
+  // 【補足】無効化されたアクションは、理由（disabledTitle）をツールチップではなく画面上のテキストとして表示すること。
+  // タッチ端末にはホバーが無いので、title 属性だけでは理由が伝わらないため。
   it('renders disabled reasons visibly for disabled standard and destructive items', () => {
     renderSheet({
       actions: [
@@ -296,6 +324,9 @@ describe('SessionActionSheet', () => {
     ]);
   });
 
+  // 【補足】シートとオーバーレイが「閉じかけ（data-state=closed）」の間、
+  // pointer-events-none でタップを受けず、z-index をダイアログより下に下げる CSS（Tailwind のクラス）を持つことを確認する。
+  // これが無いと、閉じアニメーション中のシートが、引き継いだダイアログへのタップを横取りしてしまう。
   it('pins the closed-state handoff rules on the sheet and its overlay', () => {
     renderSheet({
       actions: [
@@ -314,6 +345,8 @@ describe('SessionActionSheet', () => {
 
     // Derived from the rendered classes rather than asserted verbatim so a
     // wholesale class rename cannot silently drop the handoff behavior.
+    // クラス名を文字列そのままで検査するのではなく、描画されたクラスから規則を抽出して確認する。
+    // こうしておけば、クラスを一括で書き換えても引き継ぎの挙動が黙って失われることはない。
     const closedStateClasses = (el: HTMLElement) =>
       el.className
         .split(/\s+/)
@@ -323,6 +356,9 @@ describe('SessionActionSheet', () => {
 
     // A closing sheet must stop hit-testing immediately, and drop behind modal
     // dialogs, so a dialog it hands off to is interactive on the same gesture.
+    // 閉じかけのシートは即座にヒットテスト（タップ判定）の対象外になり、モーダルダイアログより背面に下がる必要がある。
+    // そうすれば、引き継いだダイアログを同じタップ操作の流れで操作できる。
+    // 【補足】開いている間の z-index は「基準 + 2」、閉じかけは「基準 - 1」の calc() になっていることを正規表現で確認している。
     expect(
       sheetClosedRules.some((cls) => cls.endsWith(':pointer-events-none')),
     ).toBe(true);
@@ -339,6 +375,8 @@ describe('SessionActionSheet', () => {
 
     // The overlay is the full-viewport layer behind the sheet; the same rules
     // are required there or the closing overlay still eats the dialog's taps.
+    // オーバーレイはシートの背後にある画面全体の層。ここにも同じ規則が必要で、
+    // 無いと閉じかけのオーバーレイがダイアログへのタップを吸い込んでしまう。
     expect(
       overlayClosedRules.some((cls) => cls.endsWith(':pointer-events-none')),
     ).toBe(true);

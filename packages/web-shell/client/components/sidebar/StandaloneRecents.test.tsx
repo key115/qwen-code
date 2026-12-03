@@ -344,6 +344,10 @@ describe('StandaloneRecents', () => {
 
     // A refresh keeps the loaded pages, so the cursor survives the round trip
     // and only the in-flight guard can hold the button.
+    //
+    // 日本語
+    // リフレッシュ（再取得）は読み込み済みページを保持するので、カーソルは往復しても残る。
+    // そのためボタンを止められるのは「取得中（in-flight）ガード」だけ、という状況を作っている。
     cursor = 'cursor-from-last-user-prompt-at';
     await render({ sortBy: 'lastUserPromptAt', refreshKey: 1 });
     expect(showMore()?.disabled).toBe(true);
@@ -353,6 +357,11 @@ describe('StandaloneRecents', () => {
     await act(async () => release?.());
   });
 
+  // 【補足】it.each はパラメータ化テスト（JUnit の @ParameterizedTest に相当）。%s に値が入る。
+  // 折りたたみ状態が localStorage
+  // （キー: qwen.web-shell.sidebar.workspace-expanded:standalone:<active|archived>）に保存され、
+  // アンマウント→再マウント後も復元されること、かつもう一方のグループには影響しないことを検証する。
+  // 最後に再展開すると 'true' が保存され、次回マウントでも展開状態になることも確認する。
   it.each(['active', 'archived'] as const)(
     'persists %s collapse across remounts without collapsing the other group',
     async (archiveState) => {
@@ -407,6 +416,9 @@ describe('StandaloneRecents', () => {
     ['archived', false],
     ['archived', true],
   ] as const)(
+    // 【補足】検索中は一致結果を見せるためグループが強制的に展開表示される。その間にヘッダーを
+    // クリックしても、ユーザーが保存した展開/折りたたみの好み（localStorage）を書き換えないことを検証する。
+    // 空白だけの検索語（'   '）は「検索なし」扱いに戻り、保存済みの好みが再び反映されることも確認する。
     'preserves the %s expanded preference %s when clicking its header during search',
     async (archiveState, expanded) => {
       const title = archiveState === 'active' ? 'Active chat' : 'Archived chat';
@@ -438,6 +450,9 @@ describe('StandaloneRecents', () => {
     },
   );
 
+  // 【補足】archiveState='archived' のとき、アーカイブ済みだけを取得・表示することを検証する。
+  // アーカイブグループはアクティブと見た目が異なり（点線円アイコン、シェブロンなし）、
+  // renderSession には isArchived: true と復元用の onUnarchive が渡される。
   it('loads only the requested archived group', async () => {
     const { renderSession } = await render({ archiveState: 'archived' });
 
@@ -468,6 +483,9 @@ describe('StandaloneRecents', () => {
     });
   });
 
+  // 【補足】1 ページ目が 0 件でも nextCursor があれば「すべて表示」ボタンを出し、
+  // 次ページを取得できることを検証する（サーバー側フィルタで空ページが返り得るため。
+  // 空だからといってグループごと隠すと続きのセッションに辿り着けなくなる）。
   it.each(['active', 'archived'] as const)(
     'keeps %s pagination reachable after an empty page',
     async (archiveState) => {
@@ -497,6 +515,8 @@ describe('StandaloneRecents', () => {
     },
   );
 
+  // 【補足】一覧が空と確定したグループは、展開/折りたたみの保存状態にかかわらず
+  // <section> ごと描画しないことを検証する（空の見出しだけ残るのを防ぐ）。
   it.each(['active', 'archived'] as const)(
     'hides the empty %s group regardless of its expanded preference',
     async (archiveState) => {
@@ -514,6 +534,8 @@ describe('StandaloneRecents', () => {
     },
   );
 
+  // 【補足】サーバーサイドレンダリング（renderToString）では useEffect が走らず一覧取得も始まらない。
+  // その「取得前」の初期状態でもグループ枠を出しておくことを検証する（空と確定するまで隠さない）。
   it('keeps the group visible before the initial list request starts', () => {
     const html = renderToString(
       <StandaloneRecents
@@ -528,6 +550,8 @@ describe('StandaloneRecents', () => {
     expect(list).not.toHaveBeenCalled();
   });
 
+  // 【補足】一覧取得の Promise が未解決（読み込み中）の間はグループを表示し、
+  // 空の結果で解決した時点で初めて隠すことを検証する（読み込み中のちらつき防止）。
   it('keeps a loading group visible until the list is confirmed empty', async () => {
     let resolveList!: (value: { sessions: never[] }) => void;
     list.mockReturnValueOnce(
@@ -541,6 +565,8 @@ describe('StandaloneRecents', () => {
     expect(container.querySelector('section')).toBeNull();
   });
 
+  // 【補足】refreshKey を変えるたびに再取得し、空 → 1 件 → 空 の変化に合わせて
+  // グループの表示/非表示が追従することを検証する。
   it('shows the first session and hides the group after the last session leaves on refresh', async () => {
     list
       .mockResolvedValueOnce({ sessions: [] })
@@ -556,6 +582,8 @@ describe('StandaloneRecents', () => {
     expect(container.querySelector('section')).toBeNull();
   });
 
+  // 【補足】選択中セッション（currentSessionId）が変わっただけでは一覧 API を再呼び出ししない
+  // ことを検証する（行のハイライトが変わるだけなので、無駄な通信を避ける）。
   it('does not reload when the selected session changes', async () => {
     const onError = vi.fn();
     await render({ onError });
@@ -566,6 +594,9 @@ describe('StandaloneRecents', () => {
     expect(list).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】AI の応答完了（streamingState が 'responding' → 'idle'）時の自動再取得条件を検証する。
+  // 接続中セッションがスタンドアロン（sessionContext.kind === 'standalone'）なら一覧を再取得し
+  // （更新日時やタイトルが変わり得るため）、ワークスペースのセッションなら再取得しない。
   it('refreshes on standalone completion but not workspace completion', async () => {
     streamingState = 'responding';
     connection.sessionContext = { kind: 'workspace', cwd: '/workspace' };
@@ -584,6 +615,8 @@ describe('StandaloneRecents', () => {
     expect(list).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】検索語での絞り込み（表示名または ID、大文字小文字を区別しない）と、
+  // 一致なし時に noSessions を表示することを検証する。
   it('filters sessions by label or id', async () => {
     await render({ searchQuery: 'missing' });
     expect(container.textContent).not.toContain('Active chat');
@@ -593,6 +626,8 @@ describe('StandaloneRecents', () => {
     expect(container.textContent).toContain('Active chat');
   });
 
+  // 【補足】ローカルのプレビューは先頭 5 件まで。残り件数（ここでは 1）を
+  // showMoreSessions の翻訳引数 count に渡し、押すと残りが表示されてボタンが消えることを検証する。
   it('shows five sessions until expanded', async () => {
     list.mockResolvedValue({
       sessions: Array.from({ length: 6 }, (_, index) =>
@@ -614,6 +649,8 @@ describe('StandaloneRecents', () => {
     expect(showMore?.isConnected).toBe(false);
   });
 
+  // 【補足】「さらに表示」は 10 件ずつ増える。16 件なら 5 → 15 → 16 と広がり、
+  // ボタンの count も 10 → 1 と残り件数に合わせて変わることを検証する。
   it('expands the preview ten sessions at a time', async () => {
     list.mockResolvedValue({
       sessions: Array.from({ length: 16 }, (_, index) =>
@@ -638,6 +675,9 @@ describe('StandaloneRecents', () => {
     expect(showMore()).toBeUndefined();
   });
 
+  // 【補足】「ローカルのプレビュー（5 件 + 10 件ずつ）」と「サーバーの次ページ取得（showAllSessions）」は
+  // 別の仕組み。プレビューを使い切る前に次ページを取得しても、取得したページは全件表示され、
+  // プレビューの件数制限（ゲート）が再適用されないことを検証する。
   it('renders a fetched page without re-arming the preview gate', async () => {
     list
       .mockResolvedValueOnce({
@@ -653,9 +693,11 @@ describe('StandaloneRecents', () => {
       });
     await render();
     // The local preview is still limited to five rows...
+    // （訳: ローカルのプレビューはまだ 5 行に制限されている…）
     expect(container.textContent).toContain('Page1 chat 0');
     expect(container.textContent).not.toContain('Page1 chat 5');
     // ...but the server pagination control is available immediately.
+    // （訳: …が、サーバーのページング操作はすぐに使える。）
     const loadMore = Array.from(container.querySelectorAll('button')).find(
       (button) => button.textContent === 'sidebar.showAllSessions',
     );
@@ -663,10 +705,16 @@ describe('StandaloneRecents', () => {
     await act(async () => loadMore!.click());
     // The whole fetched page renders even though the preview was never
     // exhausted — not just its first rows inside a trailing count window.
+    //
+    // 日本語
+    // プレビューを使い切っていなくても、取得したページは全体が描画される
+    // （末尾の件数ウィンドウに収まる先頭数行だけ、にはならない）。
     expect(container.textContent).toContain('Page2 chat 0');
     expect(container.textContent).toContain('Page2 chat 49');
   });
 
+  // 【補足】上のテストの逆パターン。先にプレビューを使い切り（5 + 10×4 + 5 = 50 件）、
+  // その後に次ページを取得しても 2 ページ目の最後の行まで表示されることを検証する。
   it('keeps a fetched page fully visible once the preview is exhausted', async () => {
     list
       .mockResolvedValueOnce({
@@ -698,6 +746,7 @@ describe('StandaloneRecents', () => {
     expect(container.textContent).toContain('Page2 chat 49');
   });
 
+  // 【補足】並び順を変えたら、プレビューの展開量（さらに表示で広げた件数）を初期の 5 件に戻すことを検証する。
   it('resets the expansion when the sort changes', async () => {
     list.mockResolvedValue({
       sessions: Array.from({ length: 16 }, (_, index) =>
@@ -718,6 +767,7 @@ describe('StandaloneRecents', () => {
     expect(showMore()).toBeDefined();
   });
 
+  // 【補足】グループを折りたたんで再展開すると、プレビューの展開量が 5 件に戻ることを検証する。
   it('resets the expansion when the group collapses', async () => {
     list.mockResolvedValue({
       sessions: Array.from({ length: 16 }, (_, index) =>
@@ -743,6 +793,9 @@ describe('StandaloneRecents', () => {
     expect(showMore()).toBeDefined();
   });
 
+  // 【補足】競合状態（race condition）のテスト。次ページ取得中に折りたたみ、その後でページが届いた場合、
+  // 遅れて届いたページが「展開済み」扱いになってプレビュー制限を壊さないことを検証する。
+  // resolvePage を外に取り出すことで、Promise の解決タイミングをテスト側で制御している。
   it('keeps the preview when a server page resolves after collapse', async () => {
     let resolvePage!: (value: {
       sessions: DaemonStandaloneSessionSummary[];
@@ -766,6 +819,7 @@ describe('StandaloneRecents', () => {
     );
     expect(loadMore).toBeDefined();
     // Start the page fetch, then collapse before it resolves.
+    // （訳: ページ取得を開始し、解決する前に折りたたむ。）
     await act(async () => {
       loadMore!.click();
       await Promise.resolve();
@@ -785,6 +839,10 @@ describe('StandaloneRecents', () => {
     });
     // Re-expand: the collapse reset must still hold five rows, not the whole
     // catalog the late page would have revealed.
+    //
+    // 日本語
+    // 再展開する: 折りたたみによるリセットが効いたまま 5 行に留まるべきで、
+    // 遅れて届いたページによって全件が表示されてはいけない。
     await act(async () => toggle().click());
     expect(container.textContent).toContain('Page1 chat 0');
     expect(container.textContent).not.toContain('Page1 chat 5');
@@ -795,6 +853,10 @@ describe('StandaloneRecents', () => {
     expect(showMore).toBeDefined();
   });
 
+  // 【補足】次ページ取得中（ボタン disabled）にリフレッシュが走った場合の検証:
+  //   1. リフレッシュで取得中フラグが解除され、ボタンが再び押せるようになる
+  //   2. 古い取得が後から解決しても、その結果（Late page）は破棄され、ボタンもロックされない
+  // これがないと、古いリクエストが永遠にボタンを塞いだり、古いデータが混入したりする。
   it('unlocks pagination when a refresh replaces an in-flight page', async () => {
     let resolveMore!: (value: {
       sessions: DaemonStandaloneSessionSummary[];
@@ -836,6 +898,9 @@ describe('StandaloneRecents', () => {
     expect(container.textContent).not.toContain('Late page');
   });
 
+  // 【補足】2 ページ目まで読み込んだ状態でリフレッシュすると、同じ深さ（2 ページ分）まで取り直し、
+  // 他の画面・プロセスで削除されたセッション（Removed chat）が一覧から消えることを検証する。
+  // mockResolvedValueOnce を 4 回積み、初回 2 ページ → 再取得 2 ページの順に応答させている。
   it('reloads the loaded depth and drops sessions removed elsewhere', async () => {
     list
       .mockResolvedValueOnce({
@@ -874,6 +939,9 @@ describe('StandaloneRecents', () => {
     });
   });
 
+  // 【補足】アーカイブ API は一括操作で、成功（archived）・既に済み（alreadyArchived）・
+  // 失敗（errors）を項目ごとに返す。項目エラー（例: busy=実行中）のときは行を残し、
+  // onError に standaloneActionFailed として通知することを検証する。
   it('keeps a row visible when archive reports an item error', async () => {
     archive.mockResolvedValue({
       archived: [],
@@ -894,6 +962,8 @@ describe('StandaloneRecents', () => {
     expect(container.textContent).toContain('Active chat');
   });
 
+  // 【補足】アーカイブ成功時は行を即座に消し（最後の 1 件ならグループも消える）、
+  // 親（WebShellSidebar）に onMutated で変更を通知して、アーカイブ側グループ等の再取得を促すことを検証する。
   it('removes a successfully archived row and notifies its parent', async () => {
     archive.mockResolvedValue({
       archived: ['active'],
@@ -912,6 +982,8 @@ describe('StandaloneRecents', () => {
     expect(onMutated).toHaveBeenCalledOnce();
   });
 
+  // 【補足】別の画面で先にアーカイブ済みだった（alreadyArchived）場合も、エラーではなく成功扱いにする
+  // ことを検証する（ユーザーの意図した最終状態には到達しているため）。
   it('treats an already archived row as a completed archive', async () => {
     archive.mockResolvedValue({
       archived: [],
@@ -930,6 +1002,7 @@ describe('StandaloneRecents', () => {
     expect(onError).not.toHaveBeenCalled();
   });
 
+  // 【補足】上の復元（unarchive）版。既にアクティブ（alreadyActive）なら成功扱いにする。
   it('treats an already active row as a completed restore', async () => {
     unarchive.mockResolvedValue({
       unarchived: [],
@@ -948,6 +1021,8 @@ describe('StandaloneRecents', () => {
     expect(onError).not.toHaveBeenCalled();
   });
 
+  // 【補足】変更操作の二重実行防止を検証する。アーカイブ API が未解決の間に同じボタンを 2 回押しても
+  // API は 1 回しか呼ばれない。最後に finishArchive で解決させ、未解決 Promise を残さないようにしている。
   it('ignores a second mutation while one is in flight', async () => {
     let finishArchive!: (value: {
       archived: string[];
@@ -981,6 +1056,8 @@ describe('StandaloneRecents', () => {
     });
   });
 
+  // 【補足】エクスポート: API で HTML 形式の会話を取得し、Blob URL（createObjectURL）を作って
+  // <a> クリックでダウンロードさせ、最後に revokeObjectURL でメモリを解放することを検証する。
   it('downloads an exported standalone conversation', async () => {
     await render();
     const exportButton = Array.from(container.querySelectorAll('button')).find(
@@ -999,6 +1076,10 @@ describe('StandaloneRecents', () => {
     expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:standalone-export');
   });
 
+  // 【補足】名前変更ダイアログで入力・送信すると、API（renameStandaloneSession）を呼び、
+  // 成功後に親へ onRenameSession で新しい名前を通知することを検証する。
+  // React の制御コンポーネント（controlled input）は value を直接代入しても onChange が発火しないため、
+  // HTMLInputElement.prototype の value セッターを呼んでから input イベントを投げる定番の手法を使っている。
   it('reports a confirmed rename', async () => {
     const { onRenameSession } = await render();
     const renameButton = Array.from(container.querySelectorAll('button')).find(
@@ -1027,6 +1108,10 @@ describe('StandaloneRecents', () => {
     expect(rename).toHaveBeenCalledWith('active', 'Renamed chat');
     expect(onRenameSession).toHaveBeenCalledWith('active', 'Renamed chat');
   });
+  // 【補足】セッションを開く（onLoadSession）際にライターフェンス系エラー
+  // （書き込み権の競合・取得不能・喪失、トランスクリプトの外部変更）が起きた場合、
+  // サイドバー側ではアラートも onError も出さないことを検証する。
+  // これらのエラーは開こうとしている会話画面側でフィードバックするため、二重表示を避ける意図。
   it.each([
     'session_writer_conflict',
     'session_writer_unavailable',
@@ -1052,6 +1137,9 @@ describe('StandaloneRecents', () => {
     expect(onError).not.toHaveBeenCalled();
   });
 
+  // 【補足】通常のエラーで開くのに失敗するとサイドバー内に loadFailed アラートを出すが、
+  // その後に別経路（Recents 以外）で同じセッションが読み込み完了（currentSessionReady=true）したら
+  // アラートを消すことを検証する。古いエラーが残り続けるのを防ぐ。
   it('clears an open error when the same session recovers outside Recents', async () => {
     const onLoadSession = vi
       .fn()
@@ -1079,6 +1167,8 @@ describe('StandaloneRecents', () => {
     expect(onError).not.toHaveBeenCalled();
   });
 
+  // 【補足】開く失敗はホスト全体のトースト（onError）ではなく、グループ内のアラートと
+  // 「再試行（common.retry）」ボタンで局所的に示し、再試行成功でアラートが消えることを検証する。
   it('shows a failed standalone open locally with an explicit retry', async () => {
     const error = new Error('load failed');
     const onLoadSession = vi
@@ -1107,6 +1197,8 @@ describe('StandaloneRecents', () => {
     expect(container.querySelector('[role="alert"]')).toBeNull();
   });
 
+  // 【補足】一覧取得の失敗時に「セッションなし」と誤表示しない（空と失敗を区別する）こと、
+  // console.warn に記録し onError（トースト）は出さないこと、再試行で一覧が復帰することを検証する。
   it('shows a list failure without a false empty state or host toast', async () => {
     const failure = new Error('legacy owner in use');
     list.mockRejectedValueOnce(failure);
@@ -1127,6 +1219,8 @@ describe('StandaloneRecents', () => {
     expect(container.querySelector('[role="alert"]')).toBeNull();
   });
 
+  // 【補足】2 ページ目の取得に失敗した場合、再試行は失敗したページのカーソル（page-two）から
+  // やり直し、既に読み込んだ 1 ページ目の行は捨てないことを検証する。
   it.each(['active', 'archived'] as const)(
     'retries the failed %s page without discarding already loaded rows',
     async (archiveState) => {
@@ -1163,6 +1257,8 @@ describe('StandaloneRecents', () => {
     },
   );
 
+  // 【補足】古いリクエストの結果を無視する（stale response 対策）テスト。Old chat を開く処理が保留中に
+  // New chat を開き、その後で古い方が失敗しても、エラー表示しないことを検証する。
   it('ignores an old open failure after a newer session was selected', async () => {
     let rejectOld!: (error: Error) => void;
     list.mockResolvedValue({
@@ -1193,6 +1289,9 @@ describe('StandaloneRecents', () => {
     expect(onError).not.toHaveBeenCalled();
   });
 
+  // 【補足】名前変更がライターフェンス（session_writer_conflict）で阻まれたら、ダイアログを閉じて
+  // グループ内に writerBlocked アラートと再試行ボタンを出すことを検証する。ダイアログが開いたままだと
+  // 再試行ボタンに手が届かないため。再試行は同じ引数（ここでは元の名前 'Active chat'）で再実行される。
   it('closes a blocked rename dialog so its local retry is reachable', async () => {
     rename.mockRejectedValueOnce(
       Object.assign(new Error('writer conflict'), {
@@ -1232,6 +1331,11 @@ describe('StandaloneRecents', () => {
     'session_writer_lost',
     'session_transcript_changed',
   ])(
+    // 【補足】一括操作の項目エラーとしてライターフェンス系コードが返った場合:
+    //   1. 行は残し、局所アラートに writerBlocked を表示（onError は呼ばない）
+    //   2. console.warn にはエラーコードを含む詳細（body.code）を診断用に残す
+    //   3. 言語が切り替わったら（t を 'ZH:' 付きに差し替えて再描画）アラート文言も再翻訳される
+    //      ＝翻訳済み文字列ではなく翻訳キーを state に保持していることの確認
     'preserves %s in batch diagnostics and translated local feedback',
     async (code) => {
       archive.mockResolvedValue({
@@ -1268,6 +1372,8 @@ describe('StandaloneRecents', () => {
     },
   );
 
+  // 【補足】開く失敗（他セッションへ移ると消えてよい）と違い、変更操作の失敗は別セッションへ移動しても
+  // 「active: session.writerBlocked」のように対象 ID 付きで表示し続けることを検証する。
   it('keeps a mutation failure visible after navigating to another session', async () => {
     let rejectArchive!: (error: Error) => void;
     archive.mockReturnValueOnce(
@@ -1313,6 +1419,8 @@ describe('StandaloneRecents', () => {
     expect(onError).not.toHaveBeenCalled();
   });
 
+  // 【補足】アーカイブグループの初回取得が失敗しても、グループを隠さず（archivedEmpty とも表示せず）
+  // 失敗アラートと再試行ボタンを出すことを検証する。
   it('keeps an initially failing archived group visible for retry', async () => {
     list.mockRejectedValueOnce(new Error('list failed'));
     const { onError } = await render({ archiveState: 'archived' });
@@ -1330,6 +1438,9 @@ describe('StandaloneRecents', () => {
     expect(onError).not.toHaveBeenCalled();
   });
 
+  // 【補足】アーカイブ/復元/削除がライターフェンスで拒否（Promise reject）された後、再試行で成功したとき:
+  // 同じ ID 配列で API を再呼び出しし、行を消して onMutated を 1 回だけ呼ぶことを検証する。
+  // 削除は確認ダイアログを挟むため、findLast で最後（ダイアログ内）の削除ボタンを押している。
   it.each(['archive', 'unarchive', 'delete'] as const)(
     'updates the group and parent after retrying a blocked %s',
     async (operation) => {
@@ -1387,6 +1498,13 @@ describe('StandaloneRecents', () => {
     },
   );
 
+  // 【補足】アーカイブ画面などで使うオプション props の組み合わせを検証する:
+  // - アーカイブでは 5 件プレビュー制限がなく 7 件すべて表示（uncapped）
+  // - groupCountLabel で「7+ items」のように、次ページあり（hasMore）を件数表示に反映
+  // - onStatusChange で親に count（読込件数）/ matchedCount（検索一致数）/ hasMore を報告
+  // - clientSort='alphabetical' でクライアント側の名前順ソート
+  // - hideWhenSearchEmpty: 検索一致 0 件なら行を隠すが、未取得ページがあるので
+  //   グループ枠と「すべて表示」は残し、archivedEmpty（空表示）は出さない
   it('supports hideWhenSearchEmpty, matchedCount/hasMore, clientSort, and uncapped archived cards', async () => {
     const many = Array.from({ length: 7 }, (_, index) =>
       summary(

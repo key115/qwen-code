@@ -9,6 +9,16 @@ import type { UiLocale } from '@qwen-code/core';
 import { CommandKind, type SlashCommand } from '../commands/types.js';
 import type { I18nService } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: スラッシュコマンド（/help, /model など）の説明文を、現在の UI 言語で返す。
+// 組み込みコマンド（BUILT_IN）の説明文は各コマンド定義に英語で直書きされているため、
+// 英語以外のときはここの対応表で翻訳キーを引いて差し替える。
+// 呼び出し元: packages/harness/cli/src/ui/hooks/useSlashCompletion.ts（入力補完の候補表示）、
+// packages/harness/cli/src/ui/components/views/CommandsList.tsx（コマンド一覧表示）。
+
+// 【補足】コマンドの「正規パス」→ 説明文の翻訳キー の対応表。
+// サブコマンドは親コマンド名とスペース区切りで表す（例: '/plugins marketplace add' → 'plugins marketplace add'）。
+// 新しい組み込みコマンドを追加したらここにもキーを足す必要がある。足し忘れは
+// getMissingBuiltinCommandDescriptionPaths() を使うテスト（commandText.test.ts）で検出される。
 export const BUILTIN_COMMAND_DESCRIPTION_KEYS = {
   about: 'commands.builtin.about.description',
   agents: 'commands.builtin.agents.description',
@@ -94,6 +104,11 @@ export const BUILTIN_COMMAND_DESCRIPTION_KEYS = {
   'release-notes': 'commands.builtin.release-notes.description',
 } as const satisfies Readonly<Record<string, string>>;
 
+// 【補足】1 つのコマンドの表示用説明文を決める。
+// - 組み込み以外（ユーザー定義コマンド、MCP プロンプト、スキル等）や英語ロケールなら、
+//   コマンド定義の description をそのまま返す（翻訳辞書が無い／不要なため）
+// - 組み込みかつ非英語なら canonicalPath でキーを引いて翻訳。キーが無ければ英語の原文にフォールバック
+// keys 引数はテストで差し替えるためのもの（既定は上の対応表）。
 export function resolveCommandDescription(
   command: SlashCommand,
   canonicalPath: string,
@@ -108,6 +123,9 @@ export function resolveCommandDescription(
   return key ? t(key) : command.description;
 }
 
+// 【補足】コマンドツリーを再帰的にたどり、翻訳キーが登録されていない組み込みコマンドのパスを列挙する。
+// 非表示（hidden）コマンドは UI に出ないので対象外。サブコマンドは「親パス + 空白 + 名前」で再帰する。
+// 主に commandText.test.ts で「翻訳対応表の漏れ」を検出するために使う。
 export function getMissingBuiltinCommandDescriptionPaths(
   commands: readonly SlashCommand[],
   parentPath = '',

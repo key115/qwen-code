@@ -23,6 +23,11 @@ import {
   useSessionRegistryStatus,
 } from './useSessionRegistryStatus.js';
 
+// 【補足】このファイルの役割: useSessionRegistryStatus.ts（AppContainer.tsx から呼ばれる）の単体テスト。
+// このフックは、同じマシン上の他の Qwen Code セッション（ピア）が参照する「セッションレジストリ」
+// （共有ディレクトリ内のファイル）に、このセッションの状態 'idle' / 'busy' / 'waiting' / 'shell' を書き込む。
+// deriveSessionStatus は StreamingState（応答中・確認待ち・待機中）とシェルモードから状態を決める純粋関数。
+// 書き込み関数 refreshSessionRegistryEntry をモックにし、実際のファイル書き込みをせずに呼び出し回数を検証する。
 const refreshSessionRegistryEntry = vi.hoisted(() => vi.fn());
 
 vi.mock('@qwen-code/core', async (importOriginal) => {
@@ -31,17 +36,21 @@ vi.mock('@qwen-code/core', async (importOriginal) => {
   return { ...actual, refreshSessionRegistryEntry };
 });
 
+// 【補足】renderHook に渡す props の型。state はモデルの応答状態、shell は入力欄がシェルモード（! で始まるコマンド入力）か。
 interface Props {
   state: StreamingState;
   shell: boolean;
 }
 
+// 【補足】props を変えて rerender できる形でフックを描画するヘルパー。renderHook<void, Props> は
+// 「戻り値なし・props 型は Props」というジェネリクス指定（Java のジェネリクスと同様の型引数）。
 const renderStatus = (initialProps: Props) =>
   renderHook<void, Props>(
     ({ state, shell }) => useSessionRegistryStatus(state, shell),
     { initialProps },
   );
 
+// 【補足】状態判定の規則: 応答中→busy、確認待ち→waiting、待機中かつシェルモード→shell、それ以外の待機中→idle。
 describe('deriveSessionStatus', () => {
   it('reports an idle session', () => {
     expect(deriveSessionStatus(StreamingState.Idle, false)).toBe('idle');
@@ -73,6 +82,7 @@ describe('deriveSessionStatus', () => {
   });
 });
 
+// 【補足】フックの「状態が変わったときだけ書き込む」性質を検証する。[AC5][AC6] は設計上の受け入れ条件の番号と思われる【推測】。
 describe('useSessionRegistryStatus', () => {
   beforeEach(() => {
     refreshSessionRegistryEntry.mockReset();

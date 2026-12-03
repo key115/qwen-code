@@ -18,6 +18,16 @@ import {
 import * as jsonl from '../utils/jsonl-utils.js';
 import type { SessionWriterLease } from './session-writer-lease.js';
 
+// 【補足】このファイルの役割: ChatRecordingService（chatRecordingService.ts）の
+// recordParentSession()（このセッションがどの親セッションから派生したかを記録）と
+// recordSessionSource()（セッションの起点＝スケジュール実行・Web シェル等を記録）を検証するテスト。
+// どちらも「一度書いたら変わらない（immutable）」メタデータで、同じ値の再呼び出しは書き込まずに成功、
+// 異なる値は拒否、書き込み失敗後は再試行しない、という契約を確認する。
+// 実際の呼び出し元: packages/cli/src/acp-integration/acpAgent.ts（ACP ブリッジ経由のセッション作成時）。
+// ファイルには書かず、jsonl.writeLine をモックして書かれたレコードを検査する。
+
+// 【補足】モックの意図: パス計算・git ブランチ取得・UUID 生成を決定的（予測可能）にし、
+// jsonl-utils をモックして実ディスクへの書き込みを防ぐ（vi.mock は import より先に巻き上げられる）。
 vi.mock('node:path');
 vi.mock('node:child_process');
 vi.mock('node:crypto', () => ({
@@ -37,6 +47,8 @@ describe('ChatRecordingService - recordParentSession', () => {
 
   let uuidCounter = 0;
 
+  // 【補足】Config スタブとモック実装を毎回設定し、書き込みリース（SessionWriterLease）を渡して
+  // 記録を有効化（activate）したサービスを用意する。リースの appendJsonLine はモックの writeLine に流す。
   beforeEach(() => {
     uuidCounter = 0;
 
@@ -105,6 +117,7 @@ describe('ChatRecordingService - recordParentSession', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】親セッション ID が type='system' / subtype='parent_session' のレコードとして書かれること。
   it('records the parent session id as a parent_session system record', async () => {
     const result = await chatRecordingService.recordParentSession('parent-abc');
     await chatRecordingService.flush();
@@ -122,6 +135,7 @@ describe('ChatRecordingService - recordParentSession', () => {
     expect(writtenRecord.sessionId).toBe('test-session-id');
   });
 
+  // 【補足】同じ起点（scheduled_task / task-123）を 2 回記録しても、書き込みは 1 回だけで両方とも成功。
   it('records immutable session source metadata', async () => {
     const first = await chatRecordingService.recordSessionSource(
       'scheduled_task',
@@ -148,6 +162,7 @@ describe('ChatRecordingService - recordParentSession', () => {
     });
   });
 
+  // 【補足】一度起点を記録した後で別の起点を記録しようとすると false（拒否）になり、追記もされない。
   it('rejects a different session source after the first write', async () => {
     await expect(
       chatRecordingService.recordSessionSource('scheduled_task', 'task-123'),
@@ -160,6 +175,7 @@ describe('ChatRecordingService - recordParentSession', () => {
     expect(jsonl.writeLine).toHaveBeenCalledOnce();
   });
 
+  // 【補足】書き込みが失敗すると false を返し、flush() はその例外で reject する（呼び出し側が失敗を検知できる）。
   it('reports a session source write failure', async () => {
     const writeError = new Error('disk full');
     vi.mocked(jsonl.writeLine).mockRejectedValueOnce(writeError);
@@ -172,6 +188,7 @@ describe('ChatRecordingService - recordParentSession', () => {
     expect(jsonl.writeLine).toHaveBeenCalledOnce();
   });
 
+  // 【補足】cwd・バージョン・git ブランチ・uuid・timestamp など、全レコード共通のメタデータが付くこと。
   it('includes the standard record metadata', async () => {
     await chatRecordingService.recordParentSession('parent-abc');
     await chatRecordingService.flush();
@@ -214,6 +231,7 @@ describe('ChatRecordingService - recordParentSession', () => {
     expect(parentRecords).toHaveLength(1);
   });
 
+  // 【補足】レコード同士は parentUuid で直前のレコードを指す鎖になる。親セッション記録もこの鎖に連なること。
   it('maintains the parent chain when recorded after other records', async () => {
     chatRecordingService.recordUserMessage([{ text: 'hello' }]);
     await chatRecordingService.recordParentSession('parent-abc');
@@ -229,6 +247,9 @@ describe('ChatRecordingService - recordParentSession', () => {
     expect(parentRecord.parentUuid).toBe(userRecord.uuid);
   });
 
+  // 【補足】一度書き込みに失敗するとレコーダーは劣化（degraded）状態になり、
+  // 以降は書き込み可能になっても再試行せず false を返す（writeLine は 1 回だけ）。
+  // 中途半端な状態のファイルに追記し続けないための設計。
   it('reports failure without retrying after the recorder degrades', async () => {
     const writeError = new Error('disk full');
     vi.mocked(jsonl.writeLine)

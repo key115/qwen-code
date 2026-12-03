@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: useTips フック（useTips.ts）の単体テスト。
+// 起動画面のヘッダー（components/AppHeader.tsx）に出す「使い方のヒント（Tips）」を、
+// 通算 10 回の起動まで表示し、それ以降は出さないようにする。表示回数は永続化ストアの 'tipsShown' に保存する。
+// ポイント:
+//   - 回数は「実際に表示された」ときに markShown() で数える（描画しただけでは数えない）。
+//   - 1 回の起動（プロセス）では何回 markShown() しても、再マウントしても 1 回としか数えない。
+// _clearTipsShownForTest は、モジュール内に保持している「この起動で計上済み」フラグをテスト用に戻す関数。
 import {
   renderHookWithProviders,
   persistentStateMock,
@@ -26,6 +33,7 @@ describe('useTips()', () => {
     _clearTipsShownForTest();
   });
 
+  // 【補足】描画しただけでは回数を保存しないことを確認する。
   it('does not count an impression until markShown is called', async () => {
     const { result } = await renderHookWithProviders(() => useTips());
 
@@ -35,6 +43,7 @@ describe('useTips()', () => {
     expect(persistentStateMock.set).not.toHaveBeenCalled();
   });
 
+  // 【補足】保存値が無い（初回起動）状態で markShown すると 1 が保存されることを確認する。
   it('increments to 1 on markShown when state is undefined', async () => {
     const { result } = await renderHookWithProviders(() => useTips());
 
@@ -47,6 +56,7 @@ describe('useTips()', () => {
     expect(persistentStateMock.get('tipsShown')).toBe(1);
   });
 
+  // 【補足】既存の回数（5）に 1 を足して保存すること、まだ上限前なので showTips が true であることを確認する。
   it('increments to 6 on markShown when state is 5', async () => {
     persistentStateMock.setData({ tipsShown: 5 });
 
@@ -59,6 +69,7 @@ describe('useTips()', () => {
     expect(persistentStateMock.get('tipsShown')).toBe(6);
   });
 
+  // 【補足】同じマウント内で markShown を 2 回呼んでも、保存は 1 回だけであることを確認する。
   it('counts at most one impression per launch', async () => {
     const { result } = await renderHookWithProviders(() => useTips());
     await act(async () => {
@@ -70,6 +81,7 @@ describe('useTips()', () => {
     expect(persistentStateMock.get('tipsShown')).toBe(1);
   });
 
+  // 【補足】上限の 10 回に達したら showTips は false になり、markShown を呼ばれても回数を増やさないことを確認する。
   it('does not count once the budget is exhausted (state is 10)', async () => {
     persistentStateMock.setData({ tipsShown: 10 });
 
@@ -111,6 +123,8 @@ describe('useTips()', () => {
     expect(persistentStateMock.get('tipsShown')).toBe(1);
   });
 
+  // 【補足】テスト用リセット関数でフラグを戻すと、次のマウントが「別の起動」とみなされて計上されることを確認する。
+  // beforeEach でこの関数を呼んでいるのが、テスト間の独立性を保つ前提になっているため、関数自体の動作も検証する。
   it('_clearTipsShownForTest restores per-test isolation', async () => {
     const first = await renderHookWithProviders(() => useTips());
     await act(async () => {

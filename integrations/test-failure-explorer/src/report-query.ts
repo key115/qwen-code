@@ -24,6 +24,20 @@ import {
   type ViewSpecV1,
 } from './view-spec.js';
 
+// 【補足】このファイルの役割: 読み込み済みスナップショット（ReportSnapshot）から MCP ツールの結果
+// （CallToolResult）を組み立てる。mcp.ts の 3 ツールから呼ばれる:
+// - importResult(): test_report_import の結果（概要 + 失敗一覧の最初の 5 件）
+// - showResult(): test_report_show の結果（上記 + ViewSpec の検証結果）。UI（app/App.tsx）の初期データになる
+// - queryReport(): test_report_query の結果（summary / list / detail の 3 種類）
+// どの結果も MAX_RESULT_CHARS（24,000 文字）に収まるよう、件数や文字数を自動的に削って調整する。
+// また、レポート中の文字列は信頼できないため、端末制御文字を除去した「terminal-safe」な文字列だけを返す。
+//
+// 【補足】querySchema: test_report_query の query 引数の形（kind で判別するユニオン）:
+// - summary: 概要のみ
+// - list: collection（failures=失敗全体 / assertions=全テストケース / file-errors=ファイルエラー）を
+//   text（大文字小文字を区別する部分一致）・status・failureIds で絞り込み、offset/limit（最大 50）でページング
+// - detail: 1 項目の path/title/diagnostics を offset から分割して読む（長い診断メッセージ用）
+// `.default(0)` は省略時の既定値。parse 後の型では必須プロパティになる。
 const offsetSchema = z.number().int().safe().nonnegative();
 export const querySchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('summary') }).strict(),
@@ -48,12 +62,19 @@ export const querySchema = z.discriminatedUnion('kind', [
     .strict(),
 ]);
 
+// 【補足】controls: C0 制御文字（タブ \x09 と改行 \x0a 以外）、DEL、C1 制御文字に一致する正規表現。
+// terminalText() はまず stripVTControlCharacters で ANSI エスケープシーケンス（色付け等）を除き、
+// 残った制御文字も削除する。レポート内の文字列で端末表示を乗っ取られる（画面書き換え等）のを防ぐ。
+// 下の eslint-disable 行の英語説明（訳）: レポートのテキストに端末を制御させてはならない。
 // eslint-disable-next-line no-control-regex -- Report text must not control the terminal.
 const controls = new RegExp('[\\x00-\\x08\\x0b-\\x1f\\x7f-\\x9f]', 'g');
 function terminalText(value: string): string {
   return stripVTControlCharacters(value).replace(controls, '');
 }
 
+// 【補足】文字列を end 位置で切るとき、UTF-16 のサロゲートペア（絵文字など 2 コード単位で 1 文字）の
+// 途中で切れるなら 1 つ手前にずらす。JavaScript（Java も同様）の文字列は UTF-16 なので、
+// slice() で単純に切ると文字化けした半端な文字が残るため。
 function safeEnd(value: string, end: number): number {
   if (
     end > 0 &&
@@ -68,12 +89,16 @@ function safeEnd(value: string, end: number): number {
   return end;
 }
 
+// 【補足】一覧表示用に、terminal-safe 化した文字列を最大 maximum 文字に切り詰め、切ったかどうかも返す。
 function preview(value: string, maximum = 320) {
   const clean = terminalText(value);
   const end = safeEnd(clean, Math.min(clean.length, maximum));
   return { text: clean.slice(0, end), truncated: end < clean.length };
 }
 
+// 【補足】ツール結果の共通形式を作る。structuredContent（機械可読、UI が使う）に protocolVersion と
+// reportId を付け、content のテキストには人間/LLM 向け説明 + 同じ JSON を入れる
+// （structuredContent を読めないホストでも LLM が同じ情報を得られるようにするため）。
 function result(
   snapshot: ReportSnapshot,
   payload: Record<string, unknown>,
@@ -95,10 +120,13 @@ function result(
   };
 }
 
+// 【補足】結果全体を JSON 化した長さが上限以内かを判定する。各所で「入るまで削る」ために使う。
 function fits(value: CallToolResult): boolean {
   return JSON.stringify(value).length <= MAX_RESULT_CHARS;
 }
 
+// 【補足】一覧に載せる項目の要約。diagnostics 本文は含めず、有無だけを示す（本文は detail で読む）。
+// title には fullName（describe 名を含む完全名）のプレビューを使う。
 function itemHeader(item: ReportItem) {
   return {
     itemId: item.itemId,
@@ -112,6 +140,8 @@ function itemHeader(item: ReportItem) {
   };
 }
 
+// 【補足】概要情報。申告値（reported）と再計算値（computed）を両方載せ、警告は先頭 8 件 + 総数に絞る。
+// limits で 1 回の結果文字数や 1 ページの件数などを LLM に伝え、適切なクエリを組めるようにする。
 function summary(snapshot: ReportSnapshot) {
   return {
     adapter: snapshot.adapter,
@@ -136,10 +166,14 @@ function summary(snapshot: ReportSnapshot) {
   };
 }
 
+// 【補足】test_report_import の結果。固定ビュー扱いで initialResult() に委譲する。
 export function importResult(snapshot: ReportSnapshot): CallToolResult {
   return initialResult(snapshot, 'import');
 }
 
+// 【補足】ViewSpec の解決結果。fixed（固定ビュー。採用しなかった理由 reason は任意）か、
+// generated（LLM 生成ビューを採用。digest は ViewSpec の SHA-256 で、どの指定が使われたかの識別用）か。
+// ユニオン型なので、mode をチェックすると view の有無も型レベルで絞り込まれる。
 type ResolvedView =
   | {
       viewResolution: { mode: 'fixed'; reason?: ViewFallbackReason };
@@ -150,6 +184,15 @@ type ResolvedView =
       view: ViewSpecV1;
     };
 
+// 【補足】LLM から渡された ViewSpec 候補を検証する。手順:
+// 1. 未指定なら固定ビュー（reason なし）
+// 2. JSON 化して長すぎれば spec-too-large（循環参照などで JSON 化できなければ invalid-schema）
+// 3. schemaVersion が 1 以外なら unsupported-version（スキーマ検証より先に判定し、理由を区別する）
+// 4. viewSpecSchema で検証し、失敗なら invalid-schema
+// 5. reportId 不一致、または evidence / hypothesis-groups が参照する ID が「このレポートの失敗項目」に
+//    無ければ invalid-reference
+// 6. すべて通れば generated として採用
+// 不正な指定でもエラーにせず固定ビューへフォールバックし、理由を返して LLM に 1 回の修正を促す設計。
 function resolveView(
   snapshot: ReportSnapshot,
   candidate: unknown,
@@ -203,6 +246,7 @@ function resolveView(
   };
 }
 
+// 【補足】test_report_show の結果。ViewSpec を解決してから initialResult() に渡す。
 export function showResult(
   snapshot: ReportSnapshot,
   candidate?: unknown,
@@ -210,6 +254,13 @@ export function showResult(
   return initialResult(snapshot, 'show', resolveView(snapshot, candidate));
 }
 
+// 【補足】import / show 共通の初期結果を作る。結果が上限に収まるよう段階的に情報を減らす:
+// 1. ViewSpec の evidence に initialFailureId があれば、失敗一覧 5 件 + その詳細を含めた版を試す
+// 2. 入らなければ詳細を外し、失敗一覧 5 件だけの版
+// 3. それも入らなければ一覧も外した最小版（envelope のみ、説明文も短縮）
+// 4. 最小版でも入らず、生成ビューを使っていたなら、固定ビュー（reason: result-too-large）で作り直す
+//    （再帰呼び出し）。固定ビューでも入らなければ REPORT_TOO_LARGE エラー
+// failure-list の initialTextFilter があれば、最初の一覧はそのテキストで絞り込む。
 function initialResult(
   snapshot: ReportSnapshot,
   kind: 'import' | 'show',
@@ -270,6 +321,11 @@ function initialResult(
   return compact;
 }
 
+// 【補足】test_report_query の本体。query は unknown で受け取り、ここで querySchema により検証する
+// （UI など MCP SDK の検証を経ない呼び出しもあるため）。kind ごとの処理:
+// - summary: 概要を返す
+// - list: 絞り込み → 上限に収まる範囲でページを作る
+// - detail: 指定フィールドを offset から MAX_DETAIL_CHARS 以内で切り出して返す
 export function queryReport(
   snapshot: ReportSnapshot,
   query: unknown,
@@ -295,8 +351,12 @@ export function queryReport(
       );
     return value;
   }
+  // 【補足】全ファイルの項目を 1 つの配列に平坦化（flatMap）。itemId 順＝ファイル順・アサーション順。
   const items = snapshot.files.flatMap((file) => file.items);
   if (input.kind === 'list') {
+    // 【補足】failureIds 指定時は、すべてが「このレポートの失敗項目」でなければ INVALID_QUERY。
+    // また collection と status の矛盾（例: failures なのに status=passed）も拒否する。
+    // file-errors は passed（ファイルは成功扱い）もあり得るので passed/failed のみ許可。
     const failureIds = input.failureIds ? new Set(input.failureIds) : undefined;
     if (failureIds) {
       const available = new Set(
@@ -342,6 +402,9 @@ export function queryReport(
         )
       );
     });
+    // 【補足】ページ構築: offset から limit 件を 1 件ずつ追加し、結果が上限を超えたらその 1 件を戻して打ち切る。
+    // nextOffset は続きがあれば次の開始位置、なければ null。1 件も入らない場合は REPORT_TOO_LARGE。
+    // `ReturnType<typeof itemHeader>` は関数の戻り値の型を取り出すユーティリティ型。
     const page: Array<ReturnType<typeof itemHeader>> = [];
     const build = () =>
       result(
@@ -381,6 +444,8 @@ export function queryReport(
     }
     return value;
   }
+  // 【補足】ここからは detail。field が title のときは fullName を返す。
+  // offset がフィールド長を超える、またはサロゲートペアの途中を指す場合は INVALID_QUERY。
   const item = items.find((candidate) => candidate.itemId === input.itemId);
   if (!item)
     throw new ExplorerError(
@@ -414,6 +479,8 @@ export function queryReport(
       },
       `Detail ${item.itemId}, ${input.field}; characters ${input.offset}–${end} of ${field.length}.`,
     );
+  // 【補足】まず最大 MAX_DETAIL_CHARS 文字で試し、結果が上限を超える間は切り出し幅を半分ずつに縮める
+  // （JSON エスケープで文字数が膨らむ場合があるため）。0 文字しか入らないなら REPORT_TOO_LARGE。
   let end = safeEnd(
     field,
     Math.min(field.length, input.offset + MAX_DETAIL_CHARS),

@@ -5,6 +5,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: CLI UI の翻訳辞書のうち、セッション一覧・再開（/resume など）画面の文言（簡体字中国語）。
+// 主なキーの分類:
+// - session.header / session.sort* / session.scope.*: 一覧の見出し、並び順、表示範囲
+// - session.hint.*: 画面下部の操作ヒント
+// - session.preview.* / session.delete.* / session.search.*: プレビュー、削除確認、検索
+// 各キーの意味は英語版 locales/en/session.ts の同じキーの値を参照（内容は同じで言語だけが違う）。
+// 末尾の `satisfies Record<keyof typeof ...>` により、英語版と同じキーがすべて揃っていることを
+// コンパイル時に検査する（キーの不足・余分があると型エラー）。{name} 形式のプレースホルダー名も
+// 英語版と一致している必要があり、それは catalog.test.ts で検査される。
 import type { enSession } from '../en/session.js';
 
 export const zhCNSession = {

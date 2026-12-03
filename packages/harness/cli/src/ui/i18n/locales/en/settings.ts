@@ -5,6 +5,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: CLI UI の翻訳辞書のうち、設定ダイアログ（/settings）の文言（英語・基準言語）。
+// 主なキーの分類:
+// - settings.<設定パス>.label / .description: 各設定項目の表示名と説明（settingText.ts から参照）
+// - settings.<設定パス>.option.*: 選択肢の表示名（settingText.ts の SETTING_OPTION_KEYS から参照）
+// - settings.scope.*: ユーザー設定／プロジェクト設定のスコープ表示と「上書きされています」等の注記
+// 英語辞書がキー集合の「正」であり、types.ts の UiMessageKey はこの辞書群のキーから自動生成される。
+// 値の中の {name} はプレースホルダーで、表示時に i18n.get(key, { name: ... }) の引数で置き換わる。
+// `as const` により各値が文字列リテラル型として固定され、キー名も型として利用できる。
+// locales/en/index.ts で他の辞書と 1 つにマージされる。中国語版は locales/zh-CN/settings.ts。
 export const enSettings = {
   'settings.title': 'Settings',
   'settings.search': 'Search to filter',

@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: CLI UI の翻訳辞書のうち、ヘルプ表示（/help）とショートカット一覧（/shortcuts）の文言（英語・基準言語）。
+// 主なキーの分類:
+// - help.*: ヘルプ画面の見出し・基本操作・キーボードショートカットの説明
+// - shortcuts.*: ショートカット一覧ダイアログの見出しや各モードの説明
+// 英語辞書がキー集合の「正」であり、types.ts の UiMessageKey はこの辞書群のキーから自動生成される。
+// 値の中の {name} はプレースホルダーで、表示時に i18n.get(key, { name: ... }) の引数で置き換わる。
+// `as const` により各値が文字列リテラル型として固定され、キー名も型として利用できる。
+// locales/en/index.ts で他の辞書と 1 つにマージされる。中国語版は locales/zh-CN/help.ts。
 export const enHelp = {
   'help.title': 'Help',
   'help.section.basics': 'Basics',

@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: useTabbedNavigation フック（useTabbedNavigation.ts）の単体テスト。
+// タブ付き UI（例: components/AskUserDialog.tsx の複数質問タブ）で「いま何番目のタブか」を管理し、
+// 次/前への移動、端での折り返し（wrapAround）、移動の一時ブロック、変更通知（onTabChange）を提供するフック。
+// キー入力そのものは別の仕組み（キーボードコンテキストと操作ハンドラー）が担当するので、
+// ここでは移動関数と状態だけを直接テストする。
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { act } from 'react';
 import { renderHook } from '../../test-utils/render.js';
@@ -92,6 +97,7 @@ describe('useTabbedNavigation', () => {
     });
   });
 
+  // 【補足】初期位置: 既定は 0、指定値を使う、範囲外の指定は 0〜(タブ数-1) に丸める（clamp）。
   describe('initialization', () => {
     it('returns initial index of 0 by default', async () => {
       const { result } = await renderHook(() =>
@@ -120,6 +126,7 @@ describe('useTabbedNavigation', () => {
     });
   });
 
+  // 【補足】次のタブへの移動。最後のタブでは、wrapAround=false なら留まり、true なら先頭に戻る。
   describe('goToNextTab', () => {
     it('advances to next tab', async () => {
       const { result } = await renderHook(() =>
@@ -162,6 +169,7 @@ describe('useTabbedNavigation', () => {
     });
   });
 
+  // 【補足】前のタブへの移動。先頭のタブでは、wrapAround=false なら留まり、true なら最後に回る。
   describe('goToPrevTab', () => {
     it('moves to previous tab', async () => {
       const { result } = await renderHook(() =>
@@ -204,6 +212,7 @@ describe('useTabbedNavigation', () => {
     });
   });
 
+  // 【補足】番号を直接指定する移動。範囲外の番号は無視して現在位置を保つ（初期化時の clamp とは扱いが違う点に注意）。
   describe('setCurrentIndex', () => {
     it('sets index directly', async () => {
       const { result } = await renderHook(() =>
@@ -234,6 +243,8 @@ describe('useTabbedNavigation', () => {
     });
   });
 
+  // 【補足】isNavigationBlocked コールバックが true を返す間は移動しない。
+  // 例: タブ内のテキスト入力欄を編集中に、キー操作でタブが切り替わってしまうのを防ぐ用途【推測】。
   describe('isNavigationBlocked', () => {
     it('blocks navigation when callback returns true', async () => {
       const isNavigationBlocked = vi.fn(() => true);
@@ -263,6 +274,7 @@ describe('useTabbedNavigation', () => {
     });
   });
 
+  // 【補足】タブが実際に変わったときだけ onTabChange が新しい番号付きで呼ばれる。同じ番号への移動では呼ばれない。
   describe('onTabChange callback', () => {
     it('calls onTabChange when tab changes via goToNextTab', async () => {
       const onTabChange = vi.fn();
@@ -304,6 +316,7 @@ describe('useTabbedNavigation', () => {
     });
   });
 
+  // 【補足】先頭/末尾にいるかのフラグ。UI 側で「前へ」「次へ」の表示を切り替えるのに使う。
   describe('isFirstTab and isLastTab', () => {
     it('returns correct boundary flags based on position', async () => {
       const { result: first } = await renderHook(() =>
@@ -326,6 +339,8 @@ describe('useTabbedNavigation', () => {
     });
   });
 
+  // 【補足】タブ数が減った（5 → 3）とき、現在位置 4 が範囲外になるので末尾（2）に寄せられることを確認する。
+  // 寄せないと存在しないタブを指したままになり、表示が壊れる。
   describe('tabCount changes', () => {
     it('reinitializes when tabCount changes', async () => {
       let tabCount = 5;

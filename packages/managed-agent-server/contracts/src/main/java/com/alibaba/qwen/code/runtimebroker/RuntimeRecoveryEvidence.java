@@ -6,7 +6,15 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 
-/** Trusted provisioner evidence, never accepted from a public request. */
+// 【補足】このファイルの役割: Runtime の復旧（recovery）判断に使う、プロビジョナー（Runtime を作る側）由来の証拠。
+// 公開 API のリクエストからは決して受け付けず、信頼できる内部経路からのみ作られる。
+// Fact（証拠が示す事実）:
+//   - JOURNAL_LOST: Runtime の実行記録（ジャーナル）が失われた（実行結果を回収できない）
+//   - WRITERS_STOPPED: 書き込みを行うプロセスが確実に停止した（以後ワークスペースが変更されない）
+// matches() で払い出しシード・リソースハンドル・リースと突き合わせ、別の Runtime の証拠を誤用しないようにする。
+// DB には toJson() の JSON（version=1, 14 キー）として保存される。
+
+/** Trusted provisioner evidence, never accepted from a public request. （信頼できるプロビジョナー由来の証拠。公開リクエストからは決して受け付けない） */
 public record RuntimeRecoveryEvidence(String evidenceId, Fact fact,
         String source, Instant observedAt, String hostDomain,
         String provisionRequestId, String runtimeInstanceId,
@@ -31,6 +39,8 @@ public record RuntimeRecoveryEvidence(String evidenceId, Fact fact,
         }
     }
 
+    // 【補足】証拠の各 ID（払い出し要求 ID・Runtime ID・incarnation・lease・epoch・ハンドル）が
+    // 現在のシード／ハンドル／リース（lease は null 可）とすべて一致するときだけ true。
     public boolean matches(RuntimeProvisionSeed seed, RuntimeResourceHandle handle,
             RuntimeLease lease) {
         return seed != null
@@ -62,6 +72,7 @@ public record RuntimeRecoveryEvidence(String evidenceId, Fact fact,
         return new String(JsonCodec.encode(value), StandardCharsets.UTF_8);
     }
 
+    // 【補足】version が 1 でキー数が 14 ちょうどの JSON だけを受け付けて復元する。
     public static RuntimeRecoveryEvidence fromJson(String json) {
         if (json == null) {
             return null;
