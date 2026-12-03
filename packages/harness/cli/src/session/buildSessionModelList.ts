@@ -15,6 +15,15 @@ import {
 
 import type { SessionModelInfo, SessionModelSource } from './sessionModels.js';
 
+// 【補足】このファイルの役割: ModelProviderManager が列挙したモデル（core の Model）を、
+// セッションのコントローラー（SDK・TUI・ワーカー）に公開する SessionModelInfo の一覧へ変換する。
+// 変換時に API キーなどの接続用秘密情報を出力へ含めないのが重要な設計方針。
+// 主な呼び出し元:
+//   - packages/harness/cli/src/worker/availableModelsSnapshot.ts（buildSessionModelList）
+//   - packages/harness/cli/src/ui/session/localTuiSessionAdapter.ts（projectSessionListedModels）
+
+// 【補足】モデルの出所を SessionModelSource に分類する。直接接続モデルは 'user'、
+// カタログ由来は 'organization' / 'custom' をそのまま、それ以外は 'system'。
 function listedModelSource(model: QoderListedModel): SessionModelSource {
   if (isDirectConnectionModel(model)) return 'user';
   return model.catalogSource === 'organization' ||
@@ -25,6 +34,10 @@ function listedModelSource(model: QoderListedModel): SessionModelSource {
 
 /** Projects a listed server-provider model; direct-connection secrets are not copied. */
 // 一覧にあるサーバープロバイダーのモデルを変換する。直接接続用の秘密情報はコピーしない。
+// 【補足】`x || undefined` は「false なら undefined にしてフィールドごと省く」ための書き方
+// （JSON シリアライズ時に undefined のキーは出力されない）。推論強度（effort）は 'none' を除いた
+// ものを efforts に、'none' が選べるなら supportsDisabled=true として表す。
+// 接続情報（connection）からは url・model・provider だけを写し、秘密情報は写さない。
 function listedModelToInfo(model: QoderListedModel): SessionModelInfo {
   const efforts = model.capabilities.reasoning.supportedEfforts;
   const enabledEfforts = efforts.filter((effort) => effort !== 'none');
@@ -95,6 +108,8 @@ export function projectSessionListedModels(
     : undefined;
   const out: SessionModelInfo[] = [];
   const seen = new Set<string>();
+  // 【補足】source が 'qoder'（サーバー提供のモデル）だけを対象にし、outerProviders が指定されて
+  // いれば外部プロバイダーを絞り込み、同じ key の重複を除く。
   for (const model of models as readonly QoderListedModel[]) {
     if (model.source !== 'qoder') continue;
     if (
@@ -144,6 +159,8 @@ export async function buildLiveSessionModelList(
   config: Config,
   options: { outerProviders?: readonly string[] } = {},
 ): Promise<SessionModelInfo[]> {
+  // 【補足】skipCache: true でキャッシュを使わず最新の一覧を取得する。
+  // packages/harness/cli/daemon-host.ts から再公開され、製品側デーモンが利用する。
   const models = await config.getModelProviderManager().listModels({
     skipCache: true,
     ...(options.outerProviders?.length

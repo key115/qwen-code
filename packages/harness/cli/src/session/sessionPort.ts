@@ -13,11 +13,19 @@ import type {
   QueuedCommand,
 } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: UI とセッション実行側の間でメッセージをやり取りする最小限の
+// 境界インターフェース SessionPort と、その送受信データ・変更通知（SessionChange）の型を定義する。
+// 型定義のみ。session.ts の SessionHandle がこれを継承して機能を追加し、
+// sessionMessageChannel.ts が observe() の同一プロセス内実装を提供する。
+// 「ポート」という名前はヘキサゴナルアーキテクチャのポート（外部との接続口）に由来すると思われる【推測】。
+
 /** Ordinary message input. Display policy and transport envelopes stay outside. */
 // 通常のメッセージ入力。表示方針や通信用の外側の構造はここで扱わない。
 export interface SessionMessageInput {
   id: string;
   text: string;
+  // 【補足】`[key: string]: unknown` はインデックスシグネチャ。type 以外に任意のキーを持てる
+  // （text ブロックの text、image ブロックの source などをまとめて表す）。
   content: Array<{ type: string; [key: string]: unknown }>;
 }
 
@@ -26,6 +34,7 @@ export interface SessionMessageInput {
 export interface SessionSubmitOptions {
   /** Local execution preserves the existing human/bridge rules; omitted means human. */
   // ローカル実行では従来どおり人間とブリッジを区別し、省略時は人間として扱う。
+  // 【補足】Extract<U, X> はユニオン型 U のうち X に代入可能なメンバーだけを取り出すユーティリティ型。
   origin?: Extract<MessageOrigin, { kind: 'human' | 'bridge' }>;
   /** Preserve the original message time when the caller already has one. */
   // 呼び出し元が元のメッセージ時刻を持っていれば、その値を維持する。
@@ -41,11 +50,14 @@ export interface SessionSubmitOptions {
   suppressWorkflowKeyword?: boolean;
 }
 
+// 【補足】ユーザーメッセージの内容（テキストと base64 画像）。
 export interface SessionUserContent {
   text: string;
   images: Array<{ media_type: string; data: string; blob_id?: string }>;
 }
 
+// 【補足】ツール呼び出し（toolUse）とその結果（toolResult）の組。ユーザーメッセージとして
+// 返されるツール結果を表示側へ伝えるために使う（LLM API ではツール結果は user ロールで返す）。
 export interface SessionToolResult {
   toolUse: { id: string; name: string; input: unknown };
   toolResult: {
@@ -77,16 +89,22 @@ export interface SessionMessageSource {
   hasDisplayHistory: boolean;
 }
 
+// 【補足】ストリーミング中に届くアシスタント出力の差分。本文（text_delta）か思考（thinking_delta）。
 export interface AssistantStreamDelta {
   type: 'text_delta' | 'thinking_delta';
   text: string;
 }
 
+// 【補足】復元時に引き継ぐ状態（途中のアシスタントテキストとアクティビティ状態だけ）。
 export type SessionRestoreState = Pick<
   SessionMessageState,
   'pendingAssistantText' | 'activityStatus'
 >;
 
+// 【補足】observe() のリスナーに届く変更通知の判別可能なユニオン型。主な流れ:
+//   input_prepared → send_started → (assistant_stream ... → assistant_message / user_message ...)
+//   → send_finished（失敗時は send_failed）
+// status / interrupted / error / connection_closed は随時届く。
 export type SessionChange =
   | {
       type: 'snapshot';
@@ -130,6 +148,7 @@ export type SessionChange =
 
 /** An implementation message event, excluding observation/restoration snapshots. */
 // 実装が発行したメッセージイベント。監視や復元用のスナップショットは除く。
+// 【補足】Exclude<U, X> は Extract の逆で、U から X に該当するメンバーを除いた型。
 export type SessionEvent = Exclude<SessionChange, { type: 'snapshot' }>;
 
 /** Message operations only; approvals, settings and attachment lifetime migrate later. */
@@ -141,6 +160,7 @@ export interface SessionPort {
     message: SessionMessageInput,
     options?: SessionSubmitOptions,
   ) => Promise<void>;
+  // 【補足】進行中のターンを中断する。
   interrupt: () => Promise<void>;
   /** Deliver current facts first, then ordered changes without an attachment gap. */
   // 最初に現在の状態を届け、続いて変更を発生順に届ける。接続時の変更も取りこぼさない。

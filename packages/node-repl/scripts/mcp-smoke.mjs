@@ -6,6 +6,12 @@
 
 // End-to-end MCP-wire smoke: spawn the built stdio server and drive it with a
 // real MCP client. Run after `npm run build`:  node scripts/mcp-smoke.mjs
+//
+// 日本語
+// MCP 通信層を含むエンドツーエンドのスモークテスト。ビルド済みの stdio サーバーを起動し、
+// 本物の MCP クライアントで操作する。`npm run build` の後に node scripts/mcp-smoke.mjs で実行する。
+// 【補足】確認内容: ツール一覧が js と js_reset の 2 つであること、js 呼び出し間で変数が保持されること、
+// js_reset で変数がクリアされること。StdioClientTransport がサーバープロセスの起動・終了を管理する。
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -28,6 +34,7 @@ const check = (label, cond, detail) => {
   );
   if (!cond) failures++;
 };
+// 【補足】ツール結果の content から text ブロックだけを連結して取り出す。
 const textOf = (res) =>
   (res.content ?? [])
     .filter((b) => b.type === 'text')

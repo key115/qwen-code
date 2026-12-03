@@ -5,8 +5,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: スラッシュコマンド `/review` 用の「コードレビュー指示プロンプト」を組み立てる。
+// レビュー対象（作業ツリーの変更 / ベースブランチとの差分 / 特定コミット）に応じて、
+// どの git コマンドで差分を見るべきかを LLM に指示する文章を作るだけで、git 自体は実行しない。
+// 主な呼び出し元: packages/harness/cli/src/ui/commands/reviewCommand.tsx（performReview）。
+// packages/harness/core/src/index.ts から再エクスポートされる。
 import type { SubmitPromptActionReturn } from './types.js';
 
+// 【補足】レビュー対象を表す判別共用体（discriminated union）。`type` プロパティの値で
+// どの形かを判別する。Java なら sealed interface + record 群に相当する。
 export type ReviewTarget =
   | { type: 'current_changes' }
   | { type: 'base_branch'; branch: string }
@@ -16,10 +23,15 @@ export interface ReviewRequest {
   target: ReviewTarget;
 }
 
+// 【補足】値を Markdown のインラインコード（`...`）として埋め込む。値の中のバッククォートは
+// エスケープして、ブランチ名等に ` が含まれてもコード表記が壊れないようにする。
 function inlineCode(value: string): string {
   return `\`${value.replaceAll('`', '\\`')}\``;
 }
 
+// 【補足】網羅性チェック用ヘルパー。引数型が never なので、switch で ReviewTarget の全ケースを
+// 処理していないとコンパイルエラーになる（新しい type を追加したときの対応漏れ防止）。
+// 実行時に到達した場合（型を無視した不正値など）は例外を投げる。
 function assertUnreachable(value: never): never {
   throw new Error(`Unhandled review target: ${JSON.stringify(value)}`);
 }
@@ -39,6 +51,8 @@ function buildTargetInstruction(target: ReviewTarget): string {
   }
 }
 
+// 【補足】レビュー全体のプロンプトを生成する。対象別の指示（buildTargetInstruction）を
+// 「What to review」節に差し込み、観点・報告形式・応答言語（ユーザーの言語に合わせる）を指示する。
 export function buildReviewPrompt(request: ReviewRequest): string {
   const targetInstruction = buildTargetInstruction(request.target);
 
@@ -69,6 +83,8 @@ Skip the preamble — lead directly with findings. Only add context where it gen
 Respond in the same language the user is using in this conversation. If the conversation so far is in Chinese, write your review in Chinese. If in English, write in English. Match the user's language naturally.`;
 }
 
+// 【補足】/review の公開エントリポイント。isMeta: true のメタメッセージとして
+// プロンプトをモデルに送信させる SubmitPromptActionReturn を返す。
 export function performReview(
   request: ReviewRequest,
 ): SubmitPromptActionReturn {

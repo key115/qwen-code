@@ -17,6 +17,17 @@
 // コアの権限モードはそのまま対応する。従来の通信値 `plan` は独立した
 // PlanStateManager の状態に対応し、Config.setPermissionMode には渡さない。
 
+// 【補足】このファイルの役割（上記の補足）: 「権限モード（permission mode）」は、エージェントが
+// ファイル編集やコマンド実行の前にユーザー承認を求めるかどうかを決める設定
+// （default=都度確認、acceptEdits=編集は自動承認、auto=自動判定、yolo/bypassPermissions=確認なし 等）。
+// 「plan（計画モード）」は以前は権限モードの 1 つだったが、現在は PlanStateManager が持つ
+// 独立した状態になっており、SDK の通信値としてだけ互換のために残っている。
+// 主な呼び出し元:
+//   - thread-manager/thread-session/handlers/modeHandlers.ts（SDK の set_permission_mode 要求）
+//   - thread-manager/thread-session/handlers/initializeHandlers.ts（セッション作成時のモード指定）
+//   - config/config.ts（起動時の --permission-mode が plan かの判定）
+//   - packages/harness/cli/daemon-host.ts（permissionModeIdToSdk を製品側デーモンへ再公開）
+
 import {
   ENV_RUNNING_ENV,
   isPlanStateBlockedByMode,
@@ -24,6 +35,7 @@ import {
   type Config,
   type PermissionMode,
 } from '@qwen-code/core';
+// 【補足】SDK の通信（wire）上で使う権限モード名の型。内部の PermissionMode とは別の語彙。
 export type SdkPermissionMode =
   | 'default'
   | 'acceptEdits'
@@ -68,6 +80,7 @@ const SDK_WIRE_MODES = new Set<string>([...CORE_SDK_MODES, 'plan']);
 const WIRE_TO_INTERNAL: Readonly<Record<string, PermissionMode>> = {
   bypassPermissions: 'yolo',
 };
+// 【補足】上の表の逆引き（内部名 → 通信名）。
 const INTERNAL_TO_WIRE: Readonly<Record<string, SdkPermissionMode>> = {
   yolo: 'bypassPermissions',
 };
@@ -83,6 +96,8 @@ const INTERNAL_TO_WIRE: Readonly<Record<string, SdkPermissionMode>> = {
 export function permissionModeIdToSdk(
   modeId: string,
 ): SdkPermissionMode | undefined {
+  // 【補足】名前が異なるもの（yolo）だけ変換し、他は同名のまま CORE_SDK_MODES で検査する。
+  // 'plan' は CORE_SDK_MODES に含まれないので undefined になる。
   const wire = INTERNAL_TO_WIRE[modeId] ?? modeId;
   return CORE_SDK_MODES.has(wire) ? (wire as SdkPermissionMode) : undefined;
 }
@@ -132,6 +147,7 @@ export function parseSdkPermissionMode(
 // 同じフィールドに書くため、ここで識別して計画状態の処理に渡す。
 export function isPlanModeRequest(value: string | undefined): boolean {
   if (!value) return false;
+  // 【補足】大文字小文字や記号を無視して比較する（例: "Plan"、"plan " も plan とみなす）。
   return value.toLowerCase().replace(/[^a-z0-9]/g, '') === 'plan';
 }
 
@@ -172,6 +188,7 @@ export function applySdkPermissionMode(
   // 計画状態を終了する前にコアのモードを検証して適用する。
   // setPermissionMode が特権モードを拒否し得るので、成功するまで計画状態を維持し、
   // 移行が中途半端に終わるのを防ぐ。
+  // 【補足】setPermissionMode が例外を投げればここで処理が終わり、計画状態はそのまま残る。
   const wasPlanActive = config.planStateManager?.isActive === true;
   config.setPermissionMode(permissionMode, { trigger: 'remote' });
   if (wasPlanActive && config.planStateManager.isActive) {
@@ -186,6 +203,10 @@ export function applySdkPermissionMode(
  */
 // 計画状態を独立させた新しい仕様に従い、権限だけを切り替える。
 // 従来の呼び出し元は引き続き applySdkPermissionMode() を使う。
+// 【補足】applySdkPermissionMode() との違い: 'plan' は受け付けず（mapSdkPermissionMode が
+// undefined を返すため例外）、計画状態も解除しない。計画中に計画と両立しないモード
+// （isPlanStateBlockedByMode が true）へ切り替えようとした場合は拒否する。
+// 呼び出し元: modeHandlers.ts（独立した Plan 仕様に対応したクライアントの場合）。
 export function applyIndependentPermissionMode(
   config: Config,
   mode: SdkPermissionMode,
@@ -223,6 +244,10 @@ export function applyIndependentSessionMode(
   config: Config,
   input: { permissionMode?: unknown; planMode?: unknown },
 ): void {
+  // 【補足】処理は 3 段階: (1) 各入力の形式を検証 → (2) 変更後の組み合わせ（未指定は現在値）を
+  // 検証（計画が無効化されていないか、計画と両立しない権限モードでないか）→ (3) 両方を適用。
+  // すべての検証を適用前に済ませることで、例外時に何も変わっていない状態を保証する。
+  // 呼び出し元: initializeHandlers.ts（セッション初期化時）。
   const hasPermissionMode = input.permissionMode !== undefined;
   const hasPlanMode = input.planMode !== undefined;
   let permissionMode: PermissionMode | undefined;
@@ -275,6 +300,10 @@ export function applyIndependentSessionMode(
 // クラウドでは auto の前に `bypassPermissions` も公開する。
 // `plan` は権限モードとして公開しないが、互換性のため、
 // SDK からの制御要求では引き続き受け付ける。
+// 【注意: 実装との差異】上の英語コメントは「クラウドでは auto の前に bypassPermissions を追加」と
+// 読めるが、実装では bypassPermissions を一覧の先頭（default より前）に入れている。
+// 結果の順序は cloud なら bypassPermissions → default → acceptEdits → auto となる。
+// 環境変数 ENV_RUNNING_ENV の値が 'cloud' かどうかで判定している。
 export function computeAvailablePermissionModes(
   config?: Config,
 ): SdkPermissionMode[] {
@@ -303,6 +332,7 @@ export function parseSdkPermissionModeArray(
   value: unknown,
 ): SdkPermissionMode[] | undefined {
   if (!Array.isArray(value)) return undefined;
+  // 【補足】こちらは SDK_WIRE_MODES（'plan' を含む）で判定する点が CORE_SDK_MODES と異なる。
   const out: SdkPermissionMode[] = [];
   for (const entry of value) {
     if (typeof entry === 'string' && SDK_WIRE_MODES.has(entry)) {

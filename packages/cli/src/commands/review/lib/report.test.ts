@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: report.ts の単体テスト。report.ts は差分の分割計画（diff-plan.ts の buildDiffPlan の結果）に
+// ファイルごとの行数・「重い（heavy）」判定・追加行の範囲・リネーム元・選択の識別情報（selection）・予算（budget）を加えた
+// 「計画レポート」を組み立て（buildPlanReport）、ページ分けして読める JSON 文字列に整形する（stringifyPlanReport）。
+// 本番では fetch-pr.ts・capture-local.ts・plan-diff.ts などの差分取得コマンドが呼び、結果を計画ファイルとして書き出す。
+// buildPlanReport の第 2 引数 postImageLines は「変更後のファイル行数を返す関数」で、テストでは固定値を返す関数を注入する。
+
 import { describe, it, expect } from 'vitest';
 import { createHash } from 'node:crypto';
 import { buildDiffPlan } from './diff-plan.js';
@@ -49,7 +55,10 @@ function planReportOf(
   return buildPlanReport(buildDiffPlan(diff, 400), postImageLines, {}, diff);
 }
 
+// 【補足】buildPlanReport が各ファイルのメタデータと計画全体の情報を正しく記録するかを検証する。
 describe('buildPlanReport', () => {
+  // 【補足】リネームされたファイルには renameFrom（旧パス）を記録し、されていないファイルにはキー自体を付けないことを確認。
+  // 文字列化（stringifyPlanReport）を経ても値が残ることも検証する。
   it('records the old path of a rename, and nothing for a file that was not renamed', () => {
     // build-test reads it to keep every suite whole across a rename.
     // build-test はこれを読み、名前変更を含むときに各テストスイートを丸ごと実行する。
@@ -76,6 +85,7 @@ describe('buildPlanReport', () => {
     );
   });
 
+  // 【補足】注入した関数にファイルパスを渡して変更後の行数を得て、そこから変更前の行数を逆算することを確認。
   it('resolves the post-image through the injected dependency', () => {
     const asked: string[] = [];
     const report = planReportOf(editFile('src/a.ts', 3, 2), (p) => {
@@ -89,6 +99,7 @@ describe('buildPlanReport', () => {
     expect(report.files[0].preLines).toBe(998);
   });
 
+  // 【補足】heavy は「変更前から十分大きいファイル」かつ「変更量が基準超え」の両方を満たすときだけ true になることを確認。
   it('flags a heavy file, using the injected line count', () => {
     // 900 added lines into a file that ends up 1 000 long: it existed at 100
     // lines, so it is not "large enough before" — not heavy.
@@ -102,6 +113,7 @@ describe('buildPlanReport', () => {
     expect(planReportOf(diff, () => 6000).files[0].heavy).toBe(true);
   });
 
+  // 【補足】行数を解決する関数が null（ツリーがない）の場合、行数 0・heavy なし・addedRanges なしになることを確認。
   it('treats a null resolver as "no tree to read", so nothing is heavy', () => {
     // `plan-diff` has a bare diff file and no ref. It must not guess.
     // plan-diff に渡るのは差分ファイルだけで ref がないため、推測しない。
@@ -112,6 +124,7 @@ describe('buildPlanReport', () => {
     expect(report.files[0].addedRanges).toBeUndefined();
   });
 
+  // 【補足】バイナリファイルについては行数解決関数を呼ばず、binary: true・heavy: false になることを確認。
   it('never asks the resolver about a binary file', () => {
     const diff = [
       'diff --git a/logo.png b/logo.png',
@@ -128,6 +141,7 @@ describe('buildPlanReport', () => {
     expect(report.files[0].heavy).toBe(false);
   });
 
+  // 【補足】差分解析で求めた wrapperSignal（キャッシュ層などのラッパー的な変更を示す信号）がレポートに引き継がれることを確認。
   it('carries the wrapper signal through — the 1e roster gate reads the report, not the diff', () => {
     // All three capture commands spread `buildPlanReport`, so the field the
     // diff parser computed rides into every plan the roster can read.
@@ -140,6 +154,7 @@ describe('buildPlanReport', () => {
     ).toBe(true);
   });
 
+  // 【補足】追加行の範囲（addedRanges）は heavy なファイルにだけ出力され、軽いファイルでは省略される（レポートを小さく保つ）ことを確認。
   it('emits addedRanges only on heavy files', () => {
     const diff =
       editFile('src/heavy.ts', 3, 900) + makeDiff('src/light.ts', 20);
@@ -154,6 +169,7 @@ describe('buildPlanReport', () => {
     expect(light.addedRanges).toBeUndefined();
   });
 
+  // 【補足】削除だけのハンク（変更後の行数 0）は、コメントを付けられる範囲（hunks）から除外されることを確認。
   it('omits pure-deletion hunks from the anchorable ranges', () => {
     // Nothing can be anchored on the right side of a `+N,0` hunk; offering it
     // to Step 7 earns a 422 that sinks the whole review.
@@ -175,6 +191,7 @@ describe('buildPlanReport', () => {
     expect(report.files[0].hunks).toEqual([{ newStart: 1, newEnd: 2 }]);
   });
 
+  // 【補足】heavy なファイルには差分テキスト中の行範囲（diffRange）を記録し、担当者が削除行を読めるようにすることを確認。
   it('gives a heavy file its own diff range, so deletions are visible', () => {
     // An invariant agent reads the post-change file, where a removed
     // `clearTimeout()` leaves nothing behind. This range points it at the `-`
@@ -191,12 +208,15 @@ describe('buildPlanReport', () => {
     });
   });
 
+  // 【補足】heavy でないファイルには diffRange を付けないことを確認。
   it('withholds the diff range from files no invariant agent will read', () => {
     const report = planReportOf(makeDiff('src/a.ts', 20), () => 30);
     expect(report.files[0].heavy).toBe(false);
     expect(report.files[0].diffRange).toBeUndefined();
   });
 
+  // 【補足】ソース・テスト・文書・生成物ごとの差分行数と、チャンク配列（同一参照）を計画からそのまま引き継ぐことを確認。
+  // toBe は参照の同一性（Java の ==）、toEqual は内容の等価性（equals 相当）を比較する。
   it('carries the per-kind topology counts through unchanged', () => {
     const diff =
       makeDiff('src/a.ts', 10) +
@@ -219,6 +239,7 @@ describe('buildPlanReport', () => {
     expect(report.chunks).toBe(plan.chunks);
   });
 
+  // 【補足】selection.sourceArtifactSha256 が、計画の元になった差分テキストそのものの SHA-256 であることを確認。
   it('records the diff text digest as the source-artifact identity', () => {
     // The write side of the drift check: `selectionDrift` re-hashes the diff
     // on disk and compares it to this field, so the field must be the digest
@@ -235,6 +256,8 @@ describe('buildPlanReport', () => {
     );
   });
 
+  // 【補足】書き出した計画を JSON として読み戻し、selection.ts の selectionDrift（ずれ検査）が null（ずれなし）を返すこと、
+  // チャンク境界を変えるとずれとして検出することを、書き込みから読み取りまで通して確認する。
   it('writes an identity its own reader accepts, through the plan file', () => {
     // Writer to reader, end to end: every other test of the reader builds the
     // identity by hand, and every other test of the writer checks only the
@@ -257,6 +280,8 @@ describe('buildPlanReport', () => {
     ).toMatch(/chunk boundaries do not match/);
   });
 
+  // 【補足】budget.candidateFloor（low effort 時に再走査を義務づける指摘候補数の下限）が、
+  // 変更ファイル数と上限 4（budget.ts の MAX_CANDIDATE_FLOOR）の小さい方になることを確認。
   it('records the low-effort candidate floor from changed-file count', () => {
     const fiveFiles = Array.from({ length: 5 }, (_, i) =>
       makeDiff(`src/file-${i}.ts`, 2),
@@ -281,7 +306,10 @@ describe('buildPlanReport', () => {
   });
 });
 
+// 【補足】stringifyPlanReport は JSON をインデント付きで出力しつつ、小さな範囲オブジェクトだけを 1 行に畳む独自の整形を行う。
+// 読み戻しで元と一致すること、ページ分けできる行数を保つこと、サイズが小さいこと、パス中の範囲風文字列を誤変換しないことを検証する。
 describe('stringifyPlanReport', () => {
+  // 【補足】整形後の文字列を JSON.parse すると元のオブジェクトと等しくなる（情報を失わない）ことを確認。
   it('round-trips: the collapsed text parses back to the same object', () => {
     const diff =
       editFile('src/heavy.ts', 3, 900) + makeDiff('src/light.ts', 20);
@@ -307,6 +335,7 @@ describe('stringifyPlanReport', () => {
     expect(text).toMatch(/\{ "newStart": \d+, "newEnd": \d+ \}/);
   });
 
+  // 【補足】以前使っていた JSON.stringify(report, null, 2)（2 スペースのインデント）より出力が小さいことを確認。
   it('is smaller than the indenting serializer it replaced', () => {
     const report = planReportOf(editFile('src/heavy.ts', 3, 900), () => 6000);
     const collapsed = stringifyPlanReport(report).length;
@@ -334,6 +363,8 @@ describe('stringifyPlanReport', () => {
   });
 });
 
+// 【補足】displayAnchor は表示用にアンカー（コミット SHA などの識別子）を短縮する。
+// 16 進のオブジェクト ID らしい長さのものだけを 12 文字に切り、それ以外のラベルはそのまま表示する。
 describe('displayAnchor', () => {
   it('truncates sha-shaped labels and renders every other label whole', () => {
     const sha40 = 'a'.repeat(40);

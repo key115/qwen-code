@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: prebuild.ts（レビュー用ワークツリーを担当者の作業前に npm install + ビルドしておく
+// 「事前ビルド」）の単体テスト。本番では commands/review/fetch-pr.ts が prebuildRequested() / prebuildCovered() で
+// 実行可否を判断し、prebuildWorktree() を呼ぶ。
+// - prebuildRequested: 環境変数 QWEN_REVIEW_PREBUILD が厳密に '1' のときだけ有効、かつ .env ファイル由来の値は無視するか
+// - prebuildWorktree: build-test.ts の runBuildTest を差し替え（run 引数でモック注入）、結果の解釈（installed / built）と例外を投げない契約
+// - prebuildCovered: シェルツールの既定タイムアウト（settings.json の tools.shell.defaultTimeoutMs）が事前ビルドの時間枠を賄えるか
+// 一時ディレクトリ（mkdtempSync）を実ファイルシステム上に作り、各テスト後に rmSync で片付ける。
+
 import {
   existsSync,
   mkdirSync,
@@ -30,9 +38,12 @@ import {
   prebuildWorktree,
 } from './prebuild.js';
 
+// 【補足】prebuildRequested(env, isFileSourced) は「事前ビルドを要求されているか」を判定する。
+// 第 2 引数は「そのキーが .env ファイル由来か」を返す判定関数で、テストでは never（常に false）を注入して純粋に値だけを検証する。
 describe('prebuildRequested', () => {
   const never = () => false;
 
+  // 【補足】前後の空白を除いて '1' のときだけ有効になることを確認。
   it('is on for 1 alone — the literal the workflow cover gate compares', () => {
     // A second grammar (a documented `true`) would run the prebuild under
     // a value the cover gate does not weld for — prebuild without cover.
@@ -41,6 +52,7 @@ describe('prebuildRequested', () => {
     expect(prebuildRequested({ [PREBUILD_ENV]: ' 1 ' }, never)).toBe(true);
   });
 
+  // 【補足】未設定や 'true'・'yes' など '1' 以外の値はすべて無効になることを確認（受け付ける文法を 1 つに限定する）。
   it('is off when unset and for every other value', () => {
     expect(prebuildRequested({}, never)).toBe(false);
     for (const value of [
@@ -57,6 +69,7 @@ describe('prebuildRequested', () => {
     }
   });
 
+  // 【補足】config/shared-env-keys.ts の除外リストに PREBUILD_ENV が含まれる（＝プロジェクトの .env から読み込まれない）ことを確認。
   it('is excluded from project .env files at load time', () => {
     // The registry the read-time check consults is per-process: a child
     // inheriting a file-sourced value sees an empty registry (R12-1). The
@@ -69,6 +82,7 @@ describe('prebuildRequested', () => {
     expect(PROJECT_ENV_HARDCODED_EXCLUSIONS).toContain(PREBUILD_ENV);
   });
 
+  // 【補足】第 2 引数を省略し、本番の既定判定関数を使っても、プロセス環境変数由来の '1' なら有効になることを確認。
   it('accepts a process-sourced value under the production default binding', () => {
     // No injected predicate: the default isFileSourcedEnvKey binding runs,
     // and a key the loader never registered is a real process variable.
@@ -77,6 +91,7 @@ describe('prebuildRequested', () => {
     expect(prebuildRequested({ [PREBUILD_ENV]: '1' })).toBe(true);
   });
 
+  // 【補足】判定関数が「.env ファイル由来」と答えたキーは、値が '1' でも無効になることを確認（リポジトリによる自己有効化の防止）。
   it('ignores a value sourced from a .env file', () => {
     // The reviewed checkout's `.qwen/.env` reaches process.env through the
     // environment loader; a repository must not decide to prebuild its own
@@ -89,6 +104,9 @@ describe('prebuildRequested', () => {
   });
 });
 
+// 【補足】prebuildWorktree() は build-test の実行結果（BuildTestReport）を受け取り、
+// installed（node_modules の完了マーカーがあるか）・built（依存範囲を完全にコンパイルできたか）・note・report（書き出したレポートのパス）・durationMs を返す。
+// run 引数に vi.fn() のモックを渡し、実際の npm を動かさずに結果の解釈だけを検証する。
 describe('prebuildWorktree', () => {
   let root: string;
   let worktree: string;
@@ -111,6 +129,7 @@ describe('prebuildWorktree', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  // 【補足】成功したビルドコマンド 1 件と、それを含む「成功（green）」レポートの雛形。各テストはスプレッド構文 `{ ...green, x: y }` で一部だけ書き換えて使う。
   const builtCmd: CommandResult = {
     command: 'npm run build --workspace="packages/cli"',
     exitCode: 0,
@@ -146,6 +165,9 @@ describe('prebuildWorktree', () => {
     });
   }
 
+  // 【補足】Agent 7（ビルド・テスト担当）と同じ引数（install: true, buildOnly: true, 時間枠定数）で run が 1 回呼ばれ、
+  // 成功時は installed/built が true、所要時間が now() の差（4500 - 1000 = 3500ms）になり、レポートがそのまま書き出されることを確認。
+  // clock 配列を shift() する now 関数で、時刻を決定的に注入している。
   it("runs Agent 7's build-test with install and build-only under the step-sized budget", () => {
     const run = installs(green);
     const clock = [1_000, 4_500];
@@ -189,6 +211,7 @@ describe('prebuildWorktree', () => {
     expect(JSON.parse(readFileSync(report, 'utf8'))).toEqual(green);
   });
 
+  // 【補足】ok: true でも notBuilt（時間切れで未ビルドのパッケージ）があれば built: false になることを確認。
   it('is not built when the budget cut the closure short, even on ok: true', () => {
     // build-test keeps `ok` for the packages it did build; a closure with a
     // package never compiled is not a tree a probe can run against — the
@@ -205,6 +228,8 @@ describe('prebuildWorktree', () => {
     expect(out.built).toBe(false);
   });
 
+  // 【補足】toolchain が 'unsupported'（npm 以外で別手順に委ねる）なら installed も built も false になることを確認。
+  // `as const` はリテラル型 'unsupported' として扱わせるための指定（Java の文字列とは違い、TS では文字列リテラル自体を型にできる）。
   it('is not built when build-test handed the repo to the brief', () => {
     // The `unsupported` hand-off carries `ok: true` — a hand-off, not a
     // failure — but it is not an npm compile; base-tree refuses the same
@@ -225,6 +250,7 @@ describe('prebuildWorktree', () => {
     expect(out.built).toBe(false);
   });
 
+  // 【補足】ビルドコマンドが 0 件（文書のみの変更など）なら built: false になることを確認。
   it('is not built when the npm scope had nothing to compile', () => {
     // The docs-only shape: no affected workspace returns `ok: true` with
     // zero build commands. Nothing compiled is not a compiled closure.
@@ -240,6 +266,7 @@ describe('prebuildWorktree', () => {
     expect(out.built).toBe(false);
   });
 
+  // 【補足】ビルド失敗（ok: false）時は built: false となり、build-test の note とレポートのパスを引き継ぐことを確認。
   it("carries build-test's verdict and note when the build failed", () => {
     const out = prebuildWorktree({
       plan,
@@ -257,6 +284,7 @@ describe('prebuildWorktree', () => {
     expect(out.report).toBe(report);
   });
 
+  // 【補足】installs() を使わずマーカー（node_modules/.package-lock.json）を作らない場合、成功レポートでも installed: false になることを確認。
   it("reads `installed` off npm's marker, not off build-test's word", () => {
     // A green report over a tree with no marker (the install phase was
     // skipped, or npm never wrote it) must not claim a complete
@@ -274,6 +302,7 @@ describe('prebuildWorktree', () => {
     expect(out.built).toBe(true);
   });
 
+  // 【補足】run が例外を投げても prebuildWorktree は例外を伝播させず、note に理由を記録し、レポートも書かないことを確認（fail-open の契約）。
   it('never throws: a build-test that throws is recorded, not raised', () => {
     const out = prebuildWorktree({
       plan,
@@ -293,6 +322,7 @@ describe('prebuildWorktree', () => {
     expect(existsSync(report)).toBe(false);
   });
 
+  // 【補足】レポートの書き込み先ディレクトリが存在しなくても、結果（installed/built）は保ち、report だけ null になることを確認。
   it('keeps the outcome when the report file cannot be written', () => {
     const out = prebuildWorktree({
       plan,
@@ -306,6 +336,8 @@ describe('prebuildWorktree', () => {
   });
 });
 
+// 【補足】prebuildCovered() は設定ファイルを読み、シェルツールの既定タイムアウトが PREBUILD_COVER_MS（時間枠 + 余裕）以上か、
+// または 0（タイムアウト無効）かを判定する。QWEN_HOME 環境変数を一時ディレクトリに向け、そこへ settings.json を書いて検証する。
 describe('prebuildCovered', () => {
   // The guard keys on the EFFECTIVE session shell default — the same value
   // the caller's shell tool applies to the fetch-pr call — not on the
@@ -331,6 +363,7 @@ describe('prebuildCovered', () => {
     rmSync(qwenHome, { recursive: true, force: true });
   });
 
+  // 【補足】ユーザースコープ（QWEN_HOME/settings.json）に tools.shell.defaultTimeoutMs を書き込むヘルパー。CI が設定を書き込む操作を模している。
   function weld(value: unknown): void {
     writeFileSync(
       join(qwenHome, 'settings.json'),
@@ -338,6 +371,7 @@ describe('prebuildCovered', () => {
     );
   }
 
+  // 【補足】PREBUILD_COVER_MS が「時間枠 + 余裕」秒をミリ秒にした値であり、その値を設定すれば covered になることを確認。
   it('carries the budget plus the headroom the cover is welded with', () => {
     expect(PREBUILD_COVER_HEADROOM_S).toBeGreaterThan(0);
     expect(PREBUILD_COVER_MS).toBe(
@@ -356,6 +390,7 @@ describe('prebuildCovered', () => {
     expect(prebuildCovered()).toBe(false);
   });
 
+  // 【補足】必要値より 1ms でも短ければ covered にならない境界値の確認。
   it('is not covered by a session default below the cover', () => {
     weld(PREBUILD_COVER_MS - 1);
     expect(prebuildCovered()).toBe(false);
@@ -407,6 +442,7 @@ describe('prebuildCovered', () => {
     }
   });
 
+  // 【補足】settings.json がディレクトリで読めない場合、例外ではなく false を返すことを確認。
   it('is not covered when the settings cannot be read at all', () => {
     // A directory where the settings file belongs: existsSync passes, the
     // read throws — loadSettings' FatalConfigError shape. The prebuild
@@ -420,6 +456,8 @@ describe('prebuildCovered', () => {
     expect(prebuildCovered()).toBe(false);
   });
 
+  // 【補足】process.cwd() をスパイ（vi.spyOn）して一時ディレクトリを返させ、ワークスペース設定（<cwd>/.qwen/settings.json）を書けるようにする。
+  // ユーザー設定とワークスペース設定の組み合わせで、上書きの両方向（引き下げ・引き上げ）を検証する。
   describe('workspace scope', () => {
     // The session's shell timer arms the FULL settings merge, where
     // Workspace overrides User, while the cover is welded into the
@@ -453,12 +491,14 @@ describe('prebuildCovered', () => {
       );
     }
 
+    // 【補足】ワークスペースが短い値で上書きすると、実際のタイマーも短くなるので covered にならないことを確認（引き下げ方向）。
     it('is not covered when a below-cover workspace value overrides the welded cover', () => {
       weld(PREBUILD_COVER_MS);
       weldWorkspace(600_000);
       expect(prebuildCovered()).toBe(false);
     });
 
+    // 【補足】ワークスペースの不正値は組み込みの既定値に戻るため、covered にならないことを確認。
     it('is not covered when a gate-invalid workspace value falls back to the built-in', () => {
       weld(PREBUILD_COVER_MS);
       weldWorkspace('lots');
@@ -474,6 +514,7 @@ describe('prebuildCovered', () => {
       expect(prebuildCovered()).toBe(false);
     });
 
+    // 【補足】ユーザー・ワークスペースの両方が十分な値なら covered になる対照ケース。
     it('stays covered when the workspace scope carries the cover too', () => {
       weld(PREBUILD_COVER_MS);
       weldWorkspace(PREBUILD_COVER_MS);

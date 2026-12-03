@@ -12,6 +12,15 @@ import type {
   ThinkingConfig,
 } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: セッションで選択可能なモデル 1 件の公開用情報
+// （SessionModelInfo）の型と、通信で受け取った値をその型へ検証・変換する parseSessionModels() を定義する。
+// SessionModelInfo を作る側: buildSessionModelList.ts（ModelProviderManager から変換）。
+// 使う側: ui/session/useSession.ts、ui/commands/modelOptionsCommandUtils.ts（モデル選択 UI）、
+// worker/availableModelsSnapshot.ts など。parseSessionModels は packages/harness/cli/framework.ts
+// から外部へ公開されている。
+
+// 【補足】モデルの出所。'system'=サービス標準、'user'=ユーザーの直接接続（BYOK 等）、
+// 'organization'=組織カタログ、'custom'=カスタムカタログ。
 export type SessionModelSource = 'system' | 'user' | 'organization' | 'custom';
 
 export interface SessionModelInfo {
@@ -21,10 +30,10 @@ export interface SessionModelInfo {
   modelId: string;
   displayName: string;
   source: SessionModelSource;
-  /** 外部模型渠道，例如 "cmcc"。 */
+  /** 外部模型渠道，例如 "cmcc"。 （外部モデルのチャネル（提供経路）。例: "cmcc"。） */
   outerProvider?: string;
   description?: string;
-  /** 服务端提供的英文模型描述。 */
+  /** 服务端提供的英文模型描述。 （サーバーが提供する英語のモデル説明。） */
   descriptionEn?: string;
   isDefault?: boolean;
   isEnabled?: boolean;
@@ -123,6 +132,10 @@ import {
   parseReasoningEffortLevel,
 } from '@qwen-code/core';
 
+// 【補足】以下の as* 関数は、unknown の値を期待する型に安全に絞り込む小さな検証関数群。
+// 型が合わなければ undefined を返し、呼び出し側でそのフィールドを省く。
+// asString は typeof ではなく constructor === String で判定しているため、プリミティブの
+// 文字列に加えて new String(...) のラッパーオブジェクトも文字列として受け付ける。
 function asString(value: unknown): string | undefined {
   return value != null &&
     (value as { constructor?: unknown }).constructor === String
@@ -147,6 +160,7 @@ function asSessionModelSource(value: string | undefined): SessionModelSource {
   return 'system';
 }
 
+// 【補足】推論強度の配列を正規化する。不明な値・重複を除き、空になったら undefined。
 function asEffortArray(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) return undefined;
   const out: string[] = [];
@@ -170,6 +184,8 @@ function asStringArray(value: unknown): string[] | undefined {
   return out.length > 0 ? out : undefined;
 }
 
+// 【補足】strategies の各要素を { tag, enabled, disabled_message_key } に整える。
+// tag がないものは捨て、disabled_message_key は snake_case と camelCase の両方を受け付ける。
 function asStrategyArray(value: unknown): ModelStrategy[] | undefined {
   if (!Array.isArray(value)) return undefined;
   const out: ModelStrategy[] = [];
@@ -202,6 +218,10 @@ export function parseSessionModels(
 ): SessionModelInfo[] | undefined {
   if (!Array.isArray(value)) return undefined;
   const out: SessionModelInfo[] = [];
+  // 【補足】modelId（なければ value）と displayName が必須。それ以外は 1 フィールドずつ検証して、
+  // 妥当なものだけを info に追加する。いくつかのフィールドは camelCase と snake_case の
+  // 両方の名前を受け付ける（送信元によって命名規則が異なるため【推測】）。
+  // context_config / thinking_config / serverModel はオブジェクトであることだけ確認し、中身はそのまま保持する。
   for (const entry of value) {
     if (!entry || typeof entry !== 'object') continue;
     const rec = entry as Record<string, unknown>;

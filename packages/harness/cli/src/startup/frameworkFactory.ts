@@ -12,6 +12,13 @@ import type {
 import type { SettingsService } from '@qwen-code/resource';
 import type { EntryFramework } from '../framework/entryFramework.js';
 
+// 【補足】このファイルの役割: 起動モード（FrameworkMode: tui/acp/sdk/headless/daemon/
+// remoteWorker/command）に応じて、対応するエントリー用 Framework クラスを生成する
+// ファクトリー。各 Framework は `await import()`（動的 import）で必要になった時だけ
+// 読み込むため、使わないモードのコードを起動時に評価せずに済む（起動高速化）。
+// 呼び出し元: packages/harness/cli/src/qwen.tsx の main 処理
+// （options.createFramework で差し替え可能。runCli.ts の CliFrameworkFactory を参照）。
+
 /** Creates an entry Framework only when its command needs runtime resources. */
 // コマンドがランタイムのリソースを必要とする場合だけ、エントリー用の Framework を作成する。
 export type CliFrameworkFactory = (
@@ -28,6 +35,8 @@ export type StartFramework = (
   input: FrameworkInitInput,
 ) => Promise<EntryFramework>;
 
+// 【補足】signal は起動処理全体の中断シグナル（AbortSignal）、settings は設定サービス、
+// input は Framework 初期化に渡す入力。未知の mode は例外にする。
 export async function createFramework(
   signal: AbortSignal,
   settings: SettingsService,

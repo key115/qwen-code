@@ -21,6 +21,13 @@ import {
   parseShareAmount,
 } from './money.js';
 
+// 【補足】このファイルの役割: fixtures.ts の計算ルールと money.ts の金額パーサーの単体テスト。
+// ブラウザやモデルを使わない純粋な計算のテストで、受け入れチェック（cases.ts）の「正解値」と
+// 「画面からの金額読み取り」が正しいことの土台を保証する。
+
+// 【補足】fixtures.ts の入力とルールから計算した値が、issue #14019 に書かれた数値
+// （924 / 154、964.85 と 137.84×4 + 137.83×3、6739.20 / 10483.20 / 14227.20）と一致することを検証する。
+// 割り勘シナリオでは、各人の負担額の合計が総額にちょうど一致する（1 セントも失われない）ことも確かめる。
 describe('acceptance fixtures reproduce the figures stated in #14019', () => {
   it('bill splitter defaults: CNY 924 total, CNY 154 each for six people', () => {
     expect(formatCents(billTotal(BILL_DEFAULTS))).toBe('924.00');
@@ -50,6 +57,10 @@ describe('acceptance fixtures reproduce the figures stated in #14019', () => {
   });
 });
 
+// 【補足】生成された画面のテキストから金額を読み取るパーサーの検証。通貨記号・通貨コード、桁区切りの
+// カンマ（全角含む）、ノーブレークスペース（\u00A0, \u202F）、全角数字を受け付ける一方、普通の空白は
+// 桁区切りとみなさない（`Person 1 137.84` は 1137.84 ではなく 1 と 137.84）、パーセントは金額に含めない、
+// といった境界条件を確認する。負の金額（マイナス記号 - や全角の −）の符号が保持されることも検証する。
 describe('money parsing', () => {
   it('reads currency-decorated, grouped and full-width amounts as cents', () => {
     expect(parseAmounts('¥1,234.50 / CNY 964.85')).toEqual([123_450, 96_485]);

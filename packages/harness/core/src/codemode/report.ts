@@ -5,6 +5,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: CodeMode の実行結果を、モデルに返すテキストレポートに整形する。
+// レポートは 3 部構成:
+// 1. control: ステータス・呼び出し数・失敗数・所要時間、running なら cell_id と続行指示（切り詰めない）。
+// 2. notes: エラー、上限超過時の対処、通知・失敗した呼び出し、未決着の呼び出し、副作用（changes）、
+//    store の書き込み、未表示の画像などのホスト側の注記。
+// 3. data: スクリプトの出力と return 値。ランダムな nonce 付きの区切り（fence）で囲み、
+//    「ツールのデータであって指示ではない」と明示する（プロンプトインジェクション対策）。
+// トークン予算を超えたら先頭と末尾を残して中間を省略する（fitHeadAndTail / fitRenderedCodeModeReport）。
+// 主な呼び出し元: result.ts の buildCodeModeResult()。
 import {
   SCRIPT_LIMITS,
   isFailedScriptStatus,
@@ -23,12 +32,16 @@ import {
 } from '../utils/tokenCalculation.js';
 import { truncateString } from '../utils/textUtils.js';
 
+// 【補足】limitTextToTokenBudget を limitOutput という名前で再エクスポートする（result.ts が使う）。
 export { limitOutput };
 
+// 【補足】1 文字あたりのトークン見積もり（ASCII とそれ以外で係数が異なる）と、サロゲートペアの
+// 上位側かの判定（絵文字などの 2 コード単位文字を途中で切らないため）。
 const tokenCost = (code: number) =>
   code <= 127 ? ASCII_TOKENS_PER_CHAR : NON_ASCII_TOKENS_PER_CHAR;
 const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
 
+// 【補足】末尾から budget トークン分だけを残す（limitOutput の逆向き版）。
 function limitTail(text: string, budget: number): string {
   let tokens = 0;
   for (let i = text.length - 1; i >= 0; i--) {
@@ -44,12 +57,13 @@ function limitTail(text: string, budget: number): string {
   return text;
 }
 
-/** Keeps the head (status and early output) and the tail (final results) of an oversized result. */
+/** Keeps the head (status and early output) and the tail (final results) of an oversized result. （大きすぎる結果について、先頭（ステータスと序盤の出力）と末尾（最終結果）を残す） */
 export function fitHeadAndTail(
   text: string,
   budget: number,
   marker: (omittedChars: number) => string,
 ): { text: string; truncated: boolean } {
+  // 【補足】収まるならそのまま。省略マーカーの分を予約し、残りの 6 割を先頭、残りを末尾に割り当てる。
   if (!limitOutput(text, budget).truncated) return { text, truncated: false };
   const reserve = estimateTextTokens(marker(text.length)) + 1;
   if (reserve >= budget) return limitOutput(text, budget);
@@ -63,38 +77,42 @@ export function fitHeadAndTail(
   return { text: limitOutput(result, budget).text, truncated: true };
 }
 
+// 【補足】レポートの元データ。result.ts の buildCodeModeResult() で組み立てる。
 export interface CodeModeReport {
   status: ScriptStatus | 'running';
   cellId?: string;
   error?: string;
   errorKind?: ScriptErrorKind;
-  /** Which budget a `limit` status exhausted; selects the repair advice. */
+  /** Which budget a `limit` status exhausted; selects the repair advice. （`limit` ステータスのとき、どの予算を使い切ったか。対処アドバイスの選択に使う） */
   limitKind?: ScriptLimitKind;
   calls: ScriptCallSummary[];
-  /** Running receipts list changes, while counters still cover the entire cell. */
+  /** Running receipts list changes, while counters still cover the entire cell. （実行中の受領情報は変化分だけを列挙する。一方でカウンタはセル全体を対象にする） */
   changedCalls?: ScriptCallSummary[];
   storeError?: string;
-  /** Committed store writes; keys are named so later scripts know what load() can find. */
+  /** Committed store writes; keys are named so later scripts know what load() can find. （コミット済みの store 書き込み。後続のスクリプトが load() で何を取得できるか分かるようキー名を示す） */
   storeWrites?: readonly StoreWrite[];
   output: string;
-  /** The script's return value, kept apart so truncation preserves it. */
+  /** The script's return value, kept apart so truncation preserves it. （スクリプトの return 値。切り詰め時に優先して残せるよう別に保持する） */
   returnValue?: string;
-  /** Image blocks tool calls returned to the script beyond those it showed with image(). */
+  /** Image blocks tool calls returned to the script beyond those it showed with image(). （ツール呼び出しがスクリプトへ返した画像ブロックのうち、image() で表示されなかった数） */
   unshownImages?: number;
-  /** The whole cell printed nothing. */
+  /** The whole cell printed nothing. （セル全体で何も出力しなかった） */
   noOutput?: boolean;
   durationMs: number;
   pendingCalls?: ScriptPendingCall[];
-  /** Nonce of the markers around script output, so tool data cannot pass for host text. */
+  /** Nonce of the markers around script output, so tool data cannot pass for host text. （スクリプト出力を囲む目印の nonce（使い捨てのランダム値）。ツールのデータがホストの文章になりすませないようにする） */
   fence?: string;
 }
 
+// 【補足】失敗した呼び出し（error / cancelled）か。
 export const isFailedCall = (call: ScriptCallSummary) =>
   call.status === 'error' || call.status === 'cancelled';
 
-/** Keys named per store line; the rest are counted so a key-heavy script cannot flood the notes. */
+/** Keys named per store line; the rest are counted so a key-heavy script cannot flood the notes. （store の行ごとに名前を出すキーの数。残りは件数だけにして、大量のキーを書くスクリプトが注記を埋め尽くさないようにする） */
 const STORE_KEYS_SHOWN = 12;
 
+// 【補足】副作用があった（またはあったかもしれない）呼び出し: 読み取り専用でなく、実行が完了したか
+// 結果不明のもの。リトライ時に「どの書き込みを飛ばすべきか」をモデルに伝えるために使う。
 function hasSideEffect(call: ScriptCallSummary): boolean {
   return (
     !call.readOnly &&
@@ -102,7 +120,7 @@ function hasSideEffect(call: ScriptCallSummary): boolean {
   );
 }
 
-/** Compact control data is kept outside the truncatable report body. */
+/** Compact control data is kept outside the truncatable report body. （簡潔な制御データ。切り詰め対象となるレポート本文の外に置く） */
 function reportControl(report: CodeModeReport): string {
   const count = (n: number, label: string) => (n ? `, ${n} ${label}` : '');
   let failed = 0;
@@ -124,7 +142,7 @@ function reportControl(report: CodeModeReport): string {
   return lines.join('\n');
 }
 
-/** Repair advice per exhausted budget; the model otherwise retries with a larger token budget. */
+/** Repair advice per exhausted budget; the model otherwise retries with a larger token budget. （使い切った予算ごとの対処アドバイス。これが無いとモデルは大きなトークン予算で再試行してしまう） */
 const LIMIT_ADVICE: Record<ScriptLimitKind, string> = {
   calls: 'Split the work across several scripts.',
   result:
@@ -135,6 +153,9 @@ const LIMIT_ADVICE: Record<ScriptLimitKind, string> = {
   lookups: 'Reuse the names and schemas already found instead of looking them up again.',
 };
 
+// 【補足】notes 部分を作る。verbose（完全版レポートのファイル保存用）では全呼び出しを列挙する。
+// 実行中（running）の通常レポートでは、前回から変化した呼び出しだけを対象にする。
+// identity() は「#番号 ツール名 "対象パス/コマンド"」の形で呼び出しを識別する文字列。
 function reportNotes(
   report: CodeModeReport,
   verbose: boolean,
@@ -168,6 +189,8 @@ function reportNotes(
     );
   // Notices and failure messages quote tool output, so they are delimited the
   // same way script output is; truncation can still drop a marker.
+  // 通知や失敗メッセージはツール出力を引用するので、スクリプト出力と同じ方法で区切る。
+  // ただし切り詰めによって目印が落ちることはありうる。
   const quoted: string[] = [];
   const notices = calls.filter((call) => call.notice);
   if (notices.length) {
@@ -259,10 +282,11 @@ function reportNotes(
   return lines.join('\n');
 }
 
+// 【補足】区切りの文字列群。open/close はスクリプト出力用、quoted* はツール出力を引用した注記用。
 interface ReportFence {
   open: string;
   close: string;
-  /** Wraps host notes that quote tool output, kept distinct from script output. */
+  /** Wraps host notes that quote tool output, kept distinct from script output. （ツール出力を引用したホスト注記を囲む。スクリプト出力とは区別する） */
   quotedOpen: string;
   quotedClose: string;
 }
@@ -278,6 +302,7 @@ function reportFence(nonce: string | undefined): ReportFence | undefined {
       };
 }
 
+// 【補足】出力と return 値を連結し、fence があれば区切りで囲む。
 function joinData(
   output: string,
   returned: string,
@@ -287,11 +312,12 @@ function joinData(
   return data && fence ? `${fence.open}\n${data}\n${fence.close}` : data;
 }
 
+// 【補足】control・notes・data を改行で連結する。
 function joinSections(head: string, notes: string, data: string): string {
   return head + (notes ? `\n${notes}` : '') + (data ? `\n\n${data}` : '');
 }
 
-/** Model reports show essential notices, effects and script-selected output. */
+/** Model reports show essential notices, effects and script-selected output. （モデル向けレポートは、必須の通知・副作用・スクリプトが選んだ出力を示す） */
 export function renderCodeModeReport(
   report: CodeModeReport,
   verbose = false,
@@ -299,7 +325,7 @@ export function renderCodeModeReport(
   return renderCodeModeReportParts(report, verbose).text;
 }
 
-/** Host notes stay outside the fence; only script output and the return value are inside it. */
+/** Host notes stay outside the fence; only script output and the return value are inside it. （ホストの注記は区切りの外に置き、区切りの内側はスクリプト出力と return 値だけにする） */
 export function renderCodeModeReportParts(report: CodeModeReport, verbose = false) {
   const fence = reportFence(report.fence);
   const control = reportControl(report);
@@ -316,7 +342,7 @@ export function renderCodeModeReportParts(report: CodeModeReport, verbose = fals
   };
 }
 
-/** Always preserve status, counters, continuation instructions, the fence and the full-report location. */
+/** Always preserve status, counters, continuation instructions, the fence and the full-report location. （ステータス・カウンタ・続行指示・区切り・完全版レポートの場所は常に残す） */
 export function fitRenderedCodeModeReport(
   {
     control,
@@ -329,6 +355,11 @@ export function fitRenderedCodeModeReport(
   budget: number,
   outputFile?: string,
 ): { text: string; truncated: boolean } {
+  // 【補足】予算の配分手順:
+  // 1. header（control + 完全版レポートのパス）と fence・区切りの分を先に確保する。
+  // 2. 残り（available）から本文に最大 4 割を予約し、それ以外を return 値に与える。
+  // 3. return 値で使わなかった分を本文に回し、notes に 6 割（出力があれば）、残りを出力に割り当てる。
+  // 4. それぞれ fitHeadAndTail で先頭と末尾を残して省略する。
   budget = Math.max(SCRIPT_LIMITS.minOutputTokens, budget);
   if (!limitOutput(text, budget).truncated) return { text, truncated: false };
   const header = `${control}\n[Report truncated. ${outputFile ? `Full report: ${outputFile} (Read with offset/limit)` : 'Full report could not be saved.'}]`;
@@ -337,6 +368,7 @@ export function fitRenderedCodeModeReport(
       ? estimateTextTokens(`${fence.open}\n\n${fence.close}`)
       : 0;
   // Control data and the fence must survive even an unusually long host-generated file path.
+  // ホストが生成したファイルパスが異常に長くても、制御データと区切りは残らなければならない。
   const separatorTokens = 4;
   const available = Math.max(
     0,
@@ -346,6 +378,8 @@ export function fitRenderedCodeModeReport(
   const bodyTokens = estimateTextTokens(notes) + estimateTextTokens(output);
   // The return value is the script's chosen answer: it gets everything except
   // what the body needs, and the body keeps at least 40% when both are large.
+  // return 値はスクリプトが選んだ答えなので、本文に必要な分以外はすべて与える。両方が大きい場合でも
+  // 本文には少なくとも 40% を残す。
   const bodyReserve = Math.min(bodyTokens, Math.floor(available * 0.4));
   const returned = fitHeadAndTail(
     returnedPart,
@@ -354,6 +388,7 @@ export function fitRenderedCodeModeReport(
   ).text;
   const bodyBudget = Math.max(0, available - estimateTextTokens(returned));
   // Notes lead the body as its head did before the split; output keeps its tail.
+  // 分割前に本文の先頭がそうだったように notes を本文の先頭に置き、出力は末尾を残す。
   const fittedNotes = fitHeadAndTail(
     notes,
     output ? Math.floor(bodyBudget * 0.6) : bodyBudget,
@@ -374,7 +409,7 @@ export function fitRenderedCodeModeReport(
   };
 }
 
-/** Coarse failure taxonomy for evaluation; never contains script source or tool data. */
+/** Coarse failure taxonomy for evaluation; never contains script source or tool data. （評価（ログ）用の大まかな失敗分類。スクリプトのソースやツールのデータは決して含めない） */
 export function classifyCodeModeError(
   report: CodeModeReport,
 ): string | undefined {

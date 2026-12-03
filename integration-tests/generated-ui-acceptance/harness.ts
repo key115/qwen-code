@@ -14,6 +14,23 @@
  *
  * Every model request is recorded so checks can prove that local edits start
  * no turn and that one explicit submission starts exactly one.
+ *
+ * 日本語
+ * Generated UI 受け入れケース用の「実パイプライン」ハーネス: 本物の `qwen serve` デーモン、
+ * それが配信する Web Shell、同梱の Generated UI プロバイダー、Chromium を使う。差し替えるのはモデルだけ:
+ *
+ * - replay: フェイク OpenAI サーバーが手書きのドキュメントで応答する。
+ * - live: 記録用プロキシが本物の OpenAI 互換エンドポイントへ転送する。
+ *
+ * モデルへのリクエストはすべて記録されるので、「ローカルの編集ではターンが始まらない」
+ * 「明示的な送信 1 回でちょうど 1 ターンが始まる」ことをチェック側で証明できる。
+ *
+ * 【補足】このファイルの役割: replay.test.ts / live.test.ts / cases.test.ts が使う共通基盤。
+ * startAcceptanceEnv() がデーモン・ブラウザ・モデルバックエンドを一式起動し、
+ * AcceptanceEnv（プロンプト送信、カード待ち、アイドル待ちなど）を返す。
+ * カードのチェックロジック本体は cases.ts、ケースごとの実行は live-case.ts / replay.ts にある。
+ * デーモン起動は integration-tests/cli/_daemon-harness.ts の spawnDaemon()、
+ * フェイクモデルは integration-tests/fake-openai-server.ts の startFakeOpenAIServer() を使う。
  */
 
 import { randomBytes } from 'node:crypto';
@@ -52,8 +69,13 @@ import {
 } from '../cli/_daemon-harness.js';
 
 export const SHOW_TOOL = `mcp__${BUNDLED_GENERATED_UI_SERVER}__${BUNDLED_GENERATED_UI_TOOL}`;
+// 【補足】MCP ツールはモデルへ `mcp__<サーバー名>__<ツール名>` という名前で公開される。
+// SHOW_TOOL は同梱 Generated UI サーバーの表示ツール（generated_ui_show）の公開名。
+// CLASSIFIER_MARKER は権限判定用の分類器（classifier）リクエストを見分けるための文字列で、
+// これを含むリクエストはメインエージェントの要求ではない「副リクエスト」として扱う。
 const CLASSIFIER_MARKER = 'Pending tool call to classify';
 
+// 【補足】OpenAI Chat Completions 形式のメッセージ 1 件（必要なフィールドだけを抜き出した型）。
 export interface ChatMessage {
   role: string;
   content?: unknown;
@@ -64,20 +86,23 @@ export interface ChatMessage {
   tool_call_id?: string;
 }
 
+// 【補足】モデルバックエンドが受け取ったリクエスト 1 件の記録。チェックはこれを見て
+// 「何回ターンが始まったか」「どのツールが提示されたか」などを判定する。
 export interface RecordedRequest {
   messages: ChatMessage[];
   tools: string[];
-  /** A main-agent request: it offers the Generated UI tool. */
+  /** A main-agent request: it offers the Generated UI tool. （メインエージェントのリクエスト。Generated UI ツールを提示している。） */
   main: boolean;
-  /** Serialized text of the newest user message, for content checks. */
+  /** Serialized text of the newest user message, for content checks. （最新のユーザーメッセージを文字列化したもの。内容チェック用。） */
   lastUserText: string;
 }
 
-/** Replay handler for main-agent requests; side requests are answered here. */
+/** Replay handler for main-agent requests; side requests are answered here. （メインエージェント向けリクエストの replay ハンドラー。副リクエストはこのファイル側で応答する。） */
 export type ReplayScript = (
   request: RecordedRequest,
 ) => FakeOpenAIResponse | Promise<FakeOpenAIResponse>;
 
+// 【補足】live モードで接続する実モデルの設定（live-config.ts が環境変数から組み立てる）。
 export interface LiveModel {
   label: string;
   baseUrl: string;
@@ -88,7 +113,12 @@ export interface LiveModel {
 export type ModelMode =
   | { kind: 'replay'; script: ReplayScript }
   | { kind: 'live'; model: LiveModel };
+// 【補足】`kind` を判別子（discriminant）とする判別可能なユニオン型（discriminated union）。
+// `mode.kind === 'replay'` と比較すると TypeScript が残りのフィールドの型を自動で絞り込む。
+// Java なら sealed interface + record 2 種で表すような構造。
 
+// 【補足】メッセージの content を文字列に変換する。content は文字列か、
+// `{ type: 'text', text }` などのパーツ配列のどちらかなので、両方を扱う。
 export function messageText(content: unknown): string {
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) {
@@ -103,6 +133,8 @@ export function messageText(content: unknown): string {
   return '';
 }
 
+// 【補足】リクエストボディ（JSON）から RecordedRequest を作る。
+// main の判定: Generated UI ツールを提示しており、かつ分類器リクエストではないこと。
 function record(body: unknown): RecordedRequest {
   const request = (body ?? {}) as {
     messages?: ChatMessage[];
@@ -121,7 +153,7 @@ function record(body: unknown): RecordedRequest {
   };
 }
 
-/** Number of completed `generated_ui_show` calls in a conversation. */
+/** Number of completed `generated_ui_show` calls in a conversation. （会話内で完了した `generated_ui_show` 呼び出しの数。） */
 export function showCalls(request: RecordedRequest): number {
   return request.messages.filter((message) =>
     (message.tool_calls ?? []).some(
@@ -130,21 +162,29 @@ export function showCalls(request: RecordedRequest): number {
   ).length;
 }
 
-/** Number of real user turns (excluding tool results) in a conversation. */
+/** Number of real user turns (excluding tool results) in a conversation. （会話内の実際のユーザーターン数。ツール結果は含まない。） */
 export function userTurns(request: RecordedRequest): number {
   return request.messages.filter((message) => message.role === 'user').length;
 }
 
+// 【補足】replay（フェイクサーバー）と live（記録用プロキシ）の共通インターフェース。
+// デーモンはこの baseUrl / apiKey / model を OpenAI 互換の接続先として使う。
 interface ModelBackend {
   baseUrl: string;
   apiKey: string;
   model: string;
   requests: RecordedRequest[];
-  /** Model requests whose response has not finished yet. */
+  /** Model requests whose response has not finished yet. （応答がまだ終わっていないモデルリクエストの数。） */
   inFlight(): number;
   close(): Promise<void>;
 }
 
+// 【補足】replay モードのバックエンドを起動する。フェイク OpenAI サーバーに渡すハンドラーで
+// リクエストを記録し、種類ごとに振り分ける:
+//   1. 分類器リクエスト → 'unavailable' を返す（判定不能 → ホストはユーザーに確認する動作になる）
+//   2. メイン以外の副リクエスト（タイトル生成など）→ 固定文言を返す
+//   3. メインエージェントのリクエスト → テストが渡した script に応答を作らせる
+// pending は script 実行中の数で、waitForIdle() の「応答中か」の判定に使われる。
 async function startReplay(script: ReplayScript): Promise<ModelBackend> {
   const requests: RecordedRequest[] = [];
   let pending = 0;
@@ -154,6 +194,7 @@ async function startReplay(script: ReplayScript): Promise<ModelBackend> {
       requests.push(request);
       if (request.lastUserText.includes(CLASSIFIER_MARKER)) {
         // No classifier verdict: the host falls back to asking the user.
+        // 分類器の判定を返さない: ホストはユーザーに確認する動作にフォールバックする。
         return { content: 'unavailable' };
       }
       if (!request.main) return { content: 'Generated UI acceptance' };
@@ -175,18 +216,22 @@ async function startReplay(script: ReplayScript): Promise<ModelBackend> {
   };
 }
 
+// 【補足】`for await` で受信ストリーム（IncomingMessage は AsyncIterable）を読み切り、1 つの Buffer にまとめる。
 async function readBody(request: IncomingMessage): Promise<Buffer> {
   const chunks: Buffer[] = [];
   for await (const chunk of request) chunks.push(chunk as Buffer);
   return Buffer.concat(chunks);
 }
 
-/** Forwards to a real endpoint and records each request body. */
+/** Forwards to a real endpoint and records each request body. （本物のエンドポイントへ転送し、各リクエストボディを記録する。） */
 async function startRecordingProxy(model: LiveModel): Promise<ModelBackend> {
   const requests: RecordedRequest[] = [];
   let pending = 0;
   const upstream = model.baseUrl.replace(/\/+$/, '');
   const proxyKey = randomBytes(32).toString('hex');
+  // 【補足】セキュリティ上の工夫: デーモンには実 API キーではなく実行ごとのランダムな proxyKey を渡す。
+  // プロキシは proxyKey を検証してから、上流には本物の API キーを付け替えて送る。
+  // これにより実キーはデーモン側（ログ・レポート等）に一切渡らない。
   const server: Server = createServer(
     async (request: IncomingMessage, response: ServerResponse) => {
       if (request.headers.authorization !== `Bearer ${proxyKey}`) {
@@ -196,6 +241,9 @@ async function startRecordingProxy(model: LiveModel): Promise<ModelBackend> {
       }
       const controller = new AbortController();
       // A streamed answer counts as running until its response closes.
+      // ストリーミング応答は、レスポンスが閉じるまで「実行中」として数える。
+      // 【補足】クライアント側が切断（close）したら AbortController で上流の fetch も中断し、
+      // 不要なモデル呼び出しを止める（harness.test.ts の上流キャンセルのテストで検証）。
       pending++;
       response.once('close', () => {
         pending--;
@@ -208,8 +256,11 @@ async function startRecordingProxy(model: LiveModel): Promise<ModelBackend> {
             requests.push(record(JSON.parse(body.toString('utf8'))));
           } catch {
             // Non-JSON bodies are forwarded unrecorded.
+            // JSON でないボディは記録せずに転送する。
           }
         }
+        // 【補足】hop-by-hop 系のヘッダー（host / content-length / connection）を除いて転送し、
+        // authorization だけ本物の API キーに差し替える。
         const headers = new Headers();
         for (const [key, value] of Object.entries(request.headers)) {
           if (
@@ -226,6 +277,8 @@ async function startRecordingProxy(model: LiveModel): Promise<ModelBackend> {
           body: body.length ? body : undefined,
           signal: controller.signal,
         });
+        // 【補足】fetch は圧縮を自動で解凍するため、content-encoding / content-length を
+        // そのまま返すと実際のボディと食い違う。そこでこの 2 つは除外する。
         const responseHeaders: Record<string, string> = {};
         upstreamResponse.headers.forEach((value, key) => {
           if (!['content-encoding', 'content-length'].includes(key)) {
@@ -243,6 +296,7 @@ async function startRecordingProxy(model: LiveModel): Promise<ModelBackend> {
         }
         response.end();
       } catch (error) {
+        // 【補足】ヘッダー送信後のエラーでは 502 を返せないので接続を破棄する。
         if (response.headersSent) {
           response.destroy();
           return;
@@ -270,13 +324,17 @@ async function startRecordingProxy(model: LiveModel): Promise<ModelBackend> {
   };
 }
 
+// 【補足】画面に描画された Generated UI カード 1 枚。iframe が二重になっており、
+// 外側の app フレーム（ホスト提供の枠）の中に、モデル生成ドキュメントの view フレームがある。
 export interface Card {
-  /** The generated document frame. */
+  /** The generated document frame. （生成されたドキュメントのフレーム。） */
   view: Frame;
-  /** The fixed App frame around it (title, summary, host actions). */
+  /** The fixed App frame around it (title, summary, host actions). （その外側にある固定の App フレーム。タイトル・要約・ホスト側の操作を持つ。） */
   app: Frame;
 }
 
+// 【補足】startAcceptanceEnv() が返す、1 回のテスト実行環境の操作ハンドル。
+// ケース実装（cases.ts）はこれを通じてプロンプト送信・カード取得・アイドル待ちを行う。
 export interface AcceptanceEnv {
   root: string;
   workspaces: string[];
@@ -285,41 +343,54 @@ export interface AcceptanceEnv {
   context: BrowserContext;
   page: Page;
   requests: RecordedRequest[];
-  /** How long a card, a turn or a reply may take in this mode. */
+  /** How long a card, a turn or a reply may take in this mode. （このモードでカード・ターン・返答にかけてよい時間。） */
   cardTimeoutMs: number;
-  /** Main-agent requests recorded so far. */
+  /** Main-agent requests recorded so far. （これまでに記録されたメインエージェントのリクエスト。） */
   mainRequests(): RecordedRequest[];
-  /** Opens a fresh session in a workspace and sends a prompt. */
+  /** Opens a fresh session in a workspace and sends a prompt. （ワークスペースで新しいセッションを開き、プロンプトを送る。） */
   startSession(prompt: string, workspace?: string): Promise<void>;
-  /** Sends a follow-up prompt in the current session. */
+  /** Sends a follow-up prompt in the current session. （現在のセッションで続きのプロンプトを送る。） */
   send(prompt: string): Promise<void>;
-  /** Milliseconds from the first prompt to the first rendered card. */
+  /** Milliseconds from the first prompt to the first rendered card. （最初のプロンプトから最初のカード描画までのミリ秒。） */
   firstCardMs?: number;
-  /** Assistant reply texts (no thoughts) of the newest session, from its log. */
+  /** Assistant reply texts (no thoughts) of the newest session, from its log. （最新セッションのログから取り出したアシスタント返答テキスト。思考（thought）は除く。） */
   assistantTexts(): Promise<string[]>;
-  /** Waits for the nth card (0-based, creation order) to render. */
+  /** Waits for the nth card (0-based, creation order) to render. （n 番目（0 始まり、作成順）のカードが描画されるまで待つ。） */
   waitForCard(index: number, timeoutMs?: number): Promise<Card>;
   /**
    * Waits until a turn started after the latest prompt and then stayed idle
    * for `quietMs`: no response in flight, no new request, no running composer.
+   *
+   * 日本語
+   * 最新のプロンプトの後にターンが始まり、その後 `quietMs` の間アイドルが続くまで待つ:
+   * 処理中の応答がなく、新しいリクエストもなく、コンポーザーが実行中表示でもない状態。
    */
   waitForIdle(quietMs?: number, timeoutMs?: number): Promise<void>;
-  /** Browser console output from the page and its frames. */
+  /** Browser console output from the page and its frames. （ページとそのフレームのブラウザーコンソール出力。） */
   logs: string[];
-  /** Saves a full-page screenshot under the run's root, for diagnosis. */
+  /** Saves a full-page screenshot under the run's root, for diagnosis. （診断用に、実行ルート配下へページ全体のスクリーンショットを保存する。） */
   screenshot(name: string): Promise<string>;
   close(): Promise<void>;
 }
 
-/** The only operator variables the daemon inherits. */
+/** The only operator variables the daemon inherits. （デーモンが操作者のシェルから引き継ぐ唯一の環境変数。） */
 export const INHERITED_ENV = ['PATH', 'TMPDIR', 'LANG', 'LC_ALL'] as const;
-/** Labels the composer's submit button shows while a turn runs (English UI). */
+/** Labels the composer's submit button shows while a turn runs (English UI). （ターン実行中にコンポーザーの送信ボタンが表示するラベル（英語 UI）。） */
 const RUNNING_LABELS = ['esc to cancel', 'Press Esc again to stop'];
 
+// 【補足】受け入れテスト環境を一式起動する。手順:
+//   1. 一時ディレクトリに HOME とワークスペース（ws-1, ws-2, ...）を作る
+//   2. settings.json を書く: 認証は openai、自動更新・テレメトリ等は無効、
+//      権限は Generated UI ツールとそのスキルだけ allow し、Skill 以外の組み込みツールはすべて deny、
+//      MCP は同梱 Generated UI サーバーのみ許可、プロジェクト/ユーザー/拡張のスキルは無効化
+//   3. trustedFolders.json でワークスペースを信頼済みにする
+//   4. モデルバックエンド（replay または live プロキシ）を起動
+//   5. 空の環境変数でデーモンを起動し、Chromium で Web Shell を開く
+// 途中で失敗したら close() で起動済みのものを片付けてから例外を投げ直す。
 export async function startAcceptanceEnv(options: {
   mode: ModelMode;
   workspaces?: number;
-  /** How long a card may take to appear; real models can take minutes. */
+  /** How long a card may take to appear; real models can take minutes. （カードが現れるまでの許容時間。実モデルでは数分かかることもある。） */
   cardTimeoutMs?: number;
 }): Promise<AcceptanceEnv> {
   const cardTimeoutMs = options.cardTimeoutMs ?? 180_000;
@@ -382,6 +453,13 @@ export async function startAcceptanceEnv(options: {
   // Start the daemon from a blank environment, as the sibling Web Shell
   // runtime specs do: the operator's shell must not change the measured
   // product (for example an agent-loop flag), nor hand it credentials.
+  //
+  // 日本語
+  // 兄弟の Web Shell ランタイム仕様と同じく、デーモンは空の環境から起動する:
+  // 操作者のシェルが計測対象の製品（例えばエージェントループのフラグ）を変えたり、
+  // 認証情報を渡したりしてはならない。
+  // 【補足】spawnDaemon は process.env と env をマージする想定のため、既存キーをすべて
+  // 空文字で上書きして「空の環境」を作り、INHERITED_ENV のキーだけ元の値を戻している。
   const daemonEnv: Record<string, string> = Object.fromEntries(
     Object.keys(process.env).map((key) => [key, '']),
   );
@@ -406,11 +484,14 @@ export async function startAcceptanceEnv(options: {
         QWEN_CODE_SYSTEM_DEFAULTS_PATH: path.join(root, 'system.json'),
         QWEN_CODE_TRUSTED_FOLDERS_PATH: path.join(home, 'trustedFolders.json'),
         QWEN_CODE_DISABLE_CRON: '1',
+        // 【補足】MCP の検出を最初のプロンプト前に完了させ、最初のリクエストから
+        // Generated UI ツールが提示されるようにする（起動時の競合を避ける。README 参照）。
         QWEN_CODE_LEGACY_MCP_BLOCKING: '1',
         OPENAI_API_KEY: backend.apiKey,
         OPENAI_BASE_URL: backend.baseUrl,
         OPENAI_MODEL: backend.model,
         QWEN_MODEL: backend.model,
+        // 【補足】ループバックのモデルバックエンドへの通信がプロキシ経由にならないようにする。
         NO_PROXY: '127.0.0.1,localhost',
         no_proxy: '127.0.0.1,localhost',
         HTTP_PROXY: '',
@@ -433,6 +514,8 @@ export async function startAcceptanceEnv(options: {
       logs.push(`${message.type()}: ${message.text().slice(0, 300)}`),
     );
     page.on('pageerror', (error) => logs.push(`pageerror: ${error.message}`));
+    // 【補足】UI を英語に固定（RUNNING_LABELS が英語ラベル前提のため）し、
+    // URL フラグメント（#token=...）でデーモンの認証トークンを Web Shell に渡す。
     await page.goto(`${daemon.base}/?language=en#token=${daemon.token}`);
   } catch (error) {
     await close();
@@ -444,6 +527,7 @@ export async function startAcceptanceEnv(options: {
 
   // Requests recorded before the latest prompt; `waitForIdle` needs a turn
   // that started after it.
+  // 最新プロンプトより前に記録されたリクエスト数。`waitForIdle` は、それ以降に始まったターンを必要とする。
   let promptMark = 0;
   async function submit(prompt: string): Promise<void> {
     promptMark = backend.requests.length;
@@ -469,6 +553,7 @@ export async function startAcceptanceEnv(options: {
       await page.goto(`${daemon.base}/?language=en#token=${daemon.token}`);
       if (workspaces.length > 1) {
         // Select the workspace in the sidebar, then start a new session there.
+        // サイドバーでワークスペースを選び、そこで新しいセッションを開始する。
         await page
           .getByText(path.basename(workspace), { exact: true })
           .first()
@@ -488,6 +573,11 @@ export async function startAcceptanceEnv(options: {
       }
       return card;
     },
+    // 【補足】500ms ごとにポーリングし、次の条件で判定する:
+    //   - busy: 応答中のモデルリクエストがある、またはコンポーザーに停止ボタン/実行中ラベルが出ている
+    //   - started: プロンプト後に一度でも busy になったか、新しいリクエストが届いた
+    //   - busy でもリクエスト数の変化もない状態が quietMs 続き、かつ started なら「アイドル」
+    // `||=` は「左辺が falsy のときだけ右辺を代入する」論理代入演算子。
     async waitForIdle(quietMs = 3_000, timeoutMs = cardTimeoutMs) {
       const deadline = Date.now() + timeoutMs;
       let count = backend.requests.length;
@@ -511,6 +601,7 @@ export async function startAcceptanceEnv(options: {
             .isVisible()
             .catch(() => false));
         // Silence before the prompt's first request is not idleness.
+        // プロンプトに対する最初のリクエストが来る前の静けさはアイドルとはみなさない。
         started ||= busy || backend.requests.length > promptMark;
         if (busy || backend.requests.length !== count) {
           count = backend.requests.length;
@@ -525,6 +616,8 @@ export async function startAcceptanceEnv(options: {
           : 'no model request followed the prompt',
       );
     },
+    // 【補足】デーモンが runtime/projects/<project>/chats/<uuid>.jsonl に書くチャットログのうち、
+    // 更新時刻が最も新しいファイルを読み、type === 'assistant' の行から思考以外のテキストを集める。
     async assistantTexts() {
       const projects = path.join(root, 'runtime', 'projects');
       const files: Array<{ file: string; mtime: number }> = [];
@@ -554,6 +647,7 @@ export async function startAcceptanceEnv(options: {
           if (text.trim()) texts.push(text);
         } catch {
           // Ignore partial lines.
+          // 書きかけの行は無視する。
         }
       }
       return texts;
@@ -568,7 +662,7 @@ export async function startAcceptanceEnv(options: {
   return env;
 }
 
-/** Waits for the nth card (creation order) on a page to render content. */
+/** Waits for the nth card (creation order) on a page to render content. （ページ上の n 番目（作成順）のカードが内容を描画するまで待つ。） */
 export async function waitForCardOn(
   page: Page,
   index: number,
@@ -576,6 +670,7 @@ export async function waitForCardOn(
 ): Promise<Card> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    // 【補足】生成ドキュメントの iframe は name="view" を持つ。その親フレームがホストの App フレーム。
     const view = page.frames().filter((frame) => frame.name() === 'view')[
       index
     ];
@@ -588,6 +683,7 @@ export async function waitForCardOn(
       const app = view.parentFrame();
       if (ready && app) {
         // Let the initial round finish before callers read the view.
+        // 呼び出し側が view を読む前に、初回の描画ラウンドを終わらせる。
         await page.waitForTimeout(500);
         if (!view.isDetached()) return { view, app };
       }
@@ -601,12 +697,26 @@ export async function waitForCardOn(
  * Observe the host's save bar before making a change and require a fresh,
  * visible outcome for a receipt. A pending write can delay the next change
  * even when the bar is hidden.
+ *
+ * 日本語
+ * 変更を加える前にホストの保存バーを監視し始め、受領の証として「新しく、目に見える」結果を要求する。
+ * 保留中の書き込みは、バーが非表示でも次の変更を遅らせることがある。
+ *
+ * 【補足】仕組み:
+ *   1. ブラウザー側で MutationObserver を仕掛け、`data-generated-ui-save` 属性
+ *      （'saving' / 'saved' / 失敗状態など）の変化を追跡する
+ *   2. 直前の保存が 'saving' のまま終わらなければ 'saving' を返す
+ *   3. 変化フラグをリセットしてから change() を実行し、'saving' 以外の新しい結果を待つ
+ *   4. 変化が観測できなければ、表示中の状態（持続している失敗など）をフォールバックとして返す
+ * 戻り値は 'saved' 等の状態文字列、結果が得られなければ undefined。
+ * evaluateHandle で作ったオブジェクトはブラウザー内に残るので、finally で必ず disconnect / dispose する。
  */
 export async function saveOutcome(
   card: Card,
   change: () => Promise<void>,
   timeoutMs = 10_000,
 ): Promise<string | undefined> {
+  // 【補足】view フレームから親をたどり、トップページ直下の iframe（App のフレーム）まで上がる。
   let frame = card.view;
   const top = frame.page().mainFrame();
   while (frame.parentFrame() && frame.parentFrame() !== top) {
@@ -675,6 +785,7 @@ export async function saveOutcome(
       timeoutMs,
     );
     // A persistent failure can stay visible across edits without a mutation.
+    // 持続的な失敗は、DOM の変化を伴わずに編集をまたいで表示され続けることがある。
     const status =
       outcome ?? (await observation.evaluate((tracker) => tracker.fallback()));
     return status === 'saved' ? outcome : status;
@@ -685,7 +796,7 @@ export async function saveOutcome(
   }
 }
 
-/** Sets a control's value in the generated view and lets the round settle. */
+/** Sets a control's value in the generated view and lets the round settle. （生成ビュー内のコントロールに値を設定し、処理ラウンドが落ち着くのを待つ。） */
 export async function setValue(
   view: Frame,
   id: string,
@@ -700,6 +811,7 @@ export async function setValue(
   await view.page().waitForTimeout(300);
 }
 
+// 【補足】view 内の要素（id 指定）のテキストを取得する。見つからなければ空文字を返す。
 export async function text(view: Frame, id: string): Promise<string> {
   return (
     (await view
@@ -716,10 +828,16 @@ export async function text(view: Frame, id: string): Promise<string> {
  * stays pinned to the bottom, and the composer updates once the view's values
  * reach the model context about 800 ms after an edit. A click during that
  * motion lands where the target was and is lost.
+ *
+ * 日本語
+ * クリック対象が位置を保つべき時間。カードは変化後 1〜2 秒動く: カードが大きくなり、
+ * トランスクリプトは最下部に固定されたままで、編集から約 800ms 後にビューの値がモデルの
+ * コンテキストに届くとコンポーザーも更新される。その動きの最中のクリックは、対象が「あった」場所に
+ * 着地して失われる。
  */
 const STILL_MS = 1_200;
 
-/** Waits for `target` to stop moving before arming a click's side effects. */
+/** Waits for `target` to stop moving before arming a click's side effects. （クリックの副作用を発生させる前に、`target` が動かなくなるまで待つ。） */
 export async function waitForStill(
   target: Locator,
   timeoutMs = 10_000,
@@ -728,6 +846,7 @@ export async function waitForStill(
   let last: string | undefined;
   let since = Date.now();
   while (Date.now() < deadline) {
+    // 【補足】バウンディングボックスを JSON 文字列化して比較し、STILL_MS の間同じなら静止とみなす。
     const box = await target.boundingBox({ timeout: 1_000 }).catch(() => null);
     const position = box && JSON.stringify(box);
     if (position !== last) {
@@ -741,7 +860,7 @@ export async function waitForStill(
   throw new Error(`control did not stop moving within ${timeoutMs} ms`);
 }
 
-/** Clicks `target` once it has stopped moving, as a person would. */
+/** Clicks `target` once it has stopped moving, as a person would. （人がするように、`target` が止まってからクリックする。） */
 export async function clickWhenStill(
   target: Locator,
   timeoutMs?: number,
@@ -750,7 +869,9 @@ export async function clickWhenStill(
   await target.click();
 }
 
-/** Polls until `read` returns a value accepted by `done`, or the timeout. */
+/** Polls until `read` returns a value accepted by `done`, or the timeout. （`read` の値が `done` で受理されるか、タイムアウトするまでポーリングする。） */
+// 【補足】ジェネリクス `<T>` で読み取る値の型を呼び出し側から推論させる。タイムアウト時は例外を投げず、
+// 最後に読んだ値をそのまま返す点に注意（判定は呼び出し側が行う）。
 export async function settle<T>(
   read: () => Promise<T>,
   done: (value: T) => boolean,

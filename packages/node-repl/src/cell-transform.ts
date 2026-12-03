@@ -14,6 +14,21 @@ import type {
   NodeReplBindingKind,
 } from './protocol.js';
 
+// 【補足】このファイルの役割: node_repl の js ツールに渡された JavaScript（セル）を、永続 REPL として
+// 実行できる ES モジュールのソースに変換する。kernel-manager.ts の exec() 内で prepareNodeReplCell() が呼ばれ、
+// 結果（source / bindingExports / snapshotExportName）が子プロセスの runtime/kernel.mjs に送られて
+// vm.SourceTextModule として評価される。
+// 変換の要点:
+// 1. tree-sitter（web-tree-sitter + JavaScript 文法 wasm）でセルを構文解析する。
+// 2. 前のセルの束縛は特殊モジュール '@prev'（runtime/module-loader.mjs が提供）から参照オブジェクトとして受け取り、
+//    cell-bindings.ts の編集で読み書きをその参照経由にする（セルをまたいで変数が共有される）。
+// 3. トップレベルの各文の後に「スナップショット」代入を挿入し、途中でエラーになっても、そこまでに
+//    確定した束縛の値を kernel.mjs が復元できるようにする。
+// 4. await / for await を中断ガードで包み、キャンセル後に続きの処理が再開しないようにする。
+// 5. 束縛の参照オブジェクトとスナップショットを export し、kernel.mjs が実行後に読み出す。
+
+// 【補足】変換結果。source: 生成したモジュールのソース。bindingExports: 束縛名・種別と、
+// その参照オブジェクトを公開する export 名の対応。snapshotExportName: スナップショット用 export 名。
 export interface PreparedNodeReplCell {
   source: string;
   bindingExports: ReadonlyArray<{
@@ -24,6 +39,7 @@ export interface PreparedNodeReplCell {
   snapshotExportName: string;
 }
 
+// 【補足】previousBindings: これまでのセルで定義された束縛の一覧。cellId: 生成する識別子の接尾辞に使う実行 ID。
 export interface PrepareNodeReplCellOptions {
   previousBindings: readonly NodeReplBindingDescriptor[];
   cellId: string;
@@ -35,6 +51,7 @@ interface Edit {
   text: string;
 }
 
+// 【補足】異常に大きな入力・変換結果で CPU やメモリを使い果たさないための上限値（sanity limit）。
 const MAX_CELL_SOURCE_CHARS = 4 * 1024 * 1024;
 const MAX_CELL_BINDINGS = 10_000;
 const MAX_BINDING_NAME_CHARS = 4 * 1024 * 1024;
@@ -57,6 +74,20 @@ const MAX_TRANSFORMED_SOURCE_CHARS = 32 * 1024 * 1024;
  * number in plain Node too — and a persistent REPL sharing one scope across
  * cells is the documented model. Rejecting them would diverge from JS semantics
  * and remove legitimate capability, so they are allowed to be shadowed.
+ *
+ * 日本語
+ * このツール自身がモデルに提供している実行時の API 群。これらと同じ名前のトップレベル束縛を
+ * 永続化すると、そのセッションの以降のすべてのセルでそれが隠されてしまう。さらにツール説明は
+ * モデルに `nodeRepl.write` を呼ぶよう指示しているので、それを失うとモデルとツール間の約束事が
+ * 黙って壊れ、リセット以外に回復手段がなくなる。そのため、そうしたセルは最初に拒否する。
+ *
+ * runtime/kernel.mjs の `intrinsicObjectDefineProperties` 呼び出しと同期させること。
+ *
+ * 意図的に列挙していないもの: コンテキストが公開している標準の JS/Web グローバル
+ * （Buffer、URL、fetch、crypto、TextEncoder、structuredClone、performance など）。
+ * これらを隠すのは普通の JavaScript の挙動であり（`const Buffer = 42` とすれば素の Node でも
+ * `Buffer` は数値になる）、セル間で 1 つのスコープを共有する永続 REPL はドキュメント化された動作である。
+ * 拒否すると JS の意味論から外れ、正当な機能を奪うことになるので、隠すことを許可している。
  */
 const RESERVED_GLOBAL_NAMES = new Set([
   'nodeRepl',
@@ -67,10 +98,16 @@ const RESERVED_GLOBAL_NAMES = new Set([
   'clearInterval',
 ]);
 
+// 【補足】パーサーはプロセス内で 1 つだけ遅延初期化して使い回す（wasm の読み込みが重いため）。
+// 初期化失敗は parserInitError に記録し、以降の呼び出しは同じエラーで即失敗させる。
 let parserInstance: Parser | null = null;
 let parserInitPromise: Promise<void> | null = null;
 let parserInitError: Error | null = null;
 
+// 【補足】wasm バイナリを次の順で探して読み込む:
+// 1. dynamicImport（バンドラーが `?binary` 指定のアセットとして埋め込んだ場合。【推測】esbuild でバンドルされた CLI 等）
+// 2. packagedAssetUrls（npm 配布物の dist/runtime/ にコピーされたもの。build.mjs 参照）
+// 3. node_modules から require.resolve で解決（開発時）
 async function loadWasmBinary(
   dynamicImport: () => Promise<unknown>,
   fallbackSpecifier: string,
@@ -84,6 +121,7 @@ async function loadWasmBinary(
     }
   } catch {
     // Plain Node execution uses packaged assets or node_modules below.
+    // バンドルされていない素の Node 実行では、下の同梱アセットか node_modules を使う。
   }
 
   for (const assetUrl of packagedAssetUrls) {
@@ -92,6 +130,7 @@ async function loadWasmBinary(
       if (bytes.byteLength > 0) return new Uint8Array(bytes);
     } catch {
       // Try the next package layout or development fallback.
+      // 次のパッケージ配置、または開発用のフォールバックを試す。
     }
   }
 
@@ -100,6 +139,8 @@ async function loadWasmBinary(
   return new Uint8Array(fs.readFileSync(filePath));
 }
 
+// 【補足】初期化中の Promise（parserInitPromise）を共有し、並行して呼ばれても初期化は 1 回だけ行う。
+// まず tree-sitter 本体の wasm で ParserClass.init() し、次に JavaScript 文法の wasm を読み込んで設定する。
 async function getParser(): Promise<Parser> {
   if (parserInstance) return parserInstance;
   if (parserInitError) throw parserInitError;
@@ -146,6 +187,7 @@ function decodeIdentifierName(source: string): string {
   );
 }
 
+// 【補足】分割代入パターンから束縛される名前をすべて集める（cell-bindings.ts の pattern() と同様の走査）。
 function collectPatternNames(
   node: Parser.SyntaxNode,
   names: Set<string>,
@@ -188,6 +230,8 @@ function addPatternBindings(
   for (const name of names) bindings.set(name, kind);
 }
 
+// 【補足】トップレベルの 1 文が宣言する名前と種別（const/let/var）を集める。
+// 関数宣言・クラス宣言は 'let' 扱いで永続化する。
 function collectDeclarationNames(
   node: Parser.SyntaxNode,
   bindings: Map<string, NodeReplBindingKind>,
@@ -229,6 +273,10 @@ function collectDeclarationNames(
  * Node types that introduce a new function scope. `var` declarations inside
  * these belong to that inner scope, not to the module, so the hoisting walk
  * stops here.
+ *
+ * 日本語
+ * 新しい関数スコープを作るノード種別。これらの内側の `var` 宣言はモジュールではなく内側のスコープに
+ * 属するので、巻き上げ（hoisting）を探す走査はここで止める。
  */
 const FUNCTION_SCOPE_NODE_TYPES = new Set([
   'function_declaration',
@@ -248,6 +296,14 @@ const FUNCTION_SCOPE_NODE_TYPES = new Set([
  * `const`/`let` (`lexical_declaration`) are intentionally NOT collected here:
  * they are block-scoped and only persist when declared at the top level, which
  * `collectDeclarationNames` already handles.
+ *
+ * 日本語
+ * トップレベルの文から、モジュールスコープに巻き上げられるすべての `var` 束縛を集める。
+ * ブロック、`if`/`try`/ループの本体、ラベル付き文の中に入れ子になったものも含む。
+ * 関数の境界で再帰を止める。
+ *
+ * `const`/`let`（`lexical_declaration`）は意図的にここでは集めない。これらはブロックスコープで、
+ * トップレベルで宣言された場合にだけ永続化され、それは `collectDeclarationNames` がすでに扱っている。
  */
 function collectTopLevelLoopVarBindings(
   node: Parser.SyntaxNode,
@@ -266,6 +322,7 @@ function collectTopLevelLoopVarBindings(
       collectDeclarationNames(initializer, bindings);
     }
     // Fall through: the loop body may contain further hoisting `var`s.
+    // ここで return しない。ループ本体にも巻き上げられる `var` がさらにあり得るため。
   }
 
   if (node.type === 'for_in_statement') {
@@ -281,6 +338,8 @@ function collectTopLevelLoopVarBindings(
   }
 }
 
+// 【補足】`export const x = ...` のように export 付きで宣言された名前を集める。これらは REPL の束縛として
+// 永続化せず（currentBindings から除外）、既存の束縛名と衝突したらエラーにする。
 function collectExportDeclarationBindings(
   node: Parser.SyntaxNode,
   bindings: Map<string, NodeReplBindingKind>,
@@ -291,6 +350,9 @@ function collectExportDeclarationBindings(
   }
 }
 
+// 【補足】変換で挿入する補助変数名の接頭辞（例: "__qwen_repl_<cellId末尾>_0_"）を決める。
+// ユーザーのコードや既存の束縛名に同じ形の名前があれば、その識別子部分（36 進数）を避け、
+// 衝突しない最小の値を選ぶ。ユーザーコードの識別子と生成コードの識別子が重ならないことを保証するため。
 function generatedPrefix(
   root: Parser.SyntaxNode,
   cellId: string,
@@ -335,6 +397,8 @@ function generatedPrefix(
   throw new Error('Unable to allocate collision-free REPL identifiers');
 }
 
+// 【補足】文の境界に挿入するスナップショット代入（各束縛の参照オブジェクトと現在値を snapshot に記録する文）を作る。
+// maxChars は変換後ソース全体の上限から逆算した残りの文字数。
 function snapshotAssignments(
   snapshotName: string,
   references: string,
@@ -356,9 +420,17 @@ function snapshotAssignments(
   // statements, so any newline here would shift every subsequent line number in
   // reported stack traces (and the shift would grow with the binding count).
   // Each assignment already ends in ';'.
+  //
+  // 日本語
+  // 改行なしで連結する。このテキストはユーザーの文と文の間に挿入されるため、ここに改行があると
+  // 報告されるスタックトレースの以降すべての行番号がずれてしまう（ずれは束縛の数に比例して大きくなる）。
+  // 各代入はすでに ';' で終わっている。
   return assignments.length > 0 ? assignments.join('') : '';
 }
 
+// 【補足】トップレベルの変数宣言の各宣言子の直後（例: `const a = 1, b = 2;` の `a = 1` と `b = 2` の後）に、カンマ区切りの追加宣言子
+// `, <helper> = (snapshot 代入..., undefined)` として挿入するスナップショット。文の途中（宣言子の間）でも
+// 例外時に確定済みの値を残せるよう、文ではなく式の形にしている。
 function snapshotDeclarator(
   helperName: string,
   snapshotName: string,
@@ -381,6 +453,7 @@ function snapshotDeclarator(
   return text;
 }
 
+// 【補足】トップレベルの項目が変数宣言（または for 文の var 初期化子）ならその宣言ノードを返す。
 function topLevelVariableDeclaration(
   item: Parser.SyntaxNode,
 ): Parser.SyntaxNode | null {
@@ -402,6 +475,8 @@ function declarationKind(declaration: Parser.SyntaxNode): NodeReplBindingKind {
   return declaration.text.trimStart().startsWith('const') ? 'const' : 'let';
 }
 
+// 【補足】編集を開始位置順に並べて一括適用する。範囲が重なる編集は変換の不具合なので例外にする。
+// 位置は元のソースのオフセットなので、後ろから順に適用しなくてもずれない（元のソースを切り貼りして組み立てる）。
 function applyEdits(source: string, edits: readonly Edit[]): string {
   const ordered = [...edits].sort((a, b) => {
     if (a.start !== b.start) return a.start - b.start;
@@ -424,6 +499,9 @@ function isSourceItem(node: Parser.SyntaxNode): boolean {
   return node.type !== 'comment' && node.type !== 'hash_bang_line';
 }
 
+// 【補足】`await x` を `await nodeRepl.signal.guardAwait(x)` に、`for await (... of it)` の it を
+// `nodeRepl.signal.guardAsyncIterable(it)` に書き換える編集を作る。セルがキャンセルされたら、
+// 待機中の処理自体を止められなくても、その続き（await の後）が実行されないようにするため。
 function cancellationGuardEdits(root: Parser.SyntaxNode): Edit[] {
   const edits: Edit[] = [];
   const pending = [root];
@@ -466,6 +544,14 @@ function cancellationGuardEdits(root: Parser.SyntaxNode): Edit[] {
   return edits;
 }
 
+// 【補足】セル変換の本体。主な手順:
+// 1. 入力サイズ・hashbang（#!）の検査、構文解析、構文エラーの拒否。
+// 2. carriedVarEdits を適用して再解析（引き継いだ名前の var 再宣言を代入へ変換）。
+// 3. トップレベルの静的 import / export from を拒否（動的 import を使うよう案内）。
+// 4. このセルで宣言される束縛を収集し、予約済みグローバル名の上書き、export との衝突、各種上限を検査。
+// 5. 1 行に連結したプレリュード（@prev の import、参照オブジェクト表、以前の束縛の宣言）を生成。
+// 6. 中断ガード・参照書き換え・文境界ごとのスナップショット挿入の編集を集めて適用。
+// 7. 各束縛の参照オブジェクトとスナップショットを export する末尾を付けて、完成したソースを返す。
 export async function prepareNodeReplCell(
   code: string,
   options: PrepareNodeReplCellOptions,
@@ -483,6 +569,7 @@ export async function prepareNodeReplCell(
   let tree = parser.parse(code);
   if (!tree) throw new Error('JavaScript parser returned no syntax tree');
 
+  // 【補足】tree-sitter の構文木は wasm 側のメモリを使うため、finally で必ず delete() して解放する。
   try {
     if (tree.rootNode.hasError) {
       throw new Error('JavaScript syntax could not be parsed safely');
@@ -529,6 +616,11 @@ export async function prepareNodeReplCell(
     // permanently break it for the rest of the session (e.g. declaring
     // `nodeRepl` silently disables nodeRepl.write with no way back except a
     // reset). Reject the cell with an actionable message instead.
+    //
+    // 日本語
+    // ホストが注入したグローバルを隠すトップレベル束縛を永続化すると、そのセッションの残りの間ずっと
+    // それが壊れたままになる（例: `nodeRepl` を宣言すると nodeRepl.write が黙って使えなくなり、
+    // リセット以外に戻す方法がない）。代わりに、対処方法が分かるメッセージでセルを拒否する。
     const shadowedGlobal = [...currentBindings.keys()].find((name) =>
       RESERVED_GLOBAL_NAMES.has(name),
     );
@@ -538,6 +630,7 @@ export async function prepareNodeReplCell(
       );
     }
 
+    // 【補足】以前の束縛を名前で一意化し、同名で種別が食い違う不整合を検出する。
     const previousBindingsByName = new Map<string, NodeReplBindingKind>();
     for (const binding of options.previousBindings) {
       const existing = previousBindingsByName.get(binding.name);
@@ -605,6 +698,17 @@ export async function prepareNodeReplCell(
     // Joined into a SINGLE line so the user's first line is always physical
     // line 2. The kernel compensates with lineOffset: -1 (see LINE_OFFSET) so
     // reported stack traces match the source the model actually wrote.
+    //
+    // 日本語
+    // ユーザーの 1 行目が常に物理的な 2 行目になるよう、1 行に連結する。カーネル側は lineOffset: -1
+    // （LINE_OFFSET を参照）で補正するので、報告されるスタックトレースはモデルが実際に書いたソースと一致する。
+    // 【注意: 実装との差異】LINE_OFFSET という定数はパッケージ内に存在しない。実際の補正は
+    // runtime/module-loader.mjs の createCell() で vm.SourceTextModule に lineOffset: -1 を直接指定している。
+    // 【補足】プレリュードの内容:
+    // - `import * as <prev> from '@prev'`: 以前の束縛の参照オブジェクト（{ value } を持つ）を受け取る。
+    // - `<references>`: 全束縛名 → 参照オブジェクトの表。以前の束縛は @prev のもの、新しい束縛は
+    //   ローカル変数を読み書きする getter/setter を持つオブジェクトを新規に作る。
+    // - 以前の束縛のスナップショット初期値と、同名ローカル変数の宣言（`<kind> name = <prev>[name].value`）。
     const prelude = [
       `import * as ${previousNamespace} from '@prev';`,
       `const ${snapshotName} = { __proto__: null };`,
@@ -632,6 +736,11 @@ export async function prepareNodeReplCell(
     // prevent its continuation from resuming later even when the awaited value
     // itself cannot be cancelled. Explicit terminal barriers registered by an
     // API through signal.waitUntil are still drained by the kernel.
+    //
+    // 日本語
+    // ユーザーが書いたすべての非同期の中断点（await 等）をガードする。セルをキャンセルしたら、
+    // 待っている値そのものをキャンセルできない場合でも、その続きが後から再開しないようにしなければならない。
+    // API が signal.waitUntil で登録した明示的な終端バリアは、引き続きカーネルが完了まで待つ。
     const edits = [
       ...cancellationGuardEdits(root),
       ...carriedReferenceEdits(root, carriedNames, previousNamespace),
@@ -643,6 +752,13 @@ export async function prepareNodeReplCell(
     // value already assigned to them — otherwise `y = 42; throw; var y;` loses
     // the 42 that plain Node keeps. `const`/`let` are deliberately NOT seeded:
     // they are in TDZ until their declaration executes.
+    //
+    // 日本語
+    // `var` 宣言はモジュールスコープの先頭へ巻き上げられ、宣言文の実行前から（undefined として）存在する。
+    // そこで最初から登録しておき、宣言より「前」に取られた文境界のスナップショットにも、すでに代入された値が
+    // 含まれるようにする。そうしないと `y = 42; throw; var y;` で、素の Node なら保持される 42 が失われる。
+    // `const`/`let` は意図的に登録しない。宣言が実行されるまで TDZ（一時的デッドゾーン: 宣言前アクセスで
+    // ReferenceError になる区間）にあるため。
     for (const [name, kind] of currentBindings) {
       if (kind === 'var' && !activeBindings.has(name)) {
         activeBindings.set(name, kind);
@@ -651,6 +767,8 @@ export async function prepareNodeReplCell(
     let generatedCommitChars = 0;
     let commitCounter = 0;
 
+    // 【補足】トップレベルの各項目について、(a) 変数宣言なら各宣言子の直後に、(b) 項目の末尾に、
+    // その時点で確定している束縛のスナップショットを挿入する。activeBindings は「ここまでに宣言済みの束縛」。
     for (const item of sourceItems) {
       const declaration = topLevelVariableDeclaration(item);
       if (declaration) {
@@ -722,6 +840,8 @@ export async function prepareNodeReplCell(
       }
     }
 
+    // 【補足】編集を適用し、末尾に「各束縛の参照オブジェクト」と「スナップショット」を export する宣言を付ける。
+    // kernel.mjs はこの export を読み、成功時は束縛を更新し、エラー時はスナップショットから部分的に復元する。
     const rewritten = applyEdits(code, edits);
     const bindingExports = allBindings.map(({ name, kind }, index) => ({
       bindingName: name,
@@ -753,11 +873,13 @@ export async function prepareNodeReplCell(
   }
 }
 
+// 【補足】テスト専用: キャッシュしたパーサーと初期化状態を破棄し、初期化処理を再実行できるようにする。
 export function resetNodeReplCellParserForTesting(): void {
   try {
     parserInstance?.delete();
   } catch {
     // Test cleanup is best-effort.
+    // テストの後片付けはベストエフォート（失敗しても無視する）。
   }
   parserInstance = null;
   parserInitPromise = null;

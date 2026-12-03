@@ -1,3 +1,9 @@
+// 【補足】このファイルの役割: 応答待ち中に遊べる「待機ミニゲーム」（components/WaitingMinigame）を、
+// デーモンやセッション無しで単体表示する手動確認／E2E 用のハーネスページ。
+// e2e/waiting-minigame-harness.html が <script type="module"> でこのファイルを読み込む。
+// ヘッダーのボタンでテーマ・言語・アクティビティ（活動履歴ヒートマップ）のシード・トークン表示・
+// ゲーム開始遅延・ゲーム有効/無効・次に選ばれるゲームを切り替えられ、
+// その下に実際のシェルに近い「応答待ち」行と入力欄風のボックスを並べて配置を確認できる。
 import React, { useEffect, useMemo, useState } from 'react';
 import ReactDOM from 'react-dom/client';
 import '../styles/globals.css';
@@ -16,6 +22,9 @@ import { readWaitingGamesEnabled } from '../utils/waitingGamesConfig';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+// 【補足】シードから擬似的な活動履歴を作る。過去 300 日のうち (日数 + seed) が 5 の倍数の日にだけ
+// user と assistant のメッセージを 1 件ずつ置き、buildWaitingActivity で日別集計に変換する。
+// シードを変えると活動のある日がずれるので、「Random activity」ボタンで見た目を変えられる。
 function makeActivity(seed: number): WaitingActivityDay[] {
   const now = Date.now();
   const messages: WaitingActivityMessage[] = [];
@@ -32,6 +41,7 @@ function makeActivity(seed: number): WaitingActivityDay[] {
   return buildWaitingActivity(messages, { now });
 }
 
+// 【補足】ミニゲーム画面に表示するダミーのトークン使用量（入力・出力・キャッシュ・コンテキスト使用量と上限）。
 const TOKENS = {
   input: 48_200,
   output: 12_600,
@@ -59,6 +69,12 @@ function Harness() {
   const toggleTheme = () => setDark((value) => !value);
 
   // 只在点击游戏入口时替换第一次随机数，保证开局堆和后续逻辑仍是随机的
+  // ゲーム開始ボタンをクリックしたときだけ最初の 1 回の乱数を差し替える。開始時の盤面やその後の
+  // ロジックは引き続きランダムのままにするため。
+  // 【補足】キャプチャフェーズ（addEventListener の第 3 引数 true）で pointerdown を先取りし、
+  // Math.random を一時的に置き換える。最初の呼び出しで 0（テトリス）または 0.999999（スネーク）を返し、
+  // 直後に元の関数へ戻す。WaitingMinigame は Math.random でゲームを選ぶため、これで次のゲームを固定できる。
+  // useEffect の戻り値（クリーンアップ関数）でリスナーを外すのは React の作法。
   useEffect(() => {
     if (nextGame === 'random') return;
     const onPointerDown = (event: PointerEvent) => {
@@ -83,6 +99,9 @@ function Harness() {
       document.removeEventListener('pointerdown', onPointerDown, true);
   }, [nextGame]);
 
+  // 【補足】<main> に data-web-shell-root / data-web-shell-shadcn を付けているのは、web-shell の
+  // スコープ付き CSS（テーマ変数 --background など）を本番と同じ条件で効かせるため。
+  // 「Reopen at activity」は一度閉じて 30ms 後に開き直し、初期表示（活動ビュー）を再確認するためのボタン。
   return (
     <I18nProvider language={language}>
       <div
@@ -233,6 +252,7 @@ function Harness() {
   );
 }
 
+// 【補足】`!` は非 null アサーション（TypeScript に「null ではない」と伝えるだけで、実行時チェックは無い）。
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <Harness />

@@ -405,20 +405,30 @@ describe('inertPath', () => {
     expect(inertPath('a`b.ts')).toBe('a b.ts');
     // The roster separator glyph — a filename must not be able to forge a
     // block boundary in the text an orchestrator pastes to an agent.
+    // 日本語
+    // ロスターの区切り記号（罫線文字 U+2500）——オーケストレーターがエージェントに貼り付けるテキストで、
+    // ファイル名がブロック境界を偽装できてはならない。
     expect(inertPath('a\u2500b.ts')).toBe('a b.ts');
     // Invisible formatting: a bidi override reverses the rendering of
     // everything after it, and a zero-width joiner hides characters inside a
     // path a reader is being asked to judge.
+    // 日本語
+    // 不可視の書式文字: 双方向（bidi）オーバーライドはそれ以降の表示を反転させ、ゼロ幅結合子は
+    // 読み手が判断を求められているパスの中に文字を隠してしまう。
     expect(inertPath('a\u202eb.ts')).toBe('a b.ts');
     expect(inertPath('a\u200bb.ts')).toBe('a b.ts');
     expect(inertPath('a\ufeffb.ts')).toBe('a b.ts');
     // Line and paragraph separators open a new Markdown line like a newline.
+    // （行区切り・段落区切り文字は改行と同じく Markdown の新しい行を始めてしまう。）
     expect(inertPath('a\u2028b.ts')).toBe('a b.ts');
   });
 
   it('leaves an ordinary path exactly as it is', () => {
     // A sanitizer that mangles the common case makes every rendered path
     // unusable as the command argument the reader is told to run.
+    // 日本語
+    // よくあるケースまで壊すサニタイザーだと、表示されたパスがすべて、読み手が実行するよう指示される
+    // コマンド引数として使えなくなる（アクセント付き文字や空白は残す）。
     expect(inertPath('packages/cli/src/a-b_c.test.ts')).toBe(
       'packages/cli/src/a-b_c.test.ts',
     );
@@ -434,12 +444,21 @@ describe('repoRelativeOf — the repository root is inside the repository', () =
     // `safeTarget('') === 'target'`, so the poll never matched and a review
     // that HAD run reported no verdict. `--file <root>` also threw
     // "resolves to <root>, which is outside the repository at <root>".
+    //
+    // 日本語
+    // `classifyRunTarget` はディレクトリをターゲットとして受け付けるので、ルート自体も到達可能な
+    // ターゲットである——それを「脱出（escape）」と判定すると、一致しなければならない両側が食い違った:
+    // 親は入力どおりの綴りを固定し、子は `safeTarget('') === 'target'` を導出したため、ポーリングが
+    // 一度も一致せず、実際には実行された（HAD run）レビューが判定なしと報告された。さらに `--file <root>` が
+    // "resolves to <root>, which is outside the repository at <root>" という例外を投げていた。
+    // 【補足】repoRelativeOf(root, 入力パス, cwd) は { rel: ルートからの相対パス, escapes: ルート外か } を返す。
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'repo-rel-')));
     try {
       const out = repoRelativeOf(root, root, root);
       expect(out.escapes).toBe(false);
       expect(out.rel).toBe('');
       // …and a genuine escape still is one.
+      // （……そして本当の脱出（`..`）は引き続き脱出と判定される。）
       expect(repoRelativeOf(root, '..', root).escapes).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -457,6 +476,16 @@ describe('assertUnredirectedParent', () => {
     // plan then advertises that path, and `cache-commit` reads back a
     // candidate the attacker wrote, promoting forged anchors past validation
     // that is only shape-deep.
+    //
+    // 日本語
+    // `noFollow` が守るのは「最後の」要素だけで、脅威は 1 階層上で成立する: `.qwen/tmp`（または
+    // `.qwen/review-cache`）をリンクとして仕込む——gitignore は `git add -f` を止めない——と、
+    // `mkdirSync(…, {recursive:true})` はそれを通過して成功し、アトミックな「一時ファイル＋rename」は
+    // リンク先にファイルを置いてしまう。候補（candidate）ではさらに悪い: プランがそのパスを告知し、
+    // `cache-commit` が攻撃者の書いた候補を読み戻すので、形式チェックしかしない検証を偽のアンカーが
+    // すり抜けて昇格（promote）してしまう。
+    // 【補足】assertUnredirectedParent(path, 説明, コマンド名) は、親ディレクトリの realpath が字句上の
+    // パスと一致しない（途中に symlink がある）場合に例外を投げる。
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'redirect-')));
     try {
       const victim = join(root, 'victim');
@@ -472,11 +501,15 @@ describe('assertUnredirectedParent', () => {
       ).toThrow(/resolves to .*Refusing/s);
       // The command name rides the message: three writers share this guard,
       // and a refusal that names none of them is one nobody can act on.
+      // 日本語
+      // コマンド名はメッセージに含まれる: このガードは 3 つの書き手が共有しており、どれの名前も出さない
+      // 拒否メッセージでは誰も対処できない。
       expect(() =>
         assertUnredirectedParent(join(link, 'x.json'), 'cache', 'cache-commit'),
       ).toThrow(/^cache-commit:/);
 
       // A real directory passes.
+      // （実ディレクトリなら通る。）
       expect(() =>
         assertUnredirectedParent(
           join(victim, 'candidate.json'),
@@ -492,6 +525,9 @@ describe('assertUnredirectedParent', () => {
   it('refuses a parent that cannot be resolved at all', () => {
     // Unresolvable is not "fine": the write would create it, and what it
     // creates through is exactly what this cannot see.
+    // 日本語
+    // 解決できないことは「問題なし」ではない: 書き込みはそれを作成することになり、作成時に経由するものこそ
+    // この検査からは見えないものだからだ（フェイルクローズ: 判断できなければ拒否）。
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'redirect-')));
     try {
       expect(() =>
@@ -519,6 +555,21 @@ describe('assertUnredirectedParent', () => {
  * refusal, the case fold, the gitlink allowlist and the two fail-closed
  * listing branches are UNVERIFIED on Windows — recorded as follow-up on
  * issue #10974 for whoever can drive that lane.
+ *
+ * 日本語
+ * Windows: ここのテストはすべてスキップされるが、スキップが本当に必要なのはそのうち 3 つだけである。
+ *
+ * symlink を使うテストは必要（`symlinkSync` にはランナーが持たないかもしれない権限が要る）。一方、
+ * インデックス走査のテストは `git update-index --cacheinfo` で仕込みを行いリンクには触れないので、
+ * 実行は可能だ。それでもスキップしているのは、このスイートが POSIX でのみ作成・実行されてきたからであり、
+ * 誰も実行したことのないプラットフォームへアサーションを出荷することこそ、緑の CI レーンが嘘をつき始める
+ * 原因だからである。その帰結は隠さずに記す: 追跡エントリの拒否、大文字小文字の畳み込み（case fold）、
+ * gitlink の許可リスト、2 つのフェイルクローズな一覧取得の分岐は Windows では「未検証」であり、
+ * そのレーンを回せる人向けのフォローアップとして issue #10974 に記録されている。
+ *
+ * 【補足】以降の describe は paths.ts の ensureReviewTmpDir() を検証する。`.qwen` / `.qwen/tmp` 自体の
+ * symlink、インデックスに追跡された symlink・gitlink、ディスク上の symlink を拒否し、レビューが書かない
+ * 場所のリンクや通常ファイルは放置する、という境界を一つずつ確認している。
  */
 describe('ensureReviewTmpDir', () => {
   it.skipIf(process.platform === 'win32')(
@@ -529,6 +580,13 @@ describe('ensureReviewTmpDir', () => {
       // branch can commit it as a link. One refusal here, before the first
       // write, is what closes the class the per-writer guards kept
       // re-finding (plan, diff, stop, candidate, worktree).
+      // 日本語
+      // ラウンドが書くサイドファイルはすべて決定的な名前で `.qwen/tmp` に置かれ、そのディレクトリは
+      // リポジトリ内にある: コントリビューターのブランチがそれをリンクとしてコミットできる。最初の書き込みの
+      // 前にここで一度拒否することが、書き手ごとのガードが何度も見つけ直してきた種類の穴
+      // （プラン、diff、停止、候補、worktree）をまとめて塞ぐ。
+      // 【補足】ensureReviewTmpDir は cwd 相対で動くため process.chdir で一時ディレクトリへ移動し、
+      // finally で必ず元の cwd に戻している。
       const root = realpathSync(mkdtempSync(join(tmpdir(), 'tmpdir-')));
       const cwd = process.cwd();
       process.chdir(root);
@@ -547,6 +605,9 @@ describe('ensureReviewTmpDir', () => {
 
         // One layer up, and a DANGLING link both: `lstat` sees the link
         // itself, so neither needs a target to be refused by name.
+        // 日本語
+        // 1 階層上（`.qwen` 自体）と、リンク先が存在しない（DANGLING）リンクの両方: `lstat` はリンクそのものを
+        // 見るので、どちらもリンク先が無くても名前で拒否される。
         rmSync(join(root, '.qwen'), { recursive: true, force: true });
         symlinkSync(victim, join(root, '.qwen'));
         expect(() => ensureReviewTmpDir('fetch-pr')).toThrow(
@@ -569,6 +630,16 @@ describe('ensureReviewTmpDir', () => {
    * One planted repository, reused by each arm below. Split rather than run
    * as one `it()`: the arms stage entries at the same paths, so a failure in
    * an early one used to abort the rest and hide what else broke.
+   *
+   * 日本語
+   * 下の各テストで使い回す、仕込み用リポジトリ 1 つ。1 つの `it()` にまとめず分割しているのは、
+   * 各テストが同じパスにエントリをステージするため、以前は前半の失敗が残りを中断させ、他に何が壊れたかを
+   * 隠してしまっていたから。
+   *
+   * 【補足】手順: 一時ディレクトリを作り cwd を移す → isolateHostGitConfig() でホストの git 設定の影響を
+   * 遮断 → `git init` → `.qwen/tmp` を作成 → `git hash-object -w` で blob を 1 つ書き込む。
+   * 戻り値の blob は `--cacheinfo` でインデックスに直接エントリを登録する際の中身として使う。
+   * dispose() は隔離解除・cwd 復元・削除を行う後片付け関数。
    */
   function plantedRepo(): {
     root: string;
@@ -609,6 +680,11 @@ describe('ensureReviewTmpDir', () => {
       // Staged straight into the index with nothing on disk, so the refusal
       // can only be the index sweep's — the disk sweep below has no link to
       // see.
+      // 日本語
+      // ディレクトリ自体は実物で、仕込みは 1 階層下、ラウンドが `writeFileSync` で書くファイルの決定的な
+      // 名前にある。ディスクには何も置かずインデックスへ直接ステージするので、拒否するのはインデックス走査
+      // しかありえない——後述のディスク走査には見るべきリンクが無い。
+      // 【補足】`--cacheinfo 120000,<blob>,<path>` の 120000 は git のファイルモードで symlink を意味する。
       const { git, blob, dispose } = plantedRepo();
       try {
         git(
@@ -633,6 +709,11 @@ describe('ensureReviewTmpDir', () => {
       // read nothing else and pass, while the link stayed on disk for the
       // round's plain `writeFileSync` to follow out of the tree — and
       // `.qwen/*` is gitignored, so `git status` never shows it again.
+      // 日本語
+      // `git rm --cached` はインデックスのエントリしか消さない。以前の走査はそれ以外何も読まずに通して
+      // しまい、その間リンクはディスクに残って、ラウンドの素の `writeFileSync` がそれをたどってツリーの外へ
+      // 書き込んでいた——しかも `.qwen/*` は gitignore されているので、`git status` にも二度と表示されない。
+      // 【補足】エラーメッセージが案内する対処を半分だけ実行した状態（R10-3: レビュー指摘番号）でも拒否が続くことを確認する。
       const { root, git, dispose } = plantedRepo();
       try {
         const victim = join(root, 'victim.txt');
@@ -650,6 +731,8 @@ describe('ensureReviewTmpDir', () => {
         );
         // One level down, inside a round-owned directory the round writes
         // INTO, is the same redirect.
+        // 日本語
+        // 1 階層下、ラウンドが「中に」書き込むラウンド所有のディレクトリ内でも、同じリダイレクトになる。
         rmSync(leaf);
         mkdirSync(join(root, '.qwen', 'tmp', 'qwen-review-local-records'));
         symlinkSync(
@@ -663,6 +746,7 @@ describe('ensureReviewTmpDir', () => {
           recursive: true,
         });
         // A worktree name is checked at its own entry.
+        // （worktree 名はそのエントリ自体で検査される。）
         symlinkSync(root, join(root, '.qwen', 'tmp', 'review-pr-7'));
         expect(() => ensureReviewTmpDir('fetch-pr')).toThrow(
           /review-pr-7 is a symbolic link on disk/,
@@ -670,6 +754,9 @@ describe('ensureReviewTmpDir', () => {
         rmSync(join(root, '.qwen', 'tmp', 'review-pr-7'));
         // Case-folded: on a case-insensitive filesystem the round's write to
         // `qwen-review-…` resolves through this spelling.
+        // 日本語
+        // 大文字小文字を畳み込んで判定する: 大文字小文字を区別しない FS では、ラウンドの `qwen-review-…` への
+        // 書き込みはこの綴りを通して解決される。
         symlinkSync(
           victim,
           join(root, '.qwen', 'tmp', 'QWEN-Review-local-plan.json'),
@@ -678,6 +765,7 @@ describe('ensureReviewTmpDir', () => {
           /QWEN-Review-local-plan\.json is a symbolic link on disk/,
         );
         rmSync(join(root, '.qwen', 'tmp', 'QWEN-Review-local-plan.json'));
+        // 【補足】一連の拒否の間、リンク先の被害ファイルが一度も書き換えられていないことを最後に確認する。
         expect(readFileSync(victim, 'utf8')).toBe('ORIGINAL');
       } finally {
         dispose();
@@ -692,6 +780,10 @@ describe('ensureReviewTmpDir', () => {
       // intermediates — so a link at a name outside the round's namespace
       // is not the round's business, and inside a worktree the links are
       // the checkout's own (`node_modules`).
+      // 日本語
+      // このディレクトリは共有されている——skill-args ファイルやモデルの中間ファイルなど——ので、ラウンドの
+      // 名前空間の外にある名前のリンクはラウンドの関知するところではない。また worktree の中のリンクは
+      // そのチェックアウト自身のもの（`node_modules`）である。
       const { root, dispose } = plantedRepo();
       try {
         symlinkSync(root, join(root, '.qwen', 'tmp', 'someone-elses-link'));
@@ -709,6 +801,7 @@ describe('ensureReviewTmpDir', () => {
     'leaves a tracked REGULAR file under .qwen/tmp alone — the review overwrites it',
     () => {
       // A fixture that `git add -A`s its whole tree must keep running.
+      // （ツリー全体を `git add -A` するフィクスチャも動き続けなければならない。）
       const { root, git, dispose } = plantedRepo();
       try {
         writeFileSync(join(root, '.qwen', 'tmp', 'plain.txt'), 'x');
@@ -728,6 +821,11 @@ describe('ensureReviewTmpDir', () => {
       // not by a pathspec, so the refusal is the same on a case-sensitive
       // filesystem. Staged straight into the index (`--cacheinfo`), so the
       // fixture needs no case-folded directory.
+      // 日本語
+      // 大文字小文字を区別しない FS では `.QWEN/tmp/<name>` は `.qwen/tmp/<name>` と同じファイルであり、
+      // インデックスにはどちらの綴りも入り得る。pathspec ではなくインデックス側を畳み込んで照合するので、
+      // 大文字小文字を区別する FS でも同じように拒否される。インデックスへ直接ステージ（`--cacheinfo`）
+      // するので、フィクスチャに大文字小文字違いのディレクトリは不要。
       const { git, blob, dispose } = plantedRepo();
       try {
         git(
@@ -750,6 +848,10 @@ describe('ensureReviewTmpDir', () => {
     () => {
       // `lstat` sees a directory and the index a gitlink; the planted link
       // would live in the submodule's tree, which this index never lists.
+      // 日本語
+      // `lstat` にはディレクトリに見え、インデックスには gitlink に見える。仕込まれたリンクはサブモジュールの
+      // ツリー側にあり、このインデックスには決して列挙されない（見えないので丸ごと拒否する）。
+      // 【補足】モード 160000 は gitlink（サブモジュール）。4b825dc… は git の空ツリーのハッシュ。
       const { git, dispose } = plantedRepo();
       try {
         git(
@@ -777,6 +879,12 @@ describe('ensureReviewTmpDir', () => {
       // removing the worktree leaves the entry behind. It hides nothing:
       // the round's side files are siblings of that directory, never paths
       // through it. A SYMLINK at that same NAME is still the plant.
+      // 日本語
+      // `fetch-pr` は `.qwen/tmp/review-pr-<n>` に worktree を作り、`.qwen/tmp` を ignore していない
+      // チェックアウトで `git add -A` するとそれがヒント付きの gitlink として記録される——それを拒否すると、
+      // ラウンド自身のスクラッチディレクトリのせいでそのチェックアウトのすべてのレビューが止まり、しかも
+      // worktree を削除してもエントリは残る。これは何も隠さない: ラウンドのサイドファイルはそのディレクトリの
+      // 兄弟であり、決してそれを経由するパスではない。同じ「名前」の SYMLINK は引き続き仕込みとみなす。
       const { git, blob, dispose } = plantedRepo();
       try {
         git(
@@ -797,6 +905,13 @@ describe('ensureReviewTmpDir', () => {
         // and this stages the new name against the old allowlist, which is
         // the failure a hand-written literal here would hide — in a checkout
         // that would then refuse every review over its own worktree.
+        // 日本語
+        // ……そこから派生するツリー（probe / base / scratch）も同様。名前は手書きせず、それぞれの綴りを
+        // 所有するヘルパー経由で作る: ヘルパーが存在するのは、かつて 2 か所で綴っていたせいで接尾辞が
+        // ずれたからであり、`paths.ts` の許可リストは 3 か所目としてそれを綴っている。そこで 1 つ名前を
+        // 変えれば、このテストは新しい名前を古い許可リストに対してステージすることになる——手書きの
+        // リテラルではそれが隠れてしまい、そのチェックアウトは自分の worktree のせいですべてのレビューを
+        // 拒否することになる。
         const wt = worktreePath(7);
         const pr = join('.qwen', 'tmp', basename(wt));
         for (const tree of [
@@ -821,6 +936,10 @@ describe('ensureReviewTmpDir', () => {
         // writes THROUGH some of them — the per-target prompt-record
         // directory above all — and a submodule's own tree is not in this
         // index, so a link inside it is invisible here.
+        // 日本語
+        // それ以外の名前の gitlink は引き続き仕込みとみなす: ラウンドはそのいくつかを「経由して」書き込む
+        // ——とりわけターゲットごとのプロンプト記録ディレクトリ——し、サブモジュール自身のツリーはこの
+        // インデックスに無いので、その中のリンクはここからは見えない。
         git(
           'update-index',
           '--add',
@@ -843,6 +962,12 @@ describe('ensureReviewTmpDir', () => {
         // on the allowlist's own reject and never exercise that half.
         // (Staged after the gitlink is gone: git will not index two
         // entries at one path.)
+        // 日本語
+        // ……そしてまさにその名前の SYMLINK も引き続き仕込みである: 例外扱いは GITLINK——`git add -A` が
+        // worktree に対して記録するもの——に対してであり、そこにあるリンクはレビューが作るものではない。
+        // 名前の「下」ではなく名前そのものに仕込む。そうしないと許可リスト自身の拒否で通ってしまい、
+        // こちら半分を検証できない。（gitlink を消してからステージする: git は 1 つのパスに 2 つの
+        // エントリを持たせない。）
         git('update-index', '--force-remove', pr);
         git('update-index', '--add', '--cacheinfo', `120000,${blob},${pr}`);
         expect(() => ensureReviewTmpDir('fetch-pr')).toThrow(
@@ -853,6 +978,10 @@ describe('ensureReviewTmpDir', () => {
         // depth 2 — `recordedPromptPath` under the per-target prompt-record
         // directory — so a sweep narrowed to direct children would admit a
         // plant on a path it writes through.
+        // 日本語
+        // ……直下の子より「深い」ものも同様。ラウンドは深さ 2 で書き込む——ターゲットごとのプロンプト記録
+        // ディレクトリ配下の `recordedPromptPath`——ので、直下の子だけに絞った走査では、書き込みが経由する
+        // パス上の仕込みを見逃してしまう。
         git('update-index', '--force-remove', pr);
         git(
           'update-index',
@@ -875,6 +1004,9 @@ describe('ensureReviewTmpDir', () => {
       // A checkout with `core.symlinks=false`, or a link a later step
       // replaced on disk by a real directory: `lstat` passes, the index
       // still says plant.
+      // 日本語
+      // `core.symlinks=false` のチェックアウトや、後の手順でディスク上のリンクが実ディレクトリに置き換えられた
+      // 場合: `lstat` は通るが、インデックスは依然として仕込みだと示している。
       const { git, blob, dispose } = plantedRepo();
       try {
         git('update-index', '--add', '--cacheinfo', `120000,${blob},.qwen/tmp`);
@@ -895,6 +1027,9 @@ describe('ensureReviewTmpDir', () => {
   it.skipIf(process.platform === 'win32')(
     'reads an index past the default 1 MiB buffer rather than failing closed on it',
     () => {
+      // 【補足】execFileSync の既定 maxBuffer（1 MiB）を超える `git ls-files -s` 出力でも、
+      // バッファあふれを理由に誤って拒否（フェイルクローズ）せず、正しく読み切れることを確認する。
+      // `--index-info` で 2 万件の通常ファイルエントリを一括登録し、出力が 1 MiB を超えることも確かめている。
       const { root, blob, dispose } = plantedRepo();
       try {
         const bulk = Array.from(
@@ -926,6 +1061,11 @@ describe('ensureReviewTmpDir', () => {
       // ownership or a ceiling directory in the field — is a refusal, not
       // "outside any repository": the `.git` above decides that, and a git
       // that cannot list the index cannot vouch for it either.
+      // 日本語
+      // リポジトリ内で git が使えない——ここでは PATH に無い、実運用では所有者が疑わしい（dubious
+      // ownership）やシーリングディレクトリ（ceiling directory）——場合は拒否であり、「リポジトリの外」とは
+      // みなさない: それを決めるのは上位の `.git` であり、インデックスを列挙できない git はそれを保証できない。
+      // 【補足】PATH を存在しないディレクトリに差し替えて git を見つからなくし、finally で元に戻している。
       const { root, dispose } = plantedRepo();
       const savedPath = process.env['PATH'];
       process.env['PATH'] = join(root, 'no-git-here');
@@ -936,6 +1076,10 @@ describe('ensureReviewTmpDir', () => {
         // …from a SUBDIRECTORY too, where the `.git` that decides it is an
         // ancestor and not the cwd — a review runs from wherever the
         // operator started it, and a one-level check would fail open there.
+        // 日本語
+        // ……サブディレクトリからでも同様。そこでは判断を決める `.git` は cwd ではなく祖先にある——レビューは
+        // オペレーターが起動した場所から実行されるので、1 階層だけの検査ではそこでフェイルオープン（素通し）
+        // になってしまう。
         mkdirSync(join(root, 'packages', 'cli'), { recursive: true });
         process.chdir(join(root, 'packages', 'cli'));
         expect(() => ensureReviewTmpDir('capture-local')).toThrow(
@@ -944,6 +1088,9 @@ describe('ensureReviewTmpDir', () => {
         // …and a directory under no repository at all still passes: the
         // walk answers "outside", and a review outside a repo has no index
         // to consult.
+        // 日本語
+        // ……そしてどのリポジトリにも属さないディレクトリは引き続き通る: 祖先をたどる処理が「外」と答え、
+        // リポジトリ外のレビューには参照すべきインデックスが無い。
         const bare = realpathSync(mkdtempSync(join(tmpdir(), 'norepo-')));
         process.chdir(bare);
         try {
@@ -962,6 +1109,8 @@ describe('ensureReviewTmpDir', () => {
   it.skipIf(process.platform === 'win32')(
     'refuses an index git cannot parse at all',
     () => {
+      // 【補足】`.git/index` を壊して git ls-files を失敗させ、その場合も「追跡なし」とみなさず拒否する
+      // （フェイルクローズ）ことを確認する。
       const { root, dispose } = plantedRepo();
       try {
         writeFileSync(join(root, '.git', 'index'), 'not an index');
@@ -990,6 +1139,21 @@ describe('ensureReviewTmpDir — the guarded set is pinned, not documented', () 
     // `--out` (as `plan-diff` does), is invisible here. What it does close
     // is the shape a new writer in this codebase actually takes — the
     // helpers are how every existing one names the directory.
+    //
+    // 日本語
+    // `ensureReviewTmpDir` の docblock は、ガードしないコマンドは「同じチェックアウトでそれらのいずれかの後に
+    // 実行される」と述べている——これは SKILL の実行順についての文章上の不変条件であり、コードの性質ではない。
+    // 新しいモジュールや新しい SKILL の手順は、全スイートが緑のままこれをすり抜けられる。この一覧（inventory）が
+    // そのずれの検出器である: `REVIEW_TMP_DIR` や `tmpFile()` からスクラッチパスを組み立てるモジュールは、
+    // ガードを呼ぶか、ここに不要な理由付きで載るかのどちらかでなければならない。
+    //
+    // 範囲は正直に限定しており、docblock の不変条件より狭い: リテラルを手書きするモジュールや、呼び出し元の
+    // `--out` からディレクトリを受け取るモジュール（`plan-diff` のように）はここでは見えない。ただし塞いでいるのは、
+    // このコードベースで新しい書き手が実際にとる形である——既存の書き手はすべてヘルパーでディレクトリを命名している。
+    //
+    // 【補足】仕組み: packages/cli/src 配下の非テスト .ts をすべて読み、REVIEW_TMP_DIR か tmpFile( を含むのに
+    // ensureReviewTmpDir( を呼ばず、下の許可リストにも無いファイルがあれば失敗する。Map のキーは src からの
+    // 相対パス、値は「ガード不要の理由」（テストの判定には使わず、人間向けの記録）。
     const unguardedByDesign = new Map([
       [
         'commands/review/cleanup.ts',
@@ -1037,6 +1201,8 @@ describe('ensureReviewTmpDir — the guarded set is pinned, not documented', () 
           'so it is never a round first writer',
       ],
     ]);
+    // 【補足】import.meta.url は ESM で「このモジュール自身の URL」。fileURLToPath でファイルパスに変換し、
+    // lib/ から 3 階層上（packages/cli/src）を走査のルートにしている。walk は再帰的に .ts（テスト以外）を集める。
     const root = join(dirname(fileURLToPath(import.meta.url)), '../../..');
     const walk = (rel: string): string[] =>
       readdirSync(join(root, rel), { withFileTypes: true }).flatMap((e) =>
@@ -1050,6 +1216,9 @@ describe('ensureReviewTmpDir — the guarded set is pinned, not documented', () 
     // The scan is only as good as its reach: a refactor that moves the
     // review commands elsewhere would otherwise leave it passing over
     // nothing at all.
+    // 日本語
+    // この走査は届く範囲次第である: レビューのコマンドを別の場所へ移すリファクタリングがあると、
+    // さもなければ何も走査しないまま合格してしまう。
     expect(files.length).toBeGreaterThan(50);
     const unguarded: string[] = [];
     for (const file of files) {
@@ -1058,6 +1227,9 @@ describe('ensureReviewTmpDir — the guarded set is pinned, not documented', () 
       // A CALL, not a mention: a module that names the guard only in a
       // comment ("that is the captures' job, not ours") would otherwise
       // exempt itself from the very inventory this is.
+      // 日本語
+      // 言及ではなく「呼び出し」で判定する: ガードの名前をコメントで触れるだけのモジュール（「それは
+      // キャプチャの仕事で、こちらのではない」）が、まさにこの一覧から自分を除外できてしまわないように。
       if (src.includes('ensureReviewTmpDir(')) continue;
       if (unguardedByDesign.has(file)) continue;
       unguarded.push(file);
@@ -1065,6 +1237,9 @@ describe('ensureReviewTmpDir — the guarded set is pinned, not documented', () 
     expect(unguarded).toEqual([]);
     // …and the allowlist itself does not rot: an entry for a module that
     // has since taken the guard, or vanished, is a stale exemption.
+    // 日本語
+    // ……そして許可リスト自体も腐らせない: その後ガードを呼ぶようになった、あるいは消えたモジュールの
+    // エントリは古い例外である（消えたファイルは readFileSync が例外を投げて失敗する）。
     for (const file of unguardedByDesign.keys()) {
       const src = readFileSync(join(root, file), 'utf8');
       expect(src.includes('ensureReviewTmpDir(')).toBe(
@@ -1079,6 +1254,9 @@ describe('commandPrefixed', () => {
     // The entry guard names its command in the refusal, and three handlers
     // prefix whatever they catch: unguarded, the operator reads
     // `plan-diff: plan-diff: …`.
+    // 日本語
+    // 入口のガードは拒否メッセージにコマンド名を含め、3 つのハンドラーは捕まえたものに何でも接頭辞を付ける:
+    // 対策しないと、オペレーターは `plan-diff: plan-diff: …` を読むことになる。
     expect(commandPrefixed('plan-diff', 'no such file')).toBe(
       'plan-diff: no such file',
     );
@@ -1086,6 +1264,7 @@ describe('commandPrefixed', () => {
       commandPrefixed('plan-diff', 'plan-diff: .qwen/tmp is a symbolic link'),
     ).toBe('plan-diff: .qwen/tmp is a symbolic link');
     // Another command's prefix is part of the message, not this one's.
+    // （別コマンドの接頭辞はメッセージの一部であり、このコマンドのものではないので残す。）
     expect(commandPrefixed('plan-diff', 'fetch-diff: upstream said no')).toBe(
       'plan-diff: fetch-diff: upstream said no',
     );
@@ -1099,6 +1278,10 @@ describe('ensureReviewTmpDir — the scratch directory as the target itself', ()
       // `--out .qwen/tmp` is the one spelling that is equal to the scratch
       // directory rather than under it; both predicates that gate the guard
       // have to admit it, so the guard has to answer for it.
+      // 日本語
+      // `--out .qwen/tmp` は、スクラッチディレクトリの「配下」ではなくそれと「等しい」唯一の綴りである。
+      // ガードを起動する 2 つの述語（predicate）の両方がこれを受け入れねばならず、したがってガードが
+      // これに責任を持たなければならない。
       const root = realpathSync(mkdtempSync(join(tmpdir(), 'tmpdir-')));
       const cwd = process.cwd();
       process.chdir(root);
@@ -1128,6 +1311,12 @@ describe('canonicalise walk-up — backslash is a POSIX filename byte', () => {
       // `link` — the capture then diffed a different name and the real
       // entry dropped mutely; this PR's own `notes\` fixtures insist the
       // byte is ordinary. Only the platform's separators are stripped now.
+      // 日本語
+      // R23（レビュー指摘番号）: 祖先をたどる際の末尾除去が POSIX でも `\` を区切り文字として扱っていたため、
+      // 文字どおり `\link` という名前のリンク先が存在しない symlink（存在しないリンクでは realpath が「例外を
+      // 投げる」ので、そもそもこの walk に到達する）が `link` として返ってきた——その結果キャプチャは別の名前で
+      // diff を取り、本来のエントリは黙って落ちていた。この PR 自身の `notes\` フィクスチャも、その文字は普通の
+      // バイトだと主張している。現在はプラットフォームの区切り文字だけを除去する。
       const root = realpathSync(mkdtempSync(join(tmpdir(), 'repo-rel-')));
       try {
         symlinkSync('no-such-target', join(root, '\\link'));
@@ -1145,6 +1334,10 @@ describe('assertWritableOutPath — the up-front --out ruling', () => {
   it('refuses a repeated --out, which yargs hands over as an array, with a message that says so', () => {
     // Not `out.trim is not a function`: that reads as a crash in the
     // command, and the operator cannot tell it is their argument.
+    // 日本語
+    // `out.trim is not a function` ではいけない: それはコマンドのクラッシュに見え、オペレーターには自分の
+    // 引数の問題だと分からない。
+    // 【補足】yargs は同じオプションが複数回指定されると配列で渡す。TypeError（使い方の誤り）として扱う。
     expect(() => assertWritableOutPath(['a.json', 'b.json'])).toThrow(
       TypeError,
     );
@@ -1153,6 +1346,8 @@ describe('assertWritableOutPath — the up-front --out ruling', () => {
     );
     // `--no-out` arrives as `false`; nothing was given twice, so the message
     // is the blank value's.
+    // 日本語
+    // `--no-out` は `false` として届く。何も 2 回指定されていないので、メッセージは空値のものになる。
     for (const shape of [false, true, undefined]) {
       expect(() => assertWritableOutPath(shape)).toThrow(TypeError);
       expect(() => assertWritableOutPath(shape)).toThrow(
@@ -1161,6 +1356,8 @@ describe('assertWritableOutPath — the up-front --out ruling', () => {
     }
   });
 
+  // 【補足】空白のみ・末尾区切り文字付き・既存ディレクトリは拒否し、通常のファイルパスは受け入れることを確認する
+  // （取得処理の前に使い方の誤りとして弾くため）。
   it('refuses a blank value, a trailing separator and an existing directory, and admits a file path', () => {
     const dir = mkdtempSync(join(tmpdir(), 'out-path-'));
     try {

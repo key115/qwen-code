@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./channel-events.ts（チャネルの動作記録＝イベントジャーナル）の単体テスト。
+// ジャーナルは JSON Lines（1 行 1 JSON）形式のファイルで、ChannelBase.ts が appendChannelEvent() で同期追記し、
+// packages/cli/src/serve/routes/workspace-channel-management.ts（デーモンの管理 API）が readChannelEvents() で
+// 新しい順に読み出す。テストでは実ファイルを一時ディレクトリ（mkdtempSync）に作り、次の点を検証する:
+//   - 追記と読み出し、channels / types / since / limit による絞り込みと truncated（切り捨てあり）フラグ
+//   - 読み出し量の上限（ファイル末尾 256 KiB の窓・合計 4 MiB の予算・最大 32 ファイル・最大 500 件）
+//   - チャンク単位の逐次読み込み（デーモンのイベントループを長時間止めない）
+//   - ファイル権限（0600/0700）、パストラバーサル対策、1 MiB でのローテーション、壊れた行の無視
 import {
   chmodSync,
   mkdirSync,
@@ -26,6 +34,9 @@ import {
   readChannelEvents,
 } from './channel-events.js';
 
+// 【補足】各テストごとに一時ディレクトリを作り、環境変数 QWEN_HOME をそこへ向ける（vi.stubEnv）。
+// これにより本物の ~/.qwen を汚さず、テスト同士も干渉しない。cwd はワークスペースの想定パス
+// （ジャーナルの保存先スコープ名の算出に使われるだけで、実在しなくてよい）。
 let qwenHome: string;
 let cwd: string;
 
@@ -40,6 +51,7 @@ afterEach(() => {
   rmSync(qwenHome, { recursive: true, force: true });
 });
 
+// 【補足】テスト用に 1 件追記するヘルパー。index 秒目のタイムスタンプを付けるので、index が大きいほど新しいレコードになる。
 function append(
   index: number,
   channel = 'bot',
@@ -58,6 +70,7 @@ function append(
 }
 
 describe('channel events journal', async () => {
+  // 【補足】追記したレコードが全フィールドそのままで読み出せ、時系列順（最後が最新）に並ぶことを検証。
   it('appends and reads back the newest records', async () => {
     for (let index = 0; index < 5; index += 1) append(index);
 
@@ -79,6 +92,7 @@ describe('channel events journal', async () => {
     });
   });
 
+  // 【補足】セッション ID と、そのセッションを所有するワークスペースのパスが書いて読んで（round-trip）保持されることを検証。
   it('round-trips the session identity and its owner workspace', async () => {
     appendChannelEvent('bot', cwd, {
       type: 'task',
@@ -97,6 +111,8 @@ describe('channel events journal', async () => {
     });
   });
 
+  // 【補足】normalizeChannelEventRecord（ファイルから読んだ未検証の値を整形する関数）が、文字列でない
+  // sessionWorkspaceCwd を捨て、他の正しいフィールドは残すことを検証。
   it('drops a non-string session owner workspace', async () => {
     const record = normalizeChannelEventRecord({
       at: new Date().toISOString(),
@@ -110,6 +126,7 @@ describe('channel events journal', async () => {
     expect(record).not.toHaveProperty('sessionWorkspaceCwd');
   });
 
+  // 【補足】チャネル名・イベント種別での絞り込みと、limit を超えたときに truncated: true が返ることを検証。
   it('filters by channel and type and reports truncation', async () => {
     append(1, 'bot');
     append(2, 'other');
@@ -137,6 +154,7 @@ describe('channel events journal', async () => {
     expect(limited.truncated).toBe(true);
   });
 
+  // 【補足】since（ミリ秒のエポック時刻）より古いレコードが除外されることを検証。
   it('honours since by timestamp', async () => {
     append(1);
     append(5);
@@ -148,6 +166,8 @@ describe('channel events journal', async () => {
     expect(events).toHaveLength(1);
   });
 
+  // 【補足】ジャーナルはワークスペースごとのスコープディレクトリに分かれ、同じチャネル名でも別ワークスペースの
+  // 記録は混ざらないことを検証。
   it('keeps journals of different channels and workspaces apart', async () => {
     append(1, 'bot');
     append(2, 'other');
@@ -170,12 +190,16 @@ describe('channel events journal', async () => {
     ).toHaveLength(1);
   });
 
+  // 【補足】チャネル名に `../../etc/passwd` のような悪意ある値が来ても、ファイルパスがスコープディレクトリの外に
+  // 出ない（パストラバーサル対策）ことを検証。
   it('never writes outside its own scope directory for a hostile name', async () => {
     const path = channelEventFilePath('../../etc/passwd', cwd);
     expect(path.startsWith(channelEventScopeDir(cwd))).toBe(true);
     expect(path.includes('..')).toBe(false);
   });
 
+  // 【補足】ジャーナルファイルとそのディレクトリに、グループ・その他ユーザーの権限ビット（mode & 0o077）が
+  // 一切立っていない（所有者だけが読み書きできる）ことを検証。
   it('keeps the journal readable and writable only by its account', async () => {
     append(1);
     const path = channelEventFilePath('bot', cwd);
@@ -183,6 +207,8 @@ describe('channel events journal', async () => {
     expect(statSync(dirname(path)).mode & 0o077).toBe(0);
   });
 
+  // 【補足】1 回の読み出しで開くチャネルファイル数は最大 32 個に制限され、40 チャネルあっても 32 件以下しか
+  // 返らないことを検証。
   it('bounds how many channel files one read opens', async () => {
     for (let index = 0; index < 40; index += 1) {
       appendChannelEvent(`bot-${index}`, cwd, {
@@ -200,9 +226,13 @@ describe('channel events journal', async () => {
     expect(events.length).toBeLessThanOrEqual(32);
     // Dropping whole Channels is incomplete data, so the completeness flag
     // must say so even when the returned rows fit the limit.
+    // チャネルを丸ごと読み飛ばすのはデータが不完全だということなので、返した行数が limit に収まっていても
+    // 完全性フラグ（truncated）はそれを示さなければならない。
     expect(truncated).toBe(true);
   });
 
+  // 【補足】ローテーション済みの旧ファイル（`<path>.1`）にしか残っていないレコードも読み出され、
+  // 現行ファイルと合わせて時系列順に並ぶことを検証。
   it('reads events that only survive in the rotated file', async () => {
     const path = channelEventFilePath('rotated', cwd);
     mkdirSync(dirname(path), { recursive: true });
@@ -227,6 +257,7 @@ describe('channel events journal', async () => {
     expect(events.map((event) => event.type)).toEqual(['inbound', 'poll']);
   });
 
+  // 【補足】limit に上限（500）を超える値を指定しても 500 件に切り詰められることを検証（API 経由の過大要求の防止）。
   it('clamps a limit above the maximum instead of returning everything', async () => {
     const path = channelEventFilePath('many', cwd);
     mkdirSync(dirname(path), { recursive: true });
@@ -252,6 +283,13 @@ describe('channel events journal', async () => {
     // freshest-first: a trim that kept the last-written rows instead of the
     // newest ones, or that disturbed the order of equal instants, would differ
     // from the same read with a limit large enough never to trim.
+    //
+    // 日本語
+    // 4 つのジャーナルのレコードは時間的に入り混じり、同じ時刻も共有している。これを新しいファイルから順に読む。
+    // 途中の間引き（trim）が「最新のレコード」ではなく「最後に書かれた行」を残したり、同時刻のレコードの順序を
+    // 乱したりすると、間引きが起きないほど大きい limit で読んだ結果と食い違う。
+    // 【補足】読み出し中は蓄積用の配列（accumulator）が limit の数倍を超えると途中で間引く。その最適化が
+    // 結果を変えないこと（limit=500 の結果の末尾 3 件と limit=3 の結果が一致すること）を確認している。
     for (let index = 0; index < 10; index += 1) {
       for (let channel = 0; channel < 4; channel += 1) {
         append(index, `chan-${channel}`);
@@ -271,6 +309,9 @@ describe('channel events journal', async () => {
   it('reports truncation when trimming leaves exactly the limit', async () => {
     // 21 records with limit 5: the accumulator passes 4 x 5 and is trimmed to
     // 5, so the final count alone cannot reveal that older events were dropped.
+    // 21 件を limit 5 で読む: 蓄積配列は 4 × 5 を超えた時点で 5 件に間引かれるので、最終的な件数だけでは
+    // 古いイベントが捨てられたことが分からない。
+    // 【補足】「件数 == limit だから切り捨てなし」と誤判定しないこと、残るのが最新 5 件（16〜20 秒）であることを検証。
     for (let index = 0; index < 21; index += 1) append(index);
 
     const { events, truncated } = await readChannelEvents({
@@ -290,6 +331,10 @@ describe('channel events journal', async () => {
     // ~1 KiB per record: a 1 MiB journal holds ~1000 records, but the 256 KiB
     // tail window only reaches the newest ~250 — fewer than the 500 limit, so
     // only the skipped head can explain a truncated result.
+    //
+    // 日本語
+    // 1 レコード約 1 KiB: 1 MiB のジャーナルには約 1000 件入るが、256 KiB の末尾窓が届くのは最新の約 250 件だけで、
+    // limit の 500 より少ない。したがって truncated になる理由は、読み飛ばしたファイル先頭部分しかありえない。
     const line = JSON.stringify({
       at: new Date(2026, 0, 1).toISOString(),
       channel: 'tall',

@@ -5,6 +5,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: CLI プロセスのメイン処理 main() を定義する、起動シーケンスの中心。
+// 主な呼び出し元: src/startup/runCli.ts（`await import('../qwen.js')` で遅延読み込みして main() を呼ぶ）、
+// src/worker/workerRuntime.ts（ワーカープロセスでも同じ main を使う）。
+// main() の大まかな流れ:
+//   1. 後片付け（registerApplicationLifecycle）・証明書ストア・設定ディレクトリ・診断を準備する
+//   2. 標準入出力のフック、未処理例外/拒否のハンドラー、シグナルハンドラーを登録する
+//   3. --settings / --cwd / --setting-sources を Commander より先に「先読み（eager parse）」する
+//   4. 設定サービスとコマンドツリー（Commander）を作り、program.parseAsync() でサブコマンドを実行する
+//   5. 実際のモード（TUI / ACP / headless / daemon など）の Framework は、コマンドの action から
+//      startFramework コールバック経由で 1 回だけ生成される
+// 拡張子が .tsx だが JSX は使っていない【推測】（歴史的経緯で .tsx のまま）。
+// source: 'gemini.*' という文字列は、フォーク元 Gemini CLI の名残の識別子。
+
 import {
   traceStartupStep,
   traceStartupStepAsync,
@@ -71,6 +84,9 @@ import {
 } from './utils/cleanup.js';
 import { SlashCommandConflictHandler } from './services/SlashCommandConflictHandler.js';
 
+// 【補足】Commander の本解析より前に、作業ディレクトリ指定（-w / --cwd / --workspace）を生の argv から探す。
+// "--cwd=/path" と "--cwd /path" の両形式に対応し、"--" 以降は引数として扱わず探索をやめる。
+// 値が無い・次がフラグ（'-' 始まり）の場合は undefined。見つからなければ環境変数の作業ディレクトリ指定を使う。
 const EARLY_CWD_FLAGS = new Set(['-w', '--cwd', '--workspace']);
 function eagerParseCwdFlag(rawArgs: string[] = process.argv.slice(2)) {
   for (let i = 0; i < rawArgs.length; i++) {
@@ -139,6 +155,8 @@ async function exitAfterCleanup(
   process.exit(context.exit_code);
 }
 
+// 【補足】指定ディレクトリへ移動し、core 側が保持する cwd（現在・起動時・シェル用）も同期する。
+// 失敗したらエラーを表示し、入力エラーの終了コードでプロセスを終了する（戻らない）。
 async function chdirOrExit(cwd: string): Promise<void> {
   try {
     process.chdir(cwd);
@@ -196,6 +214,12 @@ function isKnownWindowsPtyResizeRace(error: unknown): boolean {
   );
 }
 
+// 【補足】プロセス全体の最後の砦となる例外ハンドラーを登録する。
+//   - uncaughtException: 同期的に投げられて誰も捕まえなかった例外
+//   - unhandledRejection: catch されずに reject された Promise（async 関数の例外など）
+// どちらも既知の無害なもの（取り消し・ネットワーク障害）は warn ログだけで済ませ、
+// それ以外はエラーログと終了コンテキスト（sessionLogger）を記録する。
+// 【補足】ハンドラーを登録すると Node の既定動作（プロセス終了）が抑止されるため、ここでは終了させずに処理を継続する。
 export function setupUnhandledRejectionHandler() {
   process.on('uncaughtException', (error) => {
     // A response-body cancellation can surface as an AbortError if a transport
@@ -272,6 +296,11 @@ export async function main(options: CliOptions = {}): Promise<void> {
     setDefaultThemeNames(options.defaultThemePair);
   }
   // Framework 管应用资源；退出先取消未完成的准备，等会话收尾结束后再释放共享组件。
+  // Framework がアプリケーションの資源を管理する。終了時はまず未完了の準備処理を取り消し、
+  // セッションの後処理が終わってから共有コンポーネントを解放する。
+  // 【補足】controller（AbortController）は起動準備の中断用。registerApplicationLifecycle() の
+  // cancelInitialization で abort され、startFramework 内の throwIfAborted() が例外を投げて準備を打ち切る。
+  // dispose は 3 つの後片付けを順に実行し、途中で失敗しても残りを続けたうえで AggregateError にまとめて投げる。
   const controller = new AbortController();
   let framework: EntryFramework | undefined;
   let starting: Promise<EntryFramework> | undefined;
@@ -320,6 +349,7 @@ export async function main(options: CliOptions = {}): Promise<void> {
     fs.mkdirSync(configDir, { recursive: true });
   }
 
+  // 【補足】メモリ不足（OOM）時の診断情報収集を開始する。
   startOomDiagnostics();
 
   markProcessStart();
@@ -342,6 +372,9 @@ export async function main(options: CliOptions = {}): Promise<void> {
     process.stdin.removeListener('error', stdinErrorHandler),
   );
 
+  // 【補足】patchStdio()（core/src/utils/stdio.ts）は process.stdout/stderr.write を差し替え、出力を
+  // coreEvents の output イベントへ流す（ライブラリ等の不意の出力で TUI 表示が崩れるのを防ぐ）。
+  // 終了時（registerSyncCleanup）に溜まった出力を端末へ流し、write を元に戻す。
   const cleanupStdio = patchStdio();
   registerSyncCleanup(() => {
     // ACP writes through its protocol connection. Replaying buffered terminal
@@ -358,6 +391,8 @@ export async function main(options: CliOptions = {}): Promise<void> {
 
   setupSignalHandlers();
 
+  // 【補足】スラッシュコマンド名が衝突してリネームされたときに利用者へ通知する仕組みを開始する
+  // （services/SlashCommandConflictHandler.ts）。
   const slashCommandConflictHandler = new SlashCommandConflictHandler();
   slashCommandConflictHandler.start();
   registerCleanup(() => slashCommandConflictHandler.stop());
@@ -383,11 +418,15 @@ export async function main(options: CliOptions = {}): Promise<void> {
       chdirOrExit(earlyCwd),
     );
   }
+  // 【補足】どの設定ソース（user / project / local など）を読み込むかの指定を先に読み、プロセス既定として設定する。
   const earlySettingSources = eagerParseSettingSourcesFlag();
   setDefaultSettingSourcesForProcess(earlySettingSources);
 
   startParseArgsTimer();
   try {
+    // 【補足】options.prepareSettings は製品側の入口が差し込むフック（設定ポリシーの準備）。
+    // 戻り値の関数（restoreSettingsPolicy）は後片付け時にポリシーを元に戻すために保存する。
+    // Promise.resolve().then(...) で包むことで、同期的な例外も Promise の reject として扱える。
     preparingSettings = Promise.resolve().then(async () => {
       restoreSettingsPolicy = await options.prepareSettings?.();
     });
@@ -401,6 +440,9 @@ export async function main(options: CliOptions = {}): Promise<void> {
         if (!framework) throw new Error('Command runtime has not started');
         return framework;
       })) ?? [];
+    // 【補足】startFramework はコマンドツリーに渡すコールバック。サブコマンドの action が実行モード（mode）を
+    // 決めて呼び出すと、Framework を 1 回だけ生成・初期化する（`??=` は左辺が null/undefined の時だけ代入）。
+    // 2 回目以降は同じ Promise を返し、異なる mode での呼び出しはエラーにする（1 プロセス 1 モード）。
     let selectedMode: FrameworkMode | undefined;
     const startFramework: StartFramework = (mode, input) => {
       if (selectedMode && selectedMode !== mode)
@@ -430,9 +472,16 @@ export async function main(options: CliOptions = {}): Promise<void> {
     program.hook('preAction', () => stopParseArgsTimer());
     // 命令树负责加载 Settings/.env 以发现外部命令；若位置参数最终是根命令
     // prompt，则在其 action 中确认 Resume 资源根，再合并环境参数默认值。
+    // コマンドツリーは外部コマンドを見つけるために Settings と .env を読み込む。位置引数が最終的に
+    // ルートコマンドのプロンプトだった場合は、その action の中で Resume の資源ルートを確定してから、
+    // 環境変数由来の引数既定値をマージする。
+    // 【補足】ensureLocalFilesGitignored() は結果を待たない（void 演算子で Promise を意図的に無視）。
+    // prefetchStartupWarnings() は起動時の警告ファイルの読み込み（と削除）を先に始めておき、Promise をメモ化する。
     void ensureLocalFilesGitignored();
     prefetchStartupWarnings();
     try {
+      // 【補足】ここでサブコマンドの action（対話 UI の起動など）まで実行される。TUI の場合、
+      // parseAsync が返った後も Ink の描画とイベントループでプロセスは動き続ける。
       await program.parseAsync(normalizeStartupFlagCase(process.argv));
     } catch (e) {
       // The root command's own failure is not an argv problem: rethrow it so the

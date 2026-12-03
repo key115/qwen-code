@@ -31,10 +31,24 @@ export type {
   PersistedArtifactRegistryState,
 } from './artifactRegistryState.js';
 
+// 【補足】このファイルの役割: セッション中にエージェントが作成・編集・提示したファイルを
+// 「成果物（artifact）」として登録・管理するレジストリ（ArtifactRegistry）を提供する。
+// 入力は 3 系統:
+//   1. observeEvent(): ストリームに流れる SDK メッセージ（ツール結果）を観測して自動登録
+//   2. present(): present_files ツールによる明示的な提示
+//   3. validateExternalSnapshot(): ホストアプリが管理するスナップショットの検証
+// 状態は永続化（artifactRegistryStore.ts 経由でセッション状態ファイル）され、
+// initialize() で復元される。すべての更新操作は withMutationLock() で直列化され、
+// 失敗時は更新前の状態にロールバックされる。
+// 主な利用元: sessionArtifactRuntime.ts の SessionArtifactRuntime（このクラスを包んで購読者へ配信）。
+
+// 【補足】get() の戻り値。エントリはコピーで返され Readonly なので、外から変更できない。
 export interface RegisteredArtifact {
   readonly entry: Readonly<SDKArtifactInfo>;
 }
 
+// 【補足】1 回の観測・提示の結果。snapshot はレジストリ全体が変化したときだけ全量を持ち、
+// 変化がなければ null。presented は今回提示されたファイル。
 export interface ArtifactRegistryObservation {
   readonly snapshot: SDKArtifactInfo[] | null;
   readonly presented: SDKArtifactInfo[];
@@ -53,6 +67,8 @@ export interface ArtifactPresentationOptions {
   readonly supersededArtifacts?: readonly SDKArtifactInfo[];
 }
 
+// 【補足】提示できないパスがあったときに投げる例外。present() と validateExternalSnapshot() が
+// 使い、presentFilesTool.ts ではこのメッセージがツールのエラー結果として LLM に返る。
 export class ArtifactPresentationError extends Error {
   constructor(readonly rejectedPaths: readonly string[]) {
     super(
@@ -67,7 +83,7 @@ export class ArtifactPresentationError extends Error {
 export interface ArtifactRegistryOptions {
   workingDirectory: string;
   initialWorkspaceRoots: readonly string[];
-  /** 会话目录可切换时，在每次产物操作开始时读取当前路径上下文。 */
+  /** 会话目录可切换时，在每次产物操作开始时读取当前路径上下文。 （セッションの作業ディレクトリが切り替わり得る場合に、成果物の操作を始めるたびに現在のパス情報を読み取るためのコールバック。） */
   getWorkspace?: () => Pick<
     ArtifactRegistryOptions,
     'workingDirectory' | 'initialWorkspaceRoots'
@@ -94,6 +110,7 @@ function asString(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined;
 }
 
+// 【補足】構造化パッチ（diff のハンク）の各行の先頭記号から、追加行数（+）と削除行数（-）を数える。
 function countPatchChanges(hunks: readonly StructuredPatchHunk[]): {
   additions: number;
   deletions: number;
@@ -109,12 +126,22 @@ function countPatchChanges(hunks: readonly StructuredPatchHunk[]): {
   return { additions, deletions };
 }
 
+// 【補足】新規ファイルの行数を数える。末尾の改行は最後の空行として数えない。
 function countContentLines(content: string): number {
   if (content.length === 0) return 0;
   const lineCount = content.split('\n').length;
   return content.endsWith('\n') ? lineCount - 1 : lineCount;
 }
 
+// 【補足】1 つの SDK イベントから成果物候補を抽出する。対象はルートエージェントの
+// ツール結果（type: 'user' かつ parent_tool_use_id が空）のみで、サブエージェントの結果は無視する。
+// tool_result ブロックごとに、構造化結果（toolUseResult のサイドチャネル）の種類で分岐:
+//   - ファイル書き込み → 'changed'（新規なら全行を追加行とする）
+//   - ファイル編集 → 'changed'（パッチから行数を計算）
+//   - 画像生成 → 'changed'（新規・行数 0）
+//   - present_files の成功結果 → 'presented'
+//   - 圧縮形式のファイルツール結果 → 'changed'（MCP ツール由来のメタデータがある場合は除外）
+// エラーになったツール結果（is_error: true）はスキップする。
 function extractRootArtifactChanges(event: unknown): ArtifactCandidate[] {
   const envelope = isRecord(event) ? event : undefined;
   if (!envelope || envelope['type'] !== 'user') return [];
@@ -224,8 +251,12 @@ export class ArtifactRegistry {
   private readonly persistence?: ArtifactRegistryPersistence;
   private referenceResolver: ArtifactReferenceResolver;
   private workspaceKey: string;
+  // 【補足】正規パス → 成果物エントリ。Map は挿入順を保持するので、snapshot() の順序は登録順。
   private readonly entries = new Map<string, SDKArtifactInfo>();
+  // 【補足】直列化ロック用の「最後尾の Promise」。withMutationLock() を参照。
   private mutationTail: Promise<void> = Promise.resolve();
+  // 【補足】復元済みスナップショットに含まれている過去のツール結果メッセージの UUID。
+  // initialize() で過去イベントを再生するとき、これらは二重に処理しない。
   private coveredToolResultUuids = new Set<string>();
 
   constructor(private readonly options: ArtifactRegistryOptions) {
@@ -241,6 +272,13 @@ export class ArtifactRegistry {
     return [...this.entries.values()].map(cloneArtifactEntry);
   }
 
+  // 【補足】永続化状態と過去イベントからレジストリを復元する。
+  //   1. 永続化データを読み込んでパースする（読み込み失敗・'unknown' なら null を返して復元しない）。
+  //   2. 保存済みレコードを 1 件ずつ実ファイルで再検証し、消えた・重複・パスが変わったものは
+  //      「保存し直しが必要」としてマークする。
+  //   3. 過去イベント（セッション再開時の履歴）を再生して追加分を登録する。
+  //   4. 変化があれば永続化し直し、スナップショットを返す。
+  // 例外時はエントリとカバー済み UUID を元に戻してから再スローする。
   async initialize(
     historicalEvents: readonly unknown[] = [],
   ): Promise<SDKArtifactInfo[] | null> {
@@ -315,11 +353,14 @@ export class ArtifactRegistry {
     });
   }
 
+  // 【補足】observeEvent() の簡易版。全体スナップショットだけを返す（変化なしなら null）。
   async processEvent(event: unknown): Promise<SDKArtifactInfo[] | null> {
     const observation = await this.observeEvent(event);
     return observation?.snapshot ?? null;
   }
 
+  // 【補足】ライブのイベントを 1 件観測して登録する。変化も提示もなければ null。
+  // 変化があれば永続化する。呼び出し元: SessionArtifactRuntime.observeEvent()。
   async observeEvent(
     event: unknown,
   ): Promise<ArtifactRegistryObservation | null> {
@@ -384,6 +425,8 @@ export class ArtifactRegistry {
           throw new ArtifactPresentationError(rejectedPaths);
         }
 
+        // 【補足】既存エントリを再検証してから、今回の提示で不要になった作業中の 'changed'
+        // エントリ（内容が変わっていないもの）を取り除き、提示ファイルを登録する。
         let changed = await this.revalidateEntries();
         for (const superseded of options.supersededArtifacts ?? []) {
           if (presented.has(superseded.path)) continue;
@@ -499,6 +542,9 @@ export class ArtifactRegistry {
     });
   }
 
+  // 【補足】登録済みの 1 ファイルを再検証する。結果:
+  //   'not_registered'（未登録） / 'unchanged'（変化なし） /
+  //   'changed'（メタデータ更新） / 'unavailable'（消えた・別パスになったので登録解除）
   async revalidate(pathname: string): Promise<
     | { status: 'not_registered' | 'unchanged' }
     | {
@@ -536,11 +582,15 @@ export class ArtifactRegistry {
     });
   }
 
+  // 【補足】正規パスでエントリを引く（ロック不要の読み取り。コピーを返す）。
   get(pathname: string): RegisteredArtifact | undefined {
     const entry = this.entries.get(pathname);
     return entry ? { entry: cloneArtifactEntry(entry) } : undefined;
   }
 
+  // 【補足】イベントから候補を取り出してレジストリへ反映する内部処理（ロック内で呼ばれる）。
+  // persistedPresentedPaths は initialize() からだけ渡され、「永続化時点で既に提示済みの
+  // ファイルを、過去の編集イベントの再生で 'changed' に上書きしない」ために使う。
   private async addEvent(
     event: unknown,
     persistedPresentedPaths?: ReadonlySet<string>,
@@ -606,6 +656,8 @@ export class ArtifactRegistry {
     };
   }
 
+  // 【補足】全エントリを実ファイルで再検証し、消えたものは削除、メタデータが変わったものは更新する。
+  // 何か変わったら true。新しい候補を処理する前に毎回呼ばれる。
   private async revalidateEntries(): Promise<boolean> {
     let changed = false;
     for (const [canonicalPath, existing] of this.entries) {
@@ -635,6 +687,13 @@ export class ArtifactRegistry {
     );
   }
 
+  // 【補足】非同期の更新処理を 1 つずつ順番に実行するための簡易ミューテックス。
+  // JavaScript はシングルスレッドだが、await の間に別の処理が割り込めるので、
+  // 「前の処理の Promise（mutationTail）を待ってから実行し、終わったら release() で次へ渡す」
+  // というチェーンで直列化している（Java の synchronized / ReentrantLock に相当する役割）。
+  // `let release!: () => void` の `!` は「後で必ず代入される」と型チェッカーに伝える明確な代入アサーション。
+  // ロック取得後、ワークスペース（作業ディレクトリ・ルート）が変わっていれば
+  // ArtifactReferenceResolver を作り直す。
   private async withMutationLock<T>(operation: () => Promise<T>): Promise<T> {
     const previous = this.mutationTail;
     let release!: () => void;
@@ -651,6 +710,8 @@ export class ArtifactRegistry {
         ]);
         if (workspaceKey !== this.workspaceKey) {
           // 同一次异步操作复用同一份解析上下文；目录未变化时不重复 realpath。
+          // 1 回の非同期操作の中では同じ解決コンテキストを使い回す。ディレクトリが
+          // 変わっていなければ realpath を繰り返さない。
           this.referenceResolver = new ArtifactReferenceResolver(workspace);
           this.workspaceKey = workspaceKey;
         }
@@ -661,6 +722,7 @@ export class ArtifactRegistry {
     }
   }
 
+  // 【補足】ロールバック用に現在のエントリを複製する。restoreEntries() と対で使う。
   private cloneEntries(): Map<string, SDKArtifactInfo> {
     const cloned = new Map<string, SDKArtifactInfo>();
     for (const [canonicalPath, entry] of this.entries) {
@@ -677,6 +739,8 @@ export class ArtifactRegistry {
   }
 }
 
+// 【補足】2 つのエントリがメタデータ・分類・行数まで完全に一致するかを判定する。
+// 一致すれば「変化なし」とみなし、永続化や配信を省く。
 function sameEntry(left: SDKArtifactInfo, right: SDKArtifactInfo): boolean {
   const sameMetadata =
     left.path === right.path &&

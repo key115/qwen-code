@@ -1,3 +1,9 @@
+// 【補足】このファイルの役割: オーバーレイの設定ダイアログ（SettingsPanel）。src/renderer/live-view.ts の LiveView が
+// 生成し、ツールバーの設定ボタンで show() する。設定項目:
+// 設定ファイルを開く / マイク（入力デバイス）/ 映像ソース（画面・カメラ）/ 画面収録のディスプレイ /
+// 取り込みモード（オンデマンド・ライブフィード）/ メモリ（src/renderer/memory-panel.ts）/ 言語 / テーマ
+// 変更操作はすべて LiveHostApi（src/preload/index.ts 経由の IPC）でメインへ送り、結果は次の状態 push で反映される。
+// マイク一覧だけは preload の音声エンジンから直接取得する（api.listInputDevices）。
 import type { HostPublicState, LiveHostApi } from '../shared/host-api.ts';
 import { MemoryPanel } from './memory-panel.ts';
 import {
@@ -8,6 +14,8 @@ import {
 import { uiText, uiLabel, localizeUi } from './ui-text.ts';
 import { makeOverlayDraggable } from './overlay-drag.ts';
 
+// 【補足】button(): 多言語化ラベル付きボタン。field(): 見出し＋ role="group" のコントロール群からなる設定行。
+// `...controls` は残余引数（rest parameter、Java の可変長引数 `HTMLElement... controls` に相当）。
 function button(label: LiveMessageKey, action: () => void): HTMLButtonElement {
   const element = document.createElement('button');
   element.type = 'button';
@@ -30,6 +38,14 @@ function field(label: LiveMessageKey, ...controls: HTMLElement[]): HTMLElement {
   return row;
 }
 
+// 【補足】主な状態フィールド:
+// - busy / error: 設定変更の実行中フラグとエラー文言（run() が管理）
+// - loadingDevices / deviceGeneration / deviceKey / deviceLabels / selectedDeviceId: マイク一覧の読み込み状態。
+//   世代番号で古い読み込み結果を捨て、一覧の JSON が変わったときだけ <option> を作り直す
+// - displayKey: ディスプレイ一覧の再構築要否を判定する比較キー
+// - opening / openingGeneration: show() 中の非同期処理（メインへの開通知）の進行状態と世代
+// - returnFocus: 閉じたときにフォーカスを戻す要素（アクセシビリティ）
+// - openingConfig / configError: 設定ファイルを開く操作の状態
 export class SettingsPanel {
   readonly element = document.createElement('div');
   private readonly panel = document.createElement('section');
@@ -101,6 +117,8 @@ export class SettingsPanel {
   private opening = false;
   private openingGeneration = 0;
   private disposed = false;
+  // 【補足】開く途中（opening 中でまだ要素が非表示）の Esc で開くのをキャンセルするための document レベルの keydown。
+  // 表示後の Esc はパネル要素自身の keydown で処理する。
   private readonly dismissPending = (event: KeyboardEvent) => {
     if (this.opening && event.key === 'Escape') {
       event.preventDefault();
@@ -108,6 +126,10 @@ export class SettingsPanel {
     }
   };
 
+  // 【補足】visibilityChanged: 開閉を LiveView に伝えるコールバック（背面 UI の inert 化など）。
+  // reportError: 開閉自体の失敗を LiveView のステータス欄に表示させるコールバック。
+  // コンストラクタでは DOM を組み立て、モーダルダイアログとしての操作（背景クリックで閉じる・Esc で閉じる・
+  // Tab のフォーカスをパネル内で循環させるフォーカストラップ）を設定する。
   constructor(
     private readonly api: LiveHostApi,
     private readonly visibilityChanged: (open: boolean) => void,
@@ -138,6 +160,9 @@ export class SettingsPanel {
     this.openConfig.setAttribute('aria-describedby', this.configStatus.id);
     config.append(this.openConfig, this.configStatus);
     uiLabel(this.device, 'ui.audioSource');
+    // 【補足】選択変更時は一旦表示を現在値に戻し、実際の切替が成功して一覧を再取得した時点で反映する
+    // （失敗時に UI と実際の状態がずれないようにする）。空文字（システム既定）は undefined として渡す。
+    // ディスプレイ選択も同じ方針で、確定値はメインからの状態（visualInput.screenDisplayId）で反映される。
     this.device.addEventListener('change', () => {
       const id = this.device.value || undefined;
       this.device.value = this.selectedDeviceId;
@@ -213,10 +238,19 @@ export class SettingsPanel {
     });
   }
 
+  // 【補足】getter（Java の isXxx() メソッドに相当するが、呼び出し側はプロパティのように `panel.isOpen` と書く）。
+  // 開く途中も「開いている」とみなす。
   get isOpen(): boolean {
     return this.opening || !this.element.hidden;
   }
 
+  // 【補足】設定パネルを開く。手順:
+  // 1. 接続済みでなければ何もしない。opening にして LiveView へ開いたことを通知
+  // 2. api.setSettingsOpen(true)（'live:settings-open'）を待つ。メインはウィンドウを設定表示用の配置に変え、
+  //    ディスプレイ一覧を更新し、サブエージェントのピーク表示を抑止する
+  // 3. 待っている間に閉じられた・切断された（世代不一致）なら中断。成功したら表示して閉じるボタンにフォーカス、マイク一覧を読み込む
+  // 4. 失敗したら閉じてエラーを報告
+  // `void (async () => {...})()` は即時実行の async 関数で、戻り Promise を意図的に待たないことを void で示している。
   show(trigger?: HTMLElement): void {
     if (this.disposed || this.isOpen || this.state?.connection !== 'ready')
       return;
@@ -247,6 +281,8 @@ export class SettingsPanel {
     })();
   }
 
+  // 【補足】閉じる。世代を進めて進行中の show() を無効化し、メインへ閉通知を送り（失敗は報告のみ）、
+  // 開いたときのトリガー要素にフォーカスを戻す。
   hide(): void {
     if (!this.isOpen) return;
     const generation = ++this.openingGeneration;
@@ -273,6 +309,8 @@ export class SettingsPanel {
     );
   }
 
+  // 【補足】LiveView.update() から呼ばれる。切断されたら進行中のデバイス読み込みを無効化してパネルを閉じる。
+  // マイク権限が「今回新たに許可された」場合は、開いていればデバイス一覧を読み直す（許可前はラベルが取れないため）。
   update(state: HostPublicState): void {
     const microphoneGranted =
       this.state?.permissions.microphone !== 'granted' &&
@@ -288,6 +326,10 @@ export class SettingsPanel {
     if (microphoneGranted && this.isOpen) void this.loadDevices();
   }
 
+  // 【補足】状態から各コントロールの値・選択状態・有効/無効・ヒント文言を再計算する。
+  // ディスプレイ一覧は [言語, 選択中, 一覧] の JSON が変わったときだけ作り直し、選択中のディスプレイが
+  // 一覧に無い（取り外された）場合は「見つからない」旨の無効な選択肢を追加して現在値を表示し続ける。
+  // ステータス欄はエラー > 適用中 > デバイス読み込み中 の優先順。
   private render(): void {
     const state = this.state;
     if (this.disposed || !state) return;
@@ -412,6 +454,7 @@ export class SettingsPanel {
     );
   }
 
+  // 【補足】設定ファイルを OS の既定アプリで開く（api.openConfig → 'live:open-config'）。失敗はパネル内に表示する。
   private async openConfigFile(): Promise<void> {
     if (this.disposed || this.openConfig.disabled) return;
     this.openingConfig = true;
@@ -427,6 +470,7 @@ export class SettingsPanel {
     }
   }
 
+  // 【補足】設定変更操作の共通ラッパー（多重実行防止・実行中表示・エラー表示）。LiveView.action() と同じパターン。
   private async run(action: () => Promise<void>): Promise<void> {
     if (this.disposed || this.busy || this.state?.connection !== 'ready')
       return;
@@ -443,6 +487,9 @@ export class SettingsPanel {
     }
   }
 
+  // 【補足】マイク一覧を読み込み、<select> を作り直す。先頭は「システム既定」（value=''）。
+  // デバイスのラベルは多言語メッセージキーの場合があるため deviceLabels に元値を保持し、言語切替時に render() で再翻訳する。
+  // 世代番号で、後から始まった読み込みや切断により無効化された結果を反映しないようにする。
   private async loadDevices(): Promise<void> {
     if (
       this.disposed ||

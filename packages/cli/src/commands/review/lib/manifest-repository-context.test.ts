@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: manifest-repository-context.ts の manifestRepositoryContextProvider の単体テスト。
+// このプロバイダーはレビュー対象リポジトリの `.qwen/review-context.json`（マニフェスト）を読み、変更パスに一致する
+// 規則から「リポジトリ文脈（RepositoryContext）」を組み立てる（../repo-context.ts の contextFromProviders() から呼ばれる）。
+// マニフェストもワークツリーのファイル名も PR 作成者が制御できる「信頼できない入力」なので、ここでは主に
+// 1. 規則の一致・フィールドの統合・relatedPaths の glob 展開が正しいこと
+// 2. 不正な形・上限超過（規則数、glob 数、展開件数、走査件数、照合作業量）では例外を投げて失敗側に倒す（fail closed）こと
+// 3. 上限ちょうどの入力は受理されること（境界値の両側を固定して `>` と `>=` の取り違えを検出する）
+// 4. シンボリックリンクによるワークツリー外への脱出や、node_modules などの除外ディレクトリへの侵入を防ぐこと
+// を、一時ディレクトリに実ファイルを作って検証する。
 import {
   chmodSync,
   mkdirSync,
@@ -26,6 +35,9 @@ import { arePermissionBitsEnforced } from '../../../test-utils/permission-bits.j
 
 let worktrees: string[] = [];
 
+// 【補足】一時ディレクトリを作り、後始末用に worktrees に記録する。
+// realpathSync で正規化するのは、macOS の /var → /private/var のようなリンク経由のパスで
+// プロバイダーの「ワークツリー外への脱出」判定が誤作動しないようにするため。
 function temp(): string {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'manifest-context-')));
   worktrees.push(root);
@@ -51,11 +63,14 @@ afterEach(() => {
   worktrees = [];
 }, 120_000);
 
+// 【補足】親ディレクトリを作ってからファイルを書く小さなヘルパー。
 function write(path: string, content = ''): void {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, content);
 }
 
+// 【補足】最小限の有効なマニフェスト JSON を作り、overrides で一部のフィールドを上書きする。
+// `...overrides` はスプレッド構文で、後に書いたプロパティが前のものを上書きする。
 function manifest(overrides: object = {}): string {
   return JSON.stringify({
     version: 1,
@@ -65,6 +80,7 @@ function manifest(overrides: object = {}): string {
   });
 }
 
+// 【補足】プロバイダーを呼ぶヘルパー。readIdentityFile は常に content を返す（null ならマニフェストなし）。
 function provide(
   worktree: string,
   changedPaths: string[],
@@ -78,6 +94,8 @@ function provide(
 }
 
 describe('manifest repository context provider', () => {
+  // 【補足】基本動作: 一致した 2 つの規則のフィールドが統合（重複除去・ソート）され、relatedPaths の glob が
+  // 実ファイルに展開されることを確認する。ドットファイル（.hidden.ts）も展開対象に含まれる。
   it('matches rules, merges fields, and expands related files', () => {
     const worktree = temp();
     write(join(worktree, 'src', 'change.ts'));
@@ -117,6 +135,7 @@ describe('manifest repository context provider', () => {
     });
   });
 
+  // 【補足】マニフェストがない、またはどの規則も一致しない場合は文脈を付けない（null）。
   it('returns null without a manifest or matching rule', () => {
     const worktree = temp();
     expect(provide(worktree, ['src/change.ts'], null)).toBeNull();
@@ -141,6 +160,9 @@ describe('manifest repository context provider', () => {
     expect(provide(worktree, [], content)).toBeNull();
   });
 
+  // 【補足】it.each は表形式のパラメータ化テスト（JUnit の @ParameterizedTest に相当）。
+  // 壊れた JSON、未知のバージョン・フィールド、重複、`..` や絶対パス、ブレース展開や extglob、
+  // 範囲が広すぎる relatedPaths など、不正なマニフェストはすべて例外（fail closed）になることを確認する。
   it.each([
     ['malformed JSON', '{'],
     ['unsupported manifest version', manifest({ version: 2 })],
@@ -321,6 +343,8 @@ describe('manifest repository context provider', () => {
     ).toThrow('paths enters a skipped directory');
   });
 
+  // 【補足】ファイルへのリンク（escape.ts）もディレクトリへのリンク（external）も展開結果から除外され、
+  // ワークツリー外の secret.ts がレビュアーのプロンプトに漏れないことを確認する。
   it('excludes related file and directory symlink escapes', () => {
     const root = temp();
     const worktree = join(root, 'worktree');
@@ -465,6 +489,7 @@ describe('manifest repository context provider', () => {
     ).toEqual(['src/keep.ts']);
   }, 60_000);
 
+  // 【補足】展開結果が上限（256 件）を 1 件でも超えたら例外になることを確認する（受理側は上の 256 件のテスト）。
   it('fails closed as soon as related matches exceed the bound', () => {
     const worktree = temp();
     const source = join(worktree, 'src');
@@ -512,6 +537,8 @@ describe('manifest repository context provider', () => {
     ).toThrow('relatedPaths exceeds limit');
   });
 
+  // 【補足】変更パス自体は展開結果から除外されるが、走査で訪問した項目数としては数えられる。
+  // 最終的な一致件数ではなく「走査した候補数」に上限（MAX_GLOB_CANDIDATES）があることを確認する。
   it('bounds candidate scanning even when matches are later excluded', () => {
     const worktree = temp();
     const source = join(worktree, 'src');
@@ -535,6 +562,7 @@ describe('manifest repository context provider', () => {
     ).toThrow('scan exceeds limit');
   }, 30_000);
 
+  // 【補足】docs/** と docs/api/** のように一方が他方に含まれる場合でも、結果に重複が出ないことを確認する。
   it('expands nested related globs without double-counting the subsumed root', () => {
     const worktree = temp();
     write(join(worktree, 'docs', 'a.ts'));
@@ -673,6 +701,7 @@ describe('manifest repository context provider', () => {
     ).toThrow('matching work exceeds limit');
   }, 30_000);
 
+  // 【補足】ワイルドカードを含まない relatedPaths は、そのファイル自体として展開される。
   it('expands static related paths as their own files', () => {
     const worktree = temp();
     write(join(worktree, 'src', 'main.ts'));
@@ -706,6 +735,9 @@ describe('manifest repository context provider', () => {
     ).toEqual(['package.json']);
   });
 
+  // 【補足】照合は大文字小文字を区別し、`?` は UTF-16 のコード単位 1 つに一致する。
+  // 絵文字 😀 はサロゲートペア（2 コード単位）なので `?` 1 つでは一致せず、`??` で一致する。
+  // JavaScript の文字列は UTF-16 で、Java の String と同じ扱いである。
   it('uses case-sensitive UTF-16 matching for rules and related expansion', () => {
     const worktree = temp();
     write(join(worktree, 'src', 'X.TS'));
@@ -737,6 +769,10 @@ describe('manifest repository context provider', () => {
     // `'ab*'` repeated in one segment is the catastrophic-backtracking shape
     // the old compiled regex died on (a 45 s watchdog killed the probe at an
     // 81-char filename); the matcher stays polynomial in pattern x value.
+    // `'ab*'` を 1 つのセグメント内で繰り返す形は、以前のコンパイル済み正規表現が破滅的バックトラック
+    // （catastrophic backtracking）で止まった形である（81 文字のファイル名で 45 秒の監視タイマーが調査を強制終了した）。
+    // 現在の照合器はパターン長 × 値の長さの多項式時間に収まる。
+    // 【補足】10 秒のタイムアウトを付け、指数時間に戻る退行があればテストがタイムアウトで失敗するようにしている。
     const worktree = temp();
     write(join(worktree, 'src', `${'ab'.repeat(40)}x`));
     write(join(worktree, 'src', 'ababab'));
@@ -891,6 +927,10 @@ describe('manifest repository context provider', () => {
       // containment check is the only defense against an escaping symlink
       // MID-path. A head that swaps a base rule's directory for such a link
       // would otherwise leak outside files into every reviewer prompt.
+      // 走査ルートの lstat 検査は「最後の」要素しか見ないため、パスの途中にある外部へのシンボリックリンクに対しては、
+      // ワークツリー内に収まっているかの検査が唯一の防御になる。
+      // head 側でベースの規則のディレクトリをそのようなリンクに差し替えると、外部のファイルがすべてのレビュアー用プロンプトに漏れてしまう。
+      // 【補足】docs/api を外部ディレクトリへのリンクにし、docs/api/v2/** の展開で外部の secret.ts が出ないことを確認する。
       const root = temp();
       const worktree = join(root, 'worktree');
       const outside = join(root, 'outside');

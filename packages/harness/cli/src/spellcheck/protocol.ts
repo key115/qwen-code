@@ -22,12 +22,28 @@
 // ここに置くのは純粋関数と定数だけ。これらを使ってプロセスを駆動する処理は
 // `spellCheckerProcess.ts` にある。
 
+// 【補足】このファイルの役割: 外部スペルチェッカー（aspell/hunspell/ispell）と
+// 標準入出力でやり取りする「ispell -a パイププロトコル」の定数・エンコード・
+// パース処理をまとめた純粋関数群。副作用（プロセス起動・ストリーム読み書き）は持たない。
+// 主な利用者:
+// - packages/harness/cli/src/spellcheck/spellCheckerProcess.ts（子プロセスを起動し、
+//   ここの関数で要求行を作り応答行を解釈する）
+// - packages/harness/cli/src/config/spellcheckSettings.ts（設定値の辞書名を
+//   isValidDictionaryName() で検証する）
+
 /** Checkers this understands, in the order `auto` tries them. */
 // 対応するチェッカーを `auto` で試す順に並べる。
+// 【補足】`as const` を付けると配列が readonly タプルになり、要素の型が string ではなく
+// 'aspell' | 'hunspell' | 'ispell' のリテラル型として保持される（Java の enum に近い使い方）。
 export const CHECKERS = ['aspell', 'hunspell', 'ispell'] as const;
 
+// 【補足】`(typeof CHECKERS)[number]` は「タプルの任意の要素の型」＝上記 3 つの
+// 文字列リテラルのユニオン型を取り出す TypeScript の型演算。
 export type CheckerName = (typeof CHECKERS)[number];
 
+// 【補足】戻り値の `value is CheckerName` は型ガード（type predicate）。true を返した
+// 分岐では、呼び出し側で value が CheckerName 型として扱われる（Java の instanceof 後の
+// キャストを自動で行うイメージ）。
 export function isCheckerName(value: string): value is CheckerName {
   return (CHECKERS as readonly string[]).includes(value);
 }
@@ -51,6 +67,9 @@ export const TERSE_MODE_COMMAND = '!\n';
 
 /** How many words one line may carry, by the engine actually answering. */
 // 実際に応答したエンジンごとの、１行に収める単語数の上限。
+// 【補足】Record<CheckerName, number> は「全チェッカー名をキーに持つ」ことを型で強制する
+// ため、CHECKERS に要素を追加するとここの定義漏れがコンパイルエラーになる。
+// hunspell だけ小さいのは【推測】1 行に多数の単語を送ると応答が不安定になるため。
 export const BATCH_WORD_LIMITS: Record<CheckerName, number> = {
   aspell: 256,
   hunspell: 16,
@@ -86,6 +105,11 @@ export function isSendableWord(word: string): boolean {
   );
 }
 
+// 【補足】チェッカーごとの起動引数を組み立てる。共通して `-a`（パイプモード）を指定し、
+// UTF-8 で入出力させ、language があれば辞書/言語を指定する。aspell の
+// `--sug-mode=ultra` は候補生成を最速モードにする（ここでは候補を使わないため）。
+// default 節の `const exhaustive: never = checker` は網羅性チェック: case の漏れが
+// あるとコンパイルエラーになる TypeScript の定石。
 export function buildCheckerArgs(
   checker: CheckerName,
   language?: string,
@@ -149,6 +173,9 @@ export function encodeCheckLine(words: readonly string[]): string {
   return `^${words.join(' ')}\n`;
 }
 
+// 【補足】ResponseLine は `type` フィールドで種類を区別する判別可能ユニオン
+// （discriminated union）。Java なら sealed interface と各 record に相当し、
+// `switch (r.type)` で分岐すると各分岐内で該当メンバーの型に絞り込まれる。
 export type ResponseLine =
   /** Blank line: the batch is answered. */
   // 空行でバッチへの応答が完了する。
@@ -173,6 +200,8 @@ export type ResponseLine =
 export function parseResponseLine(line: string): ResponseLine {
   if (line === '') return { type: 'end' };
 
+  // 【補足】先頭 1 文字（marker）で応答種別が決まる。`*` は正解、`+` は語根から
+  // 正解と判定、`-` は複合語として正解。下の `&`/`?`/`#` は誤り（候補あり/推測/候補なし）。
   const marker = line[0];
   if (marker === '*' || marker === '+' || marker === '-') {
     return { type: 'correct' };

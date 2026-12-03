@@ -6,6 +6,16 @@
 
 // Test-only adapter from the Managed Runtime Broker client to the
 // ManagedToolV2Client surface used by the provider-media M4 driver.
+//
+// 日本語
+// テスト専用のアダプター: Managed Runtime ブローカーのクライアントを、provider-media M4 ドライバーが使う
+// ManagedToolV2Client のインターフェースに合わせる。
+//
+// 【補足】このファイルの役割: integration-tests/helpers/hosted-provider-media-driver.ts から
+// `new BrokerManagedRuntimeProvider({ baseUrl, token })` として使われる。
+// packages/cli/src/serve/managed-runtime-broker-client.ts の ManagedRuntimeBrokerClient（ブローカーへの
+// HTTP クライアント）を包み、core のツール実行層が期待する ManagedToolV2Client（ツールの準備・確認・実行・
+// 状態取得など）の形で操作できるようにする。セッションごとの「呼び出し ID → 実行 ID」の対応もここで保持する。
 
 import { setTimeout as delay } from 'node:timers/promises';
 import type {
@@ -27,7 +37,11 @@ import {
 
 const REQUEST_TIMEOUT_MS = 60_000;
 const POLL_DELAY_MS = 100;
+// 【補足】REQUEST_TIMEOUT_MS は各ブローカー呼び出しのタイムアウト、POLL_DELAY_MS は実行完了を待つ
+// ポーリング間隔。
 
+// 【補足】確保したランタイムセッション 1 件分の情報。executions は
+// ツール呼び出し（invocationId）→ ブローカー側の実行呼び出し ID（executionCallId）の対応表。
 interface SessionEntry {
   readonly request: ManagedRuntimePrepareRequest;
   readonly harnessSessionId: string;
@@ -41,10 +55,13 @@ interface ExecutionIdentity {
   afterSeq?: number;
 }
 
+// 【補足】実行状態の照会結果。このアダプターは常に 'known' を返す（'unknown' は型上の互換性のため）。
 type Inspection =
   | { outcome: 'known'; status: ManagedToolInvocationStatus }
   | { outcome: 'unknown' };
 
+// 【補足】Managed Runtime プロバイダーのテスト用実装。lifetime（AbortController）は dispose() で中断され、
+// 実行中のブローカー呼び出しやポーリング待ちをすべて止める。released は二重解放を防ぐための記録。
 export class BrokerManagedRuntimeProvider {
   private readonly client: ManagedRuntimeBrokerClient;
   private readonly lifetime = new AbortController();
@@ -55,6 +72,8 @@ export class BrokerManagedRuntimeProvider {
     this.client = new ManagedRuntimeBrokerClient(options);
   }
 
+  // 【補足】ハーネスセッション ID を必須とし、ブローカーでランタイムセッションを確保（acquire）してから、
+  // そのセッション用の ManagedToolV2Client を作って返す。
   async getToolV2Client(
     request: ManagedRuntimePrepareRequest,
     context?: { harnessSessionId?: string },
@@ -73,6 +92,9 @@ export class BrokerManagedRuntimeProvider {
     return this.createClient(entry);
   }
 
+  // 【補足】ランタイムセッションを解放する。すでに解放済みなら true を即返す（冪等）。
+  // セッション情報が無い場合は、request の sessionId をハーネスセッション ID として代用する。
+  // 解放できたかどうか（ブローカーの応答）を真偽値で返す。
   async release(
     sessionId: string,
     request?: ManagedRuntimePrepareRequest,
@@ -94,6 +116,7 @@ export class BrokerManagedRuntimeProvider {
     return released;
   }
 
+  // 【補足】指定した実行の現在の状態をブローカーに問い合わせる（afterSeq 以降の進捗のみを取得できる）。
   async inspectExecution(identity: ExecutionIdentity): Promise<Inspection> {
     const status = await this.client.getExecution(
       identity.runtimeSessionId,
@@ -109,6 +132,8 @@ export class BrokerManagedRuntimeProvider {
     this.lifetime.abort();
   }
 
+  // 【補足】AbortSignal.any() で「プロバイダーの寿命」と「1 リクエストのタイムアウト」を合成し、
+  // どちらかが発火したら中断されるシグナルを作る（Node 20.3 以降の API）。
   private signal(): AbortSignal {
     return AbortSignal.any([
       this.lifetime.signal,
@@ -116,6 +141,13 @@ export class BrokerManagedRuntimeProvider {
     ]);
   }
 
+  // 【補足】1 セッション分の ManagedToolV2Client を組み立てる。
+  //   - 多くの操作（履歴、マニフェスト、ターン開始、準備、確認、プリフライト）は control() で
+  //     プロバイダー操作として検証・送信し、応答も検証してから返す
+  //   - prepareExecution は実行を予約し、invocationId → executionCallId を記録する
+  //   - execute は実行を開始し、state が 'settled'（確定）になるまで POLL_DELAY_MS ごとにポーリングする
+  //   - status / cancel は実行状態を問い合わせる
+  // `...(x === undefined ? {} : { x })` は、値が undefined のときはキー自体を含めないための書き方。
   private createClient(entry: SessionEntry): ManagedToolV2Client {
     const control = async (operation: ManagedRuntimeProviderOperation) => {
       const session = {
@@ -223,6 +255,8 @@ export class BrokerManagedRuntimeProvider {
       cancel: (reference) =>
         // The broker client has no execution-cancel route, and the M4 driver
         // only cancels after settlement; return the same settled observation.
+        // ブローカーのクライアントには実行キャンセルのルートが無く、M4 ドライバーは確定後にしか
+        // キャンセルしない。そのため、同じ確定済みの観測結果を返す。
         this.client.getExecution(
           entry.request.sessionId,
           entry.harnessSessionId,

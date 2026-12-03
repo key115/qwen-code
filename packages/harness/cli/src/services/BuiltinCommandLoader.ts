@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: CLI に組み込まれた（ハードコードされた）スラッシュコマンド
+// （/help, /clear, /compact, /model, /resume など）の一覧を返すローダー。ICommandLoader（services/types.ts）の実装。
+// 主な呼び出し元: CommandService.create() に渡すローダー配列として、
+// src/ui/hooks/slashCommandProcessor.ts（対話モード）と src/nonInteractiveCliCommands.ts（非対話モード）で生成される。
+// 各コマンドの実装本体は src/ui/commands/*Command.ts にある。
 import { isDevelopment } from '../installation/source.js';
 import type { ICommandLoader } from './types.js';
 import {
@@ -77,6 +82,9 @@ import { keyboardContextsCommand } from '../ui/commands/keyboardContextsCommand.
  */
 // CLI 本体に組み込まれた、固定のスラッシュコマンドを
 // 読み込む。
+// 【補足】`implements ICommandLoader` は Java と同じくインターフェース実装の宣言だが、TypeScript は構造的型付けなので
+// 形が合っていれば implements が無くても代入できる（ここでは意図を明示し、型チェックを強めるために書いている）。
+// config が null のこともある（設定なしでコマンド一覧だけ欲しい場合【推測】）。その場合は条件付きコマンドの多くが除外される。
 export class BuiltinCommandLoader implements ICommandLoader {
   constructor(private config: Config | null) {}
 
@@ -91,6 +99,15 @@ export class BuiltinCommandLoader implements ICommandLoader {
   // 必要に応じて設定などの依存先を注入し、利用できないものを除く。
   // 引数：_signal：中止用の AbortSignal。この同期ローダーでは使わない。
   // 戻り値：`SlashCommand` 配列に解決する Promise。
+  // 【注意: 実装との差異】「同期ローダー」「依存を注入する」とあるが、現在は terminalSetupCommand を動的 import（await）しており、
+  // 依存の注入も行っていない（config に応じてコマンドを含める/除外するだけ）。
+  // 【補足】条件付きで含めるコマンド:
+  //   - /terminal-setup: 対話モードかつ ACP モードでないときだけ（必要時のみ読み込むため動的 import）
+  //   - /agents: エージェント機能が有効なとき、/plan: プランモードが有効なとき
+  //   - /mcp: MCP が設定で無効なら、エラーメッセージを返すだけの代替コマンドに差し替える
+  //   - /skills: スキル機能が無効なら除外、管理者が無効化していればエラーを返す代替コマンド
+  //   - キーボードのデバッグ用コマンド: 開発ビルド（isDevelopment）のときだけ
+  // `...(cond ? [x] : [])` は条件付きで配列要素を展開するイディオム。
   async loadCommands(_signal: AbortSignal): Promise<SlashCommand[]> {
     const terminalSetupCommands =
       this.config?.isInteractive?.() === true &&
@@ -191,6 +208,8 @@ export class BuiltinCommandLoader implements ICommandLoader {
       vimCommand,
       ...terminalSetupCommands,
     ];
+    // 【補足】`(cmd): cmd is SlashCommand => ...` は型ガード付きのアロー関数。filter の結果の型から null が除かれ、
+    // SlashCommand[] として扱えるようになる（型ガードが無いと (SlashCommand | null)[] のまま）。
     const commands = allDefinitions.filter(
       (cmd): cmd is SlashCommand => cmd !== null,
     );

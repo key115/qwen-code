@@ -27,6 +27,19 @@ import {
 } from './workspace-remember.js';
 import { MAX_REMEMBER_CONTENT_BYTES } from '../runtime/workspace-memory-remember-constants.js';
 
+// 【補足】このファイルの役割: workspace-remember.ts（ワークスペース単位の「メモリ」タスク API）の単体テスト。
+// - 対象 HTTP ルート: POST/GET /workspace/memory/{remember,forget,dream}[/:taskId]（プライマリ用）と
+//   /workspaces/:workspace/memory/...（ワークスペース指定付き）。POST は 202 + taskId を返し、
+//   実処理は WorkspaceRememberTaskLane（直列実行キュー）で非同期に走る。クライアントは GET でポーリングする。
+// - remember=記憶の追加、forget=記憶の削除、dream=記憶の整理（重複除去・コンパクション）。
+// - 実際の LLM エージェントは呼ばず、AcpSessionBridge をスタブ（buildBridgeStub）に差し替えて、
+//   キュー制御・権限（クライアント ID ごとの可視性）・エラーコード変換・memory_changed イベント発行を検証する。
+// - 本番では serve/server.ts（プライマリ）と serve/acp-http/index.ts（セカンダリワークスペース）がルートとレーンを生成する。
+// - HTTP は supertest（express アプリをポートを開かずに叩くライブラリ）で呼び出す。
+
+// 【補足】vi.hoisted は vi.mock のファクトリより先に評価される値を作るための仕組み。
+// vi.mock はファイル先頭に巻き上げ（hoist）られるため、通常の const をファクトリ内で参照できない。
+// ここではデバッグロガーをモックに差し替え、ログ出力内容（秘匿情報のマスキング等）を後で検査できるようにしている。
 const { mockDebugLogger } = vi.hoisted(() => ({
   mockDebugLogger: {
     debug: vi.fn(),
@@ -41,8 +54,12 @@ vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => ({
   createDebugLogger: () => mockDebugLogger,
 }));
 
+// 【補足】publishWorkspaceEvent に渡されるイベント型。id と v（バージョン）はイベントバス側で付与されるため除外している
+// （Omit<T, K> は型 T からプロパティ K を取り除くユーティリティ型）。
 type RecordedEvent = Omit<BridgeEvent, 'id' | 'v'>;
 
+// 【補足】外部から resolve/reject できる Promise（いわゆる Deferred）。ブリッジ呼び出しを「実行中のまま止めて」おき、
+// テスト側の任意のタイミングで完了・失敗させることで、直列実行や破棄（dispose）中の挙動を再現する。
 interface Deferred<T> {
   promise: Promise<T>;
   resolve: (value: T) => void;
@@ -59,6 +76,8 @@ function deferred<T>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
+// 【補足】条件が真になるまで 5ms 間隔でポーリングし、1 秒を超えたら失敗する簡易ヘルパー。
+// タスクはレーン上で非同期実行されるため、POST 直後には完了していない。その完了を待つために使う。
 function waitFor(predicate: () => boolean): Promise<void> {
   return new Promise((resolve, reject) => {
     const started = Date.now();
@@ -77,6 +96,14 @@ function waitFor(predicate: () => boolean): Promise<void> {
   });
 }
 
+// 【補足】AcpSessionBridge（デーモンと ACP エージェント子プロセスの橋渡し）のテスト用スタブを作る。
+// - knownIds: 接続中として扱うクライアント ID。Set を渡すとそのまま参照されるので、テスト中に clear() して
+//   「クライアントが切断した」状態を作れる。
+// - available / availableImpl: 管理メモリ（managed auto-memory）が使えるかの判定結果。
+// - rememberImpl / forgetImpl / dreamImpl: 各タスクの実処理（既定は成功結果を即返す）。
+// - publishImpl: memory_changed イベント発行の差し替え（発行失敗の再現用）。
+// 戻り値には呼び出し記録（rememberCalls 等）と発行イベント（events）が付き、テストから検査できる。
+// セッション系メソッドは「メモリタスクでは使われないはず」なので呼ばれたら例外を投げるようにしている。
 function buildBridgeStub(opts: {
   knownIds?: Iterable<string>;
   available?: boolean;
@@ -215,6 +242,8 @@ function buildBridgeStub(opts: {
     killAllSync: () => {},
     shutdown: async () => {},
     preheat: async () => {},
+    // 【補足】`as unknown as T` は TypeScript の二段キャスト。インターフェースの全メンバーを実装していない
+    // オブジェクトを強制的に T として扱う（Java の無検査キャストに近い）。テスト用スタブでよく使う手法。
   } as unknown as AcpSessionBridge & {
     events: RecordedEvent[];
     rememberCalls: BridgeWorkspaceMemoryRememberRequest[];
@@ -223,6 +252,12 @@ function buildBridgeStub(opts: {
   };
 }
 
+// 【補足】プライマリ用ルート（/workspace/memory/...）を載せた express アプリを組み立てる。
+// - auth: createMutationGate（serve/auth.ts）の設定。既定はトークン設定済み・認証任意。
+// - lane: 既定では新しいレーンを作る。テストによっては事前に操作したレーン（ドレイン中など）を渡す。
+// - routeOverrides: captureGenerationAssertion や isWorkspaceTrusted など任意の依存を上書きする。
+// parseClientId / safeBody は server.ts 側の実装を簡略化して再現したもの（X-Qwen-Client-Id ヘッダーの形式チェックと
+// ボディがオブジェクトでなければ空オブジェクトにする処理）。
 function buildApp(
   bridge: AcpSessionBridge,
   auth: { tokenConfigured: boolean; requireAuth: boolean } = {
@@ -263,6 +298,9 @@ function buildApp(
 }
 
 describe('workspace memory remember routes', () => {
+  // 【補足】ワークスペース指定付きルート（/workspaces/:workspace/memory/remember）が、resolveRouteDeps で解決した
+  // セカンダリワークスペースのブリッジ・レーンにだけタスクを流し、プライマリには一切触れないことを確認する。
+  // 複数ワークスペースを 1 デーモンで扱う構成で、別ワークスペースの記憶に書き込む事故を防ぐための検証。
   it('routes qualified remember tasks to the selected workspace lane', async () => {
     const primary = buildBridgeStub({});
     const secondary = buildBridgeStub({});
@@ -310,6 +348,9 @@ describe('workspace memory remember routes', () => {
     expect(primary.rememberCalls).toEqual([]);
   });
 
+  // 【補足】remember の基本フロー: POST → 202（status=queued と UUID 形式の taskId）→ 非同期実行 → GET で completed。
+  // ブリッジへ渡る引数、結果の要約（summary はレーン側で固定文言に正規化される）、
+  // 送信元クライアント ID 付きの memory_changed イベント発行までを一通り検証する。
   it('queues and completes a hidden workspace remember task', async () => {
     const bridge = buildBridgeStub({ knownIds: ['client-1'] });
     const app = buildApp(bridge);
@@ -360,6 +401,8 @@ describe('workspace memory remember routes', () => {
     });
   });
 
+  // 【補足】forget の基本フロー。taskId が "forget-" で始まること、scope=user がブリッジとスナップショットに
+  // 反映されること、削除結果（removedEntries 等）がそのまま返り、memory_changed が発行されることを確認する。
   it('queues and completes a hidden workspace forget task', async () => {
     const bridge = buildBridgeStub({
       knownIds: ['client-1'],
@@ -428,6 +471,7 @@ describe('workspace memory remember routes', () => {
     });
   });
 
+  // 【補足】scope 付き remember（project スコープ）が、ブリッジ呼び出しと GET のタスクスナップショットの両方に残ることを確認する。
   it('echoes a scoped remember back on the task snapshot', async () => {
     const bridge = buildBridgeStub({ knownIds: ['client-1'] });
     const app = buildApp(bridge);
@@ -444,6 +488,11 @@ describe('workspace memory remember routes', () => {
     // daemon actually accepted: the enqueue response carries a task id, not
     // the request echo, so a scope silently dropped on the way into the lane
     // would be invisible until the write landed in the wrong store.
+    //
+    // 日本語
+    // ポーリングするクライアントが「デーモンが実際に受け付けたスコープ」を知る手段はこのスナップショットだけ。
+    // 投入時のレスポンスはタスク ID を返すだけでリクエスト内容をエコーしないため、レーンに入る途中で
+    // スコープが黙って落とされても、書き込みが誤った保存先に入るまで誰も気付けない。
     const get = await request(app)
       .get(`/workspace/memory/remember/${taskId}`)
       .set('X-Qwen-Client-Id', 'client-1')
@@ -456,6 +505,8 @@ describe('workspace memory remember routes', () => {
     });
   });
 
+  // 【補足】scope 未指定の remember では、ブリッジ引数とスナップショットに scope キー自体が存在しないことを確認する。
+  // toStrictEqual は toEqual と違い「値が undefined のキー」も区別するため、この検証に使っている。
   it('omits scope from an unscoped remember rather than passing undefined', async () => {
     const bridge = buildBridgeStub({ knownIds: ['client-1'] });
     const app = buildApp(bridge);
@@ -472,6 +523,11 @@ describe('workspace memory remember routes', () => {
     // the bridge reads as "a scope was requested" to anything that checks
     // for the key rather than its value, and automatic scope selection is
     // exactly the branch that must stay absent.
+    //
+    // 日本語
+    // ここで `toStrictEqual` を使うことが肝心。明示的な `scope: undefined` がブリッジに届くと、値ではなく
+    // キーの有無で判定するコードからは「スコープが指定された」と読めてしまう。スコープの自動選択は、
+    // まさにそのキーが存在しないときの分岐なので、キーは確実に欠けていなければならない。
     expect(bridge.rememberCalls[0]).toStrictEqual({
       content: 'Remember this',
       contextMode: 'workspace',
@@ -483,6 +539,7 @@ describe('workspace memory remember routes', () => {
     expect(get.body).not.toHaveProperty('scope');
   });
 
+  // 【補足】project スコープの forget がレーンを経由してブリッジへそのまま渡り、スナップショットにも残ることを確認する。
   it('passes a project-scoped forget through the lane and echoes it back', async () => {
     const bridge = buildBridgeStub({
       knownIds: ['client-1'],
@@ -506,6 +563,10 @@ describe('workspace memory remember routes', () => {
     // The twin above pins 'user'. Forget is the destructive half of this
     // surface, so the scope that selects WHICH store gets deleted from must
     // be pinned for both values, not one.
+    //
+    // 日本語
+    // 上の対になるテストは 'user' を固定している。forget はこの API の破壊的な側なので、
+    // 「どの保存先から削除するか」を決めるスコープは片方だけでなく両方の値について固定（検証）する必要がある。
     const post = await request(app)
       .post('/workspace/memory/forget')
       .set('X-Qwen-Client-Id', 'client-1')
@@ -530,6 +591,7 @@ describe('workspace memory remember routes', () => {
     });
   });
 
+  // 【補足】scope 未指定の forget でも scope キーが漏れないことを確認する（remember 版と同じ契約）。
   it('omits scope from an unscoped forget rather than passing undefined', async () => {
     const bridge = buildBridgeStub({
       knownIds: ['client-1'],
@@ -556,6 +618,10 @@ describe('workspace memory remember routes', () => {
     // branch (`...(params.scope ? { scope } : {})` on both the task record
     // and the bridge call), and only a strict compare can catch it leaking
     // an undefined-valued key.
+    //
+    // 日本語
+    // remember 側の対テストと同じ契約。省略される側も実際の分岐（タスクレコードとブリッジ呼び出しの両方にある
+    // `...(params.scope ? { scope } : {})`）であり、値が undefined のキーが漏れることを検出できるのは厳密比較だけ。
     expect(bridge.forgetCalls[0]).toStrictEqual({ query: 'anything' });
     const get = await request(app)
       .get(`/workspace/memory/forget/${taskId}`)
@@ -564,6 +630,9 @@ describe('workspace memory remember routes', () => {
     expect(get.body).not.toHaveProperty('scope');
   });
 
+  // 【補足】remember エージェントが要求外のスコープに書き込んだ（code=remember_scope_mismatch）場合、
+  // タスクが failed になり、専用の公開メッセージと詳細（details）が返ることを確認する。
+  // mockRejectedValueOnce は 1 回目の呼び出しだけ指定のエラーで reject させる vitest の機能。
   it('surfaces a scope mismatch with its public message', async () => {
     const bridge = buildBridgeStub({
       rememberImpl: vi.fn().mockRejectedValueOnce(
@@ -600,6 +669,9 @@ describe('workspace memory remember routes', () => {
       });
   });
 
+  // 【補足】dream の基本フロー。ボディ不要で投入でき、taskId が "dream-" で始まり、結果が返ることを確認する。
+  // memory_changed の touchedScopes はトピックから導出される（touchedScopesFromTopics）ため、
+  // 'feedback','project' のトピックから ['user','project'] になる点も検証している。
   it('queues and completes a hidden workspace dream task', async () => {
     const bridge = buildBridgeStub({
       knownIds: ['client-1'],
@@ -649,6 +721,9 @@ describe('workspace memory remember routes', () => {
     });
   });
 
+  // 【補足】トークン未設定で、信頼済みモード（ループバック信頼など）もゲートに渡されていない場合、
+  // メモリタスクのルート（mutate({ strict: true })）が GET でも 401 token_required を返すことを確認する。
+  // 記憶の読み書きは機密性が高いため、権限が確認できない要求には参照すら許さない。
   it('requires authority when trusted mode is omitted from the gate', async () => {
     const bridge = buildBridgeStub({});
     const app = buildApp(bridge, {
@@ -664,6 +739,12 @@ describe('workspace memory remember routes', () => {
       });
   });
 
+  // 【補足】入力検証をまとめて確認する:
+  // 1. 空白のみ・上限超過の content → 400 invalid_content（前後空白は trim され、trim 後に上限ちょうどなら受理）
+  // 2. 未知の contextMode → 400 invalid_context_mode
+  // 3. 接続していないクライアント ID → 400 invalid_client_id（POST・GET とも）
+  // 4. 存在しないタスク ID → 種類別の 404（remember/forget/dream_task_not_found）
+  // 5. forget の空白のみ・上限超過 query → 400 invalid_query
   it('validates content, contextMode, client id, and unknown task ids', async () => {
     const bridge = buildBridgeStub({ knownIds: ['known'] });
     const app = buildApp(bridge);
@@ -726,6 +807,7 @@ describe('workspace memory remember routes', () => {
       .expect((res) => expect(res.body.code).toBe('invalid_client_id'));
   });
 
+  // 【補足】forget の scope に "project"/"user" 以外を渡すと、タスク投入前に 400 invalid_scope で弾かれ、ブリッジが呼ばれないことを確認する。
   it('rejects an invalid forget scope before enqueuing the task', async () => {
     const bridge = buildBridgeStub({});
     const app = buildApp(bridge);
@@ -738,6 +820,8 @@ describe('workspace memory remember routes', () => {
     expect(bridge.forgetCalls).toHaveLength(0);
   });
 
+  // 【補足】クライアント ID 付きで作ったタスクは、ID なしの要求や別クライアントからは 404（存在自体を隠す）、
+  // 作成したクライアントからのみ 200 で見えることを確認する（タスク情報のクライアント間漏えい防止）。
   it('does not expose client-owned task status to other clients', async () => {
     const bridge = buildBridgeStub({ knownIds: ['client-1', 'client-2'] });
     const app = buildApp(bridge);
@@ -760,6 +844,7 @@ describe('workspace memory remember routes', () => {
       .expect(200);
   });
 
+  // 【補足】逆方向: クライアント ID なしで作ったタスクは、登録済みクライアントからは見えず、ID なしの要求からのみ見える。
   it('does not expose clientless task status to registered clients', async () => {
     const bridge = buildBridgeStub({ knownIds: ['client-1'] });
     const app = buildApp(bridge);
@@ -777,6 +862,7 @@ describe('workspace memory remember routes', () => {
     await request(app).get(`/workspace/memory/remember/${taskId}`).expect(200);
   });
 
+  // 【補足】forget タスクの ID を remember/dream の GET エンドポイントで引いても 404 になる（種類ごとに名前空間を分離）ことを確認する。
   it('does not expose a task through a different memory task endpoint', async () => {
     const bridge = buildBridgeStub({});
     const app = buildApp(bridge);
@@ -792,6 +878,8 @@ describe('workspace memory remember routes', () => {
     await request(app).get(`/workspace/memory/forget/${taskId}`).expect(200);
   });
 
+  // 【補足】クライアントが切断（knownIds から消える）した後は、そのクライアント ID でのポーリングが
+  // 400 invalid_client_id になることを確認する。knownIds に渡した Set をそのまま clear() して切断を再現している。
   it('rejects task polling after the client detaches', async () => {
     const knownIds = new Set(['client-1']);
     const bridge = buildBridgeStub({ knownIds });
@@ -812,6 +900,8 @@ describe('workspace memory remember routes', () => {
       .expect((res) => expect(res.body.code).toBe('invalid_client_id'));
   });
 
+  // 【補足】保留タスクの全体上限（MAX_PENDING=16）を検証する。1 件目を未完了の Promise で止めたまま 16 件積むと、
+  // 17 件目は 429 remember_queue_full になる。最後に resolve して後続タスクを流し、テスト終了後に宙に浮かないようにする。
   it('rejects new tasks when the hidden remember queue is full', async () => {
     const pending = deferred<BridgeWorkspaceMemoryRememberResult>();
     const bridge = buildBridgeStub({

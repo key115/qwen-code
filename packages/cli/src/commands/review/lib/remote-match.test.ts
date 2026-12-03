@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: remote-match.ts の単体テスト。remote-match.ts は `git remote -v` の出力から、
+// レビュー対象 PR/CR のリポジトリ（owner/repo、ホスト、入れ子グループのパス）と一致するリモート名を探す。
+// 本番では commands/review/match-remote.ts や fetch-pr.ts が使い、一致しなければ軽量モードに降格する。
+// Aone（Alibaba 社内のコードレビュー基盤）関連のホスト判定 isAoneCanonicalHost / isAoneHostFamily は
+// lib/platform/registry.ts・aone.ts・submit.ts などでプラットフォーム選択に使われる。
+// 誤一致は「あるリポジトリをレビューして別のリポジトリへ投稿する」事故につながるため、一致判定の厳密さを重点的に検証する。
+
 import { describe, it, expect } from 'vitest';
 import {
   parseRemoteUrl,
@@ -14,6 +21,9 @@ import {
   isAoneHostFamily,
 } from './remote-match.js';
 
+// 【補足】parseRemoteUrl はリモート URL（scp 形式 git@host:owner/repo、https、ssh://）を
+// { host, owner, repo, groupPath }（すべて小文字化）に分解し、ホストのないもの（ローカルパス・file://）は null を返す。
+// テーブル駆動テスト: cases 配列を it.each に渡し、'$name' でケース名をテスト名に展開する（JUnit の @ParameterizedTest に相当）。
 describe('parseRemoteUrl', () => {
   interface ParseCase {
     name: string;
@@ -144,6 +154,7 @@ describe('parseRemoteUrl', () => {
   });
 });
 
+// 【補足】normalizeSegment はパス要素を比較用に正規化する（小文字化 → 末尾の .git を 1 つだけ除去）。
 describe('normalizeSegment', () => {
   it('lowercases and strips one trailing .git', () => {
     expect(normalizeSegment('QwenLM')).toBe('qwenlm');
@@ -157,6 +168,8 @@ describe('normalizeSegment', () => {
   });
 });
 
+// 【補足】matchRemotes(remoteVOutput, want) は `git remote -v` の出力文字列と対象リポジトリから、一致したリモート名の配列 matched を返す。
+// FORK_LAYOUT は「upstream を origin、自分のフォークを別名で登録した」典型的なフォーク構成の出力例（タブ区切り）。
 describe('matchRemotes', () => {
   const FORK_LAYOUT = [
     'origin\tgit@github.com:QwenLM/qwen-code.git (fetch)',
@@ -165,6 +178,7 @@ describe('matchRemotes', () => {
     'wenshao\tgit@github.com:wenshao/qwen-code.git (push)',
   ].join('\n');
 
+  // 【補足】フォーク構成で upstream 側のリモート（origin）だけが一致することを確認。
   it('matches the upstream in a fork layout', () => {
     const { matched } = matchRemotes(FORK_LAYOUT, {
       owner: 'QwenLM',
@@ -173,6 +187,7 @@ describe('matchRemotes', () => {
     expect(matched).toEqual(['origin']);
   });
 
+  // 【補足】フォーク側の owner を指定すればフォーク側のリモートだけが一致することを確認。
   it('matches the fork by its own owner', () => {
     const { matched } = matchRemotes(FORK_LAYOUT, {
       owner: 'wenshao',
@@ -181,6 +196,7 @@ describe('matchRemotes', () => {
     expect(matched).toEqual(['wenshao']);
   });
 
+  // 【補足】owner/repo の大文字小文字を区別しないことを確認。
   it('compares case-insensitively', () => {
     const { matched } = matchRemotes(FORK_LAYOUT, {
       owner: 'QWENLM',
@@ -189,6 +205,7 @@ describe('matchRemotes', () => {
     expect(matched).toEqual(['origin']);
   });
 
+  // 【補足】指定側の repo に .git が付いていても一致することを確認。
   it('tolerates a .git suffix on the input repo', () => {
     const { matched } = matchRemotes(FORK_LAYOUT, {
       owner: 'QwenLM',
@@ -230,6 +247,7 @@ describe('matchRemotes', () => {
     ).toEqual(['origin']);
   });
 
+  // 【補足】host を指定した場合、別ホストのリモートとは一致しないことを確認（host 省略時は github.com 扱い）。
   it('does not match a different host', () => {
     const { matched } = matchRemotes(FORK_LAYOUT, {
       owner: 'QwenLM',
@@ -239,6 +257,7 @@ describe('matchRemotes', () => {
     expect(matched).toEqual([]);
   });
 
+  // 【補足】同じ owner/repo が github.com と GHE（GitHub Enterprise）の両方にある場合、指定ホストのリモートだけが一致することを確認。
   it('matches a GHE remote only under its own host', () => {
     const remotes = [
       'origin\tgit@github.com:QwenLM/qwen-code.git (fetch)',
@@ -258,6 +277,7 @@ describe('matchRemotes', () => {
     ).toEqual(['origin']);
   });
 
+  // 【補足】同じリポジトリを指すリモートが複数あれば、すべてを出力順に返すことを確認。
   it('reports every match when several remotes serve the same repo', () => {
     const remotes = [
       'upstream\thttps://github.com/QwenLM/qwen-code.git (fetch)',
@@ -289,6 +309,7 @@ describe('matchRemotes', () => {
     expect(matched).toEqual(['origin']);
   });
 
+  // 【補足】push 用 URL だけが対象を指していても、fetch に使えないので一致としないことを確認。
   it('does not match when only the push URL points at the repo', () => {
     const remotes = [
       'origin\thttps://github.com/someone-else/fetch-side.git (fetch)',
@@ -319,6 +340,7 @@ describe('matchRemotes', () => {
     expect(matched).toEqual(['origin']);
   });
 
+  // 【補足】解析できないリモート（ローカルパス）は無視し、他のリモートの照合を続けることを確認。
   it('skips unparsable remotes', () => {
     const remotes = [
       'local\t/srv/git/qwen-code.git (fetch)',
@@ -333,6 +355,7 @@ describe('matchRemotes', () => {
     expect(matched).toEqual(['origin']);
   });
 
+  // 【補足】リモートが 1 つもなければ空配列になることを確認。
   it('handles empty output', () => {
     const { matched } = matchRemotes('', {
       owner: 'QwenLM',
@@ -371,6 +394,7 @@ describe('matchRemotes', () => {
     expect(matched).toEqual([]);
   });
 
+  // 【補足】groupPath が完全に一致する入れ子グループのリモートは一致することを確認（上のテストの対照ケース）。
   it("a nested-group target matches its own group's remote", () => {
     const remoteV =
       'origin\tgit@gitlab.alibaba-inc.com:groupA/frontend/app.git (fetch)\n';
@@ -431,6 +455,8 @@ describe('matchRemotes', () => {
   });
 });
 
+// 【補足】hostsEquivalent(a, b) は 2 つのホストが同じプラットフォームを指すか判定する。
+// ポート・末尾のドット・大文字小文字の違いを正規化し、Aone の Web ホストと Git ホストを同一とみなす。
 describe('hostsEquivalent', () => {
   it('identical hosts are equivalent', () => {
     expect(hostsEquivalent('github.com', 'github.com')).toBe(true);
@@ -470,6 +496,7 @@ describe('hostsEquivalent', () => {
   });
 });
 
+// 【補足】isAoneCanonicalHost は書き込み先（投稿先）の選択に使う厳密な判定で、Aone の正規 2 ホストだけを受け入れる。
 describe('isAoneCanonicalHost', () => {
   it('accepts only the canonical Aone web/git pair', () => {
     expect(isAoneCanonicalHost('code.alibaba-inc.com')).toBe(true);
@@ -498,6 +525,7 @@ describe('isAoneCanonicalHost', () => {
   });
 });
 
+// 【補足】isAoneHostFamily は *.alibaba-inc.com 全体を Aone 系とみなす広い判定（検出用）。上の厳密判定との違いを対比して検証する。
 describe('isAoneHostFamily', () => {
   it('accepts both canonical Aone hosts', () => {
     expect(isAoneHostFamily('gitlab.alibaba-inc.com')).toBe(true);

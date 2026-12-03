@@ -5,9 +5,43 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: QuickJS VM 内で最初に評価される「プレリュード」（前置き）JavaScript の
+// ソース文字列 PRELUDE_SOURCE を定義する。スクリプトから見えるグローバル API
+// （tools, ALL_TOOLS, describeTool, describeNamespace, searchTools, image, assert, load, store,
+// console, text）をここで作る。
+// - 実行場所: worker.ts の start() で vm.evalCode(PRELUDE_SOURCE) → 返った関数に bridge
+//   （ホスト関数 codeModeBridge）・ツール名・store スナップショット等を渡して呼ぶ。
+// - VM 内コードは bridge(kind, ...) でしか Worker と通信できない。kind は 'attempt' / 'call' /
+//   'discover' / 'imageFile' / 'image' / 'output'。
+// - 戻り値オブジェクト（format / trackRejection / rejection / storeWrites / settleDiscovery /
+//   settle）は Worker 側が保持し、ツール結果の解決や終了時の store 差分取得に使う。
+// - 注意: 以下は TypeScript ではなく文字列（String.raw テンプレートリテラル）。中の JS コメントも
+//   文字列の一部なので、ここには訳を書き込めない（書き換えると VM で実行されるコードが変わる）。
 import { SCRIPT_IMAGE_TYPES, STORE_LIMITS } from './types.js';
 
-/** Evaluated only inside QuickJS. The returned API is held by the Worker. */
+/** Evaluated only inside QuickJS. The returned API is held by the Worker. （QuickJS の中でだけ評価される。返される API は Worker が保持する） */
+// 【補足】文字列内の主な処理と、内部の英語コメントの訳:
+// 1. 冒頭で JSON.parse / Object.create / Promise / Error 等を定数に退避する。スクリプトがグローバルを
+//    上書きしても内部処理が影響を受けないようにするため。
+// 2. request(kind, prepare): 呼び出しごとに連番 id を振り、まず bridge('attempt', id) で試行を
+//    通知してから引数を直列化して送る。内部コメント「Count attempts before serialization, even
+//    when the caller catches an error.」= 呼び出し側がエラーを catch しても、直列化の前に試行回数を
+//    数える（toJSON の例外などで回数制限を逃れられないようにする）。
+// 3. tools: 各ツール名に invoke 関数を割り当て、Proxy で包む。未知の名前にアクセスすると、
+//    編集距離（レーベンシュタイン距離）で似たツール名を提案する ToolCallError（kind: 'unavailable'）
+//    を投げる。内部コメント「Promise assimilation and JSON formatting may probe these
+//    properties.」= Promise の同化（then を持つか）や JSON 整形が then / toJSON を調べに来るので、
+//    それらには undefined を返して例外にしない。
+// 4. discover(): searchTools / describeTool({format:"schema"}) / describeNamespace の問い合わせ。
+//    内部コメント「The host answers from the catalog and index it shares with mcp_list.」=
+//    ホストは mcp_list と共有しているカタログとインデックスから回答する。
+// 5. image(): 画像ブロック / data: URL / {path} を受け付ける。内部コメント「A file read is a Read
+//    call: it takes a call id, so settle() resolves it like any tool call.」= ファイル読み込みは
+//    Read 呼び出しなので呼び出し id を消費し、他のツール呼び出しと同様に settle() で解決される。
+// 6. load / store: 同期のキーバリュー。サイズは UTF-8 バイト数を自前で計算して上限を確認する
+//    （VM 内には Buffer が無いため）。storeWrites() で初期状態との差分だけを返す。
+// 7. settle(id, ok, payload): ホストからの結果で Promise を解決、失敗なら ToolCallError で拒否。
+// 8. trackRejection / rejection: 未処理の Promise 拒否を追跡し、終了時に報告できるようにする。
 export const PRELUDE_SOURCE = String.raw`
 (bridge, namesJSON, directNamesJSON, catalogJSON, storeJSON, storeError) => {
   'use strict';

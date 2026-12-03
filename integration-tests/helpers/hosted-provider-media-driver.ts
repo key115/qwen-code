@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Runtime Broker 経由の read_file が返すメディア（画像・PDF）が、正しいバイト列のまま
+// モデルへの HTTP リクエストまで届くこと、および応答喪失・Broker 再起動を経ても結果が保たれることを検証するドライバー。
+// - Java 側 HostedWorkspaceToolTurnIT.providerMediaReachesModelAndSurvivesReplyLossAndBrokerRestartOnMySql() が
+//   runDriver([...12 ケース], "provider-media") で起動する。ケース名は provider-media-fixtures.ts の MEDIA_CASES。
+// - statusGateUrl の `/media/<sessionId>/<phase>` は Java 側 HostedProviderMediaProbe が提供し、MySQL 上の実行記録・
+//   ワーカーのファイル読み取り回数（.provider-media-reads.json）・Broker 再起動を扱う。
+// - ツール結果は core の convertToFunctionResponse() → convertLlmRequestToOpenAI() で実運用と同じ変換を通し、
+//   本ファイル内の決定的な偽モデルサーバーで「データ URI のバイト列・MIME・画像サイズ」を検証する。
+// - 「おとり（decoy）」: Harness 側のカレントディレクトリに同名の別内容ファイルを置き、ワークスペース側のファイルが
+//   読まれた（Harness 側を誤って読んでいない）ことを画素の色で確認する。
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -45,6 +55,10 @@ const config = JSON.parse(await readFile(configPath, 'utf8')) as {
 assert(config.sessions.length > 0);
 const digest = (value: string | Buffer) =>
   createHash('sha256').update(value).digest('hex');
+// 【補足】ドライバー全体の可変状態。プロキシと偽モデルサーバーはこれらを参照して振る舞いを変える。
+// - brokerUrl: 転送先。Broker 再起動後に新しい URL へ差し替える。
+// - dropStart / startDrops: lost-start ケースで `:start` の応答を 1 回だけ落とすためのフラグと回数。
+// - expectedCallId / expectedSplitToolMedia / expectedMedia: 偽モデルが次のリクエストで期待する内容。
 let brokerUrl = config.brokerUrl;
 let dropStart = false;
 let startDrops = 0;
@@ -59,6 +73,8 @@ let expectedMedia: Array<{
   height?: number;
 }> = [];
 let proxyFailure: unknown;
+// 【補足】Broker への中継プロキシ。認証ヘッダーを付けて転送し、dropStart が立っていれば成功した `:start` の
+// 応答を返さずに接続を切る（応答喪失の再現）。
 const proxy = createServer(async (req, res) => {
   try {
     const chunks: Buffer[] = [];
@@ -87,6 +103,15 @@ const proxy = createServer(async (req, res) => {
     res.destroy();
   }
 });
+// 【補足】決定的な偽モデルサーバー（OpenAI Chat Completions 互換）。受け取ったリクエストを段階ごとに検証する。
+// stage は「どの検証段階で失敗したか」を記録するための変数で、失敗時のエラーメッセージに使う。
+// 1. tool メッセージがちょうど 1 件で、tool_call_id が元の呼び出し ID と一致する（呼び出しの対応付け）。
+// 2. メディアの置き場所: splitToolMedia=true（既定）なら tool 返信はテキストのみで、メディアは直後の user メッセージへ。
+//    false（互換モード）ならメディアは tool 返信の中に残る。
+// 3. メディアの総数が期待どおり（重複・置き場所違いが無い）。
+// 4. 各メディアがインラインの data URI で、MIME・種別（PDF は file、画像は image_url）・復号後の長さ・SHA-256・
+//    画像なら縦横サイズが期待どおり。
+// 全部通れば 'MEDIA_ACCEPTED' を返す。
 const model = createServer(async (req, res) => {
   let stage = 'request';
   try {
@@ -199,6 +224,8 @@ const model = createServer(async (req, res) => {
     );
   } catch {
     // Assertions must never expose inline bytes in Maven's captured output.
+    // アサーションの失敗内容が、Maven が取り込む出力にインラインのバイト列を晒してはならない。
+    // 【補足】そのため元の例外は捨て、失敗した段階名（stage）だけを含むエラーに置き換える。
     proxyFailure = new Error(
       `Deterministic model rejected the outgoing media request at ${stage}.`,
     );
@@ -207,12 +234,15 @@ const model = createServer(async (req, res) => {
       .end(JSON.stringify({ error: `media assertion failed at ${stage}` }));
   }
 });
+// 【補足】サーバーを 127.0.0.1 の空きポート（0 指定）で待ち受けさせ、そのベース URL を返す。
 async function listen(server: ReturnType<typeof createServer>) {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   assert(address && typeof address !== 'string');
   return `http://127.0.0.1:${address.port}`;
 }
+// 【補足】provider: Broker と話すテスト用ランタイムプロバイダー（broker-tool-v2-provider.ts）。プロキシ経由で接続する。
+// modelClient: 公式 openai SDK のクライアント。偽モデルサーバーに向け、自動リトライは無効（maxRetries: 0）。
 const provider = new BrokerManagedRuntimeProvider({
   baseUrl: await listen(proxy),
   token: 'hosted-tools-broker-token',
@@ -222,6 +252,8 @@ const modelClient = new OpenAI({
   baseURL: (await listen(model)) + '/v1',
   maxRetries: 0,
 });
+// 【補足】Java 側プローブに現在のフェーズの検証（または状態の問い合わせ・Broker 再起動）を依頼する。
+// 'worker-done' / 'dropped' は { done } を、'restart' は新しい brokerUrl を返す。
 async function evidence(sessionId: string, phase: string, fields: object = {}) {
   if (proxyFailure) throw proxyFailure;
   const response = await fetch(
@@ -240,9 +272,20 @@ const reports: Array<Record<string, unknown>> = [];
 const harnessDirectory = await mkdtemp(
   path.join(tmpdir(), PROVIDER_MEDIA_HARNESS_PREFIX),
 );
+// 【補足】Harness 側のカレントディレクトリを一時ディレクトリに移し、そこへおとりファイルを置く。
+// 相対パス解決が誤って Harness 側を指した場合に検出できるようにするため。
 const originalCwd = process.cwd();
 process.chdir(harnessDirectory);
 try {
+  // 【補足】ケースごとの手順:
+  // 1. ワークスペースに本物のフィクスチャ、`.replacement` と Harness 側おとりに別内容を書く。
+  // 2. ランタイムを取得し、manifest → fileHistory.bind → beginTurn で実行準備をする。
+  // 3. read_file を prepare（能力が逆の並行 prepare や、同一 ID で能力違いの再 prepare の拒否も確認）→ confirm → preflight →
+  //    prepareExecution。
+  // 4. execute（lost-start / lost-execute では応答喪失を再現）し、status で settled まで待つ。
+  // 5. 結果のハッシュが status・cancel の観測でも同一で、観測でワーカーの読み取りが増えないことを確認する。
+  // 6. メディアの種類・バイト列・画素を検証し、OpenAI 形式へ変換して偽モデルに 2 通り（split あり/なし）送る。
+  // 7. release を 2 回（冪等）行い、おとりが変わっていないことを確認してレポートに追加する。
   for (const session of config.sessions) {
     const name = session.fault;
     const fixture = await mediaFixture(name);
@@ -287,6 +330,8 @@ try {
       file_path: file,
       ...(name === 'pdf-render' || name === 'pdf-text' ? { pages: '1' } : {}),
     };
+    // 【補足】モデルの入力能力（inputModalities）。image-missing では能力情報そのものを渡さず、image-disabled では画像不可。
+    // pdf-render / pdf-text は PDF を直接扱えない設定にして、画像化またはテキスト抽出に回させる。
     const context: ManagedToolMediaContext | undefined =
       name === 'image-missing'
         ? undefined
@@ -297,6 +342,8 @@ try {
             },
           };
     // Concurrent preparations with opposite capabilities must keep separate snapshots.
+    // 逆の能力を指定した並行 prepare は、それぞれ別のスナップショットを保たなければならない。
+    // 【補足】Promise.all で 2 つの prepare を同時に走らせ、1 つ目の結果だけを分割代入で取り出している。
     const [prepared] = await Promise.all([
       client.prepare(identity, 'read_file', input, undefined, context),
       client.prepare(
@@ -320,6 +367,7 @@ try {
     assert.equal(Object.keys(reference).length, 7);
     expectedCallId = reference.callId;
     assert.equal('responseParts' in prepared, false);
+    // 【補足】同じ identity（同じ callId）で能力だけ変えた prepare は拒否される（参照の不変性）。
     await assert.rejects(() =>
       client.prepare(identity, 'read_file', input, undefined, {
         inputModalities: {
@@ -337,6 +385,9 @@ try {
       reference,
       executionCallId: reservation.executionCallId,
     });
+    // 【補足】lost-start: `:start` の応答をプロキシで落とす。execute は失敗するが、ワーカーでは実行が完了するのを待ち、
+    // その後ファイルを差し替える（復旧時に再実行されれば内容が変わってしまうことで検出できる）。
+    // lost-execute: Java 側プローブが execute の応答を落とす。失敗は許容し、落とされたことを確認する。
     dropStart = name === 'lost-start';
     let execution: ManagedToolExecutionResult | undefined;
     if (dropStart) {
@@ -359,6 +410,8 @@ try {
         );
       }
     }
+    // 【補足】ワーカーのファイル読み取り回数（Java 側の読み取りプローブが記録）。応答喪失ケースでは、復旧観測の前後で
+    // 読み取りが増えない（＝再実行していない）ことを確認するため、ここで退避しておく。
     const beforeRecoveryCounts =
       name === 'lost-start' || name === 'lost-execute'
         ? await readFile(
@@ -376,7 +429,9 @@ try {
         return false;
       }
     });
+    // 【補足】`??=` は「左辺が null/undefined のときだけ代入」。応答を失ったケースでは status から結果を補う。
     execution ??= status!.result!;
+    // 【補足】結果の同一性は JSON 文字列の SHA-256 とバイト長で比較する（中身をログに出さないため）。
     const resultHash = digest(JSON.stringify(execution));
     const resultBytes = Buffer.byteLength(JSON.stringify(execution));
     const assertResult = (observed: unknown, label: string) => {
@@ -424,6 +479,8 @@ try {
       execution.result && !('responseParts' in execution.result),
       'provider result must be nested ToolResult',
     );
+    // 【補足】結果の llmContent を、本番のスケジューラーと同じ convertToFunctionResponse() で functionResponse に変換し、
+    // その中のインラインデータ（inlineData）をメディアとして取り出す。
     const content = execution.result.llmContent;
     const responseParts = convertToFunctionResponse(
       'read_file',
@@ -444,6 +501,11 @@ try {
     );
     if (name === 'pdf-text')
       assert(JSON.stringify(content).includes('provider media text proof'));
+    // 【補足】メディアごとの検証と、偽モデルが期待する値（expectedMedia）の組み立て。
+    // - ネイティブ PDF: バイト列がフィクスチャと完全一致。
+    // - pdf-render: Poppler でページを画像化したもの（フィクスチャより大きい画像）。
+    // - 画像: 8x6。GIF はそのまま、それ以外は安全な概要画像として JPEG に再エンコードされる。
+    //   画素の色（青系）を見て、赤系のおとりではなくワークスペースの画像であることを確認する。
     expectedMedia = [];
     for (const part of media) {
       assert(part.data && part.mimeType, 'complete media part');
@@ -506,6 +568,8 @@ try {
         });
       }
     }
+    // 【補足】Gemini 形式（core 内部の共通表現）のリクエストを組み、OpenAI 形式に変換して偽モデルへ送る。
+    // splitToolMedia の true/false 両方で送るので、ケースあたりモデル呼び出しは 2 回になる。
     const modelRequest: GenerateContentParameters = {
       model: 'provider-media-fixture',
       contents: [
@@ -538,6 +602,8 @@ try {
       });
       assert.equal(completion.choices[0].message.content, 'MEDIA_ACCEPTED');
     }
+    // 【補足】OpenAI Responses API 形式への変換では PDF をネイティブに渡せないため、「Unsupported」の注記になり、
+    // PDF 本体を送ったと偽らないことを確認する。
     if (name === 'native-pdf') {
       const responses = JSON.stringify(
         convertGeminiContentsToResponsesInput(modelRequest),
@@ -580,6 +646,8 @@ try {
       `M4_PROVIDER_MEDIA ${name}: media=${media.length} dispatch=1 released=true`,
     );
   }
+  // 【補足】全ケース後に Embedded Broker を再起動させ、新しい URL に切り替える。再起動後も各実行の結果が
+  // MySQL から復元でき（inspectExecution の outcome が 'known'）、ハッシュ・長さが一致することを確認する。
   const restart = await evidence(config.sessions[0].sessionId, 'restart');
   assert(
     restart.brokerUrl && restart.brokerUrl !== brokerUrl,
@@ -593,6 +661,8 @@ try {
       executionCallId: report['executionCallId'] as string,
     });
     assert.equal(inspection.outcome, 'known');
+    // 【補足】同じ確認を `assert(...)` でも行うのは、TypeScript の型の絞り込み（narrowing）のため。
+    // assert.equal では型が絞られないが、assert(条件) なら以降 inspection.status にアクセスできる。
     assert(inspection.outcome === 'known');
     assert.equal(inspection.status.state, 'settled');
     assert.equal(
@@ -610,6 +680,7 @@ try {
       resultBytes: report['resultBytes'],
     });
   }
+  // 【補足】`:start` の応答を落としたのは lost-start の 1 回だけ、モデル呼び出しはケースあたり 2 回。
   assert.equal(startDrops, 1);
   assert.equal(modelRequests, reports.length * 2);
   if (proxyFailure) throw proxyFailure;

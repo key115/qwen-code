@@ -6,12 +6,20 @@
 
 import { expect, type Page } from '@playwright/test';
 
+// 【補足】このファイルの役割: モバイル幅の「空のウェルカム画面」でコンポーザー（入力欄）が
+// チャットペインの下端に固定され、ウェルカムヘッダー/フッターと重ならないことを検証する共通ヘルパー。
+// composer-layout-harness.tsx（?emptyMobileWelcome=true）を開いて使う。
+// web-shell.composer.mobile.spec.ts、web-shell.smoke.spec.ts、web-shell.workflow-mode.spec.ts から使われる。
+
+// 【補足】ハーネスが描画する要素のセレクター。`as const` で値をリテラル型として固定する。
+
 export const emptyMobileComposerSelectors = {
   composerSurface: '[data-web-shell-composer-surface]',
   welcomeFooter: '[data-e2e-mobile-welcome-footer]',
   welcomeHeader: '[data-e2e-mobile-welcome-header]',
 } as const;
 
+// 【補足】ブラウザ内で計測したレイアウト情報（座標は getBoundingClientRect の px 値）。
 export interface EmptyMobileComposerLayout {
   chatPaneBottom: number;
   chatViewIsPaneFlexItem: boolean;
@@ -35,6 +43,8 @@ export interface EmptyMobileWelcomeHarnessOptions {
   welcomeFooter?: boolean;
 }
 
+// 【補足】ハーネスを空ウェルカム表示で開く。welcomeFooter=false でウェルカムフッター無し、
+// customFooter=true でホスト独自フッター付きのバリエーションになる。
 export async function gotoEmptyMobileWelcomeHarness(
   page: Page,
   options: EmptyMobileWelcomeHarnessOptions = {},
@@ -46,6 +56,8 @@ export async function gotoEmptyMobileWelcomeHarness(
   await expect(page.locator('[data-web-shell-root]')).toBeVisible();
 }
 
+// 【補足】コンポーザーとウェルカムヘッダーが見えること、ウェルカムフッターが
+// 必須なら表示されている/不要なら存在しないことを確認する。
 export async function expectEmptyMobileWelcomeChromeVisible(
   page: Page,
   options: EmptyMobileComposerLayoutOptions = {},
@@ -68,6 +80,10 @@ export async function expectEmptyMobileWelcomeChromeVisible(
   }
 }
 
+// 【補足】チャットペイン要素上で evaluate（ブラウザ内実行）してレイアウトを計測する。
+// evaluate に渡す関数はブラウザ側で実行されるため外側の変数を参照できず、必要な値は
+// 第 2 引数（selectors 等）としてシリアライズして渡している。
+// フッターは「コンポーザーの祖先のうち最初に position が absolute/relative の要素」とみなす。
 export async function emptyMobileComposerLayout(
   page: Page,
   options: EmptyMobileComposerLayoutOptions = {},
@@ -145,6 +161,10 @@ export async function emptyMobileComposerLayout(
   );
 }
 
+// 【補足】計測結果に対するアサーション:
+//   - フッターが absolute 配置で、チャットペイン下端と 1px 以内で揃い、ペインを offsetParent とする
+//   - チャットビューは static 配置・z-index auto のフレックス子要素（重なり順の問題を起こさない）
+//   - ウェルカムフッター必須時は「ヘッダー下端 ≤ フッター上端」「フッター下端 ≤ コンポーザー上端」
 export function expectEmptyMobileComposerAnchored(
   layout: EmptyMobileComposerLayout,
   options: EmptyMobileComposerLayoutOptions = {},

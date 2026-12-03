@@ -12,7 +12,21 @@ import type {
   JavaAgentItem,
 } from './java-managed-agent-client';
 
+// 【補足】このファイルの役割: java-managed-agent-event-projector.ts の単体テスト。
+// projectJavaAgentEvent()（SSE で届く 1 イベントの変換）と projectJavaAgentItem()
+// （永続化済みトランスクリプトアイテムからのイベント再構成）が、Java サーバーの
+// ワイヤー形式を Web Shell 共通の ManagedAgentSessionEvent に正しく射影するかを検証する。
+// 中心となる不変条件は「ライブ（イベント逐次受信）とスナップショット（リロード後の再構成）で
+// 同じ画面表示になること」で、多くのテストが両経路を managedEventsToMessages()
+// （managed-session-messages.ts、イベント列→チャットメッセージ変換）に通して比較している。
+// managed-tool-result.java-fixture.json は Java 側の統合テストが書き出した実データで、
+// TypeScript と Java の契約がずれていないかを確認するために使う。
+
 describe('java managed agent event projector', () => {
+  // 【補足】テキストを持たず添付（resource / image）だけのユーザー入力について、
+  // アイテム側の attributes.inputAttachments から再構成した結果が、ライブの turn.accepted
+  // イベントの data.input から作った結果と完全一致し、ファイル名のデコード（%20→空白）や
+  // マルチバイト文字・base64 画像データが欠けないことを検証する。
   it('rebuilds attachment-only history from materialized and snapshot attributes without losing bytes', () => {
     const prompt = [
       {
@@ -66,6 +80,10 @@ describe('java managed agent event projector', () => {
       images: [{ data: 'aW1hZ2U=', mimeType: 'image/png' }],
     });
   });
+  // 【補足】it.each はパラメータ化テスト（JUnit の @ParameterizedTest 相当）。
+  // セッション単位の状態変化イベント 3 種が 'context_changed' に射影され、turnId が '' になること、
+  // そしてストリーミング中のアシスタント発話の間に挟まっても、メッセージを新規作成したり
+  // 確定（isStreaming を false に）したりしないことを検証する。
   it.each([
     'session.context.changed',
     'session.approval.changed',
@@ -103,8 +121,12 @@ describe('java managed agent event projector', () => {
       { role: 'assistant', content: 'hello world', isStreaming: true },
     ]);
   });
+  // 【補足】Java 側の実データ（fixture）を使い、ライブイベント経路とトランスクリプト経路の
+  // どちらからでも同じ 1 件のツール結果（tool_group）が復元されることを検証する。
+  // callId は `<turn_id>:<item_id>` 形式で組み立てられる。
   it('recovers the same tool from real Java publication, snapshot and event responses', () => {
     // Exported by ManagedArtifactApiIntegrationTest after publication/receipt and SQL projection.
+    // （この fixture は Java の ManagedArtifactApiIntegrationTest が、発行・受領と SQL 射影の後に書き出したもの）
     const live = javaFixture.events.flatMap((event) => {
       const projected = projectJavaAgentEvent(event as JavaAgentEvent);
       return projected ? [projected] : [];
@@ -132,6 +154,9 @@ describe('java managed agent event projector', () => {
     ).toEqual([3, 0]);
   });
 
+  // 【補足】キャンセルされたツール結果について、ライブの item.tool_result.updated と
+  // 確定済みスナップショットのアイテムから同じ表示が得られ、status は 'failed'・
+  // wasCancelled は true（UI ではキャンセルを失敗の一種として扱う）になることを検証する。
   it('renders the same canonical result from a live event and a settled snapshot', () => {
     const cancelled = { ...result, execution_status: 'cancelled' as const };
     const live = projectJavaAgentEvent({
@@ -189,6 +214,11 @@ describe('java managed agent event projector', () => {
   it('rebuilds a durable user message prompt from its input_text parts', () => {
     // The durable user branch was only asserted on {id, type}: its prompt
     // must be rebuilt from every input_text part, in order.
+    //
+    // 日本語
+    // 永続化されたユーザーメッセージの経路は、以前は {id, type} しか検証していなかった。
+    // プロンプトはすべての input_text パートから、順序どおりに再構成されなければならない。
+    // 【補足】output_text パートは無視される（ユーザー入力ではないため）。
     const projected = projectJavaAgentItem({
       itemId: 'user-1',
       sessionId: 's',
@@ -243,6 +273,8 @@ describe('java managed agent event projector', () => {
     );
   });
 
+  // 【補足】status 'pending'（承認待ちなど未実行）のツールアイテムが、リロード後も
+  // 'tool_requested'（要求済み・未開始）として再現されることを検証する。
   it('preserves pending tool state in a snapshot', () => {
     expect(
       projectJavaAgentItem({
@@ -266,6 +298,10 @@ describe('java managed agent event projector', () => {
     // The store canonicalizes any unknown status to in_progress but keeps
     // the raw value in attributes.status; an approval-gated tool must not
     // come back as already running after a reload.
+    //
+    // 日本語
+    // ストアは未知のステータスをすべて in_progress に正規化するが、生の値は attributes.status に残す。
+    // 承認待ちのツールが、リロード後に「すでに実行中」として戻ってきてはならない。
     expect(
       projectJavaAgentItem({
         itemId: 'item-1',
@@ -283,6 +319,7 @@ describe('java managed agent event projector', () => {
       })[0]?.type,
     ).toBe('tool_requested');
     // A genuinely running tool (no raw hint) still comes back as started.
+    // 本当に実行中のツール（生の値のヒントが無い）は、従来どおり started として戻る。
     expect(
       projectJavaAgentItem({
         itemId: 'item-2',
@@ -305,6 +342,12 @@ describe('java managed agent event projector', () => {
     // settleTurnItems rewrites item_status when the Turn ends without
     // touching attributes_json: a tool that was still pending at that
     // moment must replay by the canonical status, not its frozen hint.
+    //
+    // 日本語
+    // settleTurnItems はターン終了時に attributes_json には触れずに item_status を書き換える。
+    // そのとき pending のままだったツールは、凍結されたヒントではなく正規化済みステータスで再生されるべき。
+    // 【補足】つまり「正規ステータスが終端（completed 等）ならそれが優先、in_progress のときだけ
+    // attributes.status のヒントを見る」という優先順位を検証している。settleTurnItems は Java 側の処理。
     expect(
       projectJavaAgentItem({
         itemId: 'item-3',
@@ -326,6 +369,11 @@ describe('java managed agent event projector', () => {
   it('maps a stream.reconciled event to a stream_gap resynchronization', () => {
     // The Java side emits stream.reconciled on continuation retraction;
     // deleting this mapping once stayed invisible to every test.
+    //
+    // 日本語
+    // Java 側は継続（continuation）の取り消し時に stream.reconciled を送出する。
+    // 以前この対応付けを削除しても、どのテストも気付かなかった。
+    // 【補足】'stream_gap' を受けた UI 側はストリームの抜けとみなして再同期（トランスクリプトの取り直し）を行う。
     expect(
       projectJavaAgentEvent({
         sequence: 9,
@@ -347,6 +395,8 @@ describe('java managed agent event projector', () => {
     );
   });
 
+  // 【補足】Java のイベント名（turn.accepted, item.tool_call.updated）が内部名（accepted,
+  // tool_completed）に変換され、accepted では data.input が data.prompt にも複製されることを検証する。
   it('maps canonical events without exposing Java event names', () => {
     expect(
       projectJavaAgentEvent({
@@ -384,6 +434,8 @@ describe('java managed agent event projector', () => {
     ).toBe('tool_completed');
   });
 
+  // 【補足】承認（action）の更新はターンに属さない（turnId: null）。その場合でも捨てられず、
+  // turnId を '' にそろえた 'action_updated' として射影されることを検証する。
   it('maps an approval update, which carries no Turn', () => {
     expect(
       projectJavaAgentEvent({
@@ -406,6 +458,8 @@ describe('java managed agent event projector', () => {
     });
   });
 
+  // 【補足】失敗したツール呼び出しが 'tool_completed' + failed: true になり、Java 側の別名フィールド
+  // （callId / name）が内部名（toolCallId / toolName）に正規化されることを検証する。
   it('keeps failed tool status and identity in live events', () => {
     expect(
       projectJavaAgentEvent({
@@ -430,6 +484,8 @@ describe('java managed agent event projector', () => {
     );
   });
 
+  // 【補足】永続化済みのアシスタントメッセージのパートは、細切れの差分ではなく
+  // 全文を含む 1 件の assistant_delta として再構成される（id はパートの firstSequence）。
   it('projects a durable message part as one complete delta', () => {
     expect(
       projectJavaAgentItem({
@@ -464,6 +520,9 @@ describe('java managed agent event projector', () => {
   });
 });
 
+// 【補足】以下 2 つは describe の外に置かれたトップレベルのテスト。
+// 結果（result）を持たないまま中断されたツールについて、ライブ（tool_call 実行中 → turn.cancelled）と
+// リロード後（status: cancelled のアイテム）のどちらでも「failed + wasCancelled」と表示されることを検証する。
 it('reports cancellation consistently for live and restored result-less tools', () => {
   const live = [
     projectJavaAgentEvent({
@@ -516,6 +575,10 @@ it('reports cancellation consistently for live and restored result-less tools', 
   });
 });
 
+// 【補足】todo_write ツールが確定させた Todo スナップショット（attributes.todoSnapshot、JSON 文字列）が、
+// ライブイベントからもアイテム再生からも同じ内容で復元されることを検証する。
+// さらに sourceSequence が古い（4 < 5）更新が後から届いても、新しいスナップショットを上書きしない
+// （順序逆転への耐性）ことを確認している。getLatestSuccessfulTodos は utils/todos のヘルパー。
 it('restores a committed Todo snapshot from live events and materialized Items', () => {
   const todos = [{ id: 'a', content: 'first', status: 'pending' }];
   const attributes = {

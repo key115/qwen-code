@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 非対話経路（`qwen -p "..."` のヘッドレス実行、SDK、ACP、デーモンのスレッドセッション等）で
+// スラッシュコマンド（例: /compact, /my-skill）を解決・実行し、結果を「モデルに送るクエリ」か
+// 「そのまま出力するテキスト」か「未知コマンドとしてモデルへ回す」かに分類して返す。
+// 主な呼び出し元:
+//   - src/thread-manager/thread-session/turn/sessionSlashCommands.ts（handleSlashCommand を各ターンで呼ぶ）
+//   - src/sdkCommandCatalog.ts / src/thread-manager/thread-session/initialize/sessionInitFrame.ts（コマンド一覧の取得）
+//   - src/acp/acpSessionHost.ts（ACP クライアントへのコマンド一覧通知）
+// 対話モード（TUI）の同等処理は src/ui/hooks/slashCommandProcessor.ts にある（同名の handleSlashCommand だが別実装）。
 import type { PartListUnion } from '@google/genai';
 import { randomUUID } from 'node:crypto';
 import { parseSlashCommand } from './utils/commands.js';
@@ -58,6 +66,9 @@ import {
 // 形式だが解決できなかった。呼び出し元は元の入力を通常の
 // ターンとしてモデルに渡し、何が実行されなかったかをモデルだけに知らせる。
 // 入力を無言で捨てない。
+// 【補足】「判別可能な共用体（discriminated union）」は、共通の `type` フィールドの値で
+// どの形かを判別できるユニオン型。`switch (result.type)` で分岐すると、各 case 内で TypeScript が
+// 型を自動的に絞り込む（Java の sealed interface + パターンマッチに近い）。
 export type NonInteractiveSlashResult =
   | {
       type: 'query';
@@ -81,6 +92,12 @@ export type NonInteractiveSlashResult =
       availableCommandCount: number;
     };
 
+// 【補足】リモートのブリッジ経由（チャット連携など【推測】）でスラッシュコマンドを受け付けてよいか判定する。
+//   - null: 既知のコマンドではない（通常の入力として扱う）
+//   - { allow: true }: プロンプト型・ブリッジで安全な組み込みコマンド（clear, compact 等）・非組み込みコマンド
+//   - { allow: false, message }: 端末 UI を必要とするコマンド（local-jsx）や安全でない組み込みコマンド
+// 判定のためだけに CommandService を作るので、中断用の AbortSignal はダミー（new AbortController().signal）。
+// 【補足】現時点でこの関数を呼び出すコードはリポジトリ内に見当たらない（エクスポートのみ）。
 export async function getNonInteractiveBridgeSlashCommandDecision(
   rawQuery: string,
   config: Config,
@@ -139,6 +156,8 @@ export async function getNonInteractiveBridgeSlashCommandDecision(
 // 持たない場合だけ `undefined` を返す。
 // 例外：{FatalInputError}：非対話モードがコマンドの結果に
 // 対応していない場合。
+// 【注意: 実装との差異】上の JSDoc は handleSlashCommand（このファイル下部）の説明だが、
+// 関数から離れた位置に置かれている（エディターのホバー表示では handleSlashCommand に紐付かない）。
 
 /**
  * Creates a CommandService for the non-interactive path.
@@ -148,6 +167,8 @@ export async function getNonInteractiveBridgeSlashCommandDecision(
 // 非対話経路で使う CommandService を作る。
 // -p モードでも TUI と同じようにスキルのスラッシュコマンド（例：
 // /my-skill）を解決・前処理できるよう、SkillCommandLoader を含める。
+// 【補足】waitForCommandCatalogReady() でスキル・プラグイン等の読み込み完了を待ってから作るので、
+// 起動直後でもコマンド一覧が欠けない。待たずに作りたい場合は下の BestEffort 版を使う。
 export async function createNonInteractiveCommandService(
   config: Config,
   signal: AbortSignal,
@@ -156,6 +177,9 @@ export async function createNonInteractiveCommandService(
   return createBestEffortNonInteractiveCommandService(config, signal);
 }
 
+// 【補足】カタログ準備を待たずに、その時点で読み込めるコマンドだけで CommandService を作る版。
+// ローダーの並び順は CommandService の名前衝突解決（後勝ち・リネーム）に影響する（CommandService.ts 参照）。
+// 第 3 引数は組み込みプラグインが提供する追加コマンド。
 export async function createBestEffortNonInteractiveCommandService(
   config: Config,
   signal: AbortSignal,
@@ -173,6 +197,14 @@ export async function createBestEffortNonInteractiveCommandService(
   );
 }
 
+// 【補足】処理の流れ:
+//   1. '/' で始まらなければ undefined（通常のプロンプト）
+//   2. CommandService を作り、入力を parseSlashCommand() でコマンドと引数に分解する
+//   3. 実行可能なコマンドなら、そのコマンドが宣言した起動ゲート（requiredStartupGates）の準備完了を待ってから action() を呼ぶ
+//   4. action の結果の type に応じて NonInteractiveSlashResult に変換する
+//   5. コマンドが見つからなければ、編集距離 2 以内の候補を添えて unknown_command_fallback を返す
+// どの段階でも中断（AbortSignal）された場合は、例外にせず空の direct_output を返す。
+// commandInvocationId は 1 回のコマンド呼び出しを識別する UUID で、テレメトリやスキル起動の追跡に使う【推測】。
 export const handleSlashCommand = async (
   rawQuery: string,
   abortController: AbortController,
@@ -185,6 +217,7 @@ export const handleSlashCommand = async (
   }
   const commandInvocationId = randomUUID();
 
+  // 【補足】Awaited<ReturnType<typeof f>> は「関数 f の戻り値 Promise の中身の型」を取り出す型演算（ここでは CommandService）。
   let commandService: Awaited<
     ReturnType<typeof createNonInteractiveCommandService>
   >;
@@ -237,6 +270,8 @@ export const handleSlashCommand = async (
 
       const logger = new Logger(config?.getSessionId() || '', config?.storage);
 
+      // 【補足】コマンドの action() に渡す実行コンテキスト。非対話なので ui は
+      // createNonInteractiveUI() による非対話用の実装を使う。
       const commandContext: CommandContext = {
         abortSignal: abortController.signal,
         services: {
@@ -283,6 +318,8 @@ export const handleSlashCommand = async (
 
       switch (result.type) {
         case 'submit_prompt':
+          // 【補足】コマンドがプロンプトを生成した（例: カスタムコマンドやスキル）。
+          // pickQueryOverrides() で、コマンドが指定した allowedTools / model / effort を結果に引き継ぐ。
           return {
             type: 'query',
             content: result.content,
@@ -298,6 +335,8 @@ export const handleSlashCommand = async (
           // 別セッションで実行するスキルでは SkillCommandLoader が 'tool' を返す。
           // 非対話モードでは postSubmitPrompt をクエリとして返し、
           // 会話中にモデルが Skill ツールを呼び出せるようにする。
+          // 【注意: 実装との差異】現在の SkillCommandLoader は fork 型スキルで 'tool' ではなく
+          // 'local_command_result' を返す（下の case で処理される）。この case は他のコマンドが 'tool' を返す場合の受け皿。
           if (result.postSubmitPrompt) {
             return {
               type: 'query',
@@ -354,6 +393,9 @@ export const handleSlashCommand = async (
     };
   }
 
+  // 【補足】ここに来るのは、コマンドが見つからなかった場合。"/foo bar" のようなコマンド形式なら、
+  // モデルが呼び出せるコマンド（組み込み以外）の中から近い名前を提案候補として探す。
+  // 実在するルートパス（例: "/tmp"）などはトークンとして扱われず null になり、最後の return に進む。
   const unknownCommandName = extractSlashCommandToken(rawQuery);
   if (unknownCommandName) {
     const visibleCommands = commands.filter((command) => !command.hidden);

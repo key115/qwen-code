@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./workspace-memory.ts の mountWorkspaceMemoryRoutes() が登録する
+// `qwen serve` デーモンの HTTP ルート GET / POST /workspace/memory（QWEN.md / AGENTS.md などの
+// コンテキストファイル＝「メモリ」の取得と書き込み）を、supertest で実際に HTTP リクエストを送って検証する。
+// - 実ファイルは一時ディレクトリに作成し、グローバル設定ディレクトリ（~/.qwen）は Storage.getGlobalQwenDir を
+//   スパイして一時ディレクトリに差し替える（開発者の本物の ~/.qwen を汚さないため）。
+// - SSE ブリッジ（WorkspaceEventBridge）はイベントを配列に記録するだけのスタブで代用する。
+// - 主な観点: 読み込みの安全性（サイズ上限・UTF-8 検証・シンボリックリンクの範囲・読み込み中の変更検出）、
+//   書き込みの入力検証とエラー応答、memory_changed イベントの配信。
+
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -33,8 +42,13 @@ import {
 import type { BridgeEvent } from '@qwen-code/acp-bridge/eventBus';
 import { mountWorkspaceMemoryRoutes } from './workspace-memory.js';
 
+// 【補足】ブリッジに配信されたイベント（id と v はブリッジ側で付与されるので除外した型）。
+// Omit<T, K> は T から K のプロパティを除いた型を作る TypeScript のユーティリティ型。
 type RecordedEvent = Omit<BridgeEvent, 'id' | 'v'>;
 
+// 【補足】WorkspaceEventBridge のテスト用スタブ。publishWorkspaceEvent で受け取ったイベントを events に溜め、
+// knownClientIds は opts.knownIds（接続中とみなすクライアント ID）を返す。
+// 戻り値型の `A & { events: ... }` は交差型（intersection type）で、インターフェースに検査用フィールドを足している。
 function buildBridgeStub(
   opts: {
     knownIds?: Iterable<string>;
@@ -53,6 +67,12 @@ function buildBridgeStub(
   };
 }
 
+// 【補足】テスト対象のルートだけを載せた Express アプリを組み立てる。本番では server.ts が注入する依存を簡易実装で渡す:
+//   - mutate: 書き込み系ルートの認可ゲート。strictNoToken=true ならトークン未設定扱いで 401 token_required を返す。
+//   - parseClientId: X-Qwen-Client-Id ヘッダーの検証（不正なら 400 を返し null、無ければ undefined）。
+//   - safeBody: リクエスト本文から __proto__ / constructor / prototype を除いた安全なオブジェクトを作る
+//     （プロトタイプ汚染（prototype pollution）対策）。
+//   - collectStatus: 指定時は GET のファイル探索処理を差し替える（例外時の挙動のテスト用）。
 function buildApp(opts: {
   bridge: WorkspaceEventBridge;
   boundWorkspace: string;
@@ -102,6 +122,8 @@ function buildApp(opts: {
   return app;
 }
 
+// 【補足】core のグローバル状態であるメモリファイル名一覧（QWEN.md / AGENTS.md）を既定値に戻す。
+// 他のテストが setMemoryFilename で変更していても影響を受けないよう、各テストの前後で呼ぶ。
 function resetContextFilenames(): void {
   setMemoryFilename([DEFAULT_CONTEXT_FILENAME, AGENT_CONTEXT_FILENAME]);
 }
@@ -112,6 +134,8 @@ describe('workspace memory routes', () => {
   let globalDir: string;
   let getGlobalQwenDirSpy: MockInstance<typeof Storage.getGlobalQwenDir>;
 
+  // 【補足】各テストごとに新しい一時ディレクトリ（workspace と global）を作り、Storage.getGlobalQwenDir を
+  // vi.spyOn で差し替えて global を返させる。afterEach でスパイを元に戻し、一時ディレクトリを削除する。
   beforeEach(async () => {
     tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-serve-memory-'));
     workspace = path.join(tmp, 'workspace');
@@ -129,7 +153,9 @@ describe('workspace memory routes', () => {
     await fs.rm(tmp, { recursive: true, force: true });
   });
 
+  // 【補足】GET /workspace/memory: メモリファイルの一覧（パス・スコープ・バイト数）と、?content=true 時の本文取得。
   describe('GET /workspace/memory', () => {
+    // 【補足】ワークスペースにもグローバルにもメモリファイルが無いとき、initialized=false の空の状態を返すことを確認。
     it('returns idle status when no QWEN.md or AGENTS.md exists anywhere', async () => {
       const bridge = buildBridgeStub();
       const app = buildApp({ bridge, boundWorkspace: workspace });
@@ -146,6 +172,8 @@ describe('workspace memory routes', () => {
       });
     });
 
+    // 【補足】ワークスペースとグローバルの両方の QWEN.md を列挙し、件数・合計バイト数が正しいこと、
+    // content=true を指定しない限り本文（content）を含めないことを確認する。
     it('reports workspace and global QWEN.md files with byte counts', async () => {
       const wsFile = path.join(workspace, 'QWEN.md');
       const wsContent = 'workspace memory\n';
@@ -176,6 +204,7 @@ describe('workspace memory routes', () => {
       }
     });
 
+    // 【補足】?content=true でグローバルファイルの本文がワイヤ形式（kind / path / scope / bytes / content）で返ることを確認。
     it('returns the global file text with content=true', async () => {
       await fs.mkdir(globalDir, { recursive: true });
       const globalFile = path.join(globalDir, 'QWEN.md');
@@ -197,6 +226,7 @@ describe('workspace memory routes', () => {
       ]);
     });
 
+    // 【補足】1 MiB を超えるファイルは先頭 1 MiB だけを返し truncated=true を付けることを確認（応答サイズの上限）。
     it('marks content truncated past the 1 MB cap', async () => {
       const wsFile = path.join(workspace, 'QWEN.md');
       await fs.writeFile(wsFile, 'x'.repeat(1024 * 1024 + 5), 'utf8');
@@ -214,6 +244,7 @@ describe('workspace memory routes', () => {
       expect(file.content).toHaveLength(1024 * 1024);
     });
 
+    // 【補足】境界値: ちょうど 1 MiB のファイルは切り詰めずに全文を返し、truncated を付けないことを確認。
     it('returns complete BOM-free UTF-8 content at the 1 MB cap', async () => {
       const wsFile = path.join(workspace, 'QWEN.md');
       const content = 'a'.repeat(1024 * 1024);
@@ -237,6 +268,10 @@ describe('workspace memory routes', () => {
       ]);
     });
 
+    // 【補足】QWEN.md がルート（ワークスペースまたはグローバルディレクトリ）の外を指すシンボリックリンクの場合、
+    // メタデータ（パス・バイト数）は返すが本文は返さず、errors 配列にエラーを積むことを確認する。
+    // ルート外の任意ファイルをメモリ経由で読み出させない（パストラバーサル対策）ため。
+    // `as const` は配列をリテラル型の読み取り専用タプルにし、scope を 'workspace' | 'global' 型として扱わせる。
     it.each(['workspace', 'global'] as const)(
       'refuses content outside the %s root while retaining metadata',
       async (scope) => {
@@ -268,6 +303,7 @@ describe('workspace memory routes', () => {
       },
     );
 
+    // 【補足】逆に、リンク先がルート内に留まるシンボリックリンクなら通常どおり本文を返し、errors が無いことを確認。
     it.each(['workspace', 'global'] as const)(
       'reads a symlink whose target stays within the %s root',
       async (scope) => {
@@ -298,6 +334,9 @@ describe('workspace memory routes', () => {
       },
     );
 
+    // 【補足】8 MiB のファイルでも、fs.readFile で全体を読まず、上限 + 1 バイト（切り詰め判定用）だけを
+    // ファイルハンドルから読むことを確認する。handle.read を 1 回 64 KiB までしか読まないようにモックし、
+    // 「短い読み込み（short read）」が起きても繰り返し読んで上限分を満たす実装であることも検証している。
     it('bounds large-file reads and completes short descriptor reads', async () => {
       const cap = 1024 * 1024;
       const wsFile = path.join(workspace, 'QWEN.md');
@@ -349,6 +388,8 @@ describe('workspace memory routes', () => {
       }
     });
 
+    // 【補足】1 MiB の上限位置がマルチバイト文字（「中」は UTF-8 で 3 バイト）の途中にかかる場合、
+    // 壊れた文字を含めず、完全な文字だけの先頭部分を返すことを確認する。
     it('returns a complete UTF-8 prefix when the cap splits a character', async () => {
       const prefix = 'x'.repeat(1024 * 1024 - 1);
       const wsFile = path.join(workspace, 'QWEN.md');
@@ -366,12 +407,18 @@ describe('workspace memory routes', () => {
       });
     });
 
+    // 【補足】UTF-16（BOM 付き）など UTF-8 として不正なファイルは本文を省略し truncated=true とすることを確認する。
     it('omits content for a memory file that is not valid UTF-8', async () => {
       await fs.mkdir(globalDir, { recursive: true });
       const globalFile = path.join(globalDir, 'QWEN.md');
       // What PowerShell `>` redirection writes. Serving it as lossy text
       // would still look complete to the panel, whose `mode=replace` save
       // then rewrites the real bytes with no backup.
+      //
+      // 日本語
+      // これは PowerShell の `>` リダイレクトが書き出す形式（UTF-16LE + BOM）。これを情報が欠落した（lossy）
+      // テキストとして返すと、パネル側には完全な内容に見えてしまい、`mode=replace` で保存した際に
+      // 実際のバイト列をバックアップなしで上書きしてしまう。
       await fs.writeFile(
         globalFile,
         Buffer.concat([
@@ -391,6 +438,10 @@ describe('workspace memory routes', () => {
       expect(file).not.toHaveProperty('content');
     });
 
+    // 【補足】UTF-8 BOM・UTF-16 BOM・不正な UTF-8 の 3 種類 × 小さいファイル（32 バイト）と上限ちょうど（1 MiB）の
+    // 計 6 ケースで、本文を返さず truncated=true（クライアントに読み取り専用として扱わせる）とし、
+    // かつ GET によってファイルが一切変更されないことを確認する。
+    // flatMap で組み合わせ（直積）を作り、テスト名の $encoding / $bytes はオブジェクトのプロパティで置換される。
     it.each(
       [
         { encoding: 'UTF-8 BOM', prefix: [0xef, 0xbb, 0xbf] },
@@ -431,6 +482,12 @@ describe('workspace memory routes', () => {
       // Memory writes are truncate-then-write; a read landing inside that
       // window captures a prefix. The entry must not report that prefix
       // as the file's full text.
+      //
+      // 日本語
+      // メモリの書き込みは「切り詰めてから書く（truncate-then-write）」ため、その隙間に読み込みが入ると
+      // ファイルの先頭部分しか取得できない。その先頭部分をファイル全文として報告してはならない。
+      // 【補足】fs.open をスパイし、stat の後・open の直前にファイルを 40 バイトへ切り詰めて「破れた読み込み
+      // （torn read）」を再現する。結果は truncated=true かつ content なしになるべき。
       const wsFile = path.join(workspace, 'QWEN.md');
       await fs.writeFile(wsFile, 'x'.repeat(100), 'utf8');
       const resolved = await fs.realpath(wsFile);
@@ -459,6 +516,8 @@ describe('workspace memory routes', () => {
       }
     });
 
+    // 【補足】読み込み中に同じサイズの別内容へ書き換えられた（mtime も変化）場合も、サイズだけでは検出できないため
+    // 読み込み前後の stat 比較などで検出し、完全な本文として返さない（truncated=true・content なし）ことを確認する。
     it('does not certify a same-size rewrite during the read as complete', async () => {
       const wsFile = path.join(workspace, 'QWEN.md');
       await fs.writeFile(wsFile, 'x'.repeat(100));
@@ -491,7 +550,10 @@ describe('workspace memory routes', () => {
     });
   });
 
+  // 【補足】POST /workspace/memory: scope（workspace / global）と mode（append / replace）を指定した書き込み。
   describe('POST /workspace/memory', () => {
+    // 【補足】append でワークスペースの QWEN.md に追記され、SSE 用の memory_changed イベントが 1 件、
+    // scope / mode / filePath 付きで配信されることを確認する。
     it('appends to workspace QWEN.md and emits memory_changed', async () => {
       const bridge = buildBridgeStub();
       const app = buildApp({ bridge, boundWorkspace: workspace });
@@ -519,6 +581,7 @@ describe('workspace memory routes', () => {
       expect(data['filePath']).toBe(path.join(workspace, 'QWEN.md'));
     });
 
+    // 【補足】mode=replace では既存内容が完全に置き換わることを確認。
     it('replaces workspace QWEN.md when mode=replace', async () => {
       const bridge = buildBridgeStub();
       const app = buildApp({ bridge, boundWorkspace: workspace });
@@ -534,6 +597,7 @@ describe('workspace memory routes', () => {
       expect(written).toBe('new\n');
     });
 
+    // 【補足】scope=global ではグローバル設定ディレクトリ（テストでは差し替えた globalDir）の QWEN.md に書くことを確認。
     it('writes to the global ~/.qwen directory when scope=global', async () => {
       const bridge = buildBridgeStub();
       const app = buildApp({ bridge, boundWorkspace: workspace });
@@ -550,6 +614,8 @@ describe('workspace memory routes', () => {
       expect(written).toContain('- global note');
     });
 
+    // 【補足】以下 4 件は入力検証: 未知の scope / 未知の mode / 文字列でない content / 1 MiB 超の content を
+    // それぞれ専用のエラーコード付き 400 で拒否することを確認する。
     it('rejects 400 invalid_scope on unknown scope value', async () => {
       const bridge = buildBridgeStub();
       const app = buildApp({ bridge, boundWorkspace: workspace });
@@ -591,6 +657,8 @@ describe('workspace memory routes', () => {
       expect(res.body.code).toBe('content_too_large');
     });
 
+    // 【補足】注入された認可ゲート（mutate）がトークン未設定で「安全側に閉じる（fail closed）」場合、
+    // ルートが 401 token_required を返し書き込みを行わないことを確認する。
     it('returns token_required when the injected strict gate fails closed', async () => {
       const bridge = buildBridgeStub();
       const app = buildApp({
@@ -605,6 +673,8 @@ describe('workspace memory routes', () => {
       expect(res.body.code).toBe('token_required');
     });
 
+    // 【補足】X-Qwen-Client-Id が形式上は正しくても、ブリッジに接続中として登録されていない ID なら 400 で拒否する。
+    // 他クライアントになりすまして originatorClientId を偽装されないようにするため。
     it('rejects 400 invalid_client_id when X-Qwen-Client-Id is unknown', async () => {
       const bridge = buildBridgeStub({ knownIds: ['client_known'] });
       const app = buildApp({ bridge, boundWorkspace: workspace });
@@ -616,6 +686,7 @@ describe('workspace memory routes', () => {
       expect(res.body.code).toBe('invalid_client_id');
     });
 
+    // 【補足】空白のみの append は実質的な変更なし（changed=false）として扱い、イベントを配信しないことを確認。
     it('suppresses memory_changed event when append content is whitespace only', async () => {
       const bridge = buildBridgeStub();
       const app = buildApp({ bridge, boundWorkspace: workspace });
@@ -628,14 +699,24 @@ describe('workspace memory routes', () => {
       expect(events).toHaveLength(0);
     });
 
+    // 【補足】既存ファイルが 16 MiB の上限を超えている場合、追記を 413 で拒否し、bytes / limit を返すことを確認する。
     it('returns 413 memory_file_too_large when existing QWEN.md exceeds the 16 MB cap', async () => {
       // Write a 17 MB existing QWEN.md, then attempt append. The
       // helper's pre-read `fs.stat` must refuse with the typed
       // error → the route maps it to 413.
+      //
+      // 日本語
+      // 既存の QWEN.md を 17 MB で作成してから追記を試みる。ヘルパー（core の writeWorkspaceContextFile）が
+      // 読み込み前の `fs.stat` で専用の型付きエラー（WorkspaceMemoryFileTooLargeError）を投げて拒否し、
+      // ルートがそれを 413 に変換しなければならない。
       const filePath = path.join(workspace, 'QWEN.md');
       // 17 MB of `x` characters. Bypass the helper's mutex / cap by
       // writing directly via fs (simulating an externally-grown file
       // outside the daemon's control).
+      //
+      // 日本語
+      // `x` を 17 MB 分。ヘルパーの排他制御（mutex）やサイズ上限を迂回するため fs で直接書き込む
+      // （デーモンの管理外で外部から肥大化したファイルを模擬する）。
       const big = 'x'.repeat(17 * 1024 * 1024);
       await fs.writeFile(filePath, big, 'utf8');
 
@@ -652,27 +733,45 @@ describe('workspace memory routes', () => {
       expect(res.body.bytes).toBe(17 * 1024 * 1024);
       expect(res.body.limit).toBe(16 * 1024 * 1024);
       // Default response: no filePath, no path-embedding error message.
+      // 既定の応答: filePath を含めず、パスを埋め込んだエラーメッセージも返さない（ローカルパスの漏えい防止）。
       expect(res.body.filePath).toBeUndefined();
       expect(res.body.error).not.toContain(filePath);
     });
 
+    // 【補足】書き込み失敗時（500 file_error）の応答に、既定ではエラー詳細やファイルパスを含めず、
+    // QWEN_SERVE_DEBUG=1 のときだけ errorMessage を含めることを確認する（情報漏えい防止とデバッグ性の両立）。
     // Where permission bits do not bind (Windows ignores them; root
     // holding CAP_DAC_OVERRIDE bypasses them) the directory stays
     // writable, the POST succeeds with 200, and the EACCES path this test
     // exercises is unreachable. The route logic itself is
     // platform-agnostic; the Ubuntu + macOS runs cover it.
+    //
+    // 日本語
+    // パーミッションビットが効かない環境（Windows は無視する。CAP_DAC_OVERRIDE を持つ root はそれを迂回する）では
+    // ディレクトリが書き込み可能なままになり、POST は 200 で成功してしまうため、このテストが通す EACCES の経路には
+    // 到達できない。ルートの処理自体はプラットフォーム非依存であり、Ubuntu と macOS での実行で検証される。
+    // 【補足】it.skipIf(条件) は条件が true のときテストをスキップする vitest の API。
     it.skipIf(!arePermissionBitsEnforced())(
       'omits errorMessage + filePath in 500/413 responses unless QWEN_SERVE_DEBUG is on',
       async () => {
         // Default: production response carries no `errorMessage` or
         // `filePath` fields — operators read the daemon stderr log
         // for the path. Setting QWEN_SERVE_DEBUG=1 enables both.
+        //
+        // 日本語
+        // 既定（本番）の応答には `errorMessage` も `filePath` も含めない。運用者はパスをデーモンの
+        // 標準エラー（stderr）ログで確認する。QWEN_SERVE_DEBUG=1 を設定すると両方が含まれる。
         const bridge = buildBridgeStub();
         const app = buildApp({ bridge, boundWorkspace: workspace });
 
         // Force a 500 by making the workspace QWEN.md unwritable. We
         // chmod the WORKSPACE directory (not the file) so `mkdir` and
         // `writeFile` will fail with EACCES.
+        //
+        // 日本語
+        // ワークスペースの QWEN.md を書き込み不可にして 500 を強制する。ファイルではなくワークスペースの
+        // ディレクトリを chmod するので、`mkdir` と `writeFile` が EACCES（権限エラー）で失敗する。
+        // 【補足】finally で元のモードと環境変数を必ず復元し、後続テストや一時ディレクトリ削除に影響させない。
         const before = await fs.stat(workspace);
         await fs.chmod(workspace, 0o555);
         const prevDebug = process.env['QWEN_SERVE_DEBUG'];
@@ -688,11 +787,13 @@ describe('workspace memory routes', () => {
           expect(res.body.scope).toBe('workspace');
           expect(res.body.mode).toBe('append');
           // Default response: no errorMessage, no filePath.
+          // 既定の応答: errorMessage も filePath も含まない。
           expect(res.body.errorMessage).toBeUndefined();
           expect(res.body.filePath).toBeUndefined();
 
           // Toggle debug back on; the same payload now carries the
           // detail.
+          // デバッグを有効に切り替えると、同じリクエストの応答に詳細が含まれるようになる。
           process.env['QWEN_SERVE_DEBUG'] = '1';
           const debugRes = await request(app).post('/workspace/memory').send({
             scope: 'workspace',
@@ -709,6 +810,8 @@ describe('workspace memory routes', () => {
       },
     );
 
+    // 【補足】GET のファイル探索（collectStatus）が予期せぬ例外を投げた場合、500 memory_discovery_failed に
+    // 変換して返す（Express のデフォルトエラーハンドラーにスタックトレースを出させない）ことを確認する。
     it('returns 500 memory_discovery_failed when GET helper throws unexpectedly', async () => {
       const bridge = buildBridgeStub();
       const app = buildApp({
@@ -723,6 +826,8 @@ describe('workspace memory routes', () => {
       expect(res.body.code).toBe('memory_discovery_failed');
     });
 
+    // 【補足】既知のクライアント ID を付けて書き込むと、memory_changed イベントに originatorClientId が付与されることを確認。
+    // 送信元クライアントは自分が起こした変更の通知を識別して二重反映を避けられる。
     it('stamps originatorClientId on the memory_changed event for known clients', async () => {
       const bridge = buildBridgeStub({ knownIds: ['client_a'] });
       const app = buildApp({ bridge, boundWorkspace: workspace });
@@ -737,6 +842,8 @@ describe('workspace memory routes', () => {
 
     // Reference InvalidClientIdError in case future refactors rename
     // it — keeps the import non-tree-shakeable surface a real symbol.
+    // 日本語: 将来のリファクタリングで InvalidClientIdError が改名された場合に備えて参照しておく。
+    // import が実在するシンボルを指し続け、未使用として除去（tree-shake）されないようにするため。
     it('exposes InvalidClientIdError from the bridge module', () => {
       expect(typeof InvalidClientIdError).toBe('function');
     });

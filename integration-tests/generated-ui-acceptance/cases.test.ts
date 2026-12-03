@@ -21,6 +21,15 @@ import {
   type RecordedRequest,
 } from './harness.js';
 
+// 【補足】このファイルの役割: cases.ts の各ランナー（runActivityForm / runBillSplitter / runChecklist /
+// runComparator）自体が正しく合否を判定するか（評価器の分類）を検証するテスト。本物のデーモンやモデルは使わず、
+// Chromium 上に「わざと欠陥を仕込んだ」手書きの HTML ビューを置き、AcceptanceEnv をフェイク
+// （as unknown as AcceptanceEnv で必要なメンバーだけを持つオブジェクト）で差し替える。
+// モードごとに「このチェックは pass / fail / not-applicable になるべき」を固定し、評価器が欠陥を
+// 見逃さない・正常なものを誤って落とさないことを確かめる。
+// 注意: 各 HTML の <script> 内にある `//` コメントはテンプレートリテラル（文字列）の一部なので訳を付けていない。
+
+// 【補足】harness.ts が import する CLI デーモン起動用モジュールをモックし、テストでは実際のデーモンを起動しない。
 vi.mock('../cli/_daemon-harness.js', () => ({
   DEFAULT_CLI_BIN: 'unused',
   spawnDaemon: vi.fn(),
@@ -28,6 +37,9 @@ vi.mock('../cli/_daemon-harness.js', () => ({
 
 // These test evaluator classification with real DOM and controlled host data.
 // Like replay, they need Chromium and are opt-in.
+// これらは本物の DOM と制御されたホストデータを使って、評価器の分類を検証する。
+// replay と同様に Chromium が必要なので、明示的に有効化した場合（QWEN_GENERATED_UI_ACCEPTANCE=1）だけ実行する。
+// 【補足】describe.runIf(cond) は cond が true のときだけ describe 内のテストを実行する vitest の機能。
 describe.runIf(process.env['QWEN_GENERATED_UI_ACCEPTANCE'] === '1')(
   'acceptance evaluator classification',
   () => {
@@ -39,6 +51,8 @@ describe.runIf(process.env['QWEN_GENERATED_UI_ACCEPTANCE'] === '1')(
       await browser?.close();
     });
 
+    // 【補足】ページに name="view" の iframe を追加し、html を流し込んでそのフレームを返す。toolCallId を
+    // 渡すと、Web Shell のトランスクリプト行を模した data-transcript-tool-call-id 付きの div で包む。
     async function newView(page: Page, html: string, toolCallId?: string) {
       const before = page.frames().length;
       await page.evaluate((id) => {
@@ -58,6 +72,10 @@ describe.runIf(process.env['QWEN_GENERATED_UI_ACCEPTANCE'] === '1')(
       return frame;
     }
 
+    // 【補足】イベント申込フォームの評価: 送信回数（submissions）、複数送信を 1 リクエストにまとめるか（batched）、
+    // 余分なユーザーターンの有無、モデルの返答内容を変えて、one-submission と answer-uses-values の判定を検証する。
+    // 参加人数が 12 以外（8, 112, -12, 12.5）や、日付・予算・メモが違う返答は answer-uses-values が fail になるべき。
+    // `it.each<{...}>([...])` はケースの型を明示したテーブル駆動テストで、`$submissions` 等はテスト名への埋め込み。
     const formDetails =
       ' Date: 2026-12-05. Budget: CNY 180 per person. Notes: two vegetarians.';
     it.each<{
@@ -113,6 +131,7 @@ describe.runIf(process.env['QWEN_GENERATED_UI_ACCEPTANCE'] === '1')(
       }) => {
         const page = await browser.newPage();
         try {
+          // 【補足】ランナー内の固定待ち（waitForTimeout）を即時解決にしてテストを速くする。
           vi.spyOn(page, 'waitForTimeout').mockResolvedValue();
           await page.setContent(
             '<button id="continue-analysis">Continue</button>' +
@@ -146,6 +165,8 @@ describe.runIf(process.env['QWEN_GENERATED_UI_ACCEPTANCE'] === '1')(
           });
           const requests = [request([initial])];
           let didSubmit = false;
+          // 【補足】exposeFunction でブラウザ側から呼べる Node 側の関数を登録し、送信ボタンのクリックで
+          // 「モデルへのリクエストが記録された」状態を作る（ホストの送信処理の代役）。
           await page.exposeFunction('submitForm', () => {
             didSubmit = true;
             const messages = [initial];
@@ -161,6 +182,9 @@ describe.runIf(process.env['QWEN_GENERATED_UI_ACCEPTANCE'] === '1')(
               });
             }
             // A retry or tool continuation repeats the existing user turn.
+            // 再試行やツール実行の継続では、既存のユーザーターンが繰り返し送られる。
+            // 【補足】そのため最後にもう 1 件、同じメッセージ列のリクエストを積み、ユーザーターン数で数える
+            // 評価器がこれを新たな送信と誤認しないことを確かめる。
             requests.push(request(messages));
           });
           await page.evaluate(() => {
@@ -204,6 +228,10 @@ describe.runIf(process.env['QWEN_GENERATED_UI_ACCEPTANCE'] === '1')(
       },
     );
 
+    // 【補足】割り勘の評価: 'control'（正常）に加え、負担額の並びが逆（reversed）、チャートの ID が再生成される、
+    // canvas/CSS で描くチャート、チャートが変わらない・空、リセットで値やチャートが戻らない（stale-*）、
+    // コピー内容の欠落・ラベル逆順（copy-*）などの欠陥を仕込み、各チェックの期待される判定を検証する。
+    // 例えば ID の再生成は「チャートが変わった」とみなしてはならず、stale-* は reset を fail にしなければならない。
     it.each([
       'control',
       'reversed',
@@ -230,6 +258,8 @@ describe.runIf(process.env['QWEN_GENERATED_UI_ACCEPTANCE'] === '1')(
         const page = await browser.newPage();
         try {
           vi.spyOn(page, 'waitForTimeout').mockResolvedValue();
+          // 【補足】ヘッドレスのブラウザではクリップボードの権限が無いため、navigator.clipboard をメモリ上の
+          // 偽物に差し替える。
           await page.evaluate(() => {
             let copied = '';
             Object.defineProperty(navigator, 'clipboard', {
@@ -346,6 +376,8 @@ describe.runIf(process.env['QWEN_GENERATED_UI_ACCEPTANCE'] === '1')(
             mainRequests: () => [],
           } as unknown as AcceptanceEnv;
 
+          // 【補足】observedScenario はビュー側がシナリオ入力時の負担額を記録したもの。ビューの計算自体が
+          // 期待どおりであることを確かめてから、評価器の判定を検証する。
           const results = await runBillSplitter(env, 'bill');
           const shares = await view.evaluate(
             () =>
@@ -411,6 +443,10 @@ describe.runIf(process.env['QWEN_GENERATED_UI_ACCEPTANCE'] === '1')(
       },
     );
 
+    // 【補足】チェックリストの評価: localStorage に保存する手書きのチェックリストビューと、Web Shell を模した
+    // ホストページ（トークン認証、保存状態バー [role="status"]、状態取得リクエスト）を context.route() で配信する。
+    // モードで「完了項目が末尾に移動」「進捗や undo 履歴が保存されない」「保存表示が出ない・遅れる・偽り」
+    // 「再表示で履歴が消える」「分岐先と状態を共有してしまう」などの欠陥を仕込み、各チェックの判定を検証する。
     it.each([
       'control',
       'completed-last',
@@ -545,6 +581,9 @@ describe.runIf(process.env['QWEN_GENERATED_UI_ACCEPTANCE'] === '1')(
               };
               render();
             </script>`;
+          // 【補足】架空のオリジン http://acceptance.test へのリクエストをすべて横取りして応答する。
+          // /view はチェックリストのビュー、それ以外はホストページ。ホストページは URL ハッシュのトークンを
+          // sessionStorage に移してハッシュを消し、正しいトークンのときだけカードを表示する。
           await context.route('http://acceptance.test/**', async (route) => {
             const url = new URL(route.request().url());
             if (url.pathname.endsWith('/generated-ui/state/fixture-card')) {
@@ -570,6 +609,8 @@ describe.runIf(process.env['QWEN_GENERATED_UI_ACCEPTANCE'] === '1')(
           });
           let starts = 0;
           let checkedBeforeReload: boolean | undefined;
+          // 【補足】新しいタブを開くたびに goto をラップし、開き直したタブでもトークン認証が通り、
+          // URL からトークン（ハッシュ）が消えていることを併せて検証する。
           const newPage = context.newPage.bind(context);
           vi.spyOn(context, 'newPage').mockImplementation(async () => {
             const reopened = await newPage();
@@ -588,6 +629,7 @@ describe.runIf(process.env['QWEN_GENERATED_UI_ACCEPTANCE'] === '1')(
             );
             return reopened;
           });
+          // 【補足】最初の再読み込みの直前に、チェック済み項目がちょうど 1 つあること（前提状態）を記録しておく。
           const reload = page.reload.bind(page);
           vi.spyOn(page, 'reload').mockImplementation(async (options) => {
             if (checkedBeforeReload === undefined) {
@@ -598,6 +640,8 @@ describe.runIf(process.env['QWEN_GENERATED_UI_ACCEPTANCE'] === '1')(
             }
             return reload(options);
           });
+          // 【補足】デーモンの branchSession() の代役。新しいセッション ID を払い出し、元セッションの保存内容を
+          // 分岐先のキーへコピーする（分岐時に状態を引き継ぐ挙動の再現）。
           const branchSession = vi.fn(async (source: string) => {
             const sessionId = String(++starts);
             await page.evaluate(
@@ -630,6 +674,7 @@ describe.runIf(process.env['QWEN_GENERATED_UI_ACCEPTANCE'] === '1')(
             mode === 'hidden-empty' ? 'fail' : 'pass',
           );
           // The same ids in every mode: unreached checks are not-applicable.
+          // どのモードでも ID の集合は同じ。到達しなかったチェックは not-applicable になる。
           expect(results.map((check) => check.id).sort()).toEqual(
             [
               'add',
@@ -645,6 +690,7 @@ describe.runIf(process.env['QWEN_GENERATED_UI_ACCEPTANCE'] === '1')(
             ].map((id) => `checklist.${id}`),
           );
           // The reopened tab stays open while it is read, then is closed.
+          // 開き直したタブは読み取りの間は開いたままで、その後に閉じられる。
           expect(context.pages()).toEqual([page]);
           if (mode === 'inert-add') {
             expect(status('add')).toBe('fail');
@@ -657,6 +703,7 @@ describe.runIf(process.env['QWEN_GENERATED_UI_ACCEPTANCE'] === '1')(
               expect(status(id)).toBe('not-applicable');
             }
             // Nothing persisted and the host showed no outcome.
+            // 何も永続化されず、ホストも結果を表示しなかった。
             expect(status('save-acknowledged')).toBe('not-applicable');
             return;
           }
@@ -716,6 +763,14 @@ describe.runIf(process.env['QWEN_GENERATED_UI_ACCEPTANCE'] === '1')(
       },
     );
 
+    // 【補足】料金比較の評価: フォローアップ時のカードの扱い（mode）を変える。
+    // - revision: 旧カードの iframe を外し、新カードへの参照（data-generated-ui-replaced-by）を残す（正しい形）
+    // - in-place: 同じカードの ID を書き換える / live-old-card: 旧カードの iframe を残す /
+    //   new-card: 旧カードを残したまま新カードを追加 / replace-card: 旧カードを削除 /
+    //   parked-reset: リセット時に、隠しておいた古いカードを再表示する
+    // さらに resetFault（リセットで billing / plan / 金額が戻らない）、initialPlan（初期選択）、exportMode
+    // （CSV の誤り、ボタンが動き続ける等）を組み合わせ、extends-existing-card・exports-current-csv・
+    // reset-via-follow-up などの判定を検証する。
     it.each<{
       mode: string;
       resetFault: string;
@@ -835,6 +890,8 @@ describe.runIf(process.env['QWEN_GENERATED_UI_ACCEPTANCE'] === '1')(
                 row.setAttribute('hidden', '');
               });
           }
+          // 【補足】send() はフォローアップ送信の代役。mode に応じてトランスクリプトの DOM を書き換え、
+          // 新しいツール呼び出しを記録したうえで、新しいビューにサポート追加（またはリセット）後の値を設定する。
           const env = {
             page,
             cardTimeoutMs: 100,
@@ -857,6 +914,8 @@ describe.runIf(process.env['QWEN_GENERATED_UI_ACCEPTANCE'] === '1')(
                 view = parked;
                 // A transcript snapshot can contain an old call that was not
                 // present in previous recorded requests.
+                // トランスクリプトのスナップショットには、それまでに記録されたリクエストに含まれていなかった
+                // 古い呼び出しが含まれていることがある。
                 messages.push(toolCall('call-parked'));
                 recordRequest(prompt);
                 return;
@@ -992,6 +1051,9 @@ describe.runIf(process.env['QWEN_GENERATED_UI_ACCEPTANCE'] === '1')(
       },
     );
 
+    // 【補足】前提が崩れた場合（#seats が無い、フォローアップでカードが出ない）でも、料金比較の 6 つの
+    // チェックがすべて報告され、到達できないものは not-applicable になること、カードが無いときに古いカードで
+    // エクスポートを試みない（waitForEvent が呼ばれない）ことを検証する。
     it.each(['no-seats', 'no-follow-up-card'] as const)(
       'reports every comparator check when %s',
       async (fault) => {
@@ -1046,6 +1108,7 @@ describe.runIf(process.env['QWEN_GENERATED_UI_ACCEPTANCE'] === '1')(
           if (fault === 'no-follow-up-card') {
             // Nothing to measure after the follow-up, and the export is not
             // measured on the earlier card instead.
+            // フォローアップ後に測るものは何も無く、エクスポートを代わりに前のカードで測ることもしない。
             expect(statuses).toMatchObject({
               'comparator.keeps-choices': 'not-applicable',
               'comparator.extends-existing-card': 'not-applicable',

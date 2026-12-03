@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: dream-operations.ts の applyDreamOperations() を一時ディレクトリ上の実ファイルで検証するテスト。
+// 「ドリーム」（自動メモリの定期整理）でエージェントが書いた操作マニフェスト（.dream-operations.json）に従い、
+// 旧メモリファイルを削除する処理が、不正・危険な操作では一切削除せずに中止すること（全か無か）を重点的に確認する。
+// - 呼び出し元は packages/core/src/memory/dream.ts と user-dream.ts。
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -13,6 +17,8 @@ import {
   DREAM_OPERATIONS_FILENAME,
 } from './dream-operations.js';
 
+// 【補足】大文字小文字を区別しないファイルシステム（macOS 既定など）を Linux 上で再現するための別名表。
+// lstat / realpath だけを差し替え、登録された別名パスを実パスとして解決させる。
 const pathAliases = vi.hoisted(() => new Map<string, string>());
 
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -26,10 +32,15 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   };
 });
 
+// 【補足】有効な構造化メモリ（YAML front matter に type/name/description/category/keywords/usage_scenarios を持つ
+// Markdown）を生成するヘルパー。統合先・分割先が「有効なメモリ」と判定されるために必要な形式。
 function memory(type: string, name: string): string {
   return `---\ntype: ${type}\nname: ${name}\ndescription: ${name}\ncategory: tool_experience\nkeywords:\n  - ${name}\n  - ${name} detail\nusage_scenarios:\n  - Applying ${name}\n---\n\n${name}\n`;
 }
 
+// 【補足】ドリーム実行前のスナップショット（相対パス → 内容）を作る。applyDreamOperations() はこれと現在の内容を比較し、
+// 実行中に他から変更されたファイルや、スナップショットに無いファイルの削除を拒否する。
+// `as const` でタプル型 [string, {content}] として扱わせ、Map のコンストラクタに渡せるようにしている。
 async function snapshotDeletes(
   memoryRoot: string,
   ...relativePaths: string[]
@@ -67,6 +78,7 @@ describe('Dream operations', () => {
     await fs.rm(tempDir, { recursive: true, force: true });
   });
 
+  // 【補足】正常系: 分割先 2 ファイルがともに有効なメモリなら、分割元が削除され、件数が結果に反映される。
   it('deletes a split source only after every target is valid', async () => {
     await fs.writeFile(
       path.join(memoryRoot, 'feedback', 'long.md'),
@@ -110,6 +122,7 @@ describe('Dream operations', () => {
     ).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  // 【補足】統合先が旧形式（必須フィールド不足）のメモリなら、内容が失われる恐れがあるため統合元を削除しない。
   it('keeps a dedupe source when its target is not structured', async () => {
     const source = path.join(memoryRoot, 'feedback', 'source.md');
     const target = path.join(memoryRoot, 'feedback', 'target.md');
@@ -142,6 +155,8 @@ describe('Dream operations', () => {
     await expect(fs.readFile(source, 'utf-8')).resolves.toContain('Source');
   });
 
+  // 【補足】'../outside.md' のようなメモリルート外へのパスが 1 つでもあれば、正当な削除も含めて何も削除しない。
+  // 処理後はマニフェスト自体が削除される（不正なマニフェストを次回再適用しないため）。
   it('rejects traversal before deleting any source and removes the manifest', async () => {
     const source = path.join(memoryRoot, 'feedback', 'source.md');
     const outside = path.join(tempDir, 'outside.md');
@@ -169,6 +184,7 @@ describe('Dream operations', () => {
     ).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  // 【補足】分割先が存在しない場合は例外になり、分割元は残る。
   it('keeps all sources when one replacement target is invalid', async () => {
     const source = path.join(memoryRoot, 'feedback', 'source.md');
     await fs.writeFile(source, memory('feedback', 'Source'));
@@ -196,6 +212,7 @@ describe('Dream operations', () => {
     await expect(fs.readFile(source, 'utf-8')).resolves.toContain('Source');
   });
 
+  // 【補足】シンボリックリンクの削除指定は拒否する（リンク先の実体を誤って消す・ルート外を指す攻撃を防ぐため）。
   it('rejects a symlink alias instead of deleting its target', async () => {
     const target = path.join(memoryRoot, 'feedback', 'target.md');
     const alias = path.join(memoryRoot, 'feedback', 'alias.md');
@@ -220,6 +237,7 @@ describe('Dream operations', () => {
     await expect(fs.lstat(alias)).resolves.toBeDefined();
   });
 
+  // 【補足】pinned/（ユーザーが固定した重要メモリ）は保護対象で、ドリームからは削除できない。
   it('rejects operations that delete pinned memory', async () => {
     const pinnedDir = path.join(memoryRoot, 'pinned');
     const pinnedFile = path.join(pinnedDir, 'important.md');
@@ -245,6 +263,8 @@ describe('Dream operations', () => {
     );
   });
 
+  // 【補足】保護パス（pinned/ やインデックス MEMORY.md）は大文字小文字を変えた指定でも拒否する
+  // （大文字小文字を区別しないファイルシステムでは同じファイルを指すため）。
   it.each(['Pinned/important.md', 'memory.md'])(
     'rejects case variants of protected path %s',
     async (protectedPath) => {
@@ -263,6 +283,8 @@ describe('Dream operations', () => {
     },
   );
 
+  // 【補足】統合先 'PREFS.md' が実ファイル解決後に削除対象 'prefs.md' と同一になる場合、
+  // 「統合先を削除する」矛盾した操作として拒否する。pathAliases で大文字小文字の別名を再現している。
   it('compares delete and target identities after filesystem resolution', async () => {
     const target = path.join(memoryRoot, 'feedback', 'prefs.md');
     const source = path.join(memoryRoot, 'feedback', 'other.md');
@@ -301,6 +323,7 @@ describe('Dream operations', () => {
     await expect(fs.readFile(source, 'utf-8')).resolves.toContain('Other');
   });
 
+  // 【補足】実行前スナップショットに無いファイル（ドリーム中に作られた／対象外）は削除できない。
   it('rejects deletion of a file absent from the pre-dream snapshot', async () => {
     const unrelated = path.join(memoryRoot, 'feedback', 'unrelated.md');
     await fs.writeFile(unrelated, memory('feedback', 'Unrelated'));
@@ -321,6 +344,8 @@ describe('Dream operations', () => {
     );
   });
 
+  // 【補足】スナップショット取得後に他のプロセス（例: 並行するメモリ抽出）が内容を更新していたら削除しない。
+  // 更新を失わないための楽観的な競合検出。
   it('rejects deletion when the source changed after the snapshot', async () => {
     const relativePath = 'feedback/source.md';
     const source = path.join(memoryRoot, relativePath);

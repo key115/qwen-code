@@ -10,23 +10,43 @@
  * API allows, following the harness contract in `cases.ts` (element IDs). The
  * replay then measures what the runtime and host can do today, independent of
  * any model's generation quality.
+ *
+ * 日本語
+ * 決定的な replay モード用に手書きした `generated_ui_show` ドキュメント。それぞれが、現在の `ui.*` API で
+ * 可能な範囲で受け入れケースを実装しており、`cases.ts` のハーネス契約（要素 ID）に従う。
+ * これにより replay は、どのモデルの生成品質とも無関係に、ランタイムとホストが現時点で何をできるかを計測する。
+ *
+ * 【補足】このファイルの役割: replay.ts がフェイクモデルの応答（表示ツールの引数）として使うドキュメント集。
+ * 各ドキュメントは title / summary / html / css / javascript の 5 フィールドを持ち、javascript は生成ビューの
+ * サンドボックス iframe 内で実行される文字列（`ui.input()` / `ui.text()` / `ui.on()` / `ui.state` / `ui.copy()` /
+ * `ui.download()` などのホスト提供 API を使う）。
+ * 注意: テンプレートリテラル内の `//` 行は TypeScript のコメントではなく、ビューに送られる JavaScript 文字列の
+ * 一部なので、変更・翻訳してはならない。その訳はリテラルの外に書いている。
  */
 
+// 【補足】generated_ui_show ツールに渡す引数の形。
 export interface GeneratedUiDocument {
   title: string;
   summary: string;
   html: string;
   css: string;
   javascript: string;
-  /** The cardId of the earlier card this one revises. */
+  /** The cardId of the earlier card this one revises. （このカードが改訂（置き換え）する以前のカードの cardId。） */
   revises?: string;
 }
 
+// 【補足】ビュー側 JavaScript に埋め込む金額ヘルパー（文字列）。cents() は数値を整数セントへ、
+// money() は整数セントを "123.45" 形式へ変換する（money.ts の formatCents と同じ考え方）。
 const MONEY_JS = `
 function cents(value){var n=Number(value);return Number.isFinite(n)?Math.round(n*100):NaN;}
 function money(c){var s=c<0?'-':'';c=Math.abs(c);return s+Math.floor(c/100)+'.'+String(c%100).padStart(2,'0');}
 `;
 
+// 【補足】割り勘ケースの参照ドキュメント。javascript 部分の処理:
+//   - read(): 入力を検証し、総額 = (料理合計 − 割引) × (100 + 料率) / 100 をセントで計算、
+//     余りのセントを先頭の人に配って shares を作る（不正入力なら error を返す）
+//   - render(): 総額・各人の負担額（#shares の子 li）・SVG の棒グラフ（#chart）を描画
+//   - reset: 既定値に戻す、copy: 総額と各人の額を改行区切りでクリップボードへ（ui.copy はホスト経由）
 export const billSplitterDocument: GeneratedUiDocument = {
   title: 'Dinner bill splitter',
   summary:
@@ -84,6 +104,16 @@ render();
 `,
 };
 
+// 【補足】チェックリストケースの参照ドキュメント。javascript 部分の要点:
+//   - イベントハンドラーは初期化時にしか登録できないため、8 行分の固定スロット（item-1〜item-8）を
+//     あらかじめ用意し、各スロットの check / text / delete にハンドラーを付けておく
+//   - 項目と undo 履歴（最大 20 段）を ui.state.set() で会話に保存し、ui.state.get() で復元する
+//     （ページ再読み込みや会話の再オープン後も残る。stage 6 の保存済みビュー状態）
+//   - 保存サイズが 16 KiB を超えると RangeError になるので、古い undo 段から捨てて再試行する
+// テンプレート内の英語コメントの訳:
+//   "Fixed row slots: ..." → 固定の行スロット: ハンドラーは初期化時にしか登録できないため。
+//   "Keep the list and its undo history ..." → リストとその undo 履歴を会話と一緒に保持する。
+//   16 KiB を超えたら最も古い undo 段を捨てる。
 export const checklistDocument: GeneratedUiDocument = {
   title: 'Meeting checklist',
   summary:
@@ -142,6 +172,9 @@ render();
 `,
 };
 
+// 【補足】活動フォームケースの参照ドキュメント。入力欄と概算合計（人数 × 予算）だけを持つ。
+// 値をモデルへ送るのはビュー自身ではなく、ホストの「continue」操作（明示的な送信）であり、
+// 編集だけではモデルのターンが始まらないことを cases.ts が検査する。
 export const activityFormDocument: GeneratedUiDocument = {
   title: 'Team activity planner',
   summary:
@@ -168,6 +201,15 @@ render();
  * The comparator. `seats`, `billing`, `plan` and `support` defaults are
  * parameters so the follow-up replay can rebuild the card from the values the
  * conversation carried, as a model would.
+ *
+ * 日本語
+ * 比較器。`seats`、`billing`、`plan`、`support` の既定値は引数になっているので、追加依頼の replay では
+ * モデルがするのと同じように、会話が運んできた値からカードを作り直せる。
+ *
+ * 【補足】javascript 部分の計算: 各プランの 1 期あたり支払額 = 単価 × 席数 × 月数 ×（年払いなら 80%）
+ * + サポート（12 元 × 席数 × 月数、割引なし）。月あたり換算額 = 支払額 / 月数。
+ * 席数が 1〜500 の整数でなければ検証メッセージを出し、エクスポートもしない（replay.test.ts で境界を検証）。
+ * エクスポートは ui.download() で `plan,payment` ヘッダーの CSV（plans.csv）をホスト経由でダウンロードさせる。
  */
 export function comparatorDocument(options: {
   seats: number;

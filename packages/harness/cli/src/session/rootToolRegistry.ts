@@ -13,6 +13,18 @@ import {
 } from '@qwen-code/core';
 import type { FunctionDeclaration } from '@google/genai';
 
+// 【補足】このファイルの役割: ルート（メイン）エージェント専用のツールレジストリ。
+// 通常のツールレジストリ（Config が持つもの）に、ホスト専用ツール（例: present_files）を
+// 上乗せして見せる「ビュー」として振る舞う。
+// 生成箇所:
+//   - packages/harness/cli/src/thread-manager/thread-session/threadSession.ts
+//     （PresentFilesTool などのホストツールを渡す）
+//   - packages/harness/cli/src/ui/hooks/useLocalTuiSessionOrchestrator.ts（ホストツールなし）
+// ホストツールを Config 側のレジストリに直接登録しないことで、サブエージェントや通常の
+// CLI セッションへ漏れないようにしている。
+
+// 【補足】メインレジストリそのもの、またはそれを返す関数のどちらでも受け取れる。
+// 関数で受け取ると、レジストリが後から作り直されても常に最新を参照できる。
 type MainToolRegistryProvider =
   | ToolRegistry
   | (() => ToolRegistry);
@@ -35,6 +47,7 @@ export class RootToolRegistry extends ToolRegistry {
     hostTools: readonly AnyDeclarativeTool[],
     schemaOptions: ToolRegistrySchemaOptions = {},
   ) {
+    // 【補足】このインスタンス自身（親クラス ToolRegistry の部分）にはホストツールだけを登録する。
     super(config, true, schemaOptions);
     for (const tool of hostTools) {
       this.registerTool(tool);
@@ -53,6 +66,9 @@ export class RootToolRegistry extends ToolRegistry {
     return registry;
   }
 
+  // 【補足】LLM に渡すツール定義の一覧。メインレジストリの定義に、ホストツールの定義を追加する
+  // （同名ならホストツール側を優先）。`override` は親クラスのメソッドを上書きすることを明示する
+  // キーワードで、Java の @Override アノテーションに相当する。
   override getFunctionDeclarations(modelId?: string): FunctionDeclaration[] {
     // Host tools are mounted by the runtime after the SDK/CLI main-tool
     // allowlist has been resolved. Keep normal active/deny filtering, but do
@@ -79,6 +95,8 @@ export class RootToolRegistry extends ToolRegistry {
     ];
   }
 
+  // 【補足】以下の参照系メソッドはすべて「ホストツールを先に探し、なければメインレジストリ」
+  // の順で委譲する。
   override getTool(name: string): AnyDeclarativeTool | undefined {
     return super.getTool(name) ?? this.getMainRegistry().getTool(name);
   }

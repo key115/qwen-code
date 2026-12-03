@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: workspace-git-clone.ts（Web Shell などからの依頼で `git clone` を
+// 非同期ジョブとして実行し、新しいワークスペースを作る仕組み）の単体テスト。
+// - URL 検証（コマンド実行可能なトランスポートや `-` 始まりの引数注入を拒否）、認証情報のマスク・
+//   分離、ホストの Git 設定/環境変数の遮断、出力の制御文字除去、clone 先ディレクトリの排他確保、
+//   ジョブの状態遷移（running → succeeded / failed / cancelled）、タイムアウト、同時実行数上限、
+//   停止処理（seal）、進捗率の算出を検証する。
+// - 大半のテストは git 本体を起動しない偽の runner（GitCloneProcess）を注入する。git が
+//   インストールされている環境では、既定 runner で実際のローカルリポジトリも clone してみる。
+// - 本体の呼び出し元: packages/cli/src/serve/server.ts、serve/routes/workspace-management.ts。
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
@@ -24,8 +33,10 @@ import {
   type WorkspaceGitCloner,
 } from './workspace-git-clone.js';
 
+// 【補足】テストで作った一時ディレクトリを記録し、afterEach でまとめて削除する。
 const roots: string[] = [];
 
+// 【補足】git コマンドが使えるか確認する。使えなければ実 git を使うテストをスキップする。
 function supportsGit(): boolean {
   try {
     execFileSync('git', ['--version'], { stdio: 'ignore' });
@@ -36,6 +47,8 @@ function supportsGit(): boolean {
 }
 
 const GIT_AVAILABLE = supportsGit();
+// 【補足】テスト用リポジトリ作成時に、開発者のグローバル/システム Git 設定の影響を受けないよう
+// 設定ファイルを無効化した環境変数。
 const GIT_ENV: NodeJS.ProcessEnv = {
   ...process.env,
   GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
@@ -58,6 +71,7 @@ afterEach(async () => {
   );
 });
 
+// 【補足】偽の runner その 1: 進捗行を 1 回通知し、clone 先に README.md を書いて即成功する。
 function writingRunner(
   progress = 'Receiving objects:  42% (42/100), 1.00 MiB | 2.00 MiB/s',
 ): GitCloneProcess {
@@ -69,6 +83,8 @@ function writingRunner(
   };
 }
 
+// 【補足】偽の runner その 2: 中断シグナル（AbortSignal）が来るまで終わらない。キャンセルや
+// タイムアウト、同時実行数上限の検証に使う。
 function blockingRunner(): GitCloneProcess {
   return {
     run({ signal }) {
@@ -87,6 +103,7 @@ function blockingRunner(): GitCloneProcess {
   };
 }
 
+// 【補足】ジョブが running 以外の状態になるまで 10ms 間隔でポーリングする（最大 attempts 回）。
 async function waitForJob(
   cloner: WorkspaceGitCloner,
   jobId: string,
@@ -100,6 +117,9 @@ async function waitForJob(
   throw new Error('clone job did not settle');
 }
 
+// 【補足】clone URL の正規化・検証。前後の空白を除いて許可スキームだけを通す。
+// `-u` や `--upload-pack=sh` は git のオプションとして解釈される引数注入、`ext::` は任意コマンドを
+// 実行できるトランスポート、ホスト付き file:// や改行入り・長すぎる URL も拒否する。
 describe('normalizeGitCloneUrl', () => {
   it.each([
     'https://github.com/org/repo.git',
@@ -128,6 +148,7 @@ describe('normalizeGitCloneUrl', () => {
   });
 });
 
+// 【補足】ログやエラー表示用に URL のユーザー情報（user:password@）を *** に置き換える。
 describe('redactGitUrl', () => {
   it('removes userinfo from an HTTPS URL', () => {
     expect(redactGitUrl('https://user:secret@example.com/repo.git')).toBe(
@@ -145,6 +166,8 @@ describe('redactGitUrl', () => {
   });
 });
 
+// 【補足】HTTPS URL に埋め込まれた認証情報を URL から取り出して別に保持する（コマンドライン引数や
+// プロセス一覧に秘密情報を出さないため）。SSH / scp 形式のユーザー名はそのまま残す。
 describe('extractGitCredentials', () => {
   it('moves HTTPS credentials out of the URL', () => {
     expect(
@@ -167,6 +190,7 @@ describe('extractGitCredentials', () => {
     });
   });
 
+  // 【補足】`100%` のように不正なパーセントエスケープでも例外にせず、ユーザー情報を除去する。
   it('strips userinfo even when a percent escape is malformed', () => {
     expect(
       extractGitCredentials('https://user:100%@example.com/repo.git'),
@@ -177,6 +201,11 @@ describe('extractGitCredentials', () => {
   });
 });
 
+// 【補足】git 子プロセスに渡す環境変数の構築。ホスト側の GIT_CONFIG_PARAMETERS（任意の設定注入）、
+// GIT_SSH_COMMAND / GIT_PROXY_COMMAND（任意コマンド実行）、GIT_DIR などを取り除き、
+// 出力解析のためロケールを C に固定し、対話プロンプトを無効化（GIT_TERMINAL_PROMPT=0）する。
+// SSH エージェント（SSH_AUTH_SOCK）は SSH での clone に必要なので残す。
+// テスト中に process.env を書き換えるので、finally で元に戻す。
 describe('cloneEnvironment', () => {
   it('sweeps host config channels and pins the parsing locale', () => {
     const injected: Record<string, string> = {
@@ -220,6 +249,8 @@ describe('cloneEnvironment', () => {
   });
 });
 
+// 【補足】git の出力をクライアントに見せる前の無害化。ANSI エスケープ（色指定）、OSC（クリップボード
+// 書き込み等を行える端末制御）、C1 制御文字、認証情報入り URL を除去し、長さを 240 文字以内に制限する。
 describe('sanitizeGitCloneMessage', () => {
   it('strips ANSI escapes, credential-bearing URLs, and bounds the length', () => {
     const url = 'https://user:secret@example.com/repo.git';
@@ -242,6 +273,9 @@ describe('sanitizeGitCloneMessage', () => {
   });
 });
 
+// 【補足】clone 先ディレクトリの確保。絶対パスで、親ディレクトリが存在し、ターゲット自体は
+// 存在しないことを要求する。予約（reserve）コールバックはディレクトリ作成前に呼ばれ、
+// 失敗時は解放（release）コールバックで予約を取り消す（他のジョブとの競合を防ぐため）。
 describe('claimCloneTarget', () => {
   it('rejects a relative path', async () => {
     await expect(claimCloneTarget('relative/repo')).rejects.toMatchObject({
@@ -303,7 +337,9 @@ describe('claimCloneTarget', () => {
   });
 });
 
+// 【補足】clone ジョブ管理本体のテスト。
 describe('createWorkspaceGitCloner', () => {
+  // 【補足】URL デコードすると改行（%0A）になる認証情報は 400 invalid_url で拒否し、ディレクトリも作らない。
   it('rejects credentials that decode to control characters', async () => {
     const root = await tempRoot();
     const cloner = createWorkspaceGitCloner({ runner: writingRunner() });
@@ -316,6 +352,7 @@ describe('createWorkspaceGitCloner', () => {
     expect(existsSync(join(root, 'repo'))).toBe(false);
   });
 
+  // 【補足】正常系: 成功すると進捗 100%、正規化済みの作業ディレクトリ（cwd）が設定される。
   it('clones, reports progress, and returns the canonical cwd', async () => {
     const root = await tempRoot();
     const target = join(root, 'repo');
@@ -333,6 +370,8 @@ describe('createWorkspaceGitCloner', () => {
     expect(existsSync(join(job.cwd!, 'README.md'))).toBe(true);
   });
 
+  // 【補足】実際の git でローカルのベアリポジトリ（作業ツリー無しのリポジトリ）を file:// URL で
+  // clone する。git が無い環境ではスキップ。タイムアウトは 20 秒（最後の引数 20_000）。
   it.skipIf(!GIT_AVAILABLE)(
     'clones a real local repository through the default runner',
     async () => {
@@ -379,6 +418,7 @@ describe('createWorkspaceGitCloner', () => {
     20_000,
   );
 
+  // 【補足】git の進捗出力から割合を読み取り、完了時は 100 になる。
   it('reports progress percentages from git output', async () => {
     const root = await tempRoot();
     const cloner = createWorkspaceGitCloner({
@@ -393,6 +433,7 @@ describe('createWorkspaceGitCloner', () => {
     expect(job.percent).toBe(100);
   });
 
+  // 【補足】clone 失敗時は作りかけのディレクトリを削除し、エラーメッセージから秘密情報を除去する。
   it('removes the target and sanitizes the error when the clone fails', async () => {
     const root = await tempRoot();
     const target = join(root, 'repo');
@@ -413,6 +454,7 @@ describe('createWorkspaceGitCloner', () => {
     expect(existsSync(target)).toBe(false);
   });
 
+  // 【補足】実行中のジョブをキャンセルすると状態が cancelled になり、ディレクトリも削除される。
   it('cancels a running clone and removes the target', async () => {
     const root = await tempRoot();
     const target = join(root, 'repo');
@@ -428,6 +470,7 @@ describe('createWorkspaceGitCloner', () => {
     expect(existsSync(target)).toBe(false);
   });
 
+  // 【補足】timeoutMs を超えたジョブは clone_timeout で失敗し、ディレクトリを削除する。
   it('times out a stuck clone and removes the target', async () => {
     const root = await tempRoot();
     const target = join(root, 'repo');
@@ -446,6 +489,7 @@ describe('createWorkspaceGitCloner', () => {
     expect(existsSync(target)).toBe(false);
   });
 
+  // 【補足】ルート側の検証（validateTarget。例: 既存ワークスペース内への入れ子）で拒否されたら何も作らない。
   it('leaves no directory behind when the route rejects the target', async () => {
     const root = await tempRoot();
     const target = join(root, 'repo');
@@ -465,6 +509,7 @@ describe('createWorkspaceGitCloner', () => {
     expect(existsSync(target)).toBe(false);
   });
 
+  // 【補足】maxRunning を超える同時 clone は clone_limit_reached で拒否。最後に sealAndWait で後始末する。
   it('limits concurrent clones', async () => {
     const root = await tempRoot();
     const cloner = createWorkspaceGitCloner({
@@ -486,6 +531,8 @@ describe('createWorkspaceGitCloner', () => {
     await cloner.sealAndWait();
   });
 
+  // 【補足】sealAndWait()（デーモン停止時に呼ばれる封印処理）で実行中ジョブをキャンセルし、
+  // 以後の新規 clone は daemon_shutting_down で拒否する。
   it('rejects new clones after sealing and cancels running ones', async () => {
     const root = await tempRoot();
     const cloner = createWorkspaceGitCloner({ runner: blockingRunner() });
@@ -505,6 +552,8 @@ describe('createWorkspaceGitCloner', () => {
     ).rejects.toMatchObject({ code: 'daemon_shutting_down' });
   });
 
+  // 【補足】runner が終わっても、cwd の正規化（resolveCwd）が完了するまでは running のまま見せる。
+  // 先に succeeded を公開すると、クライアントが cwd 未設定の成功状態を読んでしまうため。
   it('publishes a success snapshot only after cwd is resolved', async () => {
     const root = await tempRoot();
     const target = join(root, 'repo');
@@ -533,6 +582,7 @@ describe('createWorkspaceGitCloner', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     // The terminal state must not be observable before its result path.
+    // 結果のパスが確定する前に、終了状態が外から見えてはならない。
     expect(cloner.get(jobId)?.status).toBe('running');
     expect(cloner.get(jobId)?.cwd).toBeUndefined();
 
@@ -542,6 +592,7 @@ describe('createWorkspaceGitCloner', () => {
     expect(job.cwd).toBe('/canonical/repo');
   });
 
+  // 【補足】clone 先の予約はジョブの間ずっと保持され、成功時に解放される。
   it('reserves the target for the job lifetime and releases it on success', async () => {
     const root = await tempRoot();
     const reserved: string[] = [];
@@ -560,6 +611,7 @@ describe('createWorkspaceGitCloner', () => {
     expect(released).toEqual(reserved);
   });
 
+  // 【補足】ルート検証で拒否された場合は予約自体を行わない。
   it('does not reserve a target rejected by the route validator', async () => {
     const root = await tempRoot();
     const reserved: string[] = [];
@@ -580,6 +632,7 @@ describe('createWorkspaceGitCloner', () => {
     expect(reserved).toHaveLength(0);
   });
 
+  // 【補足】キャンセル時にも予約が解放される（予約の漏れ防止）。
   it('releases the reservation when a clone is cancelled', async () => {
     const root = await tempRoot();
     const reserved: string[] = [];
@@ -597,6 +650,8 @@ describe('createWorkspaceGitCloner', () => {
     expect(released).toEqual(reserved);
   });
 
+  // 【補足】git は段階ごとに 0% から数え直す（Receiving → Resolving deltas）が、進捗バーが
+  // 後戻りしないよう percent は最大値を保ち、メッセージだけ最新行に更新する。
   it('keeps progress monotonic when later lines report lower percentages', async () => {
     const root = await tempRoot();
     let reached!: () => void;
@@ -632,6 +687,7 @@ describe('createWorkspaceGitCloner', () => {
     expect(job.status).toBe('succeeded');
   });
 
+  // 【補足】`remote: Counting objects` はサーバー側の準備段階なので進捗率には使わない。
   it('ignores remote counting percentages for the progress bar', async () => {
     const root = await tempRoot();
     let reached!: () => void;
@@ -666,6 +722,7 @@ describe('createWorkspaceGitCloner', () => {
     await waitForJob(cloner, jobId);
   });
 
+  // 【補足】100 を超える異常な割合は無視する。
   it('ignores a percentage above 100', async () => {
     const root = await tempRoot();
     let reached!: () => void;

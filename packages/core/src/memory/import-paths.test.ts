@@ -3,6 +3,14 @@
  * Copyright 2026 Qwen Team
  * SPDX-License-Identifier: Apache-2.0
  */
+// 【補足】このファイルの役割: 取り込み（import）プロジェクトメモリの保存先を決める ./import-paths.ts の
+// getImportedProjectMemoryRoot() と、それを読み取り対象に加える ./paths.ts の getProjectAutoMemoryRoots() を検証する。
+// 保存先は「Git リポジトリの実体パスの SHA-256」で決まるため、テストでは実際に git コマンドで
+// リポジトリと linked worktree（git worktree add で作る追加作業ツリー）を作成し、
+// - 同じリポジトリの worktree 間では取り込みメモリを共有し、独立したクローンとは共有しないこと
+// - .git ファイルの偽造・worktree の移動・シンボリックリンクを検出すること
+// - 解決結果のキャッシュが正しく無効化され、不要な Git 探索・ファイル読み込みをしないこと
+// を確認する。検索（./search-memory.ts）と削除（./forget.ts）との結合も一部確認する。
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import fs from 'node:fs/promises';
 import syncFs from 'node:fs';
@@ -18,6 +26,9 @@ import {
 } from './paths.js';
 import { executeSearchMemory } from './search-memory.js';
 import { forgetManagedAutoMemoryEntries } from './forget.js';
+// 【補足】各テストは一時ディレクトリ root 配下に main / linked / clone などを作る。
+// afterEach ではスパイを元に戻し（vi.restoreAllMocks）、clearAutoMemoryRootCache() で
+// リポジトリ ID のキャッシュと「警告済み」フラグをリセットして、テスト間でモジュール内状態が漏れないようにする。
 let root: string;
 beforeEach(async () => {
   root = await fs.mkdtemp(path.join(os.tmpdir(), 'memory-repository-'));
@@ -27,6 +38,15 @@ afterEach(async () => {
   clearAutoMemoryRootCache();
   await fs.rm(root, { recursive: true, force: true });
 });
+// 【補足】中心となる結合テスト。手順:
+// 1. main リポジトリを作り空コミットし、linked worktree を追加。別に独立した clone リポジトリも作る
+// 2. linked は main と同じ取り込みルート、clone は別のルートになることを確認
+// 3. linked の .git ファイル（gitdir ポインタ）を別ディレクトリにコピーして偽装すると、
+//    gitdir のバックリンクが一致しないため 'Invalid linked worktree' で拒否されることを確認
+// 4. 通常の自動メモリ（getAutoMemoryRoot）は worktree ごとに別々であることを確認
+// 5. 取り込みルートにトピックファイルを置き、linked から検索・取得でき、clone からは見えないことを確認
+// 6. forget で削除するとファイルが消え、インデックス MEMORY.md からも消えることを確認
+// Storage.runWithResolvedRuntimeBaseDir はランタイムディレクトリ（既定 ~/.qwen）を一時的に差し替える。
 it('shares imported knowledge across linked worktrees while ordinary memory and independent clones stay isolated', async () => {
   const main = path.join(root, 'main');
   const linked = path.join(root, 'linked');
@@ -34,6 +54,8 @@ it('shares imported knowledge across linked worktrees while ordinary memory and 
   const runtime = path.join(root, 'runtime');
   const home = path.join(root, 'home');
   await Promise.all([main, clone, home].map((dir) => fs.mkdir(dir)));
+  // 【補足】git コマンドを実行する小さなヘルパー。HOME を一時ディレクトリにし GIT_CONFIG_NOSYSTEM=1 にして、
+  // 開発者のグローバル/システム Git 設定の影響を受けないようにしている。`...args` は可変長引数（Java の String... と同様）。
   const git = (cwd: string, ...args: string[]) =>
     execFileSync('git', args, {
       cwd,
@@ -103,6 +125,8 @@ it('shares imported knowledge across linked worktrees while ordinary memory and 
   });
 });
 
+// 【補足】linked worktree をディレクトリごと移動した場合、Git 側の登録情報（gitdir バックリンク）が古いままになる。
+// このとき低レベルな ENOENT ではなく、原因が分かる 'Invalid linked worktree registration' エラーになることを検証する。
 it('reports a moved linked worktree with its own diagnostic instead of a raw ENOENT', async () => {
   const main = path.join(root, 'main');
   const linked = path.join(root, 'linked');
@@ -131,12 +155,20 @@ it('reports a moved linked worktree with its own diagnostic instead of a raw ENO
   // Git still considers the worktree valid after the move; the recorded
   // gitdir backlink is stale, so resolution must reach the registration
   // diagnostic rather than leaking a raw ENOENT.
+  //
+  // 日本語
+  // 移動後も Git はこの worktree を有効とみなすが、記録された gitdir バックリンクは古くなっている。
+  // そのため解決処理は生の ENOENT を漏らすのではなく、登録情報に関する診断エラーに到達しなければならない。
   await fs.rename(linked, moved);
   expect(() => getImportedProjectMemoryRoot(moved)).toThrow(
     'Invalid linked worktree registration',
   );
 });
 
+// 【補足】取り込みメモリが存在する（runtime/imported-project-memory がある）のに、worktree 移動で ID 解決に失敗する場合、
+// getProjectAutoMemoryRoots() は取り込みルートを結果に含めず（別リポジトリへ誘導しない）、
+// 'git worktree repair' を案内する console.warn を 1 回だけ出すことを検証する（2 回目の呼び出しでは警告しない）。
+// console.warn は vi.spyOn でスパイし、mockImplementation で実際の出力を抑止している。
 it('warns once when imported project memory becomes unavailable to recall', async () => {
   const main = path.join(root, 'main');
   const linked = path.join(root, 'linked');
@@ -180,6 +212,12 @@ it('warns once when imported project memory becomes unavailable to recall', asyn
   });
 });
 
+// 【補足】性能とキャッシュの検証。fs.existsSync をスパイし、'.git' の存在確認回数を「Git 探索の回数」として数える。
+// - 取り込みメモリのディレクトリが無ければ、getProjectAutoMemoryRoots は Git 探索を一切しない
+// - getImportedProjectMemoryRoot は初回だけ探索し、以降 5 回はキャッシュから同じ値を返す
+// - ランタイムディレクトリを変えると結果のパスは変わるが、リポジトリ ID のキャッシュは再利用される（探索回数が増えない）
+// - プロジェクトに .git ディレクトリを作る／消すとキャッシュが無効化され、結果が変わる／戻る
+// - .git がシンボリックリンクなら毎回 'Symlinked' エラー（エラー結果はキャッシュされない）
 it('avoids Git walks without imports and memoizes identities independently of runtime', async () => {
   const project = path.join(root, 'project');
   const runtime = path.join(root, 'runtime');
@@ -218,6 +256,10 @@ it('avoids Git walks without imports and memoizes identities independently of ru
   });
 });
 
+// 【補足】キャッシュ無効化の検証。シンボリックリンク alias 経由で解決した ID が、
+// - 親ディレクトリに後から .git が作られた（祖先がリポジトリになった）とき、親リポジトリの ID に切り替わる
+// - alias のリンク先を別ディレクトリに張り替えたとき、新しいリンク先の ID に切り替わる
+// ことを確認する。実装は親ディレクトリや .git の lstat スタンプを依存として記録して変化を検出している。
 it('invalidates a cached identity when an ancestor becomes a repository or the project symlink moves', async () => {
   const parent = path.join(root, 'parent');
   const project = path.join(parent, 'project');
@@ -239,6 +281,12 @@ it('invalidates a cached identity when an ancestor becomes a repository or the p
   expect(getImportedProjectMemoryRoot(alias)).not.toBe(repository);
 });
 
+// 【補足】git コマンドを使わず、linked worktree の構造（.git ポインタ → worktrees/linked/{commondir,gitdir}）を
+// 手で作って検証する。
+// - 変化が無ければ 5 回呼んでも readFileSync / realpathSync を一度も呼ばない（stat のスタンプ照合だけで済む）
+// - .git ポインタを別の登録先に書き換えると結果が変わる
+// - gitdir バックリンクが自分を指さなくなると 'Invalid linked worktree' エラー、直すと元に戻る
+// - 登録ディレクトリを削除するとエラーになる
 it('revalidates cached linked worktree metadata without rereading unchanged registrations', async () => {
   const project = path.join(root, 'project');
   const common = path.join(root, 'common');

@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: related-tests.ts の単体テスト。related-tests.ts は、レビューのビルド・テスト工程
+// （lib/npm-toolchain.ts から呼ばれる）で、各テストスイートを「全件実行」するか、`vitest related <files>` で
+// 差分に関係するテストだけ実行するかを決める。巨大なスイートが期限内に終わらない問題への対策。
+// - vitestRunConfig: package.json の test スクリプトが素の `vitest run` か判定し、--config の値を取り出す
+// - wholeSuiteReason: 差分全体として「全スイートを全件実行すべき理由」（マニフェスト・ロックファイル・設定ファイルの変更、削除、改名、件数過多）
+// - filesNaming: ツリーを走査し、変更ファイル名を文字列として含むスクリプトを探す（import グラフで見えない依存の補完）
+// - relatedTests().select(dir): スイートごとに渡す --config とパス一覧、または全件実行（undefined）を返す
+// 各テストは mkdtempSync で作った一時ディレクトリに疑似リポジトリ（package.json、node_modules/.bin/vitest 等）を組み立てて検証する。
+
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   mkdirSync,
@@ -23,10 +32,13 @@ import {
 
 /** `packages/<name>` owns what lies under it. */
 // packages/<name> がその配下を所有する。
+// 【補足】本番の ownerOf の簡易スタブ。正規表現 exec の結果に `?.[0]`（オプショナルチェーン）を使い、一致しなければ `?? null` で null を返す。
 const packageOf = (file: string): string | null =>
   /^packages\/[^/]+/.exec(file)?.[0] ?? null;
 
+// 【補足】vitestRunConfig は「素の vitest run なら --config の値（なければ ''）、代用できないスクリプトなら undefined」を返す。
 describe('vitestRunConfig', () => {
+  // 【補足】`vitest`・`vitest --run`・余分な空白・--config の 2 つの書式（空白区切り / =）を受け付けることを確認。
   it('reads a plain vitest run, and the config it names', () => {
     expect(vitestRunConfig('vitest run')).toBe('');
     expect(vitestRunConfig('vitest')).toBe('');
@@ -42,6 +54,8 @@ describe('vitestRunConfig', () => {
     );
   });
 
+  // 【補足】カバレッジ付き、パス指定付き、前置コマンド、&& 連結、絶対パスや空白を含む --config など、
+  // 関連テストに置き換えると意味が変わりうるスクリプトはすべて undefined（全件実行）になることを確認。
   it('keeps every other script whole', () => {
     const scripts = [
       undefined,
@@ -60,6 +74,7 @@ describe('vitestRunConfig', () => {
   });
 });
 
+// 【補足】差分のファイル一覧から「全スイートを全件実行する理由」を返すかを検証する。touch() は空ファイルを作るヘルパー。
 describe('wholeSuiteReason', () => {
   let root: string;
   beforeEach(() => {
@@ -75,6 +90,8 @@ describe('wholeSuiteReason', () => {
   const reasonOf = (files: string[], renamedFrom: string[] = []) =>
     wholeSuiteReason(root, files, renamedFrom, packageOf);
 
+  // 【補足】通常のソース・文書・テスト・名前に setup を含むだけのモジュール・フィクスチャのマニフェスト・スナップショットは
+  // 理由なし（undefined）となり、import グラフによる絞り込みに任せることを確認。
   it('leaves a diff of present files to the graph', () => {
     const files = [
       'packages/a/src/x.ts',
@@ -99,6 +116,8 @@ describe('wholeSuiteReason', () => {
     expect(files.map((f) => reasonOf([f]))).toEqual(files.map(() => undefined));
   });
 
+  // 【補足】マニフェスト、各種ロックファイル、パッケージマネージャー設定、tsconfig、vitest/vite 設定、セットアップファイル、
+  // パッチ、__mocks__ など、import を介さずにテストへ影響するファイルの変更は全件実行の理由になることを確認。
   it('runs every suite whole for what reaches tests without an import', () => {
     const files = [
       'package.json',
@@ -130,6 +149,8 @@ describe('wholeSuiteReason', () => {
     );
   });
 
+  // 【補足】入れ子のワークスペースでは、最も深く宣言されたメンバーをマニフェストの所有者とみなすことを確認。
+  // 宣言されていない兄弟ディレクトリの package.json は「ワークスペース自身のマニフェスト」ではないため理由にならない。
   it('owns a nested workspace by the deepest listed member', () => {
     const declared = ['packages/channels', 'packages/channels/dingtalk'];
     const deepest = (file: string): string | null =>
@@ -161,6 +182,7 @@ describe('wholeSuiteReason', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】存在しないファイル（削除）、改名元の存在、201 件以上の変更はそれぞれ全件実行の理由になることを確認。
   it('runs every suite whole for a deletion, a rename, or a diff too wide', () => {
     expect(reasonOf(['packages/a/src/gone.ts'])).toBe(
       'it deletes packages/a/src/gone.ts',
@@ -175,6 +197,7 @@ describe('wholeSuiteReason', () => {
   });
 });
 
+// 【補足】filesNaming(root, basenames) は、ファイル名を文字列として含むスクリプトファイルを「名前 → 相対パス一覧」の Map で返す。
 describe('filesNaming', () => {
   let root: string;
   beforeEach(() => {
@@ -186,6 +209,8 @@ describe('filesNaming', () => {
     writeFileSync(join(root, file), text);
   };
 
+  // 【補足】引用符・パス・テンプレートリテラル・正規表現のエスケープ表記で名前を含むファイルは見つけ、
+  // 'my-guide.md' や 'guide.mdx' のような部分一致や、スクリプト以外（.md）は拾わないことを確認。
   it('finds a script that names the file, and only as the whole name', () => {
     write('a/quoted.ts', "const f = 'guide.md';");
     write('a/path.test.ts', 'read(join(ROOT, "docs/guide.md"))');
@@ -206,6 +231,7 @@ describe('filesNaming', () => {
     ]);
   });
 
+  // 【補足】node_modules・dist・coverage・ドットディレクトリ・ツリー外へのシンボリックリンクは走査しないことを確認（性能と安全性のため）。
   it('reads neither dependencies, build output, dot-dirs, nor links out of the tree', () => {
     write('node_modules/x/i.js', "'guide.md'");
     write('pkg/dist/i.js', "'guide.md'");
@@ -222,6 +248,7 @@ describe('filesNaming', () => {
     }
   });
 
+  // 【補足】検索する名前が上限（64 件）を超えると undefined（諦めて全件実行）、上限ちょうどなら結果を返すことを確認。
   it('gives up on more names than one scan of the tree should pay for', () => {
     write('a/x.ts', "'n0.md'");
     const names = Array.from({ length: 65 }, (_, i) => `n${i}.md`);
@@ -232,6 +259,9 @@ describe('filesNaming', () => {
   });
 });
 
+// 【補足】relatedTests() の統合的な検証。beforeEach で cli → core に依存する構成（reach）と、ルートの vitest、
+// 各ワークスペースの package.json、docs/guide.md という文字列を含む複数ファイルを用意する。
+// select(changed, dir) は dir のスイートについて { config, paths }（dir からの相対パス）か undefined（全件実行）を返す。
 describe('relatedTests', () => {
   let root: string;
   beforeEach(() => {
@@ -280,6 +310,8 @@ describe('relatedTests', () => {
     write('scripts/lib/docs.ts', "'guide.md'");
   });
 
+  // 【補足】変更ファイルと、到達可能な範囲（自スイートと依存先、ワークスペース外）で変更ファイル名を含むファイルが paths に入ることを確認。
+  // 依存先（core）のテストや、到達できないワークスペース（web）のファイルは含まれない。
   it('hands a suite the changed files and what it can reach that names one', () => {
     expect(
       select(['packages/core/src/a.ts', 'docs/guide.md'], 'packages/cli'),
@@ -310,6 +342,7 @@ describe('relatedTests', () => {
     ]);
   });
 
+  // 【補足】ソースファイルを import せず文字列として読むテストも、ファイル名検索で拾えることを確認。
   it('looks up a source module by name too: a test can assert its text', () => {
     // build-budget.test.ts reads agent-prompt.ts; it imports nothing of it.
     // build-budget.test.ts は agent-prompt.ts をファイルとして読み、中のコードをインポートしない。
@@ -323,6 +356,7 @@ describe('relatedTests', () => {
     ]);
   });
 
+  // 【補足】テストが子プロセスとして起動するスクリプトも、名前検索で関連付けられることを確認。
   it('looks up a script outside src by name: a test may spawn it', () => {
     write('packages/cli/src/spawn.test.ts', "exec('scripts/lib/docs.ts')");
     expect(select(['scripts/lib/docs.ts'], 'packages/cli')?.paths).toEqual([
@@ -331,6 +365,7 @@ describe('relatedTests', () => {
     ]);
   });
 
+  // 【補足】スナップショットファイル（__snapshots__/X.snap）の変更では、名前で対応するテストファイルが選ばれることを確認。
   it("runs a snapshot's test, which vitest binds to it by name", () => {
     write('packages/core/src/ui/Footer.test.tsx');
     write('packages/core/src/ui/__snapshots__/Footer.test.tsx.snap');
@@ -345,6 +380,7 @@ describe('relatedTests', () => {
     ]);
   });
 
+  // 【補足】vitest 設定に projects キーがあるスイートは全件実行になることを確認。
   it('runs the suite whole when the config declares projects inline', () => {
     // vitest >= 3.2 replaced the workspace FILE with this key; a suite that
     // collects other workspaces' tests cannot be handed this suite's seeds.
@@ -357,6 +393,7 @@ describe('relatedTests', () => {
     expect(select(['packages/core/src/a.ts'], 'packages/core')).toBeUndefined();
   });
 
+  // 【補足】引用符付きのキー（'root' / "projects"）も同じキーとして検出することを確認。
   it('reads a quoted root or projects key the way vitest does', () => {
     // `'root': 'client'` is the same key as `root:`; missing it narrows the
     // suite and vitest then resolves every path under client/ twice.
@@ -374,6 +411,7 @@ describe('relatedTests', () => {
     expect(select(['packages/core/src/a.ts'], 'packages/core')).toBeUndefined();
   });
 
+  // 【補足】単一パッケージのリポジトリでは、自分自身の dist（exports が指すビルド出力）もパスに含めることを確認。
   it('hands a single-package suite the build output of its own package', () => {
     // Production hardcodes `ownerOf` to null in a single-root repo, and the
     // one package IS the root: its tests can import it by name, so the graph
@@ -402,6 +440,8 @@ describe('relatedTests', () => {
     expect(own.select('.')?.paths).toEqual(['dist/value.js', 'src/value.ts']);
   });
 
+  // 【補足】空白を含むなどコマンド引数として安全に渡せないパスがあり、それがスイートの到達範囲にあれば全件実行になることを確認。
+  // bailReason() はその理由文を返す。
   it('runs the suite whole for a path no command can carry, root included', () => {
     // Production hardcodes `ownerOf` to null for a single-root repo: every
     // path is in its reach, so an uncarriable one must not be dropped.
@@ -429,6 +469,7 @@ describe('relatedTests', () => {
     ).toBeDefined();
   });
 
+  // 【補足】空白・$()・先頭の -・引用符を含むパスは、シェルや vitest の解釈がずれる（コマンド注入の恐れもある）ため決して渡さないことを確認。
   it('never carries a path a shell or vitest would read differently', () => {
     const hostile = [
       'packages/core/src/a b.ts',
@@ -442,6 +483,7 @@ describe('relatedTests', () => {
     }
   });
 
+  // 【補足】exports がソースを指すパッケージでは、ビルド出力ではなくソースのパスを渡すことを確認。
   it('treats a package whose runtime entry is source as source', () => {
     // Exporting the manifest is not being built: `./package.json` decides
     // nothing about where the module's code lives.
@@ -456,6 +498,8 @@ describe('relatedTests', () => {
     ]);
   });
 
+  // 【補足】中間階層の node_modules/.bin/vitest がルートと同じ vitest へのリンクなら許容し、別の vitest なら全件実行になることを確認。
+  // npm exec が実際に起動する vitest と、npm test が起動する vitest が一致することを保証するため。
   it('accepts a vitest linked between the workspace and the root', () => {
     write(
       'packages/group/member/package.json',
@@ -483,6 +527,7 @@ describe('relatedTests', () => {
     expect(own.select('packages/group/member')).toBeUndefined();
   });
 
+  // 【補足】pnpm のシェルランチャー（シンボリックリンクではなくスクリプト）でも、exec 行が指す実体で同一性を判定することを確認。
   it('accepts pnpm launchers that exec the same vitest', () => {
     // pnpm writes one shell launcher per install root. Each execs its own
     // relative path to the same vitest.mjs, and appends a `cmd-shim-target`
@@ -533,6 +578,8 @@ describe('relatedTests', () => {
     expect(own.select('packages/group/member')).toBeUndefined();
   });
 
+  // 【補足】パッケージ名で import する依存先は dist 経由で読まれるため、ソースに対応する dist のファイル（なければ全エントリー）を
+  // paths に加えることを、いくつかの状況（バンドル・自己 import・テストファイル・未ビルド・ソースエントリー・到達不能）で確認する。
   it('hands a suite the build output of a package it imports by name', () => {
     // cli imports core by package name: its graph holds core's `dist`.
     // cli は core をパッケージ名でインポートするため、そのグラフには core の dist が含まれる。
@@ -598,6 +645,7 @@ describe('relatedTests', () => {
     ]);
   });
 
+  // 【補足】pretest / posttest フックがあるスイートは、vitest related に置き換えるとフックが走らないため全件実行になることを確認。
   it('runs the suite whole around an npm pretest or posttest', () => {
     const ruled = ['pretest', 'posttest'].map((hook) => {
       manifest('packages/core', {
@@ -609,6 +657,7 @@ describe('relatedTests', () => {
     expect(select(['packages/core/src/a.ts'], 'packages/cli')).toBeDefined();
   });
 
+  // 【補足】ワークスペース固有の vitest がある場合や、ルートに vitest がない場合は全件実行になることを確認。
   it('runs the suite whole when npm exec would not run the vitest npm test does', () => {
     // A workspace's own vitest: npm exec never looks there.
     // ワークスペース固有の Vitest。
@@ -640,6 +689,8 @@ describe('relatedTests', () => {
     expect(select(['packages/core/src/a.ts'], 'packages/cli')).toBeUndefined();
   });
 
+  // 【補足】root を変える設定や、外部ファイルの import・mergeConfig・非同期関数など静的に読めない設定は全件実行になることを確認。
+  // コメントやパス中の単語 root だけでは該当しない。
   it('runs the suite whole when its config moves the root, or hides what it sets', () => {
     const configs = [
       "export default defineConfig({ root: 'client' })",
@@ -663,6 +714,7 @@ describe('relatedTests', () => {
     expect(select(['packages/core/src/a.ts'], 'packages/core')).toBeDefined();
   });
 
+  // 【補足】設定ファイルが setupFiles / globalSetup で指すファイルの変更は全件実行になることを確認（複数行にまたがる記述も検出）。
   it('runs the suite whole when the diff changes a setup file its config names', () => {
     write(
       'packages/core/vitest.config.ts',
@@ -679,6 +731,7 @@ describe('relatedTests', () => {
     expect(select(['packages/core/src/a.ts'], 'packages/core')).toBeDefined();
   });
 
+  // 【補足】vitest.workspace.ts / vitest.projects.ts が隣にあるスイートは全件実行になることを確認。
   it('runs the suite whole beside a vitest workspace or projects file', () => {
     for (const name of ['vitest.workspace.ts', 'vitest.projects.ts']) {
       write(`packages/core/${name}`, 'export default []');
@@ -689,6 +742,8 @@ describe('relatedTests', () => {
     }
   });
 
+  // 【補足】--config で指定された設定ファイルを読み、存在しない・root を変える・差分で変更される場合は全件実行、
+  // 問題なければ config としてその値を返すことを確認。
   it('reads the config the script names, and runs whole when it changes or is missing', () => {
     manifest('packages/core', {
       scripts: { test: 'vitest run --config cfg/unit.mts' },
@@ -709,12 +764,14 @@ describe('relatedTests', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】素の vitest run でないスクリプトのスイートだけが全件実行になり、他のスイートには影響しないことを確認。
   it('runs the suite whole when its script is not a plain vitest run', () => {
     manifest('packages/cli', { scripts: { test: 'vitest run --coverage' } });
     expect(select(['packages/core/src/a.ts'], 'packages/cli')).toBeUndefined();
     expect(select(['packages/core/src/a.ts'], 'packages/core')).toBeDefined();
   });
 
+  // 【補足】差分レベルの理由（マニフェスト変更や改名）があれば全スイートが全件実行になり、narrowable() は個別の可否を別途返すことを確認。
   it('runs every suite whole once the diff gives a reason', () => {
     const related = relatedTests({
       root,
@@ -735,6 +792,7 @@ describe('relatedTests', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】--config 付きスクリプトでは config を引き継ぎ、ルートのスイート（'.'）はワークスペース外のファイルを担当することを確認。
   it('carries a config the script names, and serves the root suite', () => {
     manifest('packages/web', {
       scripts: { test: 'vitest run --config vitest.unit.config.ts' },
@@ -758,6 +816,7 @@ describe('relatedTests', () => {
     ]);
   });
 
+  // 【補足】渡せないパスがスイートの到達範囲外なら単に除外し、範囲内なら全件実行になることを確認。
   it('leaves off a path no command can carry outside the suite, and runs whole for one inside it', () => {
     write('docs-site/src/app/[[...mdxPath]]/page.jsx');
     expect(
@@ -783,11 +842,13 @@ describe('relatedTests', () => {
     ).toEqual(['src/w.ts']);
   });
 
+  // 【補足】ファイル名を含むファイル自体のパスが渡せない場合も全件実行になることを確認。
   it('runs the suite whole when what names a file cannot ride the command', () => {
     write('packages/cli/src/odd name.test.ts', "'guide.md'");
     expect(select(['docs/guide.md'], 'packages/cli')).toBeUndefined();
   });
 
+  // 【補足】1 コマンドで渡せるパス数の上限（400）を超えると全件実行、ちょうど上限なら関連テスト実行のままになる境界値を確認。
   it('runs the suite whole past the path cap of one command', () => {
     for (let i = 0; i < 400; i++) {
       write(`packages/cli/src/n${i}.test.ts`, "'guide.md'");

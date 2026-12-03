@@ -14,6 +14,10 @@ import android.webkit.WebChromeClient.FileChooserParams
 import android.widget.Toast
 import java.util.Locale
 
+// 【補足】このファイルの役割: WebView 内の <input type="file"> の要求（WebChromeClient.onShowFileChooser）を
+// Android のシステムのファイル選択画面（ACTION_OPEN_DOCUMENT）につなぎ、結果を検証して WebView に返す。
+// MainActivity.kt が生成し、launch には ActivityResult API のランチャーを渡す。
+// 同時に 1 件だけ処理し、awaitingResult は Activity 再生成をまたいで onSaveInstanceState で保持される。
 internal class NativeFilePicker(
     private val context: Context,
     private val launch: (Intent) -> Unit,
@@ -22,6 +26,8 @@ internal class NativeFilePicker(
         private set
     private var pending: Request? = null
 
+    // 【補足】処理中の要求。isCurrent は「要求元の WebView/ページがまだ有効か」を判定する関数で、
+    // ページ遷移後に古い要求の結果を新しいページへ渡さないために使う。
     private class Request(
         val multiple: Boolean,
         val isCurrent: () -> Boolean,
@@ -30,6 +36,8 @@ internal class NativeFilePicker(
 
     fun restoreAwaitingResult(value: Boolean) { awaitingResult = value }
 
+    // 【補足】ファイル選択を開始する。処理中・無効なページ・未対応モード（保存モード等）の場合は即座に null を返して終了。
+    // 戻り値 true は「この要求を処理した（callback を必ず呼ぶ）」ことを WebView に伝える。
     fun open(params: FileChooserParams, isCurrent: () -> Boolean, callback: ValueCallback<Array<Uri>>): Boolean {
         if (awaitingResult || !isCurrent() || params.mode !in listOf(FileChooserParams.MODE_OPEN, FileChooserParams.MODE_OPEN_MULTIPLE)) {
             callback.onReceiveValue(null)
@@ -70,6 +78,7 @@ internal class NativeFilePicker(
         request?.callback?.onReceiveValue(null)
     }
 
+    // 【補足】システムのファイル選択画面からの結果（MainActivity の filePickerLauncher から呼ばれる）。
     fun result(code: Int, data: Intent?) {
         val request = pending
         pending = null
@@ -81,6 +90,9 @@ internal class NativeFilePicker(
         request.callback.onReceiveValue(uris)
     }
 
+    // 【補足】返ってきた URI を厳しく検証する。読み取り権限フラグが付いている、件数が 100 件以内、
+    // content:// スキームで実在するプロバイダーのもの、自アプリ自身のプロバイダーではない（自アプリの内部ファイルを
+    // ページに渡させないため）、実際に読み取り権限が付与されている、をすべて満たす場合だけ返す。
     private fun validateResult(data: Intent?, multiple: Boolean): Array<Uri>? {
         if (data == null || data.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION == 0) return null
         val clip = data.clipData
@@ -105,6 +117,8 @@ internal class NativeFilePicker(
     }
 
     companion object {
+        // 【補足】accept 属性（例: "image/png,.pdf"）を MIME タイプのリストに変換する。拡張子は MimeTypeMap で変換し、
+        // 変換できない・形式が不正なものが 1 つでもあれば制限なし（"*/*"）にする。
         internal fun mimeTypes(accept: Array<out String>): List<String> {
             val hints = accept.flatMap { it.split(',') }.map { it.trim().lowercase(Locale.ROOT) }.filter { it.isNotEmpty() }
             if (hints.isEmpty()) return listOf("*/*")

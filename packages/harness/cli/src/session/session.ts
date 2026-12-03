@@ -24,6 +24,15 @@ import type {
 } from './sessionPort.js';
 import type { SessionModelInfo } from './sessionModels.js';
 
+// 【補足】このファイルの役割: UI（TUI など）から見た「会話セッション」の抽象インターフェース
+// SessionHandle と、その状態（SessionState）・更新通知（SessionUpdate）の型を定義する。
+// 型定義のみで実装は持たない。実体はローカル実行なら
+// packages/harness/cli/src/ui/session/localTuiSessionAdapter.ts の LocalTuiSessionAdapter
+// （localSession.ts の LocalSessionHandle も実装）。UI 側は ui/session/useSession.ts 等から利用する。
+// 階層: SessionPort（メッセージ送受信の最小限）→ SessionHandle（設定・承認・履歴などを追加）
+//       → LocalSessionHandle（ローカル固有の機能を追加）。
+
+// 【補足】セッションへの接続状態。status はユニオン型で取り得る値を列挙している。
 export interface SessionAccessState {
   readonly status:
     | 'disconnected'
@@ -37,6 +46,7 @@ export interface SessionAccessState {
 /** Imported session history records. Rendering remains the UI's responsibility. */
 // 取り込んだセッション履歴。描画は UI が担当する。
 export type SessionHistoryRecord = Readonly<Record<string, unknown>>;
+// 【補足】ツール実行の承認待ち（「このコマンドを実行してよいか」のような確認）1 件の情報。
 export interface SessionApproval {
   readonly id: string;
   readonly callId: string;
@@ -50,6 +60,7 @@ export interface SessionApproval {
   readonly permissionPrompt?: AskPrompt;
   readonly prompt?: { readonly reason: string; readonly skippable: boolean };
 }
+// 【補足】ユーザーが変更できるセッション設定（モデル・推論強度・ウィンドウ・権限モード）。
 export interface SessionSettings {
   readonly model: string;
   readonly reasoningEffort?: ReasoningEffortLevel;
@@ -94,12 +105,16 @@ export interface SessionState extends SessionSettings {
   readonly appendSystemPrompt?: string;
   readonly warnings?: readonly string[];
 }
+// 【補足】設定変更の差分。Partial<> で全フィールド任意、Omit<> で 2 項目を除いてから
+// `| null` 付きで再定義している。null は「設定を消す」、undefined（キーなし）は「変更しない」を表す。
 export type SessionSettingsChange = Partial<
   Omit<SessionSettings, 'reasoningEffort' | 'contextWindow'>
 > & {
   reasoningEffort?: ReasoningEffortLevel | null;
   contextWindow?: number | null;
 };
+// 【補足】observeUpdates() のリスナーに届く更新通知。type で種類を判別するユニオン型で、
+// 'snapshot' は全状態の置き換え、それ以外は部分更新（設定・タイトル・承認の追加/削除・履歴など）。
 export type SessionUpdate =
   | { type: 'snapshot'; state: SessionState; reason: 'observe' | 'restore' }
   | { type: 'access'; state: SessionAccessState }

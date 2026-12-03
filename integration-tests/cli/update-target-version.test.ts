@@ -18,6 +18,27 @@
 // cwd under os.tmpdir() defeats the first half, and install/ and cwd/ being
 // siblings defeats the second, so the fixture classifies as standalone
 // regardless of where this suite itself runs from.
+//
+// 日本語
+// `qwen update --target-version` の end-to-end テスト（issue #11484 の受け入れ基準 7）:
+// npm レジストリに到達できない状態で、使い捨てのスタンドアロン（standalone）インストールを
+// ローカルの HTTPS リリースルートから更新する。実行結果は要求したバージョンちょうどをインストールし、
+// レジストリには一切触れてはならない — シンク（sink）はすべてのリクエストを記録して 503 を返し、
+// expect(registryRequests).toEqual([]) のアサーションがテストを失敗させる役目を担う。
+//
+// スクラッチ用のルートはリポジトリのチェックアウト外である os.tmpdir() に置く。
+// getInstallationInfo が「local git clone」（スタンドアロン更新を無効にする）と判定するのは、
+// CLI の cwd が git ワークツリー内にあり、かつ解決された CLI パスがその cwd 内にある場合だけである
+// （installationInfo.ts）。cwd を os.tmpdir() 配下に置くことで前者を崩し、install/ と cwd/ を
+// 兄弟ディレクトリにすることで後者を崩すので、このスイート自体をどこから実行してもフィクスチャは
+// スタンドアロンと判定される。
+//
+// 【補足】このファイルの役割: スタンドアロン版の自己更新機能の統合テスト。更新処理本体は
+// packages/cli/src/ui/standalone-update.ts、インストール種別の判定は packages/cli/src/utils/installationInfo.ts、
+// 配布アーカイブの形式は scripts/create-standalone-package.js が定める。テストは
+// 1. 自己署名証明書の HTTPS サーバー（リリースルート）と、記録して 503 を返す HTTP サーバー（レジストリのシンク）を立てる。
+// 2. ビルド済み dist/cli.js を使った偽のスタンドアロンインストール（バージョン 0.0.1）を作る。
+// 3. 子プロセスで `update --target-version 0.23.1` を実行し、ファイルの入れ替わりと通信先を検証する。
 
 import {
   afterAll,
@@ -38,6 +59,8 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
+// 【補足】promisify はコールバック形式の関数を Promise を返す関数に変換する Node.js のユーティリティ。
+// ESM には CommonJS の __dirname が無いため、import.meta.url から自前で求めている。
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const distDir = path.join(__dirname, '..', '..', 'dist');
@@ -49,6 +72,11 @@ const TARGET_VERSION = '0.23.1';
 // Self-signed loopback pair (CN/SAN 127.0.0.1, CA:TRUE, valid to 2126), the
 // same fixture packages/core/src/tools/mcp-client.test.ts embeds — it never
 // leaves the local loopback server below.
+// 日本語
+// 自己署名のループバック用の鍵と証明書のペア（CN/SAN は 127.0.0.1、CA:TRUE、2126 年まで有効）。
+// packages/core/src/tools/mcp-client.test.ts が埋め込んでいるものと同じフィクスチャで、
+// 下のローカルループバックサーバーの外に出ることはない。
+// 【補足】テスト専用の鍵であり秘密情報ではない。子プロセスには NODE_EXTRA_CA_CERTS で信頼させる。
 const SELF_SIGNED_KEY = `-----BEGIN PRIVATE KEY-----
 MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDQgVXO0KxbNqR8
 QpXVihSXYn/q9CkzT74dLRtDzYZnhD89XhICg9vW6KhRbB7L6MTKQ0Lg501AC74f
@@ -97,6 +125,8 @@ MxT7pKQh7HN5ulX1fgCsf+VCiF/Sbd5QCkn4i4obIC95CU3MCOCQCiPo1B43HpHc
 lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
 -----END CERTIFICATE-----`;
 
+// 【補足】現在の OS/CPU に対応するスタンドアロン配布のターゲット名（例: linux-x64）を返す。
+// アーカイブ名 qwen-code-<target>.tar.gz と manifest の target に使う。
 function standaloneTarget(): string {
   const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
   if (process.platform === 'darwin') return `darwin-${arch}`;
@@ -104,12 +134,16 @@ function standaloneTarget(): string {
   throw new Error(`Unsupported platform: ${process.platform}`);
 }
 
+// 【補足】子プロセスの終了コードと標準出力・標準エラー出力。
 interface RunResult {
   code: number | null;
   stdout: string;
   stderr: string;
 }
 
+// 【補足】偽インストールの lib/cli.js を子プロセスとして実行し、終了まで待って結果を返す。
+// 120 秒で終わらなければ SIGKILL して reject する（テストのハング防止）。
+// args の既定値は `update --target-version <TARGET_VERSION>`。
 function runUpdate(
   installDir: string,
   cwd: string,
@@ -155,6 +189,10 @@ describe.skipIf(process.platform === 'win32')(
 
     // (Re)builds the disposable standalone installation at INSTALLED_VERSION,
     // running the real bundled CLI as its lib/cli.js.
+    // 日本語
+    // 使い捨てのスタンドアロンインストールを INSTALLED_VERSION で（再）構築する。
+    // その lib/cli.js としては、実際にバンドルされた CLI を実行する。
+    // 【補足】bin/qwen と node/bin/node は中身の無いダミーだが、インストール判定（分類器）が存在を要求するため作成している。
     function seedInstallation() {
       fs.rmSync(installDir, { recursive: true, force: true });
       fs.rmSync(`${installDir}.old`, { recursive: true, force: true });
@@ -163,6 +201,9 @@ describe.skipIf(process.platform === 'win32')(
       fs.mkdirSync(path.join(installDir, 'node', 'bin'), { recursive: true });
       // The bundle is code-split: cli.js imports ./chunks and loads locales
       // from a sibling directory, so both ship inside the fake install's lib/.
+      // 日本語
+      // バンドルはコード分割（code-split）されている: cli.js は ./chunks を import し、ロケールを兄弟ディレクトリから
+      // 読み込むので、両方とも偽インストールの lib/ に同梱する。
       fs.copyFileSync(bundlePath, path.join(installDir, 'lib', 'cli.js'));
       fs.cpSync(
         path.join(distDir, 'chunks'),
@@ -180,6 +221,10 @@ describe.skipIf(process.platform === 'win32')(
       // create-standalone-package.js); without it updateCheck's discovery
       // short-circuits on "package metadata unavailable" and no npm view
       // subprocess ever runs, leaving the registry sink unexercised.
+      // 日本語
+      // 実際のアーカイブには lib/package.json が含まれる（create-standalone-package.js の DIST_ALLOWED_ENTRIES）。
+      // これが無いと updateCheck のディスカバリーが「package metadata unavailable」で早期終了し、
+      // npm view のサブプロセスが一度も実行されず、レジストリのシンクが検証されないままになる。
       fs.writeFileSync(
         path.join(installDir, 'lib', 'package.json'),
         JSON.stringify({
@@ -194,6 +239,7 @@ describe.skipIf(process.platform === 'win32')(
           target,
           version: INSTALLED_VERSION,
           // create-standalone-package.js always writes the flavor.
+          // create-standalone-package.js は常に flavor（runtime）を書き込む。
           runtime: 'node',
         }),
       );
@@ -215,6 +261,14 @@ describe.skipIf(process.platform === 'win32')(
     // isolated home or the child refills cleared variables from the host's
     // settings.json. The proxy pins stop an npm discovery subprocess from
     // routing around the loopback sink through a host-exported proxy.
+    // 日本語
+    // 起動ごとの環境変数。スプレッドの後に固定している値が実行を外部環境から隔離（hermetic）する:
+    // フィクスチャは SHA256SUMS.sig を配信しないので、外部の QWEN_REQUIRE_SIGNATURE=1 があると更新が中断する。
+    // QWEN_CODE_LANG はフィクスチャの言語設定より優先されるので、外部が zh だと検証対象の英語出力が中国語になる。
+    // QWEN_HOME は隔離したホームを指す必要があり、そうしないと子プロセスがホストの settings.json から
+    // クリアした変数を補充してしまう。プロキシ関連の固定は、npm ディスカバリーのサブプロセスが
+    // ホストでエクスポートされたプロキシ経由でループバックのシンクを迂回するのを防ぐ。
+    // 【補足】QWEN_UPDATE_BASE_URL がリリースルート（HTTPS サーバー）、npm_config_registry がレジストリのシンクを指す。
     function updateEnv(): NodeJS.ProcessEnv {
       const releasePort = (releaseServer.address() as { port: number }).port;
       const sinkPort = (registrySink.address() as { port: number }).port;
@@ -238,6 +292,8 @@ describe.skipIf(process.platform === 'win32')(
     }
 
     beforeAll(async () => {
+      // 【補足】スイート全体で 1 回だけ実行する準備: 一時ルート・CA 証明書ファイル・隔離ホーム・プロジェクト設定、
+      // 更新先アーカイブ（tar.gz）とその SHA256 チェックサム、2 つのローカルサーバーを作成する。
       target = standaloneTarget();
       tmpRoot = fs.mkdtempSync(
         path.join(os.tmpdir(), 'qwen-update-target-e2e-'),
@@ -251,6 +307,8 @@ describe.skipIf(process.platform === 'win32')(
 
       // Project dir the CLI runs in: settings only, auto-update off so no
       // background check can fire.
+      // 日本語
+      // CLI を実行するプロジェクトディレクトリ: 設定のみを置き、自動更新を無効にしてバックグラウンドのチェックが走らないようにする。
       const cwd = path.join(tmpRoot, 'cwd');
       fs.mkdirSync(path.join(cwd, '.qwen'), { recursive: true });
       fs.writeFileSync(
@@ -263,6 +321,8 @@ describe.skipIf(process.platform === 'win32')(
 
       // Release fixture: archive whose manifest and executable both report
       // TARGET_VERSION.
+      // 日本語
+      // リリース用フィクスチャ: manifest と実行ファイルの両方が TARGET_VERSION を報告するアーカイブ。
       const fixtureDir = path.join(tmpRoot, 'fixture');
       fs.mkdirSync(path.join(fixtureDir, 'qwen-code', 'node', 'bin'), {
         recursive: true,
@@ -271,6 +331,9 @@ describe.skipIf(process.platform === 'win32')(
       // Mirrors the official archive manifest — create-standalone-package.js
       // always writes name/target/version, and the updater's manifest gate
       // rejects archives missing any of them.
+      // 日本語
+      // 公式アーカイブの manifest を模している — create-standalone-package.js は常に name/target/version を書き込み、
+      // アップデーターの manifest ゲートはそのいずれかが欠けたアーカイブを拒否する。
       fs.writeFileSync(
         path.join(fixtureDir, 'qwen-code', 'manifest.json'),
         JSON.stringify({
@@ -278,9 +341,12 @@ describe.skipIf(process.platform === 'win32')(
           target,
           version: TARGET_VERSION,
           // create-standalone-package.js always writes the flavor.
+          // create-standalone-package.js は常に flavor（runtime）を書き込む。
           runtime: 'node',
         }),
       );
+      // 【補足】偽の node 実行ファイル（シェルスクリプト）。`-e` 付きで呼ばれたらランタイム情報の JSON を、
+      // それ以外ならバージョン文字列を出力し、アップデーターの検証（実行ファイルが期待どおりか）を通す。
       const [fixturePlatform, fixtureArch] = target.split('-');
       fs.writeFileSync(
         path.join(fixtureDir, 'qwen-code', 'node', 'bin', 'node'),
@@ -293,6 +359,9 @@ describe.skipIf(process.platform === 'win32')(
       );
       // The shipped launcher execs lib/cli-entry.js and the updater's
       // identity gate rejects archives without it before activation.
+      // 日本語
+      // 配布されるランチャーは lib/cli-entry.js を exec するので、アップデーターの同一性ゲート（identity gate）は
+      // これが無いアーカイブを有効化（activation）前に拒否する。
       fs.writeFileSync(
         path.join(fixtureDir, 'qwen-code', 'lib', 'cli-entry.js'),
         `// fixture ${TARGET_VERSION}\n`,
@@ -300,6 +369,9 @@ describe.skipIf(process.platform === 'win32')(
       // Official archives ship an executable launcher
       // (create-standalone-package.js writeShims), and the updater's identity
       // gate rejects archives without one before activation.
+      // 日本語
+      // 公式アーカイブは実行可能なランチャーを同梱しており（create-standalone-package.js の writeShims）、
+      // アップデーターの同一性ゲートはそれが無いアーカイブを有効化前に拒否する。
       fs.mkdirSync(path.join(fixtureDir, 'qwen-code', 'bin'));
       fs.writeFileSync(
         path.join(fixtureDir, 'qwen-code', 'bin', 'qwen'),
@@ -318,6 +390,8 @@ describe.skipIf(process.platform === 'win32')(
       const checksum = createHash('sha256').update(archive).digest('hex');
       const filename = `qwen-code-${target}.tar.gz`;
 
+      // 【補足】リリースルートの HTTPS サーバー。/v<版>/<アーカイブ名> と /v<版>/SHA256SUMS だけを返し、
+      // それ以外は 404。listen(0) でポートを OS に自動割り当てさせ、updateEnv() で address() から取得する。
       releaseRequests = [];
       releaseServer = https.createServer(
         { key: SELF_SIGNED_KEY, cert: SELF_SIGNED_CERT },
@@ -341,6 +415,9 @@ describe.skipIf(process.platform === 'win32')(
 
       // Any npm registry discovery lands here and is recorded; the per-test
       // assertions on registryRequests are what fail the run.
+      // 日本語
+      // npm レジストリへのディスカバリーはすべてここに到達して記録される。テストごとの
+      // registryRequests に対するアサーションがテストを失敗させる役目を担う。
       registryRequests = [];
       registrySink = http.createServer((req, res) => {
         registryRequests.push(req.url ?? '');
@@ -357,6 +434,9 @@ describe.skipIf(process.platform === 'win32')(
       // retry after a successful activation would run the update against the
       // archive's own fixture body and report a fabricated empty-stdout
       // failure.
+      // 日本語
+      // vitest はファイル単位ではなくテストタスク単位で再試行する: 再シードしないと、有効化に成功した後の
+      // 再試行ではアーカイブのフィクスチャ本体に対して更新を実行してしまい、空の stdout という作られた失敗を報告することになる。
       seedInstallation();
       releaseRequests.length = 0;
       registryRequests.length = 0;
@@ -366,6 +446,9 @@ describe.skipIf(process.platform === 'win32')(
       // Either server is still undefined when beforeAll threw before creating
       // it; an unconditional close-promise would never settle, hanging the
       // hook until timeout and leaking tmpRoot.
+      // 日本語
+      // beforeAll がサーバー作成前に例外を投げた場合、どちらかのサーバーはまだ undefined である。
+      // 無条件に close の Promise を作ると決して解決されず、フックがタイムアウトまで固まって tmpRoot がリークする。
       await Promise.all([
         releaseServer
           ? new Promise<void>((resolve) => releaseServer.close(() => resolve()))
@@ -385,6 +468,12 @@ describe.skipIf(process.platform === 'win32')(
       // picks the ambient value up and this test fails — a zh locale flips
       // the asserted English output, QWEN_REQUIRE_SIGNATURE=1 aborts on the
       // missing .sig, and the hostile home's settings env block refills it.
+      // 日本語
+      // 起動ごとの固定値が打ち破るべき「敵対的な」外部環境を用意する: 3 つの固定値のいずれかを外すと、
+      // 起動された CLI が外部の値を拾ってこのテストは失敗する — zh ロケールは検証対象の英語出力を変え、
+      // QWEN_REQUIRE_SIGNATURE=1 は .sig が無いため中断させ、敵対的なホームの settings の env ブロックがそれを補充する。
+      // 【補足】vi.stubEnv は process.env を一時的に書き換える。updateEnv() は process.env をスプレッドしてから
+      // 固定値で上書きするので、固定が正しく効いていれば影響を受けない。finally で unstubAllEnvs して元に戻す。
       const hostileHome = path.join(tmpRoot, 'hostile-home');
       fs.mkdirSync(hostileHome, { recursive: true });
       fs.writeFileSync(
@@ -409,6 +498,7 @@ describe.skipIf(process.platform === 'win32')(
       expect(result.stdout).toContain('Update successful');
 
       // Exactly the requested version is now installed.
+      // 要求したバージョンちょうどが現在インストールされている。
       const manifest = JSON.parse(
         fs.readFileSync(path.join(installDir, 'manifest.json'), 'utf-8'),
       ) as { version?: string };
@@ -419,18 +509,25 @@ describe.skipIf(process.platform === 'win32')(
 
       // The activated tree still classifies as a managed standalone install:
       // the launcher the classifier requires survived the update.
+      // 日本語
+      // 有効化されたツリーは引き続き管理されたスタンドアロンインストールとして分類される:
+      // 分類器が要求するランチャーが更新後も残っている。
       expect(fs.existsSync(path.join(installDir, 'bin', 'qwen'))).toBe(true);
 
       // The previous installation is retained for rollback.
+      // 以前のインストールはロールバック用に保持される。
+      // 【補足】旧版は <installDir>.old に退避される。
       const oldManifest = JSON.parse(
         fs.readFileSync(`${installDir}.old/manifest.json`, 'utf-8'),
       ) as { version?: string };
       expect(oldManifest.version).toBe(INSTALLED_VERSION);
 
       // No npm registry request or discovery subprocess reached the network.
+      // npm レジストリへのリクエストもディスカバリーのサブプロセスも、ネットワークに到達していない。
       expect(registryRequests).toEqual([]);
 
       // Downloads came only from the configured release root.
+      // ダウンロードは設定されたリリースルートからのみ行われた。
       const filename = `qwen-code-${target}.tar.gz`;
       expect(releaseRequests).toContain(`/v${TARGET_VERSION}/${filename}`);
       expect(releaseRequests).toContain(`/v${TARGET_VERSION}/SHA256SUMS`);
@@ -449,6 +546,11 @@ describe.skipIf(process.platform === 'win32')(
       // failure. Without lib/package.json or the registry pin this run would
       // fail before (or without) ever reaching the sink, which is exactly
       // the blind spot the control exists to catch.
+      // 日本語
+      // 上のレジストリ非アクセスのアサーションに対する対照（control）実験: ディスカバリーは `npm view` を起動し、
+      // シンクがそれを失敗させ、実行は更新チェックの失敗を報告する。lib/package.json やレジストリの固定が無いと、
+      // この実行はシンクに到達する前に（あるいは到達しないまま）失敗してしまう。それこそがこの対照実験が捕まえるための盲点である。
+      // 【補足】つまり「レジストリに行かなかった」という上のテストの合格が、単に経路が壊れていたせいではないことを保証する。
       const result = await runUpdate(
         installDir,
         path.join(tmpRoot, 'cwd'),
@@ -468,6 +570,9 @@ describe.skipIf(process.platform === 'win32')(
       // Witness for the beforeEach re-seed: without it this runs against the
       // post-activation tree the first test left behind — lib/cli.js is then
       // the archive's fixture body — and fails on fabricated empty stdout.
+      // 日本語
+      // beforeEach の再シードの立証用（witness）: 再シードが無いと、このテストは最初のテストが残した有効化後のツリー
+      // （lib/cli.js がアーカイブのフィクスチャ本体になっている）に対して実行され、作られた空の stdout で失敗する。
       const result = await runUpdate(
         installDir,
         path.join(tmpRoot, 'cwd'),

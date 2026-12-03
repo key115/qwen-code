@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: serve/workspace-recovery-worker.ts（マネージドエージェントサーバー（Java）が起動する
+// 「リカバリーバンドル」作成（capture）・検証（verify）用の子プロセス本体）の単体テスト。
+// 本物の Java 親プロセスの代わりに、fixture() が作る RPC モック（RecoveryRpc）が親の応答を模倣する。
+// 主な検証観点:
+// - capture → verify の往復、ページング再開時に同じマニフェストを生成する冪等性（idempotency）
+// - 移行（migration）時の QWEN_HOME 環境チェック
+// - 作業中・リトライ時に元ワークスペースやファイル履歴が変化した場合に source_drift で失敗し `invalidate` を通知すること
+// - サポート外のエントリ（絶対/壊れたシンボリックリンク、ハードリンク等）の拒否
+// - 標準入出力 RPC（createRecoveryRpc）の応答 ID 対応付け
+// どのテストでも、異常時は親へ `finish`（成功確定）を送らないこと、権限側の書き込み（transaction / resource）を
+// 行わないことを繰り返し確認している。
 import {
   cp,
   link,
@@ -31,6 +42,7 @@ import {
 } from './workspace-recovery-worker.js';
 import type { RecoverySessionSource } from './workspace-recovery-session.js';
 
+// 【補足】各テストで作った一時ディレクトリ。afterEach で vi.stubEnv による環境変数の差し替えを戻し、ディレクトリを削除する。
 const temporary: string[] = [];
 afterEach(async () => {
   vi.unstubAllEnvs();
@@ -38,6 +50,17 @@ afterEach(async () => {
     await rm(root, { recursive: true, force: true });
 });
 
+// 【補足】テスト環境一式を作る。構成:
+// 1. 一時ディレクトリ配下に source（元ワークスペース。'file' を 1 つ含む）、bundle（出力先）、history（ファイル履歴）を作る。
+//    bundle/workspace には source をあらかじめコピーしておく（本番では親（Java）側がコピーする想定）。
+//    tmpdir を realpath するのは、macOS の /var → /private/var のようなシンボリックリンクで
+//    パス比較が食い違わないようにするため。
+// 2. 35 件のセッション（rows）を作る。workspaceId と状態（READY / ARCHIVED）を交互に変え、
+//    1 ページ 32 件のページングが 2 ページ以上になるようにしている。
+// 3. context（親から返す操作情報）と、親を模倣する rpc を作る。rpc は呼ばれたメソッド名を calls に記録し、
+//    sessions / assetPage はキーより後を 32 件ずつ返す。asset は同じキーで異なるメタデータが来たら
+//    asset_conflict（再実行時に以前の記録と食い違わないことの検査）。想定外のメソッドは例外にする。
+// 4. interrupt() を呼ぶと、次の sessionComplete が 1 回だけ injected_io_failure で失敗する（中断の再現）。
 async function fixture() {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'w1b-worker-'));
   temporary.push(root);
@@ -188,6 +211,10 @@ async function fixture() {
 }
 
 describe('workspace recovery private worker', () => {
+  // 【補足】削除済み（DELETED）で head が回収済み、retiredHead（退役時のジャーナル先頭情報）だけが残る
+  // 「墓標（tombstone）」セッションを capture し、sessions.ndjson に retiredHead がそのまま保存されることを確認する。
+  // その後 mode を verify に切り替え、元ワークスペースを削除してもバンドルだけで内容検証（contentVerified）に成功すること、
+  // 権限側の書き込み（transaction / resource）を一切呼ばないこと、入力オブジェクトを書き換えないことを確認する。
   it('captures and verifies a collected tombstone while preserving its retired authority', async () => {
     const f = await fixture();
     const original = f.rows[0].source;
@@ -265,6 +292,10 @@ describe('workspace recovery private worker', () => {
     expect(source.publicSession.status).toBe('DELETED');
   });
 
+  // 【補足】移行（migration）時の環境チェックを通過するケース。QWEN_HOME が正規形・末尾スラッシュ付き・
+  // スラッシュ重複でも、正規化後に fileHistoryRoot と一致すれば受け入れること。
+  // context は verify モードかつ capture: null なので、チェック通過後に capture_not_sealed で止まる
+  // ＝「環境チェックの先まで進んだ」ことを、このエラーで確認している。
   it.each(['canonical', 'trailing-slash', 'doubled-slash'])(
     'accepts %s QWEN_HOME at the migration environment gate',
     async (kind) => {
@@ -311,6 +342,10 @@ describe('workspace recovery private worker', () => {
     },
   );
 
+  // 【補足】移行時の環境チェックで拒否されるケース: QWEN_HOME 未設定、相対パス、シンボリックリンク経由、
+  // 履歴ディレクトリが QWEN_HOME/file-history と別の場所、末尾が `/.`、`child/..` を含むパス。
+  // いずれも migration_history_environment_mismatch で、finish まで進まないこと。
+  // 【補足】移行先の実パスと履歴の位置がずれたまま移行すると、ファイル履歴が別の場所に書かれてしまうため厳格に検査する。
   it.each([
     'unset',
     'relative',
@@ -368,6 +403,11 @@ describe('workspace recovery private worker', () => {
     },
   );
 
+  // 【補足】元ワークスペースにサポート外のエントリ（絶対パスを指すシンボリックリンク、リンク先が無いリンク、
+  // ファイルの子を指すリンク、ハードリンク）がある場合、unsupported_source_entry で失敗し、
+  // 親へ `invalidate` をちょうど 1 回、同じコードで通知すること。エラーには entryPath と reason が付く。
+  // 名前に改行を含めているのは、パスがそのまま（エスケープ等で壊れず）報告されることの確認。
+  // ハードリンクは 2 つの名前のどちらが先に検出されるか不定なので、正規表現でどちらも許容している。
   it.each(['absolute', 'dangling', 'not-directory', 'hardlink'])(
     'invalidates a fresh unsupported %s entry with its own code and private path',
     async (kind) => {
@@ -411,6 +451,8 @@ describe('workspace recovery private worker', () => {
     },
   );
 
+  // 【補足】capture の同じパス内で、あるエントリの asset 記録（親への commit）直後に元のファイル/ディレクトリを
+  // 削除すると、後続の再確認（【推測】capture 終盤の recheck）で source_drift として検出され、invalidate されること。
   it.each(['file', 'nested'])(
     'invalidates original %s removed after its entry commit in the same capture pass',
     async (name) => {
@@ -449,6 +491,12 @@ describe('workspace recovery private worker', () => {
     },
   );
 
+  // 【補足】中断→再試行のシナリオ。boundary（中断する境界）× mutation（再試行前の変更）の全組み合わせを検証する。
+  // - boundary='entry': 'workspace/file' の asset 記録直後に injected_io_failure を投げて中断。
+  // - boundary='session': fixture の interrupt() で最初の sessionComplete を失敗させて中断。
+  // 再試行前に元を変更（内容変更、削除、コピー側も削除、ルートごと削除、ルートをシンボリックリンク/ファイルに置換、
+  // 新たなハードリンク追加）すると、2 回目の実行は前回記録との食い違いを source_drift として検出し invalidate すること。
+  // flatMap で [boundary, mutation] の組を生成し、it.each に渡している。
   it.each(
     ['entry', 'session'].flatMap((boundary) =>
       [
@@ -506,6 +554,9 @@ describe('workspace recovery private worker', () => {
     },
   );
 
+  // 【補足】ファイル履歴のルート（親ディレクトリ）が、あるセッションの sessionComplete 後に差し替えられた
+  // （リネームしてファイルで置換）場合、同じパス内でも検出されること。最初（session-000）と最後（session-034）の
+  // どちらのタイミングで差し替えても、後続の再確認で source_drift → invalidate になる。
   it.each(['session-000', 'session-034'])(
     'invalidates a history parent replaced after %s completes in the same pass',
     async (sessionId) => {
@@ -543,6 +594,9 @@ describe('workspace recovery private worker', () => {
     },
   );
 
+  // 【補足】上の中断→再試行テストのファイル履歴版。'file-history/session-000/preimage' の記録直後
+  // またはセッション完了時に中断し、再試行前に履歴を削除・履歴ルートをシンボリックリンク/ファイルに置換すると、
+  // 2 回目の実行で source_drift として検出されること。
   it.each(
     ['entry', 'session'].flatMap((boundary) =>
       ['missing', 'parent-alias', 'parent-file'].map((mutation) => [
@@ -599,6 +653,8 @@ describe('workspace recovery private worker', () => {
     },
   );
 
+  // 【補足】最初の棚卸し（compareTree でのツリー比較）の後、最初の sessionComplete のタイミングで元ファイルの内容を
+  // 書き換えると、capture 終盤の再確認で source_drift → invalidate になること（作業中の変更の検出）。
   it('invalidates a file source changed after its initial inventory', async () => {
     const f = await fixture();
     let changed = false;
@@ -620,6 +676,9 @@ describe('workspace recovery private worker', () => {
     expect(f.calls).toContain('invalidate');
     expect(f.calls).not.toContain('finish');
   });
+  // 【補足】中断（最初の sessionComplete 失敗）後に再実行すると capture を完了でき、さらにもう一度実行しても
+  // 同じ受領結果（receipt）とバイト単位で同一の manifest.json になること（再実行に対する冪等性）。
+  // sessions RPC が 3 回を超えて呼ばれている＝ページングが複数回の実行にわたって行われたことも確認する。
   it('resumes a paginated capture and produces the same pinned manifest without authority writes', async () => {
     const f = await fixture();
     f.interrupt();
@@ -644,6 +703,9 @@ describe('workspace recovery private worker', () => {
     expect(f.calls).not.toContain('resource');
   });
 
+  // 【補足】capture 後に元ワークスペースを失っても、封印済み（sealed）バンドルだけで verify が成功すること。
+  // 内容検証（contentVerified=true）と権限側との互換性（authorityCompatible。fixture の finish は capture 時のみ true）
+  // は別々に報告される。その後バンドル内のファイルを改ざんすると bundle_entry_mismatch で失敗すること。
   it('checks sealed content after source loss and keeps compatibility separate', async () => {
     const f = await fixture();
     const captured = (await runRecoveryWorker(f.rpc)) as {
@@ -674,6 +736,9 @@ describe('workspace recovery private worker', () => {
     );
   });
 
+  // 【補足】manifest.json を別内容（'{}'）に差し替えると、親（Java 側の SQL に記録された受領情報）が持つ
+  // manifestDigest と一致しないため bundle_manifest_mismatch で拒否されること。
+  // バンドル内で自己完結的に整合していても、親が記録したダイジェストを正とする。
   it('refuses a self-consistent replaced manifest that does not match the SQL receipt', async () => {
     const f = await fixture();
     const captured = (await runRecoveryWorker(f.rpc)) as {
@@ -693,6 +758,9 @@ describe('workspace recovery private worker', () => {
     );
   });
 
+  // 【補足】標準入出力 RPC（createRecoveryRpc）の単体検証。PassThrough ストリーム 2 本で親を模倣し、
+  // 要求 ID + 1 という誤った ID の応答を返すと unexpected_recovery_response で拒否されること
+  // （応答の取り違えを防ぐための ID 対応付けの確認）。
   it('correlates one bounded pipe response and rejects wrong IDs', async () => {
     const input = new PassThrough();
     const output = new PassThrough();

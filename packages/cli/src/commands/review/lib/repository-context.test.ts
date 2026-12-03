@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: repository-context.ts の検証器（validateRepositoryContext / repositoryContextOf）の単体テスト。
+// 「リポジトリコンテキスト」はリポジトリ固有のレビュー補助情報（関連パス、推奨テスト、必須担当者など）で、
+// repo-context.ts が計画に書き込み、roster.ts・agent-prompt.ts・compose-review.ts などが読んでプロンプトや投稿本文に埋め込む。
+// 元データはレビュー対象リポジトリ内のファイル（信頼できない入力）なので、厳格なスキーマ・長さ上限・ソート済み一意・
+// 制御文字や双方向テキスト制御文字の拒否・安全なパス・許可された役割だけ、を fail-closed（疑わしければ例外）で検証する。
+
 import { describe, expect, it } from 'vitest';
 import { REPOSITORY_CONTEXT_ROLES } from './agent-briefs.js';
 import {
@@ -11,6 +17,7 @@ import {
   validateRepositoryContext,
 } from './repository-context.js';
 
+// 【補足】すべての検証を通る基準データ。各テストはスプレッド構文 `{ ...valid, field: x }` で 1 項目だけ壊して例外を確認する。
 const valid = {
   version: 1,
   provider: 'example-provider',
@@ -25,6 +32,7 @@ const valid = {
 };
 
 describe('repository context validation', () => {
+  // 【補足】基準データがそのまま受理されること、計画オブジェクトから取り出せること、キーがなければ null になることを確認。
   it('accepts the strict versioned generic schema', () => {
     expect(validateRepositoryContext(valid)).toEqual(valid);
     expect(repositoryContextOf({ repositoryContext: valid })).toEqual(valid);
@@ -42,6 +50,8 @@ describe('repository context validation', () => {
     );
   });
 
+  // 【補足】未対応のバージョン、未知のフィールド、欠落フィールドをいずれも拒否することを確認。
+  // `const { label: _label, ...withoutLabel } = valid` は分割代入と残余（rest）構文で「label だけを除いたコピー」を作る書き方。
   it('rejects unknown or missing fields and versions', () => {
     expect(() => validateRepositoryContext({ ...valid, version: 2 })).toThrow(
       'unsupported repositoryContext version',
@@ -55,6 +65,7 @@ describe('repository context validation', () => {
     );
   });
 
+  // 【補足】非 ASCII（中国語）の文字列や、空白を含むパスは正当な値として受理することを確認（制限しすぎない）。
   it('accepts bounded Unicode text and repository paths with spaces', () => {
     const context = {
       ...valid,
@@ -69,6 +80,7 @@ describe('repository context validation', () => {
     expect(validateRepositoryContext(context)).toEqual(context);
   });
 
+  // 【補足】配列の並び順・重複、provider の不正値、制御文字を含むラベル、長すぎる文字列、要素数過多をそれぞれ拒否することを確認。
   it('requires bounded sorted unique safe tokens and text', () => {
     expect(() =>
       validateRepositoryContext({ ...valid, domains: ['runtime', 'compiler'] }),
@@ -84,6 +96,11 @@ describe('repository context validation', () => {
     // probing range ends plus interior points pins the range, not a
     // four-separator regex (under which `label: 'X\r## heading'`
     // validates and CR-overwrites the rendered heading).
+    //
+    // 日本語
+    // isControlFree は 0x00〜0x1F、0x7F〜0x9F、U+2028/2029、双方向テキストの書式制御（bidi）ブロック、
+    // ゼロ幅の不可視文字をすべて拒否する。範囲の両端と内部の点を調べることで、4 種類の区切り文字だけを見る正規表現ではなく
+    // 範囲そのものを固定する（その正規表現だと `label: 'X\r## heading'` が検証を通り、CR で表示上の見出しを上書きできてしまう）。
     for (const separator of [
       '\u0000',
       '\u0005',
@@ -126,6 +143,8 @@ describe('repository context validation', () => {
     ).toThrow('domains is invalid');
   });
 
+  // 【補足】すべての配列フィールドについて「未ソート」「重複」の両方を拒否することを確認。
+  // `[unsorted: string[], duplicated: string[]]` は要素に名前を付けたタプル型（ラベル付きタプル）。
   it('enforces sorted-and-unique on every array field', () => {
     // The manifest provider pre-sorts today; a future provider or a
     // hand-edited plan would not, so the wire check is pinned per field.
@@ -166,6 +185,7 @@ describe('repository context validation', () => {
     }
   });
 
+  // 【補足】長さ上限ちょうどは受理し、1 文字超えると拒否する境界値テスト。
   it('accepts every length bound exactly and rejects one past it', () => {
     // provider 64, label 120, token 160, path 512, note 512: the accept side
     // pins `>` (a `>=` regression would reject manifests at the documented
@@ -216,6 +236,7 @@ describe('repository context validation', () => {
     ).toThrow('requiredConfigurations is invalid');
   });
 
+  // 【補足】配列要素数の上限（MAX_ARRAY_ITEMS = 256）ちょうどを受理する境界値テスト。
   it('accepts the item-count bound exactly', () => {
     // The reject side pins 257 items; this accept pin sits exactly at
     // MAX_ARRAY_ITEMS, where a `>` → `>=` regression would reject the
@@ -232,6 +253,7 @@ describe('repository context validation', () => {
     expect(validateRepositoryContext(atBound)).toEqual(atBound);
   });
 
+  // 【補足】agent-briefs.ts の REPOSITORY_CONTEXT_ROLES がちょうど 15 の役割であること、そのすべてを requiredAgents として受理することを確認。
   it('accepts every role the allow-list admits', () => {
     // Hardcoded, not spread from the constant: the accept side must pin
     // all 15 roles, or dropping one from REPOSITORY_CONTEXT_ROLES ships
@@ -263,6 +285,7 @@ describe('repository context validation', () => {
     expect(validateRepositoryContext(context)).toEqual(context);
   });
 
+  // 【補足】ラベルだけでなく配列の各要素についても、同じ制御文字群を拒否することを確認。
   it('rejects control characters inside array items', () => {
     for (const field of [
       'domains',
@@ -301,6 +324,7 @@ describe('repository context validation', () => {
     }
   });
 
+  // 【補足】数値・null・空文字列などの不正な値を拒否することを確認。
   it('fails closed on non-string and empty values', () => {
     // The string-type and non-empty gates fail closed today; pin them, or
     // a future simplification ships green and `[object Object]` / `123` /
@@ -324,6 +348,8 @@ describe('repository context validation', () => {
     ).toThrow('verificationNotes is invalid');
   });
 
+  // 【補足】親ディレクトリへの遡り（..）、絶対パス、Windows のドライブ指定、二重スラッシュ、`.`、バックスラッシュを含むパスを拒否し、
+  // 初期の担当者一覧に入れない役割（未知の値や verify・reverse-audit など後段の役割）を拒否することを確認。
   it('rejects unsafe paths and roles that cannot join the initial roster', () => {
     for (const path of [
       '../secret',

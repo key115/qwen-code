@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: dreamAgentPlanner.ts を検証するテスト。このモジュールはドリーム（自動メモリ整理）用の
+// フォークエージェント（runForkedAgent: 親セッションから派生する補助エージェント）を、専用のシステムプロンプト・
+// タスクプロンプト・ツール一覧・権限設定で起動し、その結果を dream.ts の runManagedAutoMemoryDream() に返す。
+// - runForkedAgent をモックし、渡された引数（プロンプト内容・ターン上限・タイムアウト・ツール・権限）を検査する。
+// - 検証の柱: プロンプトに必要な指示が含まれること、プロンプト内のマニフェスト例が実際に適用可能であること、
+//   権限（読み取りは広く、書き込みはプロジェクトメモリのみ・pinned は禁止）、失敗・キャンセル時の例外文言。
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -30,6 +36,7 @@ import { applyDreamOperations } from './dream-operations.js';
 import { ensureAutoMemoryScaffold } from './store.js';
 import { AUTO_MEMORY_TREE_CATEGORIES } from './types.js';
 
+// 【補足】実際の LLM エージェントを起動しないよう、フォークエージェント実行関数をモックに置き換える。
 vi.mock('../agents/forkedAgent.js', () => ({
   runForkedAgent: vi.fn(),
 }));
@@ -40,6 +47,8 @@ describe('dreamAgentPlanner', () => {
   let projectRoot: string;
   let config: Config;
 
+  // 【補足】QWEN_CODE_MEMORY_BASE_DIR でメモリの保存先を一時ディレクトリに向け、ルートのキャッシュをクリアしてから雛形を作る。
+  // Config はプランナーが参照するメソッドだけを持つスタブ（getAutoMemoryPrompt はセッション用のルーティング指示を返す）。
   beforeEach(async () => {
     tempDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'auto-memory-dream-agent-'),
@@ -76,6 +85,8 @@ describe('dreamAgentPlanner', () => {
     });
   });
 
+  // 【補足】エージェントが参照する会話ログ（トランスクリプト）の場所が、ランタイム基準ディレクトリ配下の
+  // projects/<プロジェクト>/chats であり、旧来の ~/.qwen/tmp 配下ではないことを確認する。
   it('returns project-scoped session transcript directory', () => {
     const runtimeDir = path.join(tempDir, 'runtime');
     Storage.setRuntimeBaseDir(runtimeDir);
@@ -91,6 +102,8 @@ describe('dreamAgentPlanner', () => {
     );
   });
 
+  // 【補足】プロンプト内の grep 例でディレクトリパスがシェルエスケープされていること。
+  // パスに '; touch BAD' のような文字列が含まれていても、エージェントがコマンドをコピーした際にコマンドインジェクションにならない。
   it('shell-quotes the transcript directory in the grep example', () => {
     const transcriptDir = path.join(
       tempDir,
@@ -116,6 +129,8 @@ describe('dreamAgentPlanner', () => {
     );
   });
 
+  // 【補足】統合タスクのプロンプトに、pinned/ をスキップする指示、必須メタデータ項目、キーワードの条件、
+  // 全カテゴリ名、インデックスはランタイムが生成する旨が含まれることを確認する。
   it('excludes pinned memories from consolidation', () => {
     const prompt = buildConsolidationTaskPrompt(
       path.join(tempDir, 'memory'),
@@ -136,6 +151,9 @@ describe('dreamAgentPlanner', () => {
     expect(prompt).toContain('The runtime generates the project index');
   });
 
+  // 【補足】プロンプト内に示した操作マニフェストの例（JSON）を抜き出し、そのまま applyDreamOperations() に適用して
+  // 成功することを確認する。プロンプトの例とランタイムの検証ルールがずれる（例どおりに書くと拒否される）のを防ぐ回帰テスト。
+  // 手順: 例を正規表現で抽出 → 削除対象と統合・分割先の有効なメモリを書き出す → 適用結果を検証。
   it('gives the Dream agent a manifest example the runtime accepts', async () => {
     const memoryRoot = path.join(tempDir, 'dream-root');
     const prompt = buildConsolidationTaskPrompt(
@@ -144,6 +162,7 @@ describe('dreamAgentPlanner', () => {
       { runtimeManagedOperations: true },
     );
     expect(prompt).toContain('must also appear in `delete`');
+    // 【補足】`?.[1]` はオプショナルチェーン。マッチしなければ undefined になり、例外にはならない。
     const example = prompt.match(/`(\{"version":1[^`]*\})`/)?.[1];
     expect(example).toBeDefined();
     const manifest = JSON.parse(example!) as {
@@ -202,6 +221,8 @@ describe('dreamAgentPlanner', () => {
     });
   });
 
+  // 【補足】フォークエージェントの結果をそのまま返すこと、システムプロンプトに必要な節（メモリの型・スコープ・本文構造・
+  // 保存してはいけないもの等）が含まれること、既定のターン上限 8・時間上限 5 分・使用可能ツール一覧を確認する。
   it('returns the forked agent result', async () => {
     const mockResult: ForkedAgentResult = {
       status: 'completed',
@@ -250,9 +271,13 @@ describe('dreamAgentPlanner', () => {
     // The session contract routes body access through search_memory /
     // manage_memory — tools this agent does not have — and forbids the
     // direct file tools it does have.
+    // 日本語
+    // セッション用の指示は、本文へのアクセスを search_memory / manage_memory（このエージェントが持たないツール）経由に
+    // 誘導し、このエージェントが実際に持つファイル直接操作ツールの使用を禁じている。そのため継承してはいけない。
     vi.mocked(runForkedAgent).mockResolvedValue({
       status: 'completed',
       filesTouched: [],
+      // 【補足】`satisfies` は値が型に適合するかだけを検査し、推論された型自体は変えない TypeScript の演算子。
     } satisfies ForkedAgentResult);
 
     await planManagedAutoMemoryDreamByAgent(config, projectRoot);
@@ -264,10 +289,13 @@ describe('dreamAgentPlanner', () => {
     expect(params.config.getAutoMemoryPrompt()).toBe('');
     // The frontmatter format reference travels with the agent's own prompt
     // instead (it used to arrive via the inherited legacy section).
+    // 日本語
+    // front matter の形式リファレンスは、代わりにエージェント自身のプロンプトに含めて渡す（以前は継承した旧セクション経由で届いていた）。
     expect(params.systemPrompt).toContain('Memory file format reference:');
     expect(params.systemPrompt).toContain('usage_scenarios:');
   });
 
+  // 【補足】設定のタイムアウト（分）がフォークエージェントの maxTimeMinutes に渡されること。
   it('threads the configured memory agent timeout into the forked agent', async () => {
     vi.mocked(runForkedAgent).mockResolvedValue({
       status: 'completed',
@@ -282,6 +310,7 @@ describe('dreamAgentPlanner', () => {
     );
   });
 
+  // 【補足】設定のターン上限が maxTurns に渡されること。
   it('threads the configured memory agent turn limit into the forked agent', async () => {
     vi.mocked(runForkedAgent).mockResolvedValue({
       status: 'completed',
@@ -296,6 +325,8 @@ describe('dreamAgentPlanner', () => {
     );
   });
 
+  // 【補足】0 は「ターン上限を無効にする」ことを表す特別な値（sentinel）。`||` だと既定値 8 に置き換わってしまうため、
+  // 実装は `??`（null/undefined のときだけ既定値）を使っており、0 がそのまま渡ることを確認する。
   it('preserves the zero turn limit sentinel', async () => {
     vi.mocked(runForkedAgent).mockResolvedValue({
       status: 'completed',
@@ -310,6 +341,11 @@ describe('dreamAgentPlanner', () => {
     );
   });
 
+  // 【補足】フォークエージェント用 Config の権限マネージャーを評価し、次を確認する:
+  // - トランスクリプトの grep は既定（'default'）で可能。
+  // - プロジェクトメモリへの書き込みは 'allow'。
+  // - pinned/ の編集やユーザーメモリ（グローバル）への書き込みは 'deny'。
+  // - シェルでの pinned ファイル削除も 'deny'（既存の読み取り専用シェルポリシーによる）。
   it('can read transcripts while keeping writes project-memory-only', async () => {
     vi.mocked(runForkedAgent).mockResolvedValue({
       status: 'completed',
@@ -352,6 +388,8 @@ describe('dreamAgentPlanner', () => {
     ).resolves.toBe('deny');
     // Pinned protection applies to write/edit; shell deletion is blocked by
     // the pre-existing read-only shell policy.
+    // 日本語
+    // pinned の保護は write/edit に適用される。シェルでの削除は、既存の読み取り専用シェルポリシーによってブロックされる。
     await expect(
       pm.evaluate({
         toolName: ToolNames.SHELL,
@@ -364,6 +402,7 @@ describe('dreamAgentPlanner', () => {
     ).resolves.toBe('deny');
   });
 
+  // 【補足】エージェントが failed で終わった場合は、終了理由をメッセージにして例外を投げる。
   it('throws when the agent fails', async () => {
     vi.mocked(runForkedAgent).mockResolvedValue({
       status: 'failed',
@@ -381,6 +420,9 @@ describe('dreamAgentPlanner', () => {
     // this throw, and the case above feeds a free-form reason that passes
     // through either way, so only this one fails if the call site stops
     // using the shared wording.
+    // 日本語
+    // issue の主要な再現ケース: /dream はこの throw を通じてユーザーに届く。上のケースは自由形式の理由を渡すので
+    // どちらでも素通りしてしまう。呼び出し箇所が共通の文言を使わなくなったときに失敗するのはこのテストだけである。
     vi.mocked(runForkedAgent).mockResolvedValue({
       status: 'failed',
       terminateReason: 'MAX_TURNS',
@@ -401,6 +443,11 @@ describe('dreamAgentPlanner', () => {
     // record with `'completed'`. The throw lets the manager's existing
     // catch path (which checks `signal.aborted && status === 'cancelled'`)
     // do the right thing.
+    // 日本語
+    // runForkedAgent は AgentTerminateMode.CANCELLED を reject ではなく resolve された `{status: 'cancelled'}` に変換する。
+    // ここで再スローしないと、`runDreamByAgent` や下流の呼び出し元が中断された実行を通常の完了として扱い、
+    // `lastDreamAt` メタデータを更新し、ユーザーがキャンセルしたタスク記録を `'completed'` で上書きしてしまう。
+    // throw することで、マネージャー既存の catch 経路（`signal.aborted && status === 'cancelled'` を確認する）が正しく処理できる。
     const mockResult: ForkedAgentResult = {
       status: 'cancelled',
       terminateReason: 'CANCELLED',
@@ -412,6 +459,9 @@ describe('dreamAgentPlanner', () => {
     // Exact text, not /cancelled/i: the raw CANCELLED token matches that
     // pattern too, so a loose match would pass even if the conversion to
     // the shared wording were reverted.
+    // 日本語
+    // /cancelled/i ではなく完全一致の文言で確認する。生の CANCELLED トークンもその正規表現に一致するため、
+    // 緩い一致では共通文言への変換が元に戻されてもテストが通ってしまう。
     await expect(
       planManagedAutoMemoryDreamByAgent(config, projectRoot),
     ).rejects.toThrow('Dream agent cancelled before completion');

@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 「動的ワークフロー」（スクリプトで定義された複数フェーズの作業手順。
+// スキルの一種として SkillManager に登録される）を `/ワークフロー名` で呼べるスラッシュコマンドに変換するローダー。
+// 実行してもワークフロー自体はここでは動かさず、「Workflow ツールを name/args 付きで呼べ」という指示プロンプトを
+// モデルに送る（submit_prompt）。実際の実行はモデルが Workflow ツールを呼び出したときに行われる。
+// 主な呼び出し元: CommandService.create() に渡すローダーとして、src/ui/hooks/slashCommandProcessor.ts と
+// src/nonInteractiveCliCommands.ts で生成される。プロンプト本文は core/src/workflows/workflow-skills.ts の
+// buildWorkflowCommandPrompt() が組み立てる。
 import {
   isWorkflowAuthoringAvailable,
   isWorkflowSkill,
@@ -16,6 +23,8 @@ import {
 import { CommandKind, type SlashCommand } from '../ui/commands/types.js';
 import { type ICommandLoader } from './types.js';
 
+// 【補足】スキルの一覧からワークフロー型（isWorkflowSkill が true）だけを取り出してコマンド化する。
+// SkillCommandLoader / PluginCommandLoader は逆にワークフロー型を除外しているので、同じものが二重に出ることはない。
 export class WorkflowCommandLoader implements ICommandLoader {
   constructor(private readonly config: Config | null) {}
 
@@ -32,6 +41,9 @@ export class WorkflowCommandLoader implements ICommandLoader {
   }
 }
 
+// 【補足】ワークフロー定義 1 件を SlashCommand に変換する。workflow フィールドにはプラグイン由来の場合の
+// マニフェスト・リポジトリ・パスを載せ、テレメトリや表示で出自を示せるようにする【推測】。
+// 引数ヒントは入力スキーマ（inputSchema）があれば必須を示す '<args>'、無ければ任意を示す '[args]'。
 function toSlashCommand(
   entry: WorkflowRegistryEntry,
   config: Config,
@@ -65,6 +77,11 @@ function toSlashCommand(
 
       try {
         // Workflow 通过 Skill 激活，成功口径是已生成待提交的工作流提示词。
+        // Workflow は Skill として起動する。成功の基準は「送信待ちのワークフロー用プロンプトを生成できたこと」。
+        // 【補足】処理の流れ: 開始 Hook（call.pre）→ スキルが今も使えるか再確認 → 利用回数を記録 →
+        // ワークフロー作成用ガイド（workflow-authoring スキル）を案内できるか判定 → プロンプトを生成して送信。
+        // authoringAvailable は、現在のモデルに公開されるツール名一覧に Skill ツールが含まれ、
+        // かつガイドのスキルが利用可能なときだけ true になる（プロンプトに「修正するならガイドを読め」と添える）。
         await call.pre();
         const skill = config
           .getSkillManager()
@@ -108,6 +125,8 @@ function toSlashCommand(
   };
 }
 
+// 【補足】プラグイン由来のワークフローなら、定義に無い情報を有効なプラグイン一覧から補う（定義側の値を優先）。
+// `config.getEnabledPlugins?.()` は「メソッドが存在すれば呼ぶ」オプショナル呼び出し。
 function getPluginWorkflowInfo(
   entry: WorkflowRegistryEntry,
   config: Config,
@@ -135,6 +154,7 @@ function formatWorkflowCommandDescription(
   return `${entry.description} (dynamic workflow)`;
 }
 
+// 【補足】読み込み元の分類: 同梱（bundled）/ プラグイン（plugin）/ それ以外はスキルディレクトリ（skills）。
 function workflowLoadedFrom(entry: WorkflowRegistryEntry): string {
   if (entry.source === 'built-in') return 'bundled';
   if (entry.source === 'plugin') return 'plugin';

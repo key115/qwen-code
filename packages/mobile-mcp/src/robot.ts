@@ -3,7 +3,8 @@
 //   - ./android.ts の AndroidRobot（adb 経由で Android 実機/エミュレーター）
 //   - ./ios.ts の IosRobot（iOS 実機、go-ios + WebDriverAgent）
 //   - ./mobile-device.ts の MobileDevice（mobilecli 経由。現状は iOS シミュレーターで使用）
-//   - ./iphone-simulator.ts の Simctl（xcrun simctl + WebDriverAgent。旧来の iOS シミュレーター実装）
+//   - ./iphone-simulator.ts の Simctl（xcrun simctl + WebDriverAgent。旧来の iOS シミュレーター実装で、
+//     現在は server.ts から生成されていない）
 // ./server.ts の getRobotFromDevice() が deviceId から適切な実装を選び、各 MCP ツールは
 // この Robot インターフェースだけを通して端末を操作する（Java のインターフェース + 実装クラスと同じ構図）。
 

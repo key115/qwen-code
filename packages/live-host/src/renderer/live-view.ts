@@ -424,7 +424,8 @@ export class LiveView {
       'blur',
       this.windowBlur,
     );
-    // 【補足】メインからの「設定を閉じて」通知（例: ウィンドウ外クリック等）と、ドラッグ後の表示オフセット通知を購読。
+    // 【補足】メインからの「設定を閉じて」通知（フォーカス喪失などで操作状態をリセットしたとき、
+    // src/main/index.ts の dismissSettings()）と、表示オフセット通知を購読する。
     this.removers.push(this.api.onSettingsDismiss(() => this.settings.hide()));
     this.removers.push(
       this.api.onOverlayOffset((offset) => {
@@ -696,6 +697,8 @@ export class LiveView {
       control.classList.toggle('selected', selected);
       control.setAttribute('aria-pressed', String(selected));
     }
+    // 【補足】必要な権限の行だけを表示する。マイクは常に必要。カメラ入力ならカメラ権限、画面入力なら
+    // 画面収録権限と（live-feed 以外＝オンデマンド時の）アクセシビリティ権限が対象になる。
     for (const [permission, controls] of this.permissionRows) {
       const relevant =
         permission === 'microphone' ||
@@ -717,6 +720,9 @@ export class LiveView {
     this.syncSubagentsHover();
   }
 
+  // 【補足】マイク入力レベル（0〜1）に応じてオーブを拡大する（CSS 変数 --input-scale）。listening 中のみ有効。
+  // 拡大は即座に追従、縮小は前回値との補間（0.75 倍ずつ減衰）でなめらかにする。新しいレベルが 32ms 来なければ
+  // レベル 0 として再計算し、拡大率が 1 に戻るまで減衰させ続ける（アタック速め・リリース遅めのメーター動作）。
   setInputLevel(level: number): void {
     if (
       this.disposed ||
@@ -758,6 +764,9 @@ export class LiveView {
     this.orb.style.setProperty('--input-scale', '1');
   }
 
+  // 【補足】サーフェス全体を CSS transform でずらす。メイン（src/main/index.ts）がウィンドウを要求位置へ
+  // 動かしたとき、OS（macOS のメニューバー回避など）が実際に置いた位置との差を 'live:overlay-offset' で送ってくるので、
+  // その差分だけ描画をずらして見た目の位置を合わせる。
   private applyOverlayOffset(offset: { x: number; y: number }): void {
     if (this.disposed) return;
     const transform = `translate(${offset.x}px, ${offset.y}px)`;
@@ -780,12 +789,14 @@ export class LiveView {
     for (const remove of this.removers) remove();
   }
 
+  // 【補足】通話ボタン: 通話中なら stop、そうでなければ toggle（開始）を呼ぶ。
   private async toggleCall(): Promise<void> {
     if (!this.state || this.busy) return;
     const active = isActiveLiveCall(this.state.live);
     await this.action(() => (active ? this.api.stop() : this.api.toggle()));
   }
 
+  // 【補足】アプリ終了。終了中表示にしてから api.quit()（'live:quit'）を待ち、失敗したらエラーを表示する。
   private async quit(): Promise<void> {
     if (this.quitting) return;
     this.quitting = true;
@@ -803,6 +814,8 @@ export class LiveView {
     }
   }
 
+  // 【補足】ボタン操作の共通ラッパー。実行中は busy にしてボタンを無効化し、例外はメッセージを
+  // ステータス欄に表示する（Promise の失敗を UI に反映し、未処理の reject を残さない）。
   private async action(run: () => Promise<void>): Promise<void> {
     if (this.busy || this.quitting || this.quitFailed || this.state?.quitState)
       return;
@@ -824,6 +837,11 @@ export class LiveView {
     this.setControls(true);
   }
 
+  // 【補足】オーブ周辺へのホバー（またはキーボードフォーカス）状態をメインへ伝え、サブエージェント一覧ウィンドウ
+  // （src/main/subagents-windows.ts）の表示・非表示を制御する。接続済みでサブエージェント情報（subagentsV1）が
+  // あるときだけ hovered=true になる。状態が変わったときだけ送るが、force 指定時は true を再送する
+  // （オーブに再び入ったときにウィンドウ側の表示タイマーをリセットさせるため、と思われる【推測】）。
+  // `focused instanceof this.app.ownerDocument.defaultView!.Node` の `!` は非 null アサーション（null でないと型に伝える）。
   private syncSubagentsHover(
     focused: EventTarget | null = document.activeElement,
     force = false,
@@ -852,6 +870,7 @@ export class LiveView {
     this.api.setSubagentsHover?.(hovered);
   }
 
+  // 【補足】ツールバーの表示切替。非表示時は inert と aria-hidden で操作・読み上げ対象から外す。
   private setControls(visible: boolean): void {
     this.controlsVisible = visible;
     this.dock.classList.toggle('controls-visible', visible);
@@ -864,6 +883,7 @@ export class LiveView {
     this.hideTimer = undefined;
   }
 
+  // 【補足】1 秒後にツールバーを隠す。その時点でホバー中・設定パネル表示中・キーボードフォーカスがドック内なら隠さない。
   private scheduleHide(): void {
     this.cancelHide();
     this.hideTimer = setTimeout(() => {

@@ -7,6 +7,13 @@
 
 import * as path from 'node:path';
 
+// 【補足】このファイルの役割: 「成果物（artifact）」としてユーザーに見せる対象になり得る
+// ファイルを拡張子で判定し、その MIME タイプを返す。成果物とは、エージェントが作成・編集・
+// 提示したファイルを SDK/アプリ側（リモート UI 等）へ一覧として配信する仕組みの単位。
+// 呼び出し元: artifactReferenceResolver.ts（ArtifactReferenceResolver.localCandidateFromHref()
+// と resolveCandidate()）。ここにない拡張子のファイル（例: .ts のソースコード）は
+// 自動検出の対象外になる。
+
 /**
  * CLI artifact eligibility policy for automatic discovery. Explicit
  * present_files calls carry an authoritative delivery intent and may register
@@ -36,6 +43,7 @@ const DISCOVERABLE_MIME_BY_EXTENSION: Readonly<Record<string, string>> = {
     'application/vnd.openxmlformats-officedocument.presentationml.presentation',
 };
 
+// 【補足】拡張子を小文字化して表を引く。表にない拡張子は undefined（＝自動検出の対象外）。
 export function artifactMimeForPath(pathname: string): string | undefined {
   return DISCOVERABLE_MIME_BY_EXTENSION[
     path.extname(pathname).toLowerCase()

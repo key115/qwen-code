@@ -4,8 +4,25 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: platform/aone.ts（Aone Code（Alibaba 社内のコードレビュー基盤）向けの
+// ReviewPlatformReader 実装と書き込み処理）の単体テスト。aone.ts はプラットフォームとの通信を
+// aone-client.ts の `a1` CLI 呼び出し（a1Json など）で、ローカルの Git 操作を ../git.js で行うので、
+// その両方を vi.mock でモックし、a1 の応答（JSON）と git の出力を各テストで差し替えて検証する。
+// 主な検証対象:
+//   - parseRemoteUrl / resolveRepo: リモート URL の解析と、拒否メッセージに認証情報を漏らさないこと
+//   - getCommentBody / getPrMeta / getFetchMeta / getReviewContext: a1 の応答の正規化（空白除去、解決済み
+//     コメントとの和集合、エラーエンベロープ `a1.error/v1` の検出）
+//   - fetchDiff: MR の差分取得で、危険なブランチ名・別リポジトリのクローンを拒否すること
+//   - submitAoneReview: レビュー投稿（インライン → サマリー → 承認）の順序、途中失敗時の部分投稿報告、
+//     先端（head）SHA のずれ検出、a1 の引数長上限による事前拒否
+// 呼び出し元の例: commands/review/submit.ts（submitAoneReview）、presubmit.ts（getMrAuthorAndHead,
+// getMrStatusChecks, listMrComments）、comment-status.ts（listMrComments, aoneWhoami）。
+
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+// 【補足】vi.mock のファクトリはファイル先頭へ巻き上げ（hoist）られるため、そこで使うモック関数は
+// vi.hoisted() で先に作っておく。a1Json* は aone-client.js の a1 CLI 呼び出し、git/gitRaw は ../git.js の
+// Git 実行（gitRaw は Buffer を返すバイト忠実版）、ensureAuth は認証確認の差し替え。
 const {
   a1JsonMock,
   a1JsonOnceMock,
@@ -57,6 +74,9 @@ import {
 } from './aone.js';
 import { PINNED_DIFF_CONFIG, PINNED_DIFF_FLAGS } from '../diff-flags.js';
 
+// 【補足】parseRemoteUrl() の堅牢化（hardening）。Git リモート URL には CI トークンなどの認証情報が
+// 埋め込まれていることがあり、解析を誤ると (1) 認証情報が host/owner に紛れ込む、(2) 実際に git が接続する
+// ホストと異なる座標を作り出す（fabricate）、という問題が起きる。解析できない形式は null（フェイルクローズ）。
 describe('parseRemoteUrl hardening', () => {
   it('discards an explicit port instead of folding it into the path', () => {
     expect(
@@ -97,6 +117,9 @@ describe('parseRemoteUrl hardening', () => {
     // Token-bearing CI origins arrive with several `@`; a single-chunk
     // match left the residue to fold into the parsed host or echo
     // unredacted into the refusal message.
+    // 日本語
+    // トークン付きの CI 用 origin は `@` を複数含んで届く。1 塊だけを照合する方式では残りがホストとして
+    // 解析されるか、伏せ字にされないまま拒否メッセージに出力されていた。
     expect(
       parseRemoteUrl(
         'https://ci-user:SECRET1@SECRET2@code.alibaba-inc.com/g/p',
@@ -124,11 +147,19 @@ describe('parseRemoteUrl hardening', () => {
     // identity. The `@` residue lands in the path and fails closed: the
     // earlier last-`@` consumption let fetchDiff's same-repo guard pass
     // while git fetched from a DIFFERENT server than the identity named.
+    // 日本語
+    // GIT_TRACE で確認済み: git の scp 形式の文法では、ホスト情報は「最初の」`:` で終わる。したがって
+    // `git ls-remote 'ci-user:/tok@host:g/p.git'` はホスト `ci-user` に接続する——パーサーもそれに合わせ、
+    // トークンの後半を識別情報として解析してはならない。残った `@` はパス側に入り、フェイルクローズになる:
+    // 以前の「最後の `@` まで消費する」方式では、fetchDiff の同一リポジトリ検査が通る一方で、git は識別情報が
+    // 示すものとは「別の」サーバーから取得していた。
     expect(
       parseRemoteUrl('ci-user:/token-with-slash@code.alibaba-inc.com:g/p.git'),
     ).toBeNull();
     // The plain token-bearing scp shape too: git reads host `oauth2`, so
     // the residue fails closed here as well.
+    // 日本語
+    // トークンを含む素の scp 形式も同様: git はホストを `oauth2` と読むので、ここでも残りはフェイルクローズになる。
     expect(
       parseRemoteUrl('oauth2:SECRET@code.alibaba-inc.com:g/p.git'),
     ).toBeNull();
@@ -160,6 +191,9 @@ describe('parseRemoteUrl hardening', () => {
     // URL userinfo cannot contain `/` — the `@` belongs to the path, and
     // parsing it as host/owner would fabricate coordinates. The refusal
     // message side is covered by the redaction tests below.
+    // 日本語
+    // URL のユーザー情報には `/` を含められない——その `@` はパスに属し、それを host/owner として解析すると
+    // 存在しない座標を作り出してしまう。拒否メッセージ側は後述の伏せ字（redaction）テストで検証している。
     expect(
       parseRemoteUrl('https://user:sec/ret@code.example.com/g/p'),
     ).toBeNull();
@@ -174,6 +208,9 @@ describe('parseRemoteUrl hardening', () => {
   it('keeps a query-borne @ from fabricating coordinates', () => {
     // `?private_token=ab@cd:8443/x/y` — the strip removes the query before
     // anything can parse `cd` as a host; the real path parses.
+    // 日本語
+    // `?private_token=ab@cd:8443/x/y`——何かが `cd` をホストとして解析する前に、除去処理がクエリを取り除く。
+    // 本来のパスは正しく解析される。
     expect(
       parseRemoteUrl(
         'https://gitlab.alibaba-inc.com/group/proj?private_token=ab@cd:8443/x/y',
@@ -187,6 +224,9 @@ describe('parseRemoteUrl hardening', () => {
     // The scp form too — an insteadOf rewrite can turn a token-bearing
     // https origin into scp shape; the userinfo strip must not cross the
     // `?` and consume the path (round-10 fabrication witness).
+    // 日本語
+    // scp 形式も同様——insteadOf による書き換えで、トークン付きの https origin が scp 形式になり得る。
+    // ユーザー情報の除去が `?` を越えてパスを消費してはならない（第 10 ラウンドで見つかった座標捏造の実例）。
     expect(
       parseRemoteUrl(
         'git@gitlab.alibaba-inc.com:group/proj?private_token=ab@cd:8443/x/y',
@@ -208,11 +248,17 @@ describe('parseRemoteUrl hardening', () => {
   });
 });
 
+// 【補足】aoneReader.resolveRepo(): cwd の `git remote get-url origin` から Aone のリポジトリ座標を求める。
+// 解析失敗時の拒否メッセージに origin URL を含めるので、そこへ認証情報（ユーザー名・トークン・クエリ）が
+// 漏れないこと、Aone 以外のホストを拒否することを中心に検証する。gitMock で origin の値を差し替えている。
 describe('aoneReader.resolveRepo', () => {
+  // 【補足】vi.clearAllMocks() は各モックの呼び出し履歴と設定済みの戻り値をリセットする（テスト間の独立性のため）。
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
+  // 【補足】git の失敗時、execFileSync のエラーメッセージ先頭（"Command failed: …"）ではなく、git 自身の
+  // エラー行を引用することを確認する。
   it("quotes git's real error line, not the execFileSync preamble", () => {
     gitMock.mockImplementation(() => {
       throw new Error(
@@ -229,6 +275,10 @@ describe('aoneReader.resolveRepo', () => {
     // The success path strips `[?#].*$` so credentials cannot become the
     // repo coordinate; the refusal message must not undo that defense —
     // `?private_token=…` origins carry no `@` for the userinfo redaction.
+    // 日本語
+    // 成功経路は `[?#].*$` を除去して、認証情報がリポジトリ座標にならないようにしている。拒否メッセージが
+    // その防御を台無しにしてはならない——`?private_token=…` 形式の origin には、ユーザー情報の伏せ字処理が
+    // 手掛かりにする `@` が無い。
     gitMock.mockImplementation((...args: string[]) => {
       if (args[0] === 'remote')
         return 'https://code.alibaba-inc.com/solo?private_token=SECRET123';
@@ -251,6 +301,10 @@ describe('aoneReader.resolveRepo', () => {
     // in the `[?#]`-strip stops at the first `\n` — the token would survive
     // cleaning. `[\s\S]*` eats it: the URL then PARSES (the strip removed
     // the whole query), so there is no refusal message to leak through.
+    // 日本語
+    // git は改行を含むリモート URL を保存してそのまま出力し、`[?#]` 除去で素の `.` を使うと最初の `\n` で
+    // 止まってしまう——トークンが除去を生き延びる。`[\s\S]*` なら改行も含めて消費する: URL は（クエリ全体が
+    // 除去されて）解析に成功するので、漏洩経路となる拒否メッセージ自体が出ない。
     gitMock.mockImplementation((...args: string[]) => {
       if (args[0] === 'remote')
         return 'https://gitlab.alibaba-inc.com/g/p?private_token=SECRET\nx';
@@ -267,6 +321,9 @@ describe('aoneReader.resolveRepo', () => {
   it('redacts a newline-smuggled token on the refusal path too', () => {
     // Same smuggle, but the origin is unparseable (single segment) — the
     // refusal message must not echo the token the strip removed.
+    // 日本語
+    // 同じ密輸（smuggle）手口だが、origin が解析できない（パス要素が 1 つ）場合——拒否メッセージは、
+    // 除去処理が取り除いたトークンを出力してはならない。
     gitMock.mockImplementation((...args: string[]) => {
       if (args[0] === 'remote')
         return 'https://code.alibaba-inc.com/solo?private_token=SECRET\nx';
@@ -287,6 +344,9 @@ describe('aoneReader.resolveRepo', () => {
     // A query-first strip truncates `user:pa?ss@` mid-credential — no `@`
     // survives, the origin becomes unparseable, and the prefix leaks into
     // the refusal. Userinfo goes FIRST, so this origin parses.
+    // 日本語
+    // クエリを先に除去すると `user:pa?ss@` が認証情報の途中で切れる——`@` が残らず、origin は解析不能になり、
+    // その前半が拒否メッセージに漏れる。ユーザー情報を「先に」除去するので、この origin は解析できる。
     gitMock.mockImplementation((...args: string[]) => {
       if (args[0] === 'remote')
         return 'https://user:pa?ss@gitlab.alibaba-inc.com/g/p.git';
@@ -321,6 +381,7 @@ describe('aoneReader.resolveRepo', () => {
     expect(message).not.toContain('pa?ss');
   });
 
+  // 【補足】`/` を含む scp 形式のユーザー情報でも、拒否メッセージにユーザー名・トークンが出ないことを確認する。
   it('redacts a `/`-bearing scp userinfo on the refusal path too', () => {
     gitMock.mockImplementation((...args: string[]) => {
       if (args[0] === 'remote')
@@ -362,6 +423,11 @@ describe('aoneReader.resolveRepo', () => {
     // matches, the split at the LAST `@` redacts by construction;
     // (2) scp-form userinfo carrying a NEWLINE; (3) a residue with no
     // `host:` shape at all. None may reach the message.
+    // 日本語
+    // (1) シークレットに `/` を含む URL 形式のユーザー情報——どの正規表現の形にも一致しないが、「最後の」`@` で
+    // 分割することで構造上伏せられる。(2) 改行を含む scp 形式のユーザー情報。(3) `host:` の形をまったく持たない
+    // 残り。いずれもメッセージに到達してはならない。
+    // 【補足】ループ内で resolveRepo() が成功してしまった場合は、自前で Error を投げてテストを失敗させている。
     for (const [origin, secret, user] of [
       ['https://user:sec/ret@code.example.com/solo', 'sec', 'user'],
       ['ci-user:sec\nret@code.alibaba-inc.com:solo', 'sec', 'ci-user'],
@@ -389,6 +455,10 @@ describe('aoneReader.resolveRepo', () => {
     // character — the split at the last `@` has no safe tail to keep
     // there, so the message becomes a constant. Round-10 witnesses: the
     // URL, scp, and fragment spellings all leaked the token tail before.
+    // 日本語
+    // クエリやフラグメントの「値」の中の `@` は認証情報自身の文字である——最後の `@` で分割しても安全に残せる
+    // 後半部分が無いので、メッセージは定数になる。第 10 ラウンドの実例: URL・scp・フラグメントのどの表記でも、
+    // 以前はトークンの後半が漏れていた。
     for (const origin of [
       'https://code.alibaba-inc.com/solo?private_token=prefix@SECRET-TOKEN-TAIL',
       'ci-user:tok@code.alibaba-inc.com:solo?token=a@SECRET-SCP',
@@ -412,6 +482,8 @@ describe('aoneReader.resolveRepo', () => {
   });
 });
 
+// 【補足】aoneReader.getCommentBody(kind, id, repo, mr): MR のコメント一覧（既定＋解決済みの和集合）から
+// 指定 ID の本文を返す。本文フィールドの揺れ（note / body）、ID が無い場合の例外、a1 のエラーエンベロープを検証する。
 describe('aoneReader.getCommentBody', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -490,6 +562,8 @@ describe('aoneReader.getCommentBody', () => {
   });
 });
 
+// 【補足】aoneReader.getPrMeta(): `a1 mr view` の応答を PrMeta（番号・先端 SHA・Web URL）へ変換する。
+// AGit-Flow の Aone では sourceBranch フィールドに先端 SHA が入る点に注意。
 describe('aoneReader.getPrMeta — the live-head read behind meta.headSha', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -524,6 +598,8 @@ describe('aoneReader.getPrMeta — the live-head read behind meta.headSha', () =
   });
 });
 
+// 【補足】fetch-pr が使う取得用メタデータ（getFetchMeta）と、MR の先端を取得する refspec（fetchHeadRefSpec:
+// `refs/merge-requests/<id>/head`）を検証する。
 describe('aoneReader.getFetchMeta / fetchHeadRefSpec', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -576,6 +652,10 @@ describe('aoneReader.getFetchMeta / fetchHeadRefSpec', () => {
   });
 });
 
+// 【補足】getReviewContext(): レビューエージェントに渡すコンテキスト（MR メタデータ＋コメント一覧＋台帳
+// キャリア（ledger carrier: 過去ラウンドの記録を埋め込んだサマリーコメント））を組み立てる。a1 の呼び出し順
+// （mr view → 既定のコメント一覧 → `--resolved` の一覧）が固定なので、mockReturnValueOnce を順に積んで応答を与える。
+// getCurrentUser() は `a1 auth whoami` のアカウント名を返し、自分の投稿と他人の投稿を区別するのに使われる。
 describe('aoneReader.getReviewContext / getCurrentUser', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -866,6 +946,8 @@ describe('aoneReader.getReviewContext / getCurrentUser', () => {
   });
 });
 
+// 【補足】aoneReader.composeUrl(): MR のリンクを owner/repo から組み立てず、`a1 mr view` の detailUrl を返す。
+// 取得失敗時も例外を投げず '' を返すが、その事実を stderr に警告として出すことを検証する。
 describe('aoneReader.composeUrl', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -981,6 +1063,8 @@ describe('aoneReader.composeUrl', () => {
   });
 });
 
+// 【補足】getMrAuthorAndHead(): presubmit.ts の投稿前ゲートが使う、MR の作成者アカウントと現在の先端 SHA を
+// 1 回の `mr view` で読む関数。欠損・型不正な値でもクラッシュせず空値に倒すことを検証する。
 describe("getMrAuthorAndHead (the presubmit gate's Aone seam)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -1081,6 +1165,9 @@ describe("getMrAuthorAndHead (the presubmit gate's Aone seam)", () => {
   });
 });
 
+// 【補足】aoneReader.fetchDiff(): MR の参照を一時ブランチへ fetch し、対象ブランチとの merge-base から
+// diff を取る（gitRaw でバイト単位に忠実に取得）。対象ブランチ名は MR メタデータ（サーバー側の値）から来るので、
+// 許可リストで危険な名前を拒否すること、cwd のクローンが別リポジトリ・別ホストなら拒否することを検証する。
 describe('aoneReader.fetchDiff', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -1177,6 +1264,11 @@ describe('aoneReader.fetchDiff', () => {
     // (silent fetch + stale clone-time symref merge-base), ranges, and the
     // empty string all die at the metadata stage — each has a distinct
     // wrong outcome inside git.
+    // 日本語
+    // このガードは許可リスト（allowlist）方式で検証する: オプションの綴り、refspec の形（`+` の強制更新、
+    // `src:dst` のコロン）、rev-parse のメタ構文、`HEAD`（黙って fetch され、クローン時点の古いシンボリック参照で
+    // merge-base を取ってしまう）、範囲指定、空文字列は、すべてメタデータの段階で弾かれる——それぞれ git の中で
+    // 異なる誤った結果を生むからだ。
     gitMock.mockImplementation((...args: string[]) => {
       if (args[0] === 'remote') return 'git@gitlab.alibaba-inc.com:g/p.git';
       return '';
@@ -1361,6 +1453,9 @@ describe('aoneReader.fetchDiff', () => {
     // FETCH_HEAD resolves to the just-fetched MR head (an empty diff under
     // full-range metadata); ORIG_HEAD to an arbitrary ancestor. Both are
     // shape-legal and silently wrong — the allowlist refuses the set.
+    // 日本語
+    // FETCH_HEAD は直前に取得した MR の先端に解決され（範囲全体のメタデータでは空の diff になる）、ORIG_HEAD は
+    // 任意の祖先に解決される。どちらも形式上は正しく、黙って誤った結果になる——許可リストがこの一群を拒否する。
     gitMock.mockImplementation((...args: string[]) => {
       if (args[0] === 'remote') return 'git@gitlab.alibaba-inc.com:g/p.git';
       return '';
@@ -1372,6 +1467,9 @@ describe('aoneReader.fetchDiff', () => {
       // Case-insensitive: on case-insensitive filesystems (macOS/Windows
       // defaults) `.git/fetch_head` folds onto the `.git/FETCH_HEAD` the
       // immediately-preceding fetch wrote.
+      // 日本語
+      // 大文字小文字を区別しない: 大文字小文字を区別しない FS（macOS/Windows の既定）では、`.git/fetch_head` は
+      // 直前の fetch が書いた `.git/FETCH_HEAD` と同じファイルになる。
       'fetch_head',
       'orig_head',
       'head',
@@ -1379,6 +1477,9 @@ describe('aoneReader.fetchDiff', () => {
       // --branch accepts them), but as fetch/merge-base arguments they
       // resolve qualified refs the server controls — refused like the
       // pseudo-refs.
+      // 日本語
+      // `refs/` で始まる名前はブランチ名としては正当（check-ref-format --branch が受け付ける）だが、fetch や
+      // merge-base の引数としてはサーバーが制御する完全修飾参照に解決される——疑似参照と同様に拒否する。
       'refs/heads/master',
       'refs/remotes/origin/HEAD',
     ]) {
@@ -1398,6 +1499,11 @@ describe('aoneReader.fetchDiff', () => {
     // the UNQUALIFIED name in refs/tags before refs/remotes — the shadow
     // would silently move the merge base with no disclosure firing. The
     // merge-base must key on refs/remotes/origin/<target>.
+    // 日本語
+    // `origin/master` という名前そのもののタグは、push 権限を持つ誰でも（例えば MR の作成者でも）push でき、
+    // クローン時に自動的に取り込まれる。git は修飾されていない名前を refs/remotes より先に refs/tags で解決する
+    // ——この影（shadow）タグは、何の告知も出さずに merge base を動かしてしまう。merge-base は
+    // refs/remotes/origin/<target> を指定しなければならない。
     a1JsonMock.mockReturnValue({
       mergeRequest: { sourceBranch: 'sha', targetBranch: 'master' },
     });
@@ -1424,6 +1530,10 @@ describe('aoneReader.fetchDiff', () => {
   });
 });
 
+// 【補足】submitAoneReview(): Aone へのレビュー投稿（書き込み経路）。手順は (1) 先端 SHA のずれを確認、
+// (2) 指摘ごとにインラインコメントを作成、(3) サマリーコメントを最後に作成、(4) APPROVE なら承認。
+// 途中で失敗したら AonePartialPostError で「どこまで投稿されたか」を報告し、投稿中に先端が動いたことも開示する。
+// 読み取り（mr view）は a1JsonMock、書き込みは a1JsonOnceMock / a1OnceMock で応答を与える。
 describe('submitAoneReview (the a1 write path)', () => {
   function mrView(head: string | undefined) {
     // a1Json serves the READ calls (mr view); a1JsonOnce the writes.
@@ -1828,7 +1938,7 @@ describe('submitAoneReview (the a1 write path)', () => {
     a1JsonOnceMock
       .mockReturnValueOnce(undefined) // inline #1: accepted, unreadable（一件目のインラインコメントは受理されたが、応答を読み取れない。）
       .mockReturnValueOnce({ id: 202 }) // inline #2（二件目のインラインコメント。）
-      .mockReturnValueOnce({ id: 203 }); // summary（要約。）
+      .mockReturnValueOnce({ id: 203 }); // summary（要約（サマリー）コメント。）
     const result = submitAoneReview(req());
     expect(result.postedInline).toBe(2);
     expect(result.inlineCommentIds).toEqual([202]);
@@ -2143,6 +2253,8 @@ describe('submitAoneReview (the a1 write path)', () => {
   });
 });
 
+// 【補足】aoneAccountName(): a1 の応答の作成者フィールド（文字列またはオブジェクト）からアカウント名を寛容に取り出す。
+// 読めない形なら ''（偽の一致を作らない）。
 describe('aoneAccountName (tolerant account extraction)', () => {
   it('prefers username, then account, login, name', () => {
     expect(aoneAccountName({ username: 'u', name: 'N' })).toBe('u');
@@ -2163,6 +2275,9 @@ describe('aoneAccountName (tolerant account extraction)', () => {
   });
 });
 
+// 【補足】重複投稿の防止（dedup）や状態確認に使う読み取り関数群（presubmit.ts・comment-status.ts から利用）:
+// getMrAuthorAndHead、listMrComments（下書き除外・解決済みとの和集合）、aoneWhoami、getMrStatusChecks
+// （応答のどこかにある checks 配列を探し、読めなければ undefined）。
 describe('comment/status reads (the a1 backing for dedup)', () => {
   beforeEach(() => {
     vi.clearAllMocks();

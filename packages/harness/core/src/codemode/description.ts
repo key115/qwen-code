@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: CodeMode ツールの説明文（モデルに渡すツール定義の description）を組み立てる。
+// - BASE_DESCRIPTION はスクリプトで使えるグローバル関数（tools / text / image / store / load /
+//   assert / searchTools / describeTool / describeNamespace）と実行時の注意をモデルに教えるプロンプト。
+//   実体は prelude.ts / worker.ts が VM 内に用意する。
+// - 主な呼び出し元: packages/harness/core/src/tools/tool-registry.ts（buildCodeModeDescription で
+//   宣言時に遅延ツールやカタログを差し込む）、tools/code-mode.ts（CODE_MODE_DESCRIPTION /
+//   CODE_MODE_WAIT_DESCRIPTION を既定の説明として使う）。
+// - 文字列はプロンプトそのもの（モデルの挙動に直結する）なので、文言は変更しないこと。
 import { DEFAULT_SEARCH_LIMIT } from './tool-search.js';
 import { SCRIPT_LIMITS, STORE_LIMITS } from './types.js';
 
@@ -41,8 +49,10 @@ Execution:
 - On status=running, call CodeModeWait with the same cell_id until it finishes, before using other tools or ending the turn.
 - After failure, read the call report. Skip completed writes, verify writes with unknown outcomes, and resume only unfinished steps. Never retry a call rejected with ToolCallError.kind="user-rejected".`;
 
+// 【補足】一部のツールが直接の宣言から省かれている（遅延 = deferred）ときに付け足す一文。
 const DEFERRED_DESCRIPTION = 'Omitted tools are callable only inside CodeMode.';
 
+// 【補足】遅延された組み込みツール 1 件の概要（名前・短い説明・長時間実行の有無）。
 interface DeferredToolSummary {
   name: string;
   summary: string;
@@ -51,13 +61,16 @@ interface DeferredToolSummary {
 
 interface CodeModeDescriptionOptions {
   only: boolean;
-  /** Some callable tools, including deferred MCP tools, are hidden from declarations and reached only through discovery. */
+  /** Some callable tools, including deferred MCP tools, are hidden from declarations and reached only through discovery. （遅延された MCP ツールを含め、一部の呼び出し可能ツールが宣言から隠され、探索（discovery）経由でのみ到達できることを示す） */
   deferred?: boolean;
-  /** Deferred built-in tools, named so the model knows to look them up; MCP tools are announced separately. */
+  /** Deferred built-in tools, named so the model knows to look them up; MCP tools are announced separately. （遅延された組み込みツール。モデルが調べに行けるよう名前を列挙する。MCP ツールは別途告知される） */
   deferredTools?: readonly DeferredToolSummary[];
+  // 【補足】catalog: 'only' モードのときに付けるツールカタログ文字列（tool-catalog.ts の renderToolCatalog()）。
   catalog: string;
 }
 
+// 【補足】遅延組み込みツールの一覧を箇条書きテキストにする。longRunning なツールには
+// 「数分かかるので CodeModeWait で続行せよ」という注意を付ける。
 function renderDeferredTools(tools: readonly DeferredToolSummary[]): string {
   return [
     'Deferred built-ins: exact names for tools[name] and describeTool.',
@@ -68,7 +81,9 @@ function renderDeferredTools(tools: readonly DeferredToolSummary[]): string {
   ].join('\n');
 }
 
-/** Shared prefix first, so the on and only variants differ only at the end. */
+/** Shared prefix first, so the on and only variants differ only at the end. （共通の前半部分を先頭に置き、on と only の違いは末尾だけになるようにする） */
+// 【補足】前半を共通にしておくのは、プロンプトキャッシュ（同じ接頭辞の再利用）が効きやすく
+// なるためと思われる【推測】。
 export function buildCodeModeDescription(
   options: CodeModeDescriptionOptions,
 ): string {
@@ -86,9 +101,12 @@ export function buildCodeModeDescription(
   ].join('\n');
 }
 
+// 【補足】CodeModeWait ツール（実行中セルの続きの出力取得・取り消し）の説明文。
 export const CODE_MODE_WAIT_DESCRIPTION =
   'Continue a CodeMode call that returned status=running. Pass its cell_id to receive new script output and the current status. Repeat while running; a final result closes the cell. Set cancel: true to stop the script and its child calls.';
 
+// 【補足】ツール定義の既定値として使う説明（on モード・カタログなし）。実際の宣言時には
+// tool-registry.ts が状況に応じて buildCodeModeDescription() で作り直す。
 export const CODE_MODE_DESCRIPTION = buildCodeModeDescription({
   only: false,
   catalog: '',

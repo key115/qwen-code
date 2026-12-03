@@ -394,6 +394,7 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】削除が失敗したら例外を呼び出し元へ伝え、結び付けは残す（中途半端に外さない）ことを検証する。
   it('keeps the live binding when permanent deletion fails', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -415,6 +416,9 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】ループ用 MCP サーバーがセッション ID 単位で host に登録され、そのハンドラーへ JSON-RPC の
+  // tools/call（channel_loop_create）を送るとループハンドラーの create がセッション ID 付きで呼ばれること、
+  // discardSession() で登録解除されることを検証する。handlers の Map は host 側の登録状態の写し。
   it('registers the loop MCP server for the exact daemon session', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -478,6 +482,9 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】アダプター固有ツール（例: QQ のメッセージ取り消し）が registerChannelTool() で登録されると、
+  // ループツールと同じ MCP サーバーの tools/list に並び、tools/call で引数とセッション ID 付きで
+  // ハンドラーが呼ばれることを検証する。
   it('serves adapter channel tools on the same client MCP server', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -546,6 +553,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】enableChannelLoops: false（ループを使わない）セッションでも MCP サーバーは登録され、
+  // アダプターツールだけが見えることを検証する（ループの無効化がアダプターツールまで巻き込まない）。
   it('keeps adapter tools reachable on a loop-opted-out session', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -598,6 +607,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】別チャネル（owner: 'qq-main'）所有のツールしか無く、ループも無効なセッション
+  // （sourceId: 'feishu-main'）では、公開すべきツールが無いので MCP サーバー自体を登録しないことを検証する。
   it("does not register another channel's owned tools on a loop-opted-out session", async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -631,6 +642,9 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】同名ツールの二重登録や、予約済みの channel_loop_* と同名のツール登録は無視され
+  // （先に登録したものが勝つ）、tools/list に重複が出ないことを検証する。
+  // 無視の際に stderr へ警告が出るため、process.stderr.write をスパイして出力を抑えている。
   it('ignores duplicate and reserved adapter tool names', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -715,6 +729,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】同名ツールでも owner（所有チャネル）が異なれば両方登録でき、各セッションには
+  // 自分の sourceId と一致する owner のツールだけが見え、呼び出しもそのツールへ届くことを検証する。
   it('scopes same-named adapter tools to their owning channel', async () => {
     const events = new EventQueue();
     let created = 0;
@@ -749,6 +765,10 @@ describe('DaemonChannelBridge', () => {
     });
     // Two channels of the same type on one bridge: the second registration
     // must not be dropped, and each session only sees its own channel's tool.
+    //
+    // 日本語
+    // 1 つのブリッジに同じ種類のチャネルが 2 つある状況: 2 つ目の登録を捨ててはならず、
+    // 各セッションには自分のチャネルのツールだけが見える。
     bridge.registerChannelTool(tool('bot-a', 'a'));
     bridge.registerChannelTool(tool('bot-b', 'b'));
 
@@ -798,6 +818,9 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】it.each で新規作成（new）と読み込み（load）の両方について、ループ無効のセッションには
+  // （アダプターツールも無いので）MCP サーバーを登録しないことを検証する。`as const` は配列要素を
+  // 'new' | 'load' のリテラル型に固定する TypeScript の構文。
   it.each(['new', 'load'] as const)(
     'does not attach loop tools to an opted-out %s session',
     async (operation) => {
@@ -833,6 +856,8 @@ describe('DaemonChannelBridge', () => {
     },
   );
 
+  // 【補足】ループハンドラーがセッション作成より後に登録された場合でも、既存のループ無効セッションへ
+  // 後追いで登録しない（無効化の意思が後から覆らない）ことを検証する。
   it.each(['new', 'load'] as const)(
     'keeps an opted-out %s session excluded when the loop handler registers later',
     async (operation) => {
@@ -869,6 +894,9 @@ describe('DaemonChannelBridge', () => {
     },
   );
 
+  // 【補足】ループ有効で結び付けたセッションを、同じ ID のループ無効の結び付けで置き換えたとき、
+  // host から登録解除され、古いハンドラーを握ったままの呼び出しもエラーになって create が
+  // 実行されない（失効したツールが使われない）ことを検証する。
   it('revokes loop tools when an enabled session is replaced by an opted-out binding', async () => {
     const firstEvents = new EventQueue();
     const secondEvents = new EventQueue();
@@ -926,6 +954,9 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】登録処理（register の Promise）がまだ終わらないうちにループ無効の結び付けへ置き換わった場合の
+  // 競合を検証する。手動で resolve する registration Promise で登録完了のタイミングを制御し、
+  // 登録途中のハンドラーでも呼び出しはエラーになること、登録完了後に解除されることを確認する。
   it('fails loop tools closed when an in-flight registration is replaced by an opted-out binding', async () => {
     const firstEvents = new EventQueue();
     const secondEvents = new EventQueue();
@@ -990,6 +1021,9 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】ループ無効化による登録解除（unregister）が保留中のうちに、再びループ有効の結び付けが来た場合、
+  // 解除の完了を待ってから再登録され、最終的にツールが使える状態になることを検証する
+  // （セッションごとの MCP 操作が直列化されていることの確認）。
   it('re-registers loop tools after a pending opt-out unregister is superseded', async () => {
     const firstEvents = new EventQueue();
     const secondEvents = new EventQueue();
@@ -1060,6 +1094,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】登録解除（unregister）が一度失敗しても「解除済み」扱いにせず、後の discardSession() で
+  // もう一度解除を試みることを検証する（host 側に古い登録が残り続けないように）。
   it('keeps failed loop unregistration eligible for retry', async () => {
     const firstEvents = new EventQueue();
     const secondEvents = new EventQueue();
@@ -1099,6 +1135,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】サブエージェント（Agent ツール）の親ツール呼び出しが、subagentProgress 付きの
+  // 「圧縮された」完了フレームで届いた場合でも、toolCall イベントとして 1 回通知されることを検証する。
   it('surfaces the parent Agent tool call when a compacted frame carries subagentProgress', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -1157,6 +1195,10 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】基本の流れの検証: newSession() でファクトリーが既定値（sessionScope: 'thread'）付きで呼ばれ、
+  // prompt() がテキストを ACP のコンテンツブロック形式＋チャネル由来を示す _meta で送り、
+  // 送信中に届いた agent_message_chunk を集めて返し、promptComplete イベントを発火すること。
+  // resolvePrompt を外に取り出して、prompt の完了タイミングをテスト側で制御している。
   it('binds a daemon session and collects assistant chunks during prompt', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -1217,6 +1259,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】承認モード（approvalMode。例: 'yolo' はツール実行を自動承認）が新規作成・読み込みの両方で
+  // ファクトリーへ渡ることを検証する。
   it('passes approval mode to the session factory', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -1248,6 +1292,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】sourceId（どのチャネルインスタンスのセッションかを示す ID。デーモン側に記録される）が
+  // 新規作成・読み込みの両方でファクトリーへ渡ることを検証する。
   it('forwards source IDs to the session factory for new and loaded sessions', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -1283,6 +1329,9 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】新規・読み込み・worktree 引き継ぎのいずれでも、セッションの所有チャネル（sourceId）が
+  // 内部の sessionOwners に記録されることを検証する（アダプターツールの公開範囲に使われる）。
+  // private フィールドを読むため `as unknown as {...}` で型を付け替えている（Java のリフレクションに近い用途）。
   it('records the owning channel for new, loaded and worktree-reset sessions', async () => {
     const events = new EventQueue();
     const factory = vi
@@ -1319,6 +1368,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】prompt() の応答が先に返り、テキスト断片と turn_complete が後から（setTimeout(0) 後に）届く場合でも、
+  // ブリッジが turn_complete まで待って遅れて届いた断片を取りこぼさないことを検証する。
   it('drains daemon chunks queued with prompt completion', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -1356,6 +1407,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】ツール呼び出しを挟んだターンでは、ツール呼び出し前の前置き（'Let me search. '）を捨て、
+  // 最後のツール呼び出し以降のテキストだけを prompt() の戻り値にすることを検証する。
   it('returns only the final turn text after daemon tool calls', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -1418,6 +1471,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】_meta.toolLifecycle だけを持つ tool_call_update（メタデータのみの通知。未知のバージョン 99 も含む）は、
+  // エラーにもツールカード（toolCall イベント）にもせず静かに無視することを検証する。
   it.each(['started', 'ended', 'unknown'])(
     'ignores metadata-only tool lifecycle %s without output cards',
     async (phase) => {
@@ -1479,6 +1534,8 @@ describe('DaemonChannelBridge', () => {
     },
   );
 
+  // 【補足】シェル実行中の進捗ハートビート（kind 無しの in_progress 更新）は、形式不正として error を出したり
+  // ツールカードにしたりせず捨てることを検証する。
   it('drops kind-less in_progress heartbeats without flagging the session as malformed', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -1537,6 +1594,13 @@ describe('DaemonChannelBridge', () => {
 
   // A background workflow's approval belongs to no turn: it must not cut
   // the turn's collected reply, and its terminal update is no tool card.
+  //
+  // 日本語
+  // バックグラウンドワークフローの承認はどのターンにも属さない。ターンで集めた応答を区切ってはならず、
+  // その終端の更新もツールカードにしない。
+  // 【補足】backgroundWorkflowApproval 付きの要求は permissionRequest は通知するが responseBoundary
+  // （応答の区切り）を出さず、完了更新も toolCall にしない。比較用に通常の承認（req-fg）も流し、
+  // そちらは両方とも発生することを確認する。
   it('keeps background workflow approvals out of the turn and its tool cards', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -1600,6 +1664,7 @@ describe('DaemonChannelBridge', () => {
     });
     await waitFor(() => expect(permissionRequest).toHaveBeenCalledTimes(1));
     // The control pair: an attached approval does both.
+    // 対照用の組: ターンに結び付いた承認は両方（区切りとツールカード）を発生させる。
     events.push({
       id: 3,
       v: 1,
@@ -1624,6 +1689,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】サブエージェントの進捗通知（kind 無しの in_progress、subagentProgress 付き）も、
+  // 形式不正扱いせず捨てることを検証する。
   it('drops kind-less in_progress subagent progress without flagging the session as malformed', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -1681,10 +1748,16 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】上のハートビート破棄が広すぎないことの確認。shellProgress を持たない kind 無しの
+  // in_progress フレームは本当に不正なので、error イベントとして報告されることを検証する。
   it('flags a kind-less in_progress frame WITHOUT shellProgress as malformed', async () => {
     // The heartbeat drop is scoped to frames carrying _meta.shellProgress, so
     // a genuinely malformed kind-less tool_call still reaches emitProtocolError
     // instead of being silently swallowed.
+    //
+    // 日本語
+    // ハートビートの破棄は _meta.shellProgress を持つフレームに限定しているので、
+    // 本当に不正な kind 無しの tool_call は黙って捨てられず、emitProtocolError まで届く。
     const events = new EventQueue();
     const session = createFakeSession(events);
     session.prompt.mockImplementation(async () => {
@@ -1735,6 +1808,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】最初の tool_call で受け取った kind（'execute'）をブリッジが覚えておき、kind を省略した
+  // 完了更新（tool_call_update）にも補って toolCall イベントを出すこと、完了後はその記憶を消すことを検証する。
   it('restores the initial kind on a kindless terminal tool update', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -1801,6 +1876,7 @@ describe('DaemonChannelBridge', () => {
       ['execute', 'completed'],
     ]);
     // The terminal frame also retires the remembered kind.
+    // 終端フレームは記憶していた kind も破棄する（Map が無限に育たないように）。
     expect(
       (
         bridge as unknown as {
@@ -1813,6 +1889,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】完了せずに終わったツール呼び出しの kind の記憶も、ブリッジ停止でセッションが外れた時点で
+  // 破棄されることを検証する（メモリリーク防止）。
   it('drops remembered tool kinds when the session drops', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -1868,6 +1946,8 @@ describe('DaemonChannelBridge', () => {
     expect(kinds().has('session-1')).toBe(false);
   });
 
+  // 【補足】サブエージェント内部の出力（_meta.parentToolCallId 付きの断片）は、チャネルへ返す
+  // 最終応答に混ぜないことを検証する。
   it('excludes nested subagent text from the daemon response', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -1919,6 +1999,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】バックグラウンドタスク完了の通知（qwenDiscreteMessage 付きの独立メッセージ）は、
+  // ターンの応答テキストに連結しないことを検証する。
   it('excludes discrete background notifications from the daemon response', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -1973,6 +2055,9 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】ターン終了後に届くバックグラウンドタスクの応答（source: background_notification_response）が、
+  // ターンの戻り値には混ざらず backgroundResponse イベントとして（タスク情報 context 付きで）通知されることを検証する。
+  // backgroundTask が無い/taskId が空の旧形式メッセージは context を undefined として通知する。
   it('emits the completed background response without appending it to the active turn', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -2109,6 +2194,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】ビジョンブリッジ（画像理解の中継）からの独立した通知は、ターン外でも textChunk イベントとして
+  // チャネルへ流すことを検証する。
   it('emits discrete vision bridge notices as text chunks', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -2148,6 +2235,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】スラッシュコマンド（例: /compress）の出力が複数届いた場合、途中経過ではなく最後の出力だけを
+  // prompt() の戻り値にすることを検証する。
   it('returns only the final slash-command output from the daemon', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -2197,6 +2286,7 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】同じターンにモデルの応答テキストがあれば、スラッシュコマンド出力よりそちらを優先して返すことを検証する。
   it('prefers daemon model text over slash-command output', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -2245,6 +2335,7 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】別セッション（session-2）宛てのスラッシュコマンド出力は、session-1 のプロンプト結果に混ぜないことを検証する。
   it('drops slash-command updates from another daemon session', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -2279,6 +2370,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】ターン通知（turnNotice: 例「スキルは先頭 5 件だけ読み込まれた」）は、スラッシュコマンド出力のように
+  // モデル応答に負けて消えるのではなく、空行を挟んでモデル応答の前に付けて返すことを検証する。
   it('carries a turn notice ahead of the model text instead of shadowing it', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -2330,6 +2423,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】ツール呼び出しによる応答の区切り（それ以前のテキストは捨てられる）を挟んでも、
+  // ターン通知だけは捨てずに最終応答の先頭に残ることを検証する。
   it('keeps the turn notice across a response boundary', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -2352,6 +2447,10 @@ describe('DaemonChannelBridge', () => {
       });
       // Drive the boundary from inside the turn: an out-of-band emit runs
       // before the queued notice is consumed, so it would clear nothing.
+      //
+      // 日本語
+      // 区切りはターンの内側（イベントストリーム経由）から発生させる。外部から直接 emit すると、
+      // キューに積んだ通知が消費される前に実行されてしまい、何も消さない（検証にならない）ため。
       events.push({
         id: 2,
         v: 1,
@@ -2398,6 +2497,7 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】通知だけでモデル応答が無いターンでは、末尾に余分な空行（'\n\n'）を付けないことを検証する。
   it('does not add a blank paragraph after a notice-only turn', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -2437,6 +2537,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】ブリッジ内部の slashCommandOutput イベントを直接 emit した場合も、プロンプト側の購読処理が
+  // セッション ID で絞り込み、別セッションの出力を拾わないことを検証する。
   it('ignores emitted slash-command output for another prompt session', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -2458,6 +2560,7 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】別セッション宛てのターン通知（session_update 経由）は、session-1 の応答に付けないことを検証する。
   it('ignores a turn notice for another prompt session', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -2509,12 +2612,17 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】turnNotice イベントを直接 emit した場合でも、別セッション宛てなら応答に付けないことを検証する。
   it('ignores an emitted turn notice aimed at another prompt session', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
     session.prompt.mockImplementation(async () => {
       // Reach onTurnNotice directly: a session_update for session-2 never gets
       // this far, so only the session filter keeps the notice out.
+      //
+      // 日本語
+      // onTurnNotice（プロンプト中の turnNotice リスナー）を直接叩く。session-2 宛ての session_update は
+      // ここまで届かない（手前で弾かれる）ので、この経路ではセッションの絞り込みだけが通知を締め出す。
       bridge.emit(
         'turnNotice',
         'session-2',
@@ -2551,6 +2659,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】権限確認なしで自動承認されたツール呼び出し（in_progress で届く）でも応答の区切りになり、
+  // その後のテキストだけを返すことを検証する。
   it('returns only the final turn text after daemon auto-approved tool calls', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -2613,6 +2723,9 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】権限要求（permission_request）も応答の区切りとして扱い、要求前の「許可が必要です」系の前置きを捨てて
+  // 承認後のテキストだけを返すことを検証する。permissionRequest リスナー内で即座に許可を返している。
+  // `void` は Promise を意図的に待たないことを示す（未処理 Promise の lint 警告を避ける慣用句）。
   it('treats daemon permission requests as turn boundaries', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -2684,6 +2797,7 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】計画（plan、TODO リスト）の更新も応答の区切りとして扱うことを検証する。
   it('treats daemon plan updates as turn boundaries', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -2743,6 +2857,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】turn_error（例: モデル過負荷）が届いたら、prompt() を reject し、
+  // 'turn error' を含む error イベントも発火することを検証する。
   it('rejects prompt and emits protocol error on turn_error', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -2786,6 +2902,9 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】バックグラウンドターン（backgroundTurn 付き）の turn_complete では、実行中のメインのプロンプトの
+  // 完了待ち（turn barrier）を解除しないことを検証する。prompt の応答が返っても finished が false のままで、
+  // 本来の turn_complete が届いて初めて完了することを確認している。
   it('does not release the main turn barrier for a background terminal', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -2836,6 +2955,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】prompt の応答後、turn_complete を待っている間（drain 中）に cancelSession() されたら、
+  // 待ちを解除して空文字で完了させる（永久に待ち続けない）ことを検証する。
   it('resolves the turn barrier when a session is cancelled during prompt drain', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -2864,6 +2985,9 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】デーモンの各種イベントが ChannelBase 向けのイベントへ変換されることをまとめて検証する:
+  // 思考（agent_thought_chunk → thoughtChunk）、ツール（→ toolCall）、利用可能コマンド（不正な要素は除外）、
+  // モデル切り替え成功/失敗、セッション死亡（→ sessionDied。死亡後はコマンド一覧も消える）。
   it('emits tool, thought, model, commands, and session lifecycle events', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -2997,6 +3121,8 @@ describe('DaemonChannelBridge', () => {
     events.close();
   });
 
+  // 【補足】利用可能コマンドがセッションごとに保持され、旧 API の availableCommands は直近に更新された
+  // セッションの一覧を返し、そのセッションが死んだら残っている別セッションの一覧へ戻ることを検証する。
   it('keeps available commands scoped per daemon session', async () => {
     const firstEvents = new EventQueue();
     const secondEvents = new EventQueue();
@@ -3073,10 +3199,17 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】コマンドの別名（altNames）が _meta 内・トップレベルのどちらで届いても保存済みコマンドに
+  // 取り込まれ、別名の無いコマンドには altNames フィールド自体が付かないことを検証する。
   it('surfaces command aliases (altNames) carried in the wire snapshot', async () => {
     // The producer carries aliases in _meta.altNames (ACP's extension point); a
     // top-level altNames is also accepted for forward-compat. Both must be lifted
     // onto the stored command so attribution can recognize an aliased command.
+    //
+    // 日本語
+    // 送信側は別名を _meta.altNames（ACP の拡張ポイント）に入れて送る。将来の互換性のため
+    // トップレベルの altNames も受け付ける。どちらも保存するコマンドへ引き上げ、
+    // 別名で入力されたコマンドを識別（attribution）できるようにする必要がある。
     const events = new EventQueue();
     const session = createFakeSession(events);
     const bridge = new DaemonChannelBridge({
@@ -3126,6 +3259,7 @@ describe('DaemonChannelBridge', () => {
         altNames: ['login', 'connect'],
       });
       // A command with no aliases stays alias-free (the field is omitted).
+      // 別名の無いコマンドは別名なしのまま（フィールド自体を省略する）。
       expect(commands[2].altNames).toBeUndefined();
     });
 
@@ -3133,11 +3267,18 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】altNames が配列でない不正なコマンドだけを捨て、同じ一覧の正しいコマンドは残すことを検証する。
   it('drops a command whose altNames is a malformed (non-array) wire value', async () => {
     // isAvailableCommand validates altNames' SHAPE (not just `name`): a malformed
     // payload — e.g. `altNames: 5` — would otherwise survive onto the command and
     // throw at the downstream `altNames.some(...)` recognition site. The malformed
     // entry is rejected; valid commands in the same snapshot are unaffected.
+    //
+    // 日本語
+    // isAvailableCommand は `name` だけでなく altNames の「形」も検証する。不正なペイロード
+    // （例: `altNames: 5`）を通すと、そのままコマンドに残り、後段で別名を判定する
+    // `altNames.some(...)` の箇所で例外になってしまう。不正な要素は弾き、同じスナップショット内の
+    // 正しいコマンドには影響を与えない。
     const events = new EventQueue();
     const session = createFakeSession(events);
     const bridge = new DaemonChannelBridge({
@@ -3167,6 +3308,7 @@ describe('DaemonChannelBridge', () => {
     await waitFor(() => {
       const commands = bridge.getAvailableCommands('session-1');
       // Only the well-formed command survives; the malformed one is filtered out.
+      // 正しい形のコマンドだけが残り、不正なものは除外される。
       expect(commands).toHaveLength(1);
       expect(commands[0]!.name).toBe('/help');
     });
@@ -3175,6 +3317,13 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】権限要求への応答経路の選択を 3 パターンで検証する（`$name` はケースの name をテスト名に埋め込む）:
+  //   1. デーモンがセッション単位の投票（sessionPermissionVote）に対応し、クライアントにもメソッドがある
+  //      → respondToSessionPermission を使う
+  //   2. デーモンが非対応 → 旧来の respondToPermission
+  //   3. クライアント（SDK）が古くメソッドが無い → 旧来の respondToPermission
+  // あわせて、同じ要求への 2 回目の応答・permission_resolved 後の応答・セッション死亡後の応答が
+  // いずれも false（受け付けない）になることも確認する。
   it.each([
     {
       name: 'uses session-scoped permission voting when supported',
@@ -3301,6 +3450,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】optionId の無い 'selected' など形式不正な permission_resolved は、permissionResolved を発火せず
+  // error イベントで報告することを検証する。
   it('rejects malformed permission resolution outcomes', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -3360,6 +3511,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】session-1 の権限要求について、別セッション（session-2）のストリームから permission_resolved が届いても
+  // 無視して error を出すことを検証する（他セッションが勝手に解決済みにできないようにするため）。
   it('ignores permission resolution events from non-owning sessions', async () => {
     const firstEvents = new EventQueue();
     const secondEvents = new EventQueue();
@@ -3437,6 +3590,11 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】同じセッション ID の新しいクライアントで置き換えたとき:
+  //   - 古い結び付けには sessionDied（reason: 'session_replaced'）を通知し、古いクライアントを cancel する
+  //   - 古いセッションの権限要求の対応関係は破棄され、応答は false になる
+  //   - 古いイベントストリームから遅れて届いた session_died は無視し、新しいセッションは生きたまま使える
+  // ことを検証する。
   it('replaces duplicate daemon sessions and clears stale ownership state', async () => {
     const firstEvents = new EventQueue();
     const secondEvents = new EventQueue();
@@ -3516,6 +3674,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】未結び付けのセッション ID への cancel/prompt/setSessionModel はエラーになり、同じセッションへの
+  // プロンプトの二重送信（前のプロンプトが実行中）も拒否されることを検証する。
   it('rejects unknown sessions and concurrent prompts for one session', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -3564,6 +3724,11 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】ここから画像添付のテスト群。デーモンが session_attachments に対応（sessionAttachments: true）していれば、
+  // チャネルから来た base64 画像をデコードして uploadAttachment() でデーモンの添付ストアに保存し、
+  // プロンプトには画像本体ではなく attachmentId 参照を入れる（Web Shell が後で同じ画像を再表示できるように）。
+  // このテストは、各画像が Blob に正しくデコードされ連番のファイル名で送られること、プロンプトが
+  // [画像参照..., テキスト] の順で組まれることを検証する。最後に session_died で実行中プロンプトが中断される。
   it('stores channel images so the daemon can replay them to Web Shell', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -3662,6 +3827,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】画像のアップロードが失敗したら prompt() はエラーになるが、「実行中」状態（hasActivePrompt）は
+  // 解放され、次のプロンプトを普通に送れることを検証する。
   it('releases prompt state when a channel image upload fails', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -3704,6 +3871,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】複数画像のうち後の 1 枚が失敗したら、既にアップロード済みの画像を removeAttachment() で
+  // 削除（ロールバック）することを検証する（デーモン側にゴミの添付を残さない）。
   it('removes uploaded channel images when a later upload fails', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -3738,6 +3907,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】ロールバックの削除処理が終わる前に、実行中状態が先に解放されることを検証する
+  // （削除が遅くても次のプロンプトを待たせない）。removeAttachment の完了は resolveRemoval で手動制御している。
   it('releases prompt state before a failed upload rollback settles', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -3781,6 +3952,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】'IMAGE/PNG; charset=binary' のような表記ゆれのある MIME タイプを、小文字化・パラメータ除去して
+  // 'image/png' に正規化してからアップロードすることを検証する。
   it('normalizes channel image MIME types before uploading', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -3813,6 +3986,7 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】非標準の別名 'image/jpg' を正式な 'image/jpeg'（拡張子 .jpeg）に正規化することを検証する。
   it('normalizes the image/jpg alias before uploading', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -3877,6 +4051,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】未対応の画像形式（image/tiff）はターン全体を失敗させずにその画像だけ飛ばし、stderr に
+  // MIME タイプとセッション ID を含む警告を出すことを検証する。stderr はスパイで捕まえて内容を確認している。
   it('skips channel images with unrecognized MIME subtypes instead of failing the turn', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -3933,6 +4109,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】デーモンの添付サイズ上限（8 MiB）を 1 バイトでも超える画像は飛ばし、残りの画像とテキストで
+  // ターンを続けることを検証する。
   it('skips channel images above the daemon attachment size limit instead of failing the turn', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -3992,6 +4170,7 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】デコード結果が 0 バイトになる画像（不正な base64）は飛ばしてターンを続けることを検証する。
   it('skips channel images that decode to zero bytes instead of failing the turn', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -4021,6 +4200,10 @@ describe('DaemonChannelBridge', () => {
           // Invalid base64 decodes to zero bytes; the daemon attachment
           // store rejects empty images with 400, which would fail the
           // whole turn.
+          //
+          // 日本語
+          // 不正な base64 はデコードすると 0 バイトになる。デーモンの添付ストアは空画像を 400 で拒否するので、
+          // そのまま送るとターン全体が失敗してしまう。
           { data: 'A', mimeType: 'image/jpeg' },
         ],
       });
@@ -4051,6 +4234,7 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】境界値テスト: ちょうど 8 MiB の画像は上限内としてアップロードされることを検証する（off-by-one 防止）。
   it('uploads a channel image at exactly the daemon attachment size limit', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -4083,6 +4267,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】上限超過は base64 文字列の長さから見積もって判定し、巨大な文字列を実際にデコードしない
+  // （無駄なメモリ確保をしない）ことを検証する。Buffer.from をスパイし、超過データで呼ばれていないことを確認する。
   it('rejects oversized channel images from the base64 length without decoding them', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -4120,6 +4306,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】パディング（'='）が不正な base64 は、長さからの見積もりでは上限ちょうどに見えても実際には上限を
+  // 1 バイト超えてデコードされる。そうした画像も（デーモンに 413 で拒否される前に）飛ばすことを検証する。
   it('skips malformed-padded channel images that decode past the size limit', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -4141,6 +4329,11 @@ describe('DaemonChannelBridge', () => {
     // Node's lenient base64 decoder ignores trailing padding that does not
     // complete a quantum, so both inputs decode to the 8 MiB limit plus one
     // byte even though a padding-counting length estimate stays at the limit.
+    //
+    // 日本語
+    // Node の base64 デコーダーは寛容で、4 文字単位（quantum）を満たさない末尾のパディングを無視する。
+    // そのため、パディングを数える長さ見積もりでは上限ちょうどに収まっていても、
+    // 両方の入力とも実際には 8 MiB の上限＋1 バイトにデコードされる。
     const malformedOnePad = 'A'.repeat(11184812) + '=';
     const malformedTwoPad = 'A'.repeat(11184812) + '==';
     let skippedWarning = '';
@@ -4169,6 +4362,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】デーモンが session_attachments 非対応（sessionAttachments 未指定）なら、アップロードせずに
+  // base64 のまま画像ブロックとしてプロンプトに直接埋め込む（インライン）ことを検証する。
   it('keeps prompt images inline when the daemon lacks session attachments', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -4203,6 +4398,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】デーモンが添付に対応していても、セッションクライアント（古い SDK）に uploadAttachment が無ければ
+  // インライン方式にフォールバックすることを検証する。legacySession は省略可能メソッドを持たない最小構成。
   it('keeps legacy session clients compatible when attachment methods are absent', async () => {
     const events = new EventQueue();
     const prompt = vi.fn().mockResolvedValue({});
@@ -4245,6 +4442,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】インライン方式では、デーモンのリクエストボディ上限を超えないよう画像の合計サイズに予算（budget）を設け、
+  // 予算に収まる先頭の画像だけを入れて残りは警告付きで飛ばすことを検証する。
   it('bounds the inline image payload for daemons without session attachments', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -4261,6 +4460,10 @@ describe('DaemonChannelBridge', () => {
 
     // Three of these inflate to ~14 MiB of base64, past the daemon's
     // 10mb prompt-body limit, so only the first fits the inline budget.
+    //
+    // 日本語
+    // これを 3 つ並べると base64 で約 14 MiB に膨らみ、デーモンのプロンプト本文の上限 10mb を超えるので、
+    // インライン予算に収まるのは最初の 1 枚だけになる。
     const large = Buffer.alloc(3.5 * 1024 * 1024, 1).toString('base64');
     let skippedWarning = '';
     try {
@@ -4293,6 +4496,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】インライン方式で画像を飛ばしたときの警告文が、添付ストアの上限ではなく「インライン予算」を
+  // 理由として示すことを検証する（運用者が原因を誤解しないように）。
   it('names the inline budget when skipping oversized inline channel images', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -4309,6 +4514,10 @@ describe('DaemonChannelBridge', () => {
 
     // A daemon without session_attachments has no attachment store, so the
     // skip line must name the inline budget, not the store's size limit.
+    //
+    // 日本語
+    // session_attachments 非対応のデーモンには添付ストアが無いので、スキップ時のログには
+    // ストアのサイズ上限ではなくインライン予算を理由として書かなければならない。
     const oversized = Buffer.alloc(8 * 1024 * 1024 + 1, 1).toString('base64');
     let skippedWarning = '';
     try {
@@ -4335,6 +4544,7 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】インライン方式でも、デコードすると空になる画像は飛ばすことを検証する。
   it('skips inline channel images that decode to nothing', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -4371,6 +4581,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】旧形式の 1 枚画像指定（imageBase64 + imageMimeType のペア）だけが渡された場合も
+  // アップロード対象になることを検証する（古いアダプターとの互換）。
   it('uploads a legacy-only prompt image pair', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -4404,6 +4616,7 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】images が空配列のときは旧形式ペアの方を使うことを検証する（空配列を「画像なし」と誤判定しない）。
   it('uploads the legacy pair when images is empty', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -4438,6 +4651,9 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】data や mimeType が欠けた/空の要素、null 要素などの不正な画像エントリは、ターンを失敗させずに
+  // 捨て、正しい画像だけを送ることを検証する。`as ChannelPromptImage` は型チェックをすり抜けて
+  // 不正データを作るためのキャスト。
   it('drops malformed prompt image entries instead of failing the turn', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -4461,6 +4677,10 @@ describe('DaemonChannelBridge', () => {
         { data: 'AQID', mimeType: 'image/png' },
         // Extension adapters are out-of-contract input: entries can lack
         // fields the type declares required, be empty, or be null.
+        //
+        // 日本語
+        // 拡張アダプターからの入力は型の約束が守られる保証がない: 型上は必須のフィールドが欠けていたり、
+        // 空だったり、null だったりし得る。
         { data: 'BAUG' } as ChannelPromptImage,
         { mimeType: 'image/jpeg' } as ChannelPromptImage,
         { data: '', mimeType: 'image/webp' },
@@ -4489,6 +4709,7 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】サブタイプが画像風でも主タイプが image でない（'audio/png'）ものは飛ばすことを検証する。
   it('skips channel images whose MIME type is not an image type', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -4544,6 +4765,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】複数画像のアップロードを並行（Promise.all 的）に行いつつ、プロンプト内の画像順は元の順序を保つことを
+  // 検証する。1 枚目の完了を releaseFirst で止めたまま 2 枚目の開始を確認し、その後 1 枚目を完了させる。
   it('uploads channel images concurrently and keeps prompt order', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -4578,6 +4801,7 @@ describe('DaemonChannelBridge', () => {
     });
     // Sequential uploads would not start the second one while the first is
     // still pending.
+    // 順次アップロードなら、1 枚目が保留中の間は 2 枚目が始まらないはず（並行であることの確認）。
     await waitFor(() =>
       expect(session.uploadAttachment).toHaveBeenCalledTimes(2),
     );
@@ -4614,6 +4838,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】アップロード完了後、デーモンへのプロンプト受付（admission）前に cancelSession() されたら、
+  // prompt は送らずに中断し、アップロード済みの画像を削除することを検証する。
   it('removes uploaded channel images when cancelled before prompt admission', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -4660,6 +4886,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】デーモンがプロンプトの受付自体を拒否した（HTTP 400 などの DaemonHttpError）場合は、ターンが
+  // 始まっていないので、アップロード済みの全画像を削除することを検証する。
   it('removes uploaded channel images when the daemon rejects prompt admission', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -4707,6 +4935,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】SDK 側の保留プロンプト上限（DaemonPendingPromptLimitError）で送れなかった場合も、
+  // 受付前の失敗として画像を削除することを検証する。
   it('removes uploaded channel images when the local prompt queue is full', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -4741,6 +4971,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】受付後にターンがエラーになった（_daemonTurnError 付き）場合は、画像が既にセッション履歴の一部に
+  // なっているので削除しないことを検証する。
   it('keeps uploaded channel images when an admitted turn errors', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -4777,6 +5009,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】受付前か後か判別できない未知のエラー（接続リセット等）では、受付済みの可能性があるため
+  // 安全側に倒して画像を削除しないことを検証する。
   it('keeps uploaded channel images when the prompt fails with an unrecognized error', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -4807,6 +5041,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】ロールバック中の削除自体が失敗した場合は、元のアップロードエラーを優先して投げつつ、
+  // 削除失敗の理由・添付 ID・セッション ID を stderr にログ出力することを検証する。
   it('logs failed attachment removals while rolling back uploads', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -4854,6 +5090,9 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】上の同名テストの別タイミング版。アップロード完了直後（ブリッジが session.prompt に進む前の
+  // マイクロタスクの隙間）にキャンセルした場合も、受付を一度も行わず（promptAdmissions が 0）、
+  // AbortError で終わり、画像を削除することを検証する。
   it('removes uploaded channel images when cancelled before prompt admission', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -4867,6 +5106,10 @@ describe('DaemonChannelBridge', () => {
       async (_req: unknown, signal?: AbortSignal) => {
         // Mirrors DaemonSessionClient.prompt: an already-aborted signal is
         // rejected before any admission request reaches the daemon.
+        //
+        // 日本語
+        // DaemonSessionClient.prompt の挙動を再現: 既に中断済みのシグナルは、受付要求がデーモンに
+        // 届く前に拒否される。
         signal?.throwIfAborted();
         promptAdmissions += 1;
         return {};
@@ -4890,6 +5133,11 @@ describe('DaemonChannelBridge', () => {
     // Attached after the bridge's own reaction on the upload promise, so
     // the cancellation runs once the upload fulfills but before the bridge
     // resumes into session.prompt.
+    //
+    // 日本語
+    // アップロード Promise に対するブリッジ自身の後続処理より後に登録しているので、
+    // キャンセルはアップロード完了後、かつブリッジが session.prompt へ進む前に実行される。
+    // 【補足】同じ Promise の then コールバックは登録順に実行される、という性質を利用している。
     void upload.then(() => bridge.cancelSession('session-1'));
     resolveUpload({
       type: 'image',
@@ -4907,6 +5155,12 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】出力モード（outputMode）ごとのバックグラウンドタスク結果の扱いを検証する。
+  // - per_task: 「このプロンプトのタスク結果」と印の付いた（CHANNEL_TASK_OUTPUT_META_KEY: true）応答を
+  //   prompt() の戻り値として採用する（メインのテキストより優先）。
+  // - 未指定: メインの応答テキストを返し、印付きの応答は採用もバックグラウンド通知もしない。
+  // どちらのモードでも、印の無い無関係な応答は backgroundResponse として（ワークフロー起点情報付きで）通知され、
+  // rewritten（書き換え済み）の応答は無視される。outputMode と workflowOrigin が _meta でデーモンへ渡ることも確認する。
   it.each([undefined, 'per_task'] as const)(
     'consumes a task result only for %s',
     async (outputMode) => {
@@ -4997,6 +5251,10 @@ describe('DaemonChannelBridge', () => {
     },
   );
 
+  // 【補足】per_task で採用したタスク結果の「部分的（partial）」フラグが、正しい応答に結び付くことを検証する。
+  //   - same: 同じ turnId の空の終端メッセージが partial: true → onTaskResult に partial: true
+  //   - unrelated: 別 turnId の終端メッセージ → 採用済み結果の partial は変えない（false）
+  //   - replaced: 後から完全な結果が届いて置き換わる → その結果（partial: false）を採用
   it.each(['same', 'unrelated', 'replaced'] as const)(
     'keeps partiality attached to the selected background reply (%s)',
     async (terminal) => {
@@ -5065,6 +5323,8 @@ describe('DaemonChannelBridge', () => {
     },
   );
 
+  // 【補足】per_task でデーモン側からキャンセル（stopReason: 'cancelled'）された場合は、捕捉済みのタスク結果を
+  // 返さず ChannelPromptCancelledError にし、その古い結果が次のプロンプトに持ち越されないことを検証する。
   it('does not deliver captured task output after remote cancellation', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -5105,6 +5365,9 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】競合状態の検証: キャンセルされた 1 つ目のプロンプトの後始末（finally）が、既に始まっている
+  // 2 つ目のプロンプトのタスク結果の受け皿（taskOutputs のエントリ）を消してしまわないこと。
+  // 2 つのプロンプトの完了を finishFirst/finishSecond で手動制御し、順序を固定している。
   it('keeps a newer task claim while a cancelled prompt finishes unwinding', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -5146,6 +5409,7 @@ describe('DaemonChannelBridge', () => {
       finishFirst({ stopReason: 'cancelled' });
       await firstCancelled;
       // Arrive after the old finally: an unconditional delete loses this reply.
+      // 古いプロンプトの finally の後に届かせる。無条件に削除する実装だとこの応答が失われる。
       events.push({
         v: 1,
         type: 'session_update',
@@ -5181,6 +5445,8 @@ describe('DaemonChannelBridge', () => {
     }
   });
 
+  // 【補足】モデルに送る本文（内部コンテキスト付き）とは別に、利用者に見せる表示用テキスト（displayText）を
+  // _meta で渡すこと、promptAuthorization（ワーカーのトークン）もチャネルプロンプトの証明として _meta に付くことを検証する。
   it('forwards a distinct user-facing prompt text in daemon metadata', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -5219,10 +5485,15 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】displayText が無いプロンプトでも、認可トークンは必ず _meta に付けることを検証する。
   it('presents the prompt authorization even without a display text', async () => {
     // The daemon validates the token for the channel-turn classification
     // too; a channel prompt without display text still needs it to keep
     // its classification (and the loop-rejection opt-out that rides it).
+    //
+    // 日本語
+    // デーモンは「チャネルからのターン」という分類のためにもこのトークンを検証する。表示用テキストの無い
+    // チャネルプロンプトでも、分類（およびそれに付随するループ拒否のオプトアウト）を保つためにトークンが必要。
     const events = new EventQueue();
     const session = createFakeSession(events);
     const bridge = new DaemonChannelBridge({
@@ -5253,6 +5524,9 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】stop() で実行中のプロンプトを AbortSignal 経由で中断し、デーモン側のセッションも cancel し、
+  // sessionDied（reason: 'bridge_stopped'）を通知することを検証する。フェイクの prompt は
+  // abort イベントを受けたら AbortError で reject するよう実装している。
   it('aborts in-flight prompts when the bridge stops', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -5287,6 +5561,8 @@ describe('DaemonChannelBridge', () => {
     });
   });
 
+  // 【補足】cancelSession() で、まずローカルの実行中プロンプトを中断（abort）し、その後でデーモンの
+  // cancel を呼ぶ、という順序を検証する（order 配列で呼び出し順を記録）。
   it('aborts in-flight prompts when cancelling a session', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -5327,6 +5603,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】権限応答の送信が失敗したら例外を伝え、その要求 ID の対応関係は破棄して、再送は false
+  // （受け付けない）になることを検証する。
   it('clears permission ownership when daemon permission responses fail', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -5376,6 +5654,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】セッション単位の投票で、デーモンが投票を拒否（false）した場合はそのまま false を返し、
+  // 失敗（例外）した場合は例外を伝えて以後の応答を受け付けないことを検証する。
   it('passes refused and failed session-scoped permission votes through', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -5454,6 +5734,12 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】イベントストリームが終わる 4 つのケースがすべてセッション死亡（sessionDied）として扱われ、
+  // 以後そのセッションへのプロンプトが拒否されることを、ケースごとに別のブリッジで検証する:
+  //   1. ストリームが例外で失敗（ネットワーク断）→ reason はエラーメッセージ、lastDaemonError にも記録
+  //   2. ストリームが正常終了 → reason: 'stream_ended'
+  //   3. stream_error フレーム（購読者数上限など）→ reason はそのエラー
+  //   4. client_evicted フレーム（キューあふれで追い出し）→ reason はその理由
   it('treats terminal stream frames and completion as session death', async () => {
     const failedEvents = new EventQueue();
     failedEvents.fail(new Error('network down'));
@@ -5551,6 +5837,8 @@ describe('DaemonChannelBridge', () => {
     );
   });
 
+  // 【補足】既存セッションの読み込みで、コンストラクターの modelServiceId / sessionScope と sessionId が
+  // ファクトリーへ渡り、cancelSession() と setSessionModel() がセッションの cancel / setModel に中継されることを検証する。
   it('loads an existing daemon session and forwards cancel/model changes', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events, 'existing-session');
@@ -5582,6 +5870,10 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】ここから「停止とセッション作成の競合」のテスト群。ファクトリーの完了を finishFactory で手動制御し、
+  // 作成中に stop() を挟む。stop 後に届いた作成結果は結び付けずに 'stopped' で reject し、
+  // デーモン上のセッションは cancel（終了）ではなく detach（切り離しのみ）で手放すことを検証する。
+  // 【推測】detach を優先するのは、他のクライアントも使い得るデーモン側のセッションを止めないため。
   it('rejects and detaches a new session factory result that arrives after stop', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -5609,6 +5901,7 @@ describe('DaemonChannelBridge', () => {
     expect(bridge.listSessions()).toEqual([]);
   });
 
+  // 【補足】上と同じことを loadSession()（既存セッションの読み込み）で検証する。
   it('rejects and detaches a load factory result that arrives after stop', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events, 'existing-session');
@@ -5636,6 +5929,8 @@ describe('DaemonChannelBridge', () => {
     expect(bridge.listSessions()).toEqual([]);
   });
 
+  // 【補足】停止後に届いた古い作成結果を手放す際、detach メソッドが無い（unavailable）か失敗した（rejected）なら
+  // cancel にフォールバックして確実に解放することを検証する。
   it.each(['unavailable', 'rejected'] as const)(
     'falls back to cancel when detach is %s for a stale factory result',
     async (detachState) => {
@@ -5670,6 +5965,9 @@ describe('DaemonChannelBridge', () => {
     },
   );
 
+  // 【補足】後始末（detach / cancel）が永久に終わらない（neverSettles）場合でも、それを待たずに
+  // 作成呼び出しを 'stopped' のエラーで即座に reject し、sessionDied も出さないことを検証する
+  // （デーモンが応答しなくてもチャネル側が固まらないように）。drainMicrotasks で待つのはマイクロタスクだけ。
   it.each([
     ['new', 'detach'],
     ['load', 'cancel'],
@@ -5724,6 +6022,9 @@ describe('DaemonChannelBridge', () => {
     },
   );
 
+  // 【補足】ファクトリーの完了直後に stop() がマイクロタスクとして積まれた場合の検証。作成呼び出し自体は
+  // セッション ID で成功して返るが、続いて走る stop() がそのセッションを cancel して外すので、
+  // 最終的に結び付いたセッションは残らない。
   it.each(['new', 'load'] as const)(
     'does not attach a %s factory result after a queued stop',
     async (operation) => {
@@ -5757,6 +6058,8 @@ describe('DaemonChannelBridge', () => {
     },
   );
 
+  // 【補足】stop() → start() と再起動した後に、停止前に始まった作成の結果が届いても「古い世代」として
+  // 扱い、結び付けないことを検証する（lifecycleGeneration による世代管理。再起動後の新しい作成は正常に結び付く）。
   it('keeps a pre-stop factory result stale after restart', async () => {
     const staleEvents = new EventQueue();
     const staleSession = createFakeSession(staleEvents, 'stale-session');
@@ -5801,6 +6104,10 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】discardSession() の条件付き破棄を検証する。同じセッション ID を別のトークン（呼び出し元の識別用
+  // オブジェクト）で結び付け直した後、古いトークンで破棄しても現在の結び付けは外れず、現在のトークンで
+  // 破棄したときだけ外れる。トークンはオブジェクトの同一性（===）で比較される。
+  // 公開型に無い第 3 引数を渡すため、bindingBridge として型を付け替えている。
   it('conditionally discards only the binding owned by the expected token', async () => {
     const firstEvents = new EventQueue();
     const secondEvents = new EventQueue();
@@ -5850,6 +6157,8 @@ describe('DaemonChannelBridge', () => {
     ).toBe(0);
   });
 
+  // 【補足】読み込みを要求した ID と異なるセッションをデーモンが返したら、エラーにして結び付けず、
+  // 返ってきたセッションは detach で手放すことを検証する。
   it('rejects mismatched daemon session ids while loading', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events, 'different-session');
@@ -5874,6 +6183,9 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】形式不正なデーモンイベント（必須フィールド欠落の permission_request、配列でないコマンド一覧、
+  // 空の model_switched、kind/toolCallId の無い tool_call_update）を例外で落とさず、
+  // それぞれ専用メッセージの error イベントとして順に報告し、最後のものが lastDaemonError に残ることを検証する。
   it('surfaces malformed daemon events through the error channel', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -5955,6 +6267,8 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】ここから listSessions()（結び付いているセッションの一覧。/sessions 系コマンドなどで使う）のテスト群。
+  // セッションが無ければ空配列を返すことを検証する。
   it('listSessions returns empty array when no sessions are attached', async () => {
     const bridge = new DaemonChannelBridge({
       cwd: '/repo',
@@ -5967,6 +6281,7 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】各セッションの hasActivePrompt が、プロンプト実行中だけ true になり、完了後に false へ戻ることを検証する。
   it('listSessions returns attached sessions with hasActivePrompt status', async () => {
     const firstEvents = new EventQueue();
     const secondEvents = new EventQueue();
@@ -6032,6 +6347,7 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】session_died で外れたセッションは一覧から消えることを検証する。
   it('listSessions excludes dropped sessions', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -6056,6 +6372,7 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】デーモンがセッション死亡を通知したら、クライアント側のリソースも detach で解放することを検証する。
   it('releases a session client when the daemon reports it dead', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -6081,6 +6398,7 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】cancelSession() でキャンセルされたプロンプトが終わった後、hasActivePrompt が false に戻ることを検証する。
   it('listSessions shows hasActivePrompt false after cancelSession', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -6118,6 +6436,11 @@ describe('DaemonChannelBridge', () => {
     bridge.stop();
   });
 
+  // 【補足】取り消しの「出どころ（provenance）」に応じてデーモンへの指示を使い分けることを検証する:
+  //   - stop（ブリッジ停止）と detach-fallback（discardSession で detach に失敗した後のフォールバック）
+  //     → interrupt()（ブリッジ側の都合による中断）
+  //   - explicit-cancel（利用者による cancelSession）→ cancel()
+  // 【推測】デーモン側で「利用者の明示的なキャンセル」とそれ以外を区別して記録・表示するため。
   it.each(['stop', 'detach-fallback', 'explicit-cancel'] as const)(
     'keeps %s cancellation provenance distinct',
     async (operation) => {
@@ -6147,6 +6470,7 @@ describe('DaemonChannelBridge', () => {
     },
   );
 
+  // 【補足】stop() 後は全セッションの結び付けが外れ、一覧が空になることを検証する。
   it('listSessions returns empty after bridge stop', async () => {
     const events = new EventQueue();
     const session = createFakeSession(events);
@@ -6164,6 +6488,7 @@ describe('DaemonChannelBridge', () => {
     events.close();
   });
 
+  // 【補足】同じ ID のセッションが置き換わった場合、一覧には重複せず新しい方（workspaceCwd: '/other'）だけが載ることを検証する。
   it('listSessions reflects session replacement with same ID', async () => {
     const firstEvents = new EventQueue();
     const secondEvents = new EventQueue();

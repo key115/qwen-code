@@ -5,9 +5,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: スラッシュコマンド `/init` の本体ロジック。
+// プロジェクトのコンテキストファイル（既定は QWEN.md など、セッション設定で決まる）を
+// 作らせるための「LLM 向け指示プロンプト」を組み立てて返すだけで、ファイル操作は一切しない。
+// 実際のファイル作成は、返したプロンプトを受け取ったエージェント（LLM）がツール呼び出しで行う。
+// 主な呼び出し元: packages/harness/cli/src/ui/commands/initCommand.ts の action
+// （非対話モードでは常に 'quick'、対話モードでは TUI の InitModeSelector で選ばれたモード）。
 import type { SubmitPromptActionReturn } from './types.js';
 import { CONFIG_DIR } from '../utils/paths.js';
 
+// 【補足】/init のモード。TypeScript の文字列リテラルのユニオン型で、Java の enum に近い役割。
+// 'quick' = コンテキストファイルだけを最小限で作る、'interactive' = 質問しながら skills/hooks も設定する。
 export type InitMode = 'quick' | 'interactive';
 
 export interface InitOptions {
@@ -18,16 +26,30 @@ export interface InitOptions {
    * Required rather than defaulted: which file `/init` writes is per-session
    * settings, and a default here would silently write the wrong filename for
    * any session that configured a different one.
+   *
+   * 日本語
+   * セッション自身の Config から得た、主たるコンテキストファイル名。
+   *
+   * 既定値を持たせず必須にしている理由: `/init` がどのファイルに書くかはセッションごとの設定であり、
+   * ここで既定値を置くと、別のファイル名を設定したセッションで黙って誤ったファイル名に書いてしまうため。
    */
   contextFileName: string;
+  // 【補足】skills/rules/settings.json を置く設定ディレクトリ（省略時は utils/paths.ts の CONFIG_DIR）。
+  // interactive モードのプロンプト内のパスにのみ使われる。
   configDir?: string;
 }
+
+// 【補足】戻り値の型。SubmitPromptActionReturn（types.ts）を継承し、content を文字列に、
+// isMeta を必ず true（リテラル型）に絞り込んでいる。isMeta=true なので、このプロンプトは
+// トランスクリプトには記録されるがユーザー入力としては表示されない。
 
 export interface InitPromptActionReturn extends SubmitPromptActionReturn {
   content: string;
   isMeta: true;
 }
 
+// 【補足】quick モード用プロンプト。テンプレートリテラル（`...${式}...`、Java のテキストブロック＋埋め込み式に相当）
+// で contextFileName を埋め込み、「コードベースを調べ → 最小限のコンテキストファイルを書き → 要約する」3 ステップを指示する。
 function buildQuickInitPrompt(contextFileName: string): string {
   return `Analyze the codebase and write a minimal ${contextFileName}. ${contextFileName} is loaded into every session, so it must be concise — only include what the AI would get wrong without it.
 
@@ -71,6 +93,9 @@ If ${contextFileName} already exists: read it, propose specific changes as diffs
 Summarize what was written. Remind the user they can run \`/init\` again and choose "Interactive" mode for skills and hooks setup.`;
 }
 
+// 【補足】interactive モード用プロンプト。Phase 1〜7 で、質問ツールによるヒアリング → サブエージェントでの調査 →
+// 提案（hook / skill / note の振り分け）→ コンテキストファイル・skills・hooks（settings.json）の作成までを指示する。
+// configDir はプロンプト内の rules/skills/settings.json のパスに埋め込まれる。
 function buildInteractiveInitPrompt(
   contextFileName: string,
   configDir: string,
@@ -288,6 +313,10 @@ Act on each "yes" before moving on.
 Recap what was set up — which files were written and the key points included in each. Remind the user these files are a starting point: they should review and tweak them, and can run \`/init\` again anytime to re-scan.`;
 }
 
+// 【補足】/init の公開エントリポイント。分割代入（destructuring）で options を取り出し、
+// mode と configDir には既定値（'quick' / CONFIG_DIR）を与える。
+// 戻り値 { type: 'submit_prompt', ... } は CLI 側のスラッシュコマンド処理（slashCommandProcessor 等）が受け取り、
+// メタメッセージとしてモデルに送信する。
 export function performInit(options: InitOptions): InitPromptActionReturn {
   const { mode = 'quick', contextFileName, configDir = CONFIG_DIR } = options;
 

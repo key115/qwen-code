@@ -16,6 +16,14 @@ import {
 } from '@qwen-code/core';
 import type { SlashCommand } from '../ui/commands/types.js';
 
+// 【補足】このファイルの役割: 起動の「準備完了ゲート（startup gate）」を待つ関数群。
+// ゲートは packages/harness/core/src/startup/startupRuntime.ts で定義された段階名（'commands'＝コマンド一覧、'memory'＝メモリ/指示
+// ファイル、'mcp-budget'＝MCP 初期化（時間予算付き）、'session-start'＝セッション開始など）で、
+// 用途ごとに待つべきゲートの組み合わせを決めている。
+// 主な呼び出し元: packages/harness/cli/src/ui/AppContainer.tsx（waitForTuiFirstTurnReady）、
+// packages/harness/cli/src/nonInteractiveCliCommands.ts、ui/hooks/slashCommandProcessor.ts
+// （waitForSlashCommandReady）、thread-manager/thread-session/threadSession.ts
+// （waitForNonInteractiveRequestReady）。
 interface StartupPolicyWaitOptions {
   signal?: AbortSignal;
 }
@@ -33,6 +41,9 @@ async function waitForConfigGate(
   return config.waitForStartupGate(gate, options);
 }
 
+// 【補足】Config 側ゲートとセッション側ゲートを Promise.all で並行に待つ。
+// セッションゲートがあるのにセッションランタイムが無い、またはその逆は呼び出し側の
+// 誤用なので即座に例外にする。
 export async function waitForReadiness(
   config: Config,
   sessionRuntime: StartupRuntime<SessionStartupGate> | undefined,
@@ -66,6 +77,8 @@ export async function waitForReadiness(
   ]);
 }
 
+// 【補足】「ベストエフォート」待機: 中断（AbortSignal）による失敗だけは再送出し、
+// それ以外の失敗は警告ログに残して機能が一部欠けた状態（degraded）で起動を続ける。
 async function waitForReadinessBestEffort(
   label: string,
   readinessWait: Promise<void>,
@@ -84,6 +97,8 @@ async function waitForReadinessBestEffort(
   }
 }
 
+// 【補足】TUI で最初のユーザー入力を送る前に、コマンド・メモリ・セッション開始を待つ。
+// こちらは失敗を握りつぶさない（呼び出し側で扱う）。
 export async function waitForTuiFirstTurnReady(
   config: Config,
   sessionRuntime: StartupRuntime<SessionStartupGate>,
@@ -112,6 +127,7 @@ export function getMonotonicStartupElapsedMs(): number {
   return Math.max(0, Math.round(performance.now()));
 }
 
+// 【補足】非対話リクエスト用。コマンドとメモリをベストエフォートで待つ。
 export async function waitForNonInteractiveRequestReady(
   config: Config,
   options: StartupPolicyWaitOptions = {},
@@ -130,6 +146,8 @@ export async function waitForNonInteractiveRequestReady(
   );
 }
 
+// 【補足】コマンド一覧を作る前に、コマンドと MCP（時間予算付き）を待つ。
+// MCP サーバー由来のプロンプトもコマンドとして並ぶため【推測】。
 export async function waitForCommandCatalogReady(
   config: Config,
   options: StartupPolicyWaitOptions = {},
@@ -144,6 +162,7 @@ export async function waitForCommandCatalogReady(
   );
 }
 
+// 【補足】ACP の最初のターン用。TUI 版に MCP 予算待ちを加え、ベストエフォートで待つ。
 export async function waitForAcpFirstTurnReady(
   config: Config,
   sessionRuntime: StartupRuntime<SessionStartupGate>,
@@ -164,6 +183,8 @@ export async function waitForAcpFirstTurnReady(
   );
 }
 
+// 【補足】スラッシュコマンドごとに宣言された requiredStartupGates だけを待つ。
+// 宣言が無いコマンドは何も待たずに実行できる。
 export async function waitForSlashCommandReady(
   config: Config,
   command: SlashCommand,

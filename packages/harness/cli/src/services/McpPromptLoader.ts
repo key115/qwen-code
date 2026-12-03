@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: MCP サーバーが公開する「プロンプト」（MCP の prompts 機能。引数付きの定型プロンプト）を
+// スラッシュコマンド化するローダー。例えば github サーバーの "review-pr" プロンプトは
+// 内部名 `mcp__github__review-pr`、表示名 `github:review-pr (MCP)` のコマンドになる。
+// 実行するとサーバーからプロンプト本文を取得し、それを submit_prompt としてモデルに送る。
+// 主な呼び出し元: CommandService.create() に渡すローダーとして、src/ui/hooks/slashCommandProcessor.ts と
+// src/nonInteractiveCliCommands.ts で生成される。引数の補完（completion）は対話 UI の入力補完から呼ばれる。
 import {
   getErrorMessage,
   getMCPServerPrompts,
@@ -42,6 +48,11 @@ export class McpPromptLoader implements ICommandLoader {
   // 実行できる SlashCommand オブジェクトに変換する。
   // 引数：_signal：中止用の AbortSignal。この同期ローダーでは使わない。
   // 戻り値：読み込み済みの SlashCommand の配列に解決する Promise。
+  // 【補足】接続済み MCP サーバーごとに、取得済みのプロンプト一覧（getMCPServerPrompts）を走査して SlashCommand を作る。
+  // サーバーへの通信はここでは行わず、実際の呼び出しは action 実行時（prompt.invoke）に行う。
+  // 引数の無いプロンプトは autoExecute: true（補完で選んだら即実行）、引数があれば入力待ちにする。
+  // 各コマンドには引数の説明を表示する `help` サブコマンドが付く。
+  // `for (const k in obj)` はオブジェクトのキーを列挙する構文（配列の要素を回す for...of とは別物）。
   loadCommands(_signal: AbortSignal): Promise<SlashCommand[]> {
     const promptCommands: SlashCommand[] = [];
     if (!this.config) {
@@ -112,6 +123,9 @@ export class McpPromptLoader implements ICommandLoader {
               },
             },
           ],
+          // 【補足】コマンド実行時の処理: 引数を解析 → サーバー設定の存在確認 → prompt.invoke() で MCP サーバーに
+          // プロンプトを要求 → 先頭メッセージがテキストならそれをモデルへの入力（submit_prompt）として返す。
+          // 失敗はすべて例外にせず、エラーメッセージ（type: 'message'）として返す。
           action: async (
             context: CommandContext,
             args: string,
@@ -154,6 +168,8 @@ export class McpPromptLoader implements ICommandLoader {
                 };
               }
 
+              // 【補足】messages が空だと maybeContent は undefined になり、次行の `.type` 参照で TypeError が発生する。
+              // その場合は下の catch で "Error: ..." として返る（意図された "empty or invalid" のメッセージにはならない）。
               const maybeContent = result.messages?.[0]?.content;
               if (maybeContent.type !== 'text') {
                 return {
@@ -164,6 +180,7 @@ export class McpPromptLoader implements ICommandLoader {
                 };
               }
 
+              // 【補足】テキストを JSON.stringify するため、モデルには引用符で囲まれエスケープされた文字列として渡る。
               return {
                 type: 'submit_prompt',
                 content: JSON.stringify(maybeContent.text),
@@ -176,6 +193,9 @@ export class McpPromptLoader implements ICommandLoader {
               };
             }
           },
+          // 【補足】入力補完。入力途中の引数（partialArg）に対して `--引数名="` 形式の候補を返す。
+          //   - 末尾が `--name="...` の入力途中なら、閉じ引用符を補った候補を 1 つ返す
+          //   - それ以外は、まだ指定されていない引数のうち partialArg で始まるものを返す
           completion: async (
             commandContext: CommandContext,
             partialArg: string,
@@ -217,11 +237,10 @@ export class McpPromptLoader implements ICommandLoader {
                   // Example /add --numberOne="34" --num
                   // numberTwo would be assigned a value of --num
                   // numberTwo should still be considered unused
-                  // parseArgs はプロンプト末尾の
-                  // 入力も値に割り当てるが、補完ではまだ引数を提案したい。
-                  // 例：/add --numberOne
-                  // ="34" --num では
-                  // numberTwo に --num が割り当てられるが、
+                  // parseArgs はプロンプト末尾の入力も最後の値として割り当てるが、
+                  // その引数はまだ候補として提案すべき。
+                  // 例: /add --numberOne="34" --num と入力した場合、
+                  // numberTwo には --num が値として割り当てられるが、
                   // numberTwo は未使用として扱う。
                   const argValue = promptInputs[arg.name];
                   return argValue === partialArg;
@@ -270,6 +289,14 @@ export class McpPromptLoader implements ICommandLoader {
   // コマンドの後ろに続く引数文字列 `userArgs` を解析し、
   // `promptArgs` の構造に対応するレコードにする。
   // 戻り値：解析済み引数のレコード。
+  // 【補足】@visibleForTesting はテストのために公開している印（Java の Guava の同名アノテーションと同じ意図）。
+  // 解析手順:
+  //   1. 名前付き引数 `--key="value"` / `--key=value` を正規表現で抜き出す（\" などのエスケープを解除）
+  //   2. 名前付き引数の間・後ろの残りテキストを位置引数として、引用符付きまたは空白区切りで分割する
+  //   3. 名前付きで埋まらなかった引数が 1 つだけなら、位置引数を空白で結合してすべて割り当てる（引用符不要）
+  //   4. 複数あれば位置引数を順に割り当て、必須引数が欠けていれば Error を返す（allowMissingRequired なら許容）
+  // 例: promptArgs = [a, b] で "x --b=2" → { b: "2", a: "x" }
+  // 戻り値が `Record | Error` のユニオン型なので、呼び出し側は `instanceof Error` で判定する（例外は投げない）。
   parseArgs(
     userArgs: string,
     promptArgs: PromptArgument[] | undefined,

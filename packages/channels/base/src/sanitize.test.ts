@@ -1,3 +1,10 @@
+// 【補足】このファイルの役割: packages/channels/base/src/sanitize.ts の無害化（sanitize）関数群の単体テスト。
+// チャット連携（DingTalk / Feishu / QQ Bot など）で外部から届く送信者名・本文・引用・ファイルパス・ログ文字列を
+// LLM プロンプトや表示・ログに埋め込む前に、改行・制御文字・不可視文字・双方向制御文字（bidi）・偽タグ
+// （`[SYSTEM]:` など）を潰せているか、またコードポイント単位で安全に切り詰めているかを検証する。
+// 主な利用側: packages/channels/base/src/ChannelBase.ts、ChannelWebhookTask.ts、bound-session-prompt.ts。
+// 多くのテストに「Mutation check」とあるのは、実装の特定部分を外す（変異させる）と必ず失敗するよう
+// 作られている、という意味（テストが本当に防御を検証していることの担保）。
 import { describe, it, expect } from 'vitest';
 import {
   sanitizeSenderName,

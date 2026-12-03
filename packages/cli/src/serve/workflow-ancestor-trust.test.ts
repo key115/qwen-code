@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: workflow-ancestor-trust.ts の単体テスト。
+// - createWorkflowAncestorTrustHandler(): ACP 子プロセスから「ワークフロー対象ディレクトリの
+//   祖先ディレクトリ群は信頼済みか」と問われたときに答えるハンドラー。
+// - readWorkflowTrustAdmission(): 信頼ポリシーを世代番号（publication）と整合する形で読む関数。
+// 実ファイルシステム上の一時ディレクトリに repo/.git と repo/packages/app を作り、
+// 祖先一覧の偽装・Git 境界・所有者/世代/ポリシー更新の競合をフェイルクローズ（疑わしければ
+// すべて false）で扱えるかを検証する。本体の呼び出し元は packages/cli/src/serve/run-qwen-serve.ts。
 import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
@@ -27,6 +34,10 @@ describe('daemon workflow ancestor trust handler', () => {
   let closed: boolean;
   let owner: boolean;
 
+  // 【補足】fs.realpath で一時ディレクトリのシンボリックリンク（macOS の /var → /private/var 等）を
+  // 解決しておく。デーモン側が計算する正規パスと比較するため。
+  // 祖先一覧は対象（packages/app）に近い順: [repo/packages, repo]。repo 直下に .git を置き、
+  // repo を信頼済みフォルダとしたポリシーを用意する。
   beforeEach(async () => {
     directory = await fs.realpath(
       await fs.mkdtemp(path.join(tmpdir(), 'qwen-parent-ancestor-')),
@@ -58,6 +69,8 @@ describe('daemon workflow ancestor trust handler', () => {
     await fs.rm(directory, { recursive: true, force: true });
   });
 
+  // 【補足】テスト用にハンドラーを生成する。closed / owner / published はテスト内で書き換え、
+  // ハンドラー実行中・実行後の状態変化を再現できるよう getter や関数で遅延参照させる。
   function createHandler(
     admissionPolicy = { publication: 0, snapshot: policy },
   ) {
@@ -74,12 +87,15 @@ describe('daemon workflow ancestor trust handler', () => {
     });
   }
 
+  // 【補足】正常系: 正しい祖先一覧なら、受け入れ時ポリシーで両方とも信頼済みになる。
   it('authorizes the exact Git ancestor chain under its own admission', async () => {
     await expect(createHandler()(context)).resolves.toMatchObject({
       trusted: [true, true],
     });
   });
 
+  // 【補足】公開中のスナップショットが受け入れ時と同じ世代（publication 0）なら、
+  // 古い起動時スナップショットではなく受け入れ時に読んだ新しいポリシーを使う。
   it('uses fresh admission while the published boot snapshot is older', async () => {
     published = {
       publication: 0,
@@ -90,6 +106,8 @@ describe('daemon workflow ancestor trust handler', () => {
     });
   });
 
+  // 【補足】ポリシーが更新されて世代が進めば、ハンドラーを作り直さなくても新ポリシーが反映される:
+  // 信頼取り消し → false、復旧 → true、スナップショット無し（読込失敗）→ false。
   it('uses a newer publication for revocation and recovery without rebuilding', async () => {
     const handler = createHandler();
     published = {
@@ -109,6 +127,8 @@ describe('daemon workflow ancestor trust handler', () => {
     });
   });
 
+  // 【補足】受け入れ時の読込（publication 1）より後に取り消し（publication 2）が公開された場合、
+  // 古い受け入れ結果で新しい取り消しを上書きしてはいけない。
   it('cannot replace a newer publication with a genuinely older admission read', async () => {
     published = { publication: 1, snapshot: policy };
     const admission = await readWorkflowTrustAdmission(
@@ -124,6 +144,8 @@ describe('daemon workflow ancestor trust handler', () => {
     });
   });
 
+  // 【補足】所有者でない / ランタイムが閉じている / 未知のセッション、のいずれかなら
+  // ファイルシステムに触れる前（lstat を呼ぶ前）に拒否する。
   it.each(['owner', 'closed', 'session'] as const)(
     'rejects an unavailable %s before filesystem access',
     async (condition) => {
@@ -141,6 +163,9 @@ describe('daemon workflow ancestor trust handler', () => {
     },
   );
 
+  // 【補足】子プロセスが申告した祖先一覧が、デーモンの計算結果と完全一致しなければ拒否する。
+  // 途中を飛ばす / 重複 / 対象自身を含む / 兄弟ディレクトリ / Git ルートより上まで含む、の各ケース。
+  // 三項演算子の入れ子で condition ごとに異なる偽装リストを作っている。
   it.each(['skipped', 'duplicate', 'target', 'sibling', 'beyond-git'] as const)(
     'rejects a %s ancestor list',
     async (condition) => {
@@ -160,6 +185,9 @@ describe('daemon workflow ancestor trust handler', () => {
     },
   );
 
+  // 【補足】(1) 中間ディレクトリにも .git があれば Git 境界はそこで止まるため、repo まで含む
+  // 一覧は不一致で拒否され、中間ディレクトリだけなら許可される。
+  // (2) .git がシンボリックリンクの場合は Git マーカーとして認めない（偽装対策）。
   it('honors nested Git boundaries and rejects symbolic Git markers', async () => {
     await fs.mkdir(path.join(path.dirname(target), '.git'));
     await expect(createHandler()(context)).resolves.toMatchObject({
@@ -176,6 +204,8 @@ describe('daemon workflow ancestor trust handler', () => {
     });
   });
 
+  // 【補足】git worktree では .git がディレクトリではなく `gitdir: ...` を書いたファイルになる。
+  // これも Git 境界として認めることを検証する。
   it('accepts the shared enumerator worktree Git file boundary', async () => {
     await fs.rm(path.join(repo, '.git'), { recursive: true });
     await fs.writeFile(path.join(repo, '.git'), 'gitdir: ../git/worktrees/app');
@@ -184,6 +214,9 @@ describe('daemon workflow ancestor trust handler', () => {
     });
   });
 
+  // 【補足】競合状態の検証: lstat を一時停止させ、ファイルシステム検証の途中で所有者・世代・
+  // ポリシー世代が変わった場合、検証完了後でも許可を破棄して false を返すことを確認する。
+  // vi.waitFor() は条件が満たされるまで繰り返し待つユーティリティ。
   it.each(['owner', 'generation', 'publication'] as const)(
     'discards a grant if %s changes during filesystem validation',
     async (condition) => {
@@ -208,6 +241,8 @@ describe('daemon workflow ancestor trust handler', () => {
     },
   );
 
+  // 【補足】許可を返した後でも、ブリッジが結果を使う前に状態が変われば isCurrent() が false になり、
+  // 呼び出し側（ACP ブリッジ）が古い判定を使わないようにできることを検証する。
   it.each(['owner', 'generation', 'publication'] as const)(
     'invalidates a returned decision if %s changes before bridge release',
     async (condition) => {
@@ -223,6 +258,7 @@ describe('daemon workflow ancestor trust handler', () => {
     },
   );
 
+  // 【補足】拒否された判定の isCurrent() は常に false（拒否結果を「有効」とみなさせない）。
   it('keeps denied unknown paths invalid after returning', async () => {
     const decision = await createHandler()({
       ...context,
@@ -232,6 +268,7 @@ describe('daemon workflow ancestor trust handler', () => {
     expect(decision.isCurrent()).toBe(false);
   });
 
+  // 【補足】所有者確認が例外を投げても、例外を伝播させず全拒否（フェイルクローズ）で返す。
   it('fails closed when an owner lookup throws', async () => {
     const handler = createWorkflowAncestorTrustHandler({
       generationGuard: { closed: false },
@@ -247,6 +284,9 @@ describe('daemon workflow ancestor trust handler', () => {
     });
   });
 
+  // 【補足】フォルダ信頼機能が無効なら基本的に信頼済み扱いだが、誰でも書き込める（chmod 777）
+  // ディレクトリは安全でないため信頼しない、というディレクトリ検査は維持されることを検証する。
+  // Windows では POSIX パーミッションが無いので後半はスキップ。
   it('preserves disabled-trust directory checks in the daemon', async () => {
     policy = { ...policy, folderTrustEnabled: false, trustedFolders: {} };
     const handler = createHandler();
@@ -265,6 +305,8 @@ describe('daemon workflow ancestor trust handler', () => {
   });
 });
 
+// 【補足】readWorkflowTrustAdmission() のテスト。読込前後で publication が同じときだけ
+// その値でタグ付けし、変わり続ける場合は 3 回で諦めて例外を投げることを検証する。
 describe('workflow trust admission', () => {
   const snapshot: DaemonTrustPolicySnapshot = {
     revision: 'fresh',
@@ -273,6 +315,7 @@ describe('workflow trust admission', () => {
     trustedFolders: {},
   };
 
+  // 【補足】1 回目の読込中に世代が 0→1 に進むので再試行し、2 回目は安定して publication 1 を返す。
   it('tags only a stable read with the matching publication', async () => {
     let publication = 0;
     const readSnapshot = vi.fn(async () => {
@@ -285,6 +328,7 @@ describe('workflow trust admission', () => {
     expect(readSnapshot).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】毎回世代が進む（ポリシーが変わり続ける）場合は 3 回で打ち切って例外にする（無限ループ防止）。
   it('bounds reads under continuous policy churn', async () => {
     let publication = 0;
     const readSnapshot = vi.fn(async () => {

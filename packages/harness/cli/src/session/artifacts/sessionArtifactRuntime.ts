@@ -20,6 +20,21 @@ import {
 } from './artifactRegistry.js';
 import { SessionStateArtifactRegistryPersistence } from './artifactRegistryStore.js';
 
+// 【補足】このファイルの役割: セッション単位の成果物（artifact）管理の窓口となる
+// SessionArtifactRuntime を提供する。ArtifactRegistry（CLI 自身が観測した成果物）を包み、
+//   - 変化したスナップショットを購読者（subscriber）へ配信する（重複配信は抑止）
+//   - ホスト（SDK 利用側アプリ）が成果物一覧を管理するモード（hostRefresh 設定時）では、
+//     ホストから一覧を取り寄せて検証した「外部スナップショット」を優先して配信する
+//   - ホスト取得に失敗した場合は、待ち時間を伸ばしながら復元（recovery）を再試行する
+// 主な利用元:
+//   - packages/harness/cli/src/thread-manager/thread-session/turn/sessionBroadcast.ts
+//     （生成・購読して artifacts_update 通知を送る、ストリームのイベントを observeEvent() に流す）
+//   - packages/harness/cli/src/thread-manager/thread-session/threadSession.ts
+//     （present_files ツールの presenter、setHostRefresh()/recoverHostSnapshot() の呼び出し）
+//   - packages/harness/cli/src/ui/session/localTuiSessionAdapter.ts（ローカル TUI セッション）
+
+// 【補足】このランタイムが Config から必要とするメソッドだけを抜き出したインターフェース
+// （Config 全体に依存しないことでテストしやすくしている）。
 export interface SessionArtifactRuntimeConfig {
   getWorkingDir(): string;
   getSessionArtifactProjectRoot(): string;
@@ -30,11 +45,15 @@ export interface SessionArtifactRuntimeConfig {
   };
 }
 
+// 【補足】スナップショット配信を受け取るコールバックの型。observation は配信のきっかけになった
+// 観測結果（提示・変更されたファイル）で、復元や再検証による配信では省略される。
 export type ArtifactSnapshotSubscriber = (
   snapshot: readonly SDKArtifactInfo[],
   observation?: ArtifactRegistryObservation,
 ) => void;
 
+// 【補足】artifactRegistry.ts の sameEntry() と同等の完全一致判定（こちらは kind の比較を
+// sameMetadata の後でまとめて行っている）。
 function sameArtifactInfo(
   left: SDKArtifactInfo,
   right: SDKArtifactInfo,
@@ -60,6 +79,7 @@ function sameArtifactInfo(
   return true;
 }
 
+// 【補足】スナップショット同士を順序込みで比較する。publish() の重複配信抑止に使う。
 function sameSnapshot(
   left: readonly SDKArtifactInfo[],
   right: readonly SDKArtifactInfo[],
@@ -73,14 +93,20 @@ function sameSnapshot(
   );
 }
 
+// 【補足】ホストから最新の成果物一覧を取り寄せる関数の型。実体は
+// thread-session/initialize/sessionArtifactResolver.ts の createHostArtifactRefresh() が作る。
 export type HostArtifactRefresh = () => Promise<readonly SDKArtifactInfo[]>;
 
+// 【補足】ホストスナップショット復元の再試行間隔（ミリ秒）。初回は即時、以後徐々に延ばす
+// （合計 6 回・最大で約 15 秒）。
 const HOST_RECOVERY_DELAYS_MS = [0, 250, 750, 2000, 4000, 8000];
 type HostRefreshResult = {
   snapshot: SDKArtifactInfo[] | null;
   retryable: boolean;
 };
 
+// 【補足】ms ミリ秒待つ。ただし中断シグナルが来たら即座に解決する（reject はしない）。
+// timer.unref() は「このタイマーだけが残っていてもプロセスを終了させてよい」と Node.js に伝える。
 function waitForRecovery(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.resolve();
   return new Promise((resolve) => {
@@ -96,6 +122,13 @@ function waitForRecovery(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 export class SessionArtifactRuntime {
+  // 【補足】主な状態:
+  // - externalSnapshot: ホストから取得・検証済みの一覧。設定されていればこちらを優先して返す。
+  // - refreshChain: ホスト取得を 1 件ずつ直列実行するための Promise チェーン。
+  // - hostRefreshGeneration: setHostRefresh()/clearHostRefresh() のたびに増える世代番号。
+  //   非同期処理の完了時に世代が変わっていたら、古い結果として捨てる。
+  // - hostSnapshotAcquired: ホストから一度でも取得に成功したか（成功前は配信しない）。
+  // - lastRefreshSucceeded: 直近の取得が成功したか（復元ループの早期終了に使う）。
   private readonly registry: ArtifactRegistry;
   private readonly subscribers = new Set<ArtifactSnapshotSubscriber>();
   private lastPublishedSnapshot: SDKArtifactInfo[] | undefined;
@@ -114,6 +147,7 @@ export class SessionArtifactRuntime {
     this.registry = new ArtifactRegistry(options);
   }
 
+  // 【補足】ホスト管理モードを有効にする。進行中の復元を止め、世代を進めて状態を初期化する。
   setHostRefresh(refresh: HostArtifactRefresh): void {
     this.cancelHostRecovery();
     this.hostRefreshGeneration++;
@@ -136,6 +170,8 @@ export class SessionArtifactRuntime {
     return this.hostRefresh !== undefined;
   }
 
+  // 【補足】配信してよいスナップショット。ホスト管理モードでまだ取得できていない間は、
+  // CLI 側の一覧を代わりに出すと誤った情報になるため null を返す。
   publishableSnapshot(): SDKArtifactInfo[] | null {
     if (this.hostRefresh && !this.hostSnapshotAcquired) {
       return null;
@@ -153,6 +189,10 @@ export class SessionArtifactRuntime {
 
   /** Recovery sleeps never occupy the refresh queue or block SDK/Bridge readiness. */
   // 復元の待ち時間中は更新キューを占有せず、SDK/Bridge が利用可能になるのを妨げない。
+  // 【補足】ホストスナップショットの取得を、HOST_RECOVERY_DELAYS_MS の間隔で再試行する。
+  // 既に復元中ならその Promise を返す（多重起動しない）。終了条件:
+  //   取得成功 / 再試行不可能なエラー / 中断 / 世代変更 / 通常の更新で既に成功済み。
+  // 呼び出し元: threadSession.ts（セッション初期化後）。
   recoverHostSnapshot(): Promise<void> {
     if (!this.hostRefresh) return Promise.resolve();
     if (this.hostRecovery) return this.hostRecovery.promise;
@@ -204,6 +244,7 @@ export class SessionArtifactRuntime {
     await this.refreshChain;
   }
 
+  // 【補足】現在有効な一覧（外部スナップショット優先）。cliSnapshot() は常に CLI 側の一覧。
   snapshot(): SDKArtifactInfo[] {
     if (this.externalSnapshot) {
       return [...this.externalSnapshot.values()].map(cloneArtifactEntry);
@@ -229,11 +270,13 @@ export class SessionArtifactRuntime {
     this.externalSnapshot = undefined;
   }
 
+  // 【補足】購読を登録し、解除用の関数を返す（呼ぶと購読解除）。
   subscribe(subscriber: ArtifactSnapshotSubscriber): () => void {
     this.subscribers.add(subscriber);
     return () => this.subscribers.delete(subscriber);
   }
 
+  // 【補足】レジストリを復元し、ホスト管理モードでなければ結果を配信する（既定では強制配信）。
   async initialize(
     historicalEvents: readonly unknown[] = [],
     options: { readonly forcePublish?: boolean } = {},
@@ -246,6 +289,8 @@ export class SessionArtifactRuntime {
     return snapshot;
   }
 
+  // 【補足】イベントを観測し、変化があれば配信する。ホスト管理モードではホストから一覧を
+  // 取り直してから配信する（enqueueRefresh）。present() も同じ流れ。
   async observeEvent(
     event: unknown,
   ): Promise<ArtifactRegistryObservation | null> {
@@ -283,6 +328,8 @@ export class SessionArtifactRuntime {
     return this.registry.get(pathname);
   }
 
+  // 【補足】1 ファイルの再検証。外部スナップショット使用中はそちらを検証・更新し（配信はしない）、
+  // そうでなければレジストリに委ね、スナップショットが返れば配信する。
   async revalidate(
     pathname: string,
   ): ReturnType<ArtifactRegistry['revalidate']> {
@@ -315,10 +362,13 @@ export class SessionArtifactRuntime {
     return result;
   }
 
+  // 【補足】`void` 演算子で Promise を意図的に待たない（fire-and-forget）ことを明示している。
   private enqueueRefresh(observation: ArtifactRegistryObservation): void {
     void this.queueHostRefresh(observation);
   }
 
+  // 【補足】ホスト取得を refreshChain の末尾につなぐ。前の取得が失敗してもチェーンが
+  // 途切れないよう、refreshChain には成功・失敗とも undefined に変換した Promise を入れる。
   private queueHostRefresh(
     observation?: ArtifactRegistryObservation,
   ): Promise<HostRefreshResult> {
@@ -333,6 +383,10 @@ export class SessionArtifactRuntime {
     return p;
   }
 
+  // 【補足】ホストから一覧を取得 → validateExternalSnapshot() で実ファイル検証 → 外部スナップショット
+  // として採用 → 配信、を行う。各 await の後で世代を確認し、途中で設定が変わっていたら結果を捨てる。
+  // 失敗時はエラーメッセージから再試行可能な理由（UNAVAILABLE/STALE/READ_FAILED/TIMEOUT や
+  // タイムアウト）を判定して retryable を返す。
   private async performRefresh(
     generation: number,
     observation?: ArtifactRegistryObservation,
@@ -378,6 +432,8 @@ export class SessionArtifactRuntime {
     return { snapshot: publishable, retryable: false };
   }
 
+  // 【補足】購読者へスナップショットを配信する。force でなければ前回と同じ内容は送らない。
+  // 購読者ごとにコピーを渡し、1 つの購読者が例外を投げても他への配信は続ける。
   private publish(
     snapshot: readonly SDKArtifactInfo[],
     force = false,
@@ -401,6 +457,9 @@ export class SessionArtifactRuntime {
   }
 }
 
+// 【補足】Config から SessionArtifactRuntime を組み立てるファクトリ。getWorkspace では
+// 確定済みワークスペース（getCommittedWorkspace）を毎回読み、作業ディレクトリの切替に追従する。
+// 永続化先はセッション状態ストア（persist: false ならメモリのみ【推測】）。
 export function createSessionArtifactRuntime(
   config: SessionArtifactRuntimeConfig,
 ): SessionArtifactRuntime {

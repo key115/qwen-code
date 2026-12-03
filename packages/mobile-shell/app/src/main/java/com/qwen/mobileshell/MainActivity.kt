@@ -42,6 +42,15 @@ import androidx.webkit.WebStorageCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 
+// 【補足】このファイルの役割: Android 版モバイルシェルの唯一の画面（Activity）。
+// デーモンが配信する Web Shell（packages/web-shell）を WebView で表示する「薄い殻」で、次を担う。
+// - 接続プロファイル一覧・編集画面（showProfiles / editProfile）。保存は AndroidProfileStore.kt / ProfileVault.kt。
+// - 接続ごとに分離した WebView ブラウザープロファイル（MULTI_PROFILE）の初期化・削除（connect / retireBrowserProfiles）。
+// - WebView のセキュリティ制御: 同一オリジン以外への遷移は外部アプリへ、JS の confirm やファイル選択・マイク権限は
+//   発信元を検証（OriginPolicy.kt、NativeFilePicker.kt、NativeMicrophonePermission.kt）。
+// - 画面回転やプロセス再生成・レンダラー停止からの復旧（ConnectionRecovery.kt、ConnectionNavigation.kt）。
+// UI は XML レイアウトを使わず、コードで LinearLayout 等を組み立てている。
+// 設計資料: docs/design/mobile-connection-profiles.md。
 class MainActivity : AppCompatActivity() {
     private var store: AndroidProfileStore? = null
     private var state = ProfileState()
@@ -49,13 +58,18 @@ class MainActivity : AppCompatActivity() {
     private var activeProfile: ConnectionProfile? = null
     private var activeDialog: AlertDialog? = null
     private var activeJsResult: JsResult? = null
+    // 【補足】接続のたびに増える世代番号。非同期コールバック（ブラウザーデータ消去完了など）が古い接続のものかを判定する。
     private var connectionAttempt = 0
     private var recovery: ConnectionRecovery? = null
+    // 【補足】by lazy は初回アクセス時に初期化する遅延プロパティ。registerForActivityResult は Activity の
+    // 生成時（STARTED 前）に登録する必要があるため、ランチャーはフィールド初期化子で登録している。
     private val filePicker: NativeFilePicker by lazy { NativeFilePicker(this) { filePickerLauncher.launch(it) } }
     private val filePickerLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         filePicker.result(it.resultCode, it.data)
     }
     private var microphoneDialog: AlertDialog? = null
+    // 【補足】現在の接続でマイク使用を一度でも許可したか。true の間はファイル選択やバックグラウンド移行時に
+    // 接続を閉じる（録音中のページを保ったまま他画面へ移らせない）ための判定に使う。
     private var microphoneAuthorized = false
     private val microphone: NativeMicrophonePermission by lazy {
         NativeMicrophonePermission(
@@ -68,11 +82,14 @@ class MainActivity : AppCompatActivity() {
         microphone.result(it)
     }
 
+    // 【補足】起動時: 保存済み状態（Activity 再生成時）から処理中フラグを復元し、戻るボタンの動作を登録し、
+    // プロファイルを読み込む。connection-recovery があれば前回の接続先へ復帰する。
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         filePicker.restoreAwaitingResult(savedInstanceState?.getBoolean("file-picker-in-flight") ?: false)
         microphone.restoreAwaitingResult(savedInstanceState?.getBoolean("microphone-in-flight") ?: false)
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            // 【補足】戻るボタン: WebView の履歴を戻る → 接続中ならプロファイル一覧へ → それ以外は既定動作（アプリ終了）。
             override fun handleOnBackPressed() {
                 val view = webView
                 if (view != null && view.parent != null && view.canGoBack()) view.goBack()
@@ -86,6 +103,7 @@ class MainActivity : AppCompatActivity() {
         loadProfiles(ConnectionRecovery.fromBundle(savedInstanceState?.getBundle("connection-recovery")))
     }
 
+    // 【補足】保管庫を読み込む。復号失敗・鍵消失などはすべて保存領域エラー画面（Retry/Reset）にする。
     private fun loadProfiles(snapshot: ConnectionRecovery? = null) {
         try {
             val storage = store ?: AndroidProfileStore(this).also { store = it }
@@ -108,6 +126,9 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // 【補足】不要になった WebView ブラウザープロファイル（Cookie・ストレージを含む）を削除する。
+    // "qwen-" で始まり現存プロファイルに対応しないもの、および retiredBrowsers に記録された削除待ちが対象。
+    // 使用中で削除できなかったもの（IllegalStateException）は削除待ちとして保存し、次回起動時に再試行する。
     private fun retireBrowserProfiles() {
         if (WebViewCompat.getCurrentWebViewPackage(this) == null) return
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return
@@ -173,6 +194,9 @@ class MainActivity : AppCompatActivity() {
         setContentView(ScrollView(this).apply { addView(content) })
     }
 
+    // 【補足】プロファイルの追加・編集ダイアログ。保存済みトークンは表示せず、空欄＋「保存済みの認証情報を保持」
+    // チェックで引き継ぐ。オリジンを変えた場合は、別のサーバーへ古いトークンを送らないよう再入力を求める。
+    // 自動入力（autofill）と状態保存（isSaveEnabled=false）を無効にし、トークンが他所に残らないようにする。
     private fun editProfile(previous: ConnectionProfile?) {
         val form = column().apply { importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS }
         fun field(label: Int, value: String, type: Int): EditText {
@@ -231,6 +255,14 @@ class MainActivity : AppCompatActivity() {
         dialog.show()
     }
 
+    // 【補足】接続処理の手順:
+    // 1. 既存の接続を破棄し、保管庫を読み直して最新のプロファイルを取得（編集・削除されていれば一覧へ戻る）。
+    // 2. WebView のバージョン 111 以上と MULTI_PROFILE 機能を要求する（無ければ更新を促すメッセージ）。
+    // 3. ブラウザープロファイルが未初期化なら、DELETE_BROWSING_DATA で既存データを完全消去してから初期化済みにする
+    //    （同じ名前に古いストレージが残っていると、別の認証情報のデータを再利用してしまうため）。
+    //    消去は非同期なので、完了コールバックでは connectionAttempt と保管庫の内容を再確認する。
+    // 4. 準備ができたら openConnection() で WebView を開く。
+    // 共有プロファイルへのフォールバックは意図的に用意していない（README.md の Runtime Requirements 参照）。
     private fun connect(profile: ConnectionProfile, navigation: ConnectionNavigation = ConnectionNavigation()) {
         destroyConnection()
         try { state = store!!.vault.load() }
@@ -287,6 +319,10 @@ class MainActivity : AppCompatActivity() {
         } else showMessage(getString(R.string.provider_update), getString(R.string.provider_requirement))
     }
 
+    // 【補足】WebView を生成して接続先を読み込む。トークンは URL のフラグメント（#token=...）で渡す。
+    // フラグメントは HTTP リクエストに含まれないため、サーバーやプロキシのアクセスログに残らない
+    // （Web Shell 側の JavaScript がフラグメントから読み取って API 呼び出しに使う）。
+    // WebView 設定では混在コンテンツ・content:// / file:// へのアクセスを禁止している。
     @SuppressLint("SetJavaScriptEnabled")
     private fun openConnection(profile: ConnectionProfile) {
         val view = WebView(this)
@@ -311,6 +347,9 @@ class MainActivity : AppCompatActivity() {
             builtInZoomControls = true
             displayZoomControls = false
         }
+        // 【補足】WebChromeClient: ファイル選択・権限要求・JS ダイアログなど「ブラウザー UI」的なイベントの処理。
+        // 各処理は「view === webView（現在の WebView か）」と同一オリジンを確認し、古い WebView や
+        // 別オリジンのページからの要求を拒否する。
         view.webChromeClient = object : WebChromeClient() {
             override fun onShowFileChooser(view: WebView, callback: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean =
                 filePicker.open(params, {
@@ -356,6 +395,11 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
         }
+        // 【補足】WebViewClient: ページ遷移・読み込みエラー・レンダラー停止の処理。
+        // - doUpdateVisitedHistory: 現在の画面を復旧用に記録。
+        // - onPageStarted: ページ遷移時は保留中のファイル選択・マイク要求を取り消す。
+        // - shouldOverrideUrlLoading: 同一オリジンは WebView 内で表示し、それ以外は外部アプリで開く（WebView 内では開かない）。
+        // - onReceivedError / onReceivedHttpError / onRenderProcessGone: メインフレームの失敗時は接続を破棄し復旧画面へ。
         view.webViewClient = object : WebViewClient() {
             override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
                 if (view === webView && OriginPolicy.isSameOrigin(profile.origin, url)) {
@@ -462,6 +506,8 @@ class MainActivity : AppCompatActivity() {
         dialog?.dismiss()
     }
 
+    // 【補足】現在の接続を完全に破棄する。世代番号を進め、保留中の要求・ダイアログを取り消し、WebView を破棄する。
+    // 画面遷移（一覧表示・エラー表示・再接続）の前に必ず呼ばれる。
     private fun destroyConnection() {
         connectionAttempt++
         filePicker.cancel()
@@ -494,6 +540,9 @@ class MainActivity : AppCompatActivity() {
         dismissMicrophoneDialog()
     }
 
+    // 【補足】マイクを許可した接続中に、WebView がファイル選択などの外部 Activity を起動しようとした場合は横取りする。
+    // 起動するとこの Activity が停止し onStop() で接続が閉じられるため、起動せずにキャンセル結果を返し、
+    // 再接続するか確認するダイアログを表示する。
     @Suppress("DEPRECATION")
     override fun startActivityForResult(intent: Intent, requestCode: Int, options: Bundle?) {
         val view = webView
@@ -520,6 +569,8 @@ class MainActivity : AppCompatActivity() {
         super.startActivityForResult(intent, requestCode, options)
     }
 
+    // 【補足】画面が見えなくなったらマイク要求を取り消し、マイク許可済みの接続は閉じる
+    // （バックグラウンドで録音が続かないようにするため）。
     override fun onStop() {
         cancelMicrophone()
         val profile = activeProfile
@@ -530,6 +581,8 @@ class MainActivity : AppCompatActivity() {
         super.onStop()
     }
 
+    // 【補足】Activity 再生成に備えて復旧情報を Bundle に保存する。保存するのは ID と画面位置だけで、
+    // 認証情報やオリジンは含めない（ConnectionRecovery.kt 参照）。マイク許可済みの接続は復元しない。
     override fun onSaveInstanceState(outState: Bundle) {
         val profile = activeProfile
         val view = webView

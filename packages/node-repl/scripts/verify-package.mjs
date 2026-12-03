@@ -21,10 +21,22 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
+// 【補足】このファイルの役割: リリース前に、npm へ公開する @qwen-code/node-repl-mcp パッケージを検証する。
+// .github/workflows/cd-cua-driver.yml の「Pack, publish-dry-run, and clean-install Node REPL tarball」
+// ステップから --sdk-tarball / --browser-tarball / --output-dir 付きで実行される。手順:
+// 1. npm run build → npm pack で tarball を 1 つ作り、名前・バージョン・必須ファイルの同梱と
+//    開発用ファイル（src/、*.test.*）の非同梱を確認する。
+// 2. 同じバージョンが npm レジストリに既にあれば integrity（ハッシュ）が一致することを確認し、
+//    無ければ npm publish --dry-run で公開可能か確かめる（実際には公開しない）。
+// 3. 一時ディレクトリに空の利用者プロジェクトを作って tarball をクリーンインストールし、
+//    MCP クライアントで起動して instructions・ツール一覧・変数の永続化・リセットを確認する。
+// 4. 結果（名前・バージョン・tarball パス・integrity・ファイル数）を JSON で stdout に出力する。
+
 const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
 const packageRoot = path.resolve(scriptDirectory, '..');
 const npmRegistry = 'https://registry.npmjs.org';
 
+// 【補足】コマンドライン引数で flag の次に来る値を返す。無ければエラー。
 function valueAfter(flag) {
   const index = process.argv.indexOf(flag);
   if (index < 0 || !process.argv[index + 1]) {
@@ -33,6 +45,7 @@ function valueAfter(flag) {
   return process.argv[index + 1];
 }
 
+// 【補足】子プロセスを同期実行し、終了コードが 0 以外なら例外にする。capture=true なら stdout を文字列で返す。
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, {
     cwd: options.cwd ?? packageRoot,
@@ -48,6 +61,8 @@ function run(command, args, options = {}) {
 }
 
 const outputDirectory = path.resolve(valueAfter('--output-dir'));
+// 【補足】未公開の同時リリース依存（cua-sdk / browser-use）のローカル tarball。npm install に一緒に渡し、
+// レジストリにまだ無いバージョンでもクリーンインストールできるようにする。
 const localDependencies = ['--sdk-tarball', '--browser-tarball'].flatMap(
   (flag) => {
     const index = process.argv.indexOf(flag);
@@ -110,6 +125,8 @@ if (tarballs.length !== 1 || tarballs[0] !== packed.filename) {
     `expected exactly one Node REPL tarball, found ${tarballs.join(', ')}`,
   );
 }
+// 【補足】npm view が失敗（未公開バージョン）しても例外にしないよう、ここでは run() ではなく spawnSync を直接使う。
+// 公開済みバージョンを別内容で上書きしようとしていないかの確認になる。
 const remoteIntegrityResult = spawnSync(
   'npm',
   [
@@ -200,6 +217,8 @@ try {
   });
   try {
     await client.connect(transport);
+    // 【補足】MCP の initialize 応答に含まれる instructions が、短い（256 文字未満）最小限の内容で、
+    // Computer Use の詳細を含まないことを確認する（詳細は初回の js 実行時にランタイム文書として渡す設計）。
     const instructions = client.getInstructions() ?? '';
     if (
       instructions.length === 0 ||
@@ -217,6 +236,7 @@ try {
       throw new Error(`unexpected MCP tools: ${names.join(',')}`);
     }
 
+    // 【補足】最初の js 呼び出しの結果に、プリロードされたランタイム文書（cua.desktop の説明）が含まれることを確認する。
     const initial = await client.callTool({
       name: 'js',
       arguments: { code: 'const releaseValue = 40;' },
@@ -245,6 +265,7 @@ try {
     await client.close();
   }
 } finally {
+  // 【補足】成否に関わらず一時的な利用者プロジェクトを削除する。
   rmSync(consumer, { recursive: true, force: true });
 }
 

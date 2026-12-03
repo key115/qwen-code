@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./workspace-providers-status.ts の
+//   - createWorkspaceProvidersStatusProvider（`qwen serve` がワークスペースの「モデルプロバイダー状態」＝
+//     利用可能なモデル一覧・現在のモデル・承認モード・推論（reasoning / thinking）設定候補を返す関数を作る）
+//   - listWorkspacePreferenceModels（モデル設定画面向けのカタログ行を作る）
+// を検証するユニットテスト。実際の settings.json を一時ディレクトリ（QWEN_HOME）に書き、
+// ../config/settings.ts の loadSettings 経由で読ませる「設定ファイルからの結合テスト」に近い形をとる。
+// 主な観点: 現在モデルの判定（同じ ID で baseUrl 違いのルートの区別）、推論レベル（effort）候補の投影、
+// 承認モードの正規化、認証情報（URL の user:pass@）の除去、設定ファイルを書き換えないこと、エラー時の扱い。
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
@@ -19,6 +28,11 @@ import {
 } from './workspace-providers-status.js';
 import { listModelConfigurations } from './model-configuration.js';
 
+// 【補足】vi.hoisted() で作る共有状態。vi.mock() のファクトリはファイル先頭へ巻き上げ（hoist）られて
+// import より先に実行されるため、ファクトリから参照する値はこの形で定義する必要がある。
+//   - throwModelsConfigError: true にすると ModelsConfig のコンストラクターが例外を投げる（エラー経路のテスト用）。
+//   - modelsConfigErrorMessage: その例外メッセージ。認証情報入り URL を含め、応答から除去されるかを検証する。
+//   - debugLogger: createDebugLogger の戻り値を差し替え、警告ログの呼び出しを検査する。
 const coreMock = vi.hoisted(() => ({
   throwModelsConfigError: false,
   modelsConfigErrorMessage:
@@ -32,6 +46,8 @@ const coreMock = vi.hoisted(() => ({
   },
 }));
 
+// 【補足】core パッケージを部分モックする。importOriginal で本物を取り込み、ModelsConfig をサブクラス化して
+// 必要時だけ例外を投げるようにし、createDebugLogger だけ差し替える。それ以外は本物の実装を使う。
 vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@qwen-code/qwen-code-core')>();
@@ -50,6 +66,9 @@ vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
   };
 });
 
+// 【補足】describe 名は createWorkspaceProvidersStatusProvider だが、同じ中核処理を共有する
+// listWorkspacePreferenceModels のテストもこの中に含まれる。プロバイダー関数の呼び出し形式は
+// provider(ワークスペースパス, ACP チャネルが生きているか) で、結果は providers / current / approvalMode / errors 等を持つ。
 describe('createWorkspaceProvidersStatusProvider', () => {
   let tmpDir: string;
   let workspace: string;
@@ -59,6 +78,10 @@ describe('createWorkspaceProvidersStatusProvider', () => {
   const originalSystemSettings = process.env['QWEN_CODE_SYSTEM_SETTINGS_PATH'];
   const originalSystemDefaults = process.env['QWEN_CODE_SYSTEM_DEFAULTS_PATH'];
 
+  // 【補足】各テスト前に、ユーザー設定（QWEN_HOME）・ランタイムディレクトリ・システム設定／既定値のパスを
+  // すべて一時ディレクトリ配下へ向け、開発者の実環境の設定が混入しないようにする。
+  // resetHomeEnvBootstrapForTesting は QWEN_HOME 由来の初期化キャッシュを消し、新しい環境変数を反映させる。
+  // afterEach で環境変数を元の値に戻して一時ディレクトリを削除する。
   beforeEach(async () => {
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'providers-status-'));
     workspace = path.join(tmpDir, 'workspace');
@@ -91,6 +114,8 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
+  // 【補足】認証方式が openai でも、モデル定義に wireApi: 'responses' があれば実効的には
+  // OpenAI Responses API（authType 'openai-responses'）として報告され、modelId もその認証方式付きになることを確認する。
   it('reports effective Responses routing for canonical OpenAI settings', async () => {
     const provider = createWorkspaceProvidersStatusProvider({ env: {} });
     await writeUserSettings({
@@ -114,6 +139,13 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     });
   });
 
+  // 【補足】モデル設定の「設定キー」（getModelPreferenceKey(認証方式, モデル ID, baseUrl)）が、
+  // 実効的な baseUrl から作られることを 3 つの情報源で確認する:
+  //   - auth settings: security.auth.baseUrl のみ → その URL
+  //   - environment: 環境変数 OPENAI_BASE_URL があればそれが優先
+  //   - explicit selection: model.baseUrl で明示選択されていればそれ
+  // あわせて、baseUrl 未指定の定義は「暗黙の（implicit）」実効 URL でキー化され、
+  // その行の contextLimit が定義の contextWindowSize を引き継ぐことも確認する。
   it.each([
     ['auth settings', undefined, undefined, 'https://settings.example/v1'],
     [
@@ -175,6 +207,8 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     },
   );
 
+  // 【補足】security.auth.enforcedType（管理者が強制する認証方式）があれば、それ以外の認証方式のモデルは
+  // カタログから除外されることを確認する。
   it('filters preference rows to the enforced authentication type', async () => {
     await writeUserSettings({
       $version: 4,
@@ -195,6 +229,8 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     ]);
   });
 
+  // 【補足】baseUrl 未指定の定義（暗黙の実効 URL が環境変数から決まる）と、同じ URL を明示した定義が重なる場合、
+  // 行は 1 つにまとまり、現在選択中の明示ルート側のメタデータ（name・contextLimit）が残ることを確認する。
   it('keeps current route metadata when an implicit endpoint matches an explicit one', async () => {
     const baseUrl = 'https://proxy.example/v1';
     await writeUserSettings({
@@ -228,6 +264,8 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     ]);
   });
 
+  // 【補足】モデル定義に登録されていない現在モデルでも、実効 baseUrl（ここでは環境変数）でキー化された
+  // 「現在」行が 1 つ作られることを確認する（保存済みの古い model.baseUrl ではなく実効値を使う）。
   it('keys an unregistered current model by its effective endpoint', async () => {
     const baseUrl = 'https://proxy.example/v1';
     await writeUserSettings({
@@ -248,6 +286,9 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     ]);
   });
 
+  // 【補足】baseUrl 省略（既定の OpenAI エンドポイントを暗黙に使う）定義と、既定 URL を明示した定義は
+  // ./model-configuration.ts の listModelConfigurations では別の設定キーを持つ。プロバイダー状態側でも
+  // 2 行として残り、それぞれの configurationKey が対応する設定のキーと一致し、baseUrl は実効値になることを確認する。
   it('aligns configuration keys for implicit and explicit default endpoints', async () => {
     const endpoint = 'https://api.openai.com/v1';
     await writeUserSettings({
@@ -285,6 +326,9 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     }
   });
 
+  // 【補足】推論設定（capabilities.reasoning）の defaultEffort だけを部分指定したモデルや、同じ ID を異なる
+  // baseUrl・既定 effort で定義した別名（alias）ルートで、それぞれの既定値が currentValue に反映され、
+  // 'default' という曖昧な値を出さないことを確認する。不正な profile の定義も一覧から消さない（行を失わない）。
   it('previews partial defaults and exact alias routes without losing invalid rows', async () => {
     const reasoning = {
       profile: 'openai-effort',
@@ -344,6 +388,9 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     );
   });
 
+  // 【補足】generationConfig の samplingParams.model / extra_body.model でリクエスト時のモデル名を上書きしている場合、
+  // 推論レベルの候補はその「最終的に送られるモデル」（deepseek-v4-pro）の能力に基づいて投影されることを確認する。
+  // セッション未起動（cold）のワークスペース状態でも同じ結果になることが重要。
   it.each(['samplingParams', 'extra_body'] as const)(
     'projects DeepSeek controls for the final %s.model in cold workspace status',
     async (source) => {
@@ -380,6 +427,8 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     },
   );
 
+  // 【補足】上書き先モデル（deepseek-v4-pro）が複数定義されている場合、同じ baseUrl を持つ定義
+  // （fastOnly でも）を最終ルートとして採用し、その推論設定（efforts: ['max']）が投影されることを確認する。
   it('uses the final DeepSeek route declaration in cold workspace status', async () => {
     const provider = createWorkspaceProvidersStatusProvider({ env: {} });
     const baseUrl = 'https://dashscope.aliyuncs.com/compatible-mode/v1';
@@ -442,6 +491,10 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     });
   });
 
+  // 【補足】同じモデル ID（deepseek-v4-pro）が複数のエンドポイントで定義されている場合、ルートごとに
+  // 区別された modelId（qwen-route:v1: で始まる不透明なルート ID）が割り当てられ、エンドポイント固有の推論候補が
+  // 投影されることを確認する。明示的な reasoning 設定があればそれ、無ければ組み込みの DeepSeek 既定、
+  // anthropic 経由のルートには推論候補を出さない（undefined）。現在選択中のルートだけが保存済み effort（low）を反映する。
   it('projects endpoint-specific DeepSeek controls for duplicate model routes', async () => {
     const provider = createWorkspaceProvidersStatusProvider({ env: {} });
     await writeUserSettings({
@@ -523,6 +576,8 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】Qwen 系モデルを 2 つの MaaS エンドポイントで重複定義した場合、各ルートに段階的な推論レベル
+  // （none / low / medium / xhigh）が投影され、currentValue が保存済みの low になることを確認する。
   it('projects tiered Qwen controls for duplicate model routes', async () => {
     const provider = createWorkspaceProvidersStatusProvider({ env: {} });
     const maasA =
@@ -561,6 +616,10 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     // Only qwen4-max takes the qwen4-max ladder; other qwen4* routes (the
     // qwen4-plus fixtures here), the invitation-only previews, and the stable
     // family all keep the qwen3.8-max ladder (low/medium/xhigh).
+    //
+    // 日本語
+    // qwen4-max の段階（ladder）を使うのは qwen4-max だけ。その他の qwen4* ルート（ここでの qwen4-plus）、
+    // 招待制のプレビューモデル、安定版ファミリーはすべて qwen3.8-max の段階（low / medium / xhigh）のまま。
     const expectedLadders: Record<string, string[]> = {
       'Qwen4 A': ['none', 'low', 'medium', 'xhigh'],
       'Qwen4 B': ['none', 'low', 'medium', 'xhigh'],
@@ -581,6 +640,13 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     }
   });
 
+  // 【補足】DeepSeek の推論レベルの現在値が generationConfig のどこから決まるかを表形式で検証する
+  // （列: baseUrl, generationConfig, 保存済み reasoningEffort, 期待する currentValue）:
+  //   - reasoning.effort より extra_body.reasoning_effort が優先される
+  //   - samplingParams.reasoning.effort も読まれる
+  //   - extra_body.thinking.type='disabled' や enable_thinking=false は 'none'（推論オフ）
+  //   - 保存済みの model.reasoningEffort があれば generationConfig より優先される
+  // テスト名の %j は値を JSON として埋め込む書式指定子。
   it.each([
     [
       'https://api.deepseek.com/v1',
@@ -639,6 +705,8 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     },
   );
 
+  // 【補足】保存済みモデル（qwen3.8-max）が定義に無い場合、認証方式ごとの代替（fallback）モデルを現在として
+  // プレビューするが、settings.json は一切書き換えない（状態取得は副作用なしであるべき）ことを確認する。
   it('previews the auth fallback for a missing saved model without rewriting settings', async () => {
     const provider = createWorkspaceProvidersStatusProvider({ env: {} });
     await writeUserSettings({
@@ -676,6 +744,8 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     ).toBe(before);
   });
 
+  // 【補足】定義に無いモデルでも、security.auth に apiKey と baseUrl が明示されていれば接続可能とみなし、
+  // 代替モデルに切り替えずにそのモデル名を現在として保持することを確認する。
   it('preserves a missing model backed by explicit connection settings', async () => {
     const provider = createWorkspaceProvidersStatusProvider({ env: {} });
     await writeUserSettings({
@@ -694,6 +764,8 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     );
   });
 
+  // 【補足】プロバイダー関数は呼び出しごとに設定を読み直す（キャッシュしない）ことを確認する。
+  // あわせて、baseUrl 内の認証情報（user:secret@）が応答のどこにも含まれないこと（秘密情報の除去）も検証する。
   it('reads fresh default model settings on every request', async () => {
     const provider = createWorkspaceProvidersStatusProvider({ env: {} });
     await writeUserSettings({
@@ -742,6 +814,7 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     expect(second.current?.modelId).toBe('model-b(openai)');
   });
 
+  // 【補足】contextWindowSize が 0 以下なら未設定扱いとし、tokenLimit による既定のコンテキスト長（正の値）を使うことを確認。
   it('treats a non-positive contextWindowSize as unset in the catalog', async () => {
     const provider = createWorkspaceProvidersStatusProvider({ env: {} });
     await writeUserSettings({
@@ -772,6 +845,9 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     expect(big?.contextLimit).toBe(8192);
   });
 
+  // 【補足】以下 4 件は承認モード（tools.approvalMode: ツール実行時にユーザー確認を求めるかの設定）の検証:
+  // 設定値をそのまま返す / 未設定なら 'auto' / 旧表記 'auto_edit' を 'auto-edit' に正規化 /
+  // 未知の値（タイプミス）は警告ログを出して 'auto' に戻す。
   it('returns the workspace approval mode', async () => {
     const provider = createWorkspaceProvidersStatusProvider({ env: {} });
     await writeUserSettings({
@@ -817,6 +893,8 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     );
   });
 
+  // 【補足】同じモデル ID が 2 つの baseUrl で定義されているとき、それぞれ異なるルート ID が割り当てられ、
+  // 保存済みの model.baseUrl に一致する方だけが isCurrent=true になることを確認する。
   it('marks only the model matching persisted model.baseUrl as current', async () => {
     const provider = createWorkspaceProvidersStatusProvider({ env: {} });
     await writeUserSettings({
@@ -858,6 +936,8 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     expect(second?.isCurrent).toBe(true);
   });
 
+  // 【補足】保存済み model.baseUrl がどの定義とも一致しない場合、どの行も現在扱いにせず、
+  // current には素のモデル ID と保存済み baseUrl をそのまま返すことを確認する（誤ったルートを選択済みと見せない）。
   it('does not mark a configured route for an unmatched explicit endpoint', async () => {
     const provider = createWorkspaceProvidersStatusProvider({ env: {} });
     await writeUserSettings({
@@ -890,6 +970,7 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     expect(models.every((model) => model.isCurrent === false)).toBe(true);
   });
 
+  // 【補足】fastOnly（高速モデル専用）・voiceOnly（音声専用）の定義は、メインモデルの選択肢には出さないことを確認。
   it('filters fastOnly and voiceOnly models from the workspace provider catalog', async () => {
     const provider = createWorkspaceProvidersStatusProvider({ env: {} });
     await writeUserSettings({
@@ -914,6 +995,9 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     expect(modelIds).not.toContain('voice-model(openai)');
   });
 
+  // 【補足】組み込みの推論プロファイル（low / medium / xhigh、既定 xhigh）は ID が完全一致する qwen3.8-max にだけ適用し、
+  // -preview / -latest のような派生名や他モデルには推論候補を出さない（前方一致で誤適用しない）ことを確認する。
+  // _meta['qwenCode/reasoning'] はクライアント向けの補助情報（既定 effort と「思考必須」フラグ）。
   it('projects reasoning preview only for the exact stable qwen3.8-max model', async () => {
     const provider = createWorkspaceProvidersStatusProvider({ env: {} });
     await writeUserSettings({
@@ -957,6 +1041,8 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     ).toBe(true);
   });
 
+  // 【補足】Kimi K3 系モデルは、独自の OpenAI 互換ゲートウェイ経由でもモデル名から推論能力を推定し、
+  // low / high / max（既定 max、思考必須）の候補を投影することを確認する。
   it('projects Kimi K3 reasoning for a custom OpenAI-compatible route', async () => {
     const provider = createWorkspaceProvidersStatusProvider({ env: {} });
     await writeUserSettings({
@@ -992,6 +1078,12 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     ]);
   });
 
+  // 【補足】OpenRouter 経由の K3 で、generationConfig に直接書かれた（raw な）reasoning_effort から現在値を決める規則を検証する:
+  //   - samplingParams より extra_body が優先（後勝ち）
+  //   - 最終値が null / 空文字のプレースホルダーなら既定 effort に戻る
+  //   - 入れ子の reasoning.effort は reasoning_effort より優先
+  //   - 思考必須モデルでは 'none'（オフ）は無効として既定に戻る
+  //   - 完全な明示プロファイル（profile + efforts）があれば推定より優先し、thinkingMandatory を付けない
   it.each([
     {
       name: 'inferred K3 with a samplingParams effort',
@@ -1107,6 +1199,8 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     ]);
   });
 
+  // 【補足】保存済み reasoningEffort を qwen3.8-max の段階へ投影する規則: 候補内の値（medium / none）はそのまま、
+  // 候補に無い上位値（max）は最上位の xhigh に丸め、思考必須（thinkingMandatory）なら 'none' を既定の xhigh に置き換える。
   it.each([
     {
       persisted: 'medium' as const,
@@ -1161,6 +1255,11 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     },
   );
 
+  // 【補足】セッション未起動（cold）時の GPT 系推論コントロールの投影を多数のケースで検証する。
+  // _meta の enableValue / canEnable は「推論をオンに戻す操作ができるか、その際の値」をクライアントに伝える情報。
+  // プロバイダー側で推論が無効化されている（reasoning: false や raw な off）場合は canEnable=false となる。
+  // ユーザー側 model.generationConfig の raw 制限（reasoning_effort: 'none'）はプロバイダー既定の判定に影響しない。
+  // 各ケースの最後で settings.json が書き換えられていないこと（読み取り専用であること）も確認する。
   it.each([
     {
       name: 'saved off with a native nested override',
@@ -1276,6 +1375,8 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     ).toBe(settingsBefore);
   });
 
+  // 【補足】重複定義により不透明なルート ID（qwen-route:v1:...）になったモデルでも、段階的な推論定義（tiered manifest）を
+  // 持たないモデル（qwen3.7-plus）には推論候補を出さないことを確認する。
   it('does not project reasoning preview onto opaque routes without a tiered manifest', async () => {
     const provider = createWorkspaceProvidersStatusProvider({ env: {} });
     await writeUserSettings({
@@ -1312,6 +1413,8 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     ).toBe(true);
   });
 
+  // 【補足】独自名のプロバイダー（idealab）を providerProtocol で 'openai' プロトコルに対応付けた場合、そのモデルは
+  // openai 認証方式のグループに表示され、対応付けの無いプロバイダー（unmapped）のモデルは無視されることを確認する。
   it('reports custom providerProtocol models under their resolved auth type', async () => {
     const provider = createWorkspaceProvidersStatusProvider({ env: {} });
     await writeUserSettings({
@@ -1355,6 +1458,8 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     ).toBe(false);
   });
 
+  // 【補足】保存済み baseUrl と定義の baseUrl が食い違うときの警告メッセージに含まれる URL から、認証情報
+  // （空白やシングルクォートなど特殊文字を含むパスワードも）が除去されていることを確認する。
   it('sanitizes credentials from provider warning URLs', async () => {
     const provider = createWorkspaceProvidersStatusProvider({ env: {} });
     await writeUserSettings({
@@ -1385,6 +1490,7 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     expect(JSON.stringify(result)).not.toContain(`cur'rent`);
   });
 
+  // 【補足】baseUrl がどこからも解決されない場合、baseUrl 省略の定義を現在とし、baseUrl 付きの派生ルートは現在扱いにしない。
   it('does not mark baseUrl variants current when no baseUrl is resolved', async () => {
     const provider = createWorkspaceProvidersStatusProvider({ env: {} });
     await writeUserSettings({
@@ -1416,6 +1522,7 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     ).toBe(false);
   });
 
+  // 【補足】settings の model.name が無い場合、認証方式ごとの環境変数（openai なら OPENAI_MODEL）を現在モデルとして使う。
   it('uses the auth-specific env model when settings.model.name is absent', async () => {
     const provider = createWorkspaceProvidersStatusProvider({
       env: { OPENAI_MODEL: 'env-model' },
@@ -1437,6 +1544,8 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     ).toBe(true);
   });
 
+  // 【補足】env（実行時の環境変数スナップショット）が注入されている場合、ワークスペースの .env を読み込んで
+  // デーモン全体の process.env を汚染しないことを確認する（他ワークスペースへ API キーが漏れるのを防ぐ）。
   it('does not load workspace env files into process.env when env is injected', async () => {
     const originalOpenaiApiKey = process.env['OPENAI_API_KEY'];
     delete process.env['OPENAI_API_KEY'];
@@ -1461,6 +1570,7 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     }
   });
 
+  // 【補足】逆に env を注入しない場合は、従来どおりワークスペースの .env（OPENAI_MODEL）が反映されることを確認する。
   it('loads the workspace env when no runtime env snapshot is injected', async () => {
     const originalOpenaiModel = process.env['OPENAI_MODEL'];
     delete process.env['OPENAI_MODEL'];
@@ -1482,6 +1592,7 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     }
   });
 
+  // 【補足】fastModel（補助タスク用の高速モデル）は値があるときだけ current.fastModelId に含め、空文字ならプロパティ自体を出さない。
   it('includes only non-empty fast model settings in current selection', async () => {
     const provider = createWorkspaceProvidersStatusProvider({ env: {} });
     await writeUserSettings({
@@ -1509,11 +1620,17 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     expect(withEmptyFastModel.current).not.toHaveProperty('fastModelId');
   });
 
+  // 【補足】認証情報を含まないエンドポイント固定付きの fastModel 値（NUL 区切り）が改変されずにそのまま返ることを確認（Issue #12760 の回帰テスト）。
   it('passes a clean endpoint pin through registry-exact (#12760)', async () => {
     const provider = createWorkspaceProvidersStatusProvider({ env: {} });
     // What the CLI picker persists for a same-id endpoint pin: a clean,
     // credential-free suffix is published unchanged — the scrub path only
     // rewrites values that carry userinfo, query, or hash.
+    //
+    // 日本語
+    // CLI のモデル選択画面が「同じ ID でエンドポイントを固定する（endpoint pin）」場合に保存する形式
+    // （`認証方式:モデルID\0baseUrl`）。認証情報を含まないきれいな接尾辞はそのまま公開される。
+    // 無害化処理が書き換えるのは userinfo（user:pass@）・クエリ・ハッシュを含む値だけ。
     await writeUserSettings({
       security: { auth: { selectedType: 'openai' } },
       model: { name: 'main-model' },
@@ -1529,6 +1646,7 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     );
   });
 
+  // 【補足】visionModel（画像入力用モデル）も fastModel と同様、空文字なら current に含めない。
   it('includes only non-empty vision model settings in current selection', async () => {
     const provider = createWorkspaceProvidersStatusProvider({ env: {} });
     await writeUserSettings({
@@ -1556,6 +1674,7 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     expect(withEmptyVisionModel.current).not.toHaveProperty('visionModelId');
   });
 
+  // 【補足】補助モデル（fast / vision）の選択子に含まれる URL の userinfo（API キー等）を除去して返すことを確認する。
   it('redacts userinfo from aux-model selector ids in the current selection', async () => {
     const provider = createWorkspaceProvidersStatusProvider({ env: {} });
     await writeUserSettings({
@@ -1579,6 +1698,8 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     );
   });
 
+  // 【補足】CLI 引数（--model）だけで指定された実行時モデルは current には反映するが、設定ファイル由来の
+  // カタログ（providers）には追加しないことを確認する。
   it('does not include runtime models in the workspace provider catalog', async () => {
     const provider = createWorkspaceProvidersStatusProvider({
       argv: { model: 'runtime-only-model' },
@@ -1601,6 +1722,8 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     ).toBe(false);
   });
 
+  // 【補足】モデル定義が不正（id が無い）でカタログ構築に失敗した場合、initialized=false・空の providers・
+  // kind 'providers' のエラーを返し、例外で応答全体を失敗させないことを確認する。acpChannelLive は引数どおり true。
   it('does not report initialized when provider catalog construction fails', async () => {
     const provider = createWorkspaceProvidersStatusProvider({ env: {} });
     await writeUserSettings({
@@ -1625,6 +1748,8 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     });
   });
 
+  // 【補足】ModelsConfig の生成が例外を投げた（coreMock で強制）場合、そのメッセージ中の URL の認証情報を除去して
+  // 状態のエラーに含めること、listWorkspacePreferenceModels は無害化したメッセージで例外を投げ直すことを確認する。
   it('sanitizes credentials from provider construction errors', async () => {
     coreMock.throwModelsConfigError = true;
     coreMock.modelsConfigErrorMessage =
@@ -1653,6 +1778,7 @@ describe('createWorkspaceProvidersStatusProvider', () => {
     );
   });
 
+  // 【補足】ユーザー設定ファイル（QWEN_HOME/settings.json）を丸ごと書き換えるヘルパー。
   async function writeUserSettings(settings: Record<string, unknown>) {
     await fs.writeFile(
       path.join(qwenHome, 'settings.json'),
@@ -1662,6 +1788,7 @@ describe('createWorkspaceProvidersStatusProvider', () => {
   }
 });
 
+// 【補足】環境変数を元の値に戻す。元が未定義なら delete する（undefined を代入すると文字列 "undefined" になるため）。
 function restoreEnv(key: string, value: string | undefined): void {
   if (value === undefined) {
     delete process.env[key];

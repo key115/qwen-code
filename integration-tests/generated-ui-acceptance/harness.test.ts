@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: harness.ts（受け入れテスト用ハーネス）の単体テスト。
+// デーモン・ブラウザー・フェイク OpenAI サーバーをすべてモックし、実際には起動せずに次を検証する:
+//   - デーモン起動時の環境変数（MCP ブロッキング、操作者の環境を引き継がないこと）と権限設定
+//   - 起動途中の失敗で、起動済みのリソースが正しく片付けられること
+//   - live 用の記録プロキシの認証・上流キャンセル・上流リセット時の挙動（ここだけ実 HTTP サーバーを使う）
+//   - waitForCardOn() のカード検出
+// package.json の test:integration:no-ak（API キー不要の統合テスト）で実行される。
 import * as fs from 'node:fs/promises';
 import { createServer, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -25,6 +32,9 @@ import {
   type AcceptanceEnv,
 } from './harness.js';
 
+// 【補足】vi.mock() のファクトリーはモジュール読み込み時（import より前）に巻き上げられて実行されるため、
+// そこから参照するモック関数は vi.hoisted() で同じく巻き上げて先に作っておく必要がある。
+// `vi.fn<typeof X>()` で、元の関数と同じシグネチャの型付きモックにしている。
 const mocks = vi.hoisted(() => ({
   startFakeOpenAIServer: vi.fn<typeof startFakeOpenAIServer>(),
   spawnDaemon: vi.fn<typeof spawnDaemon>(),
@@ -38,6 +48,7 @@ const mocks = vi.hoisted(() => ({
   backendClose: vi.fn<() => Promise<void>>(),
 }));
 
+// 【補足】Playwright・フェイクサーバー・デーモン起動をモジュールごと差し替える。
 vi.mock('playwright', () => ({ chromium: { launch: mocks.launch } }));
 vi.mock('../fake-openai-server.js', () => ({
   startFakeOpenAIServer: mocks.startFakeOpenAIServer,
@@ -47,6 +58,8 @@ vi.mock('../cli/_daemon-harness.js', () => ({
   spawnDaemon: mocks.spawnDaemon,
 }));
 
+// 【補足】各テストの前に、起動処理が成功する最小限のスタブ（各リソースの close/dispose を含む）を用意する。
+// 失敗系のテストは個別に mockRejectedValueOnce で特定ステップを失敗させる。
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.backendClose.mockResolvedValue(undefined);
@@ -78,6 +91,7 @@ beforeEach(() => {
   mocks.goto.mockResolvedValue(null);
 });
 
+// 【補足】startAcceptanceEnv() が作った一時ディレクトリ（QWEN_HOME の親 = root）を削除する。
 afterEach(async () => {
   const home = mocks.spawnDaemon.mock.calls[0]?.[0]?.env?.['QWEN_HOME'];
   if (home) await fs.rm(path.dirname(home), { recursive: true, force: true });
@@ -87,6 +101,7 @@ const options = {
   mode: { kind: 'replay', script: () => ({ content: '' }) },
 } as const;
 
+// 【補足】指定ポートの上流サーバーへ転送する live モードの設定を作る。`as const` でリテラル型を保つ。
 function liveMode(port: number) {
   return {
     kind: 'live',
@@ -99,6 +114,11 @@ function liveMode(port: number) {
   } as const;
 }
 
+// 【補足】起動時の設定を検証する。
+//   - replay / live どちらでも、操作者が QWEN_CODE_LEGACY_MCP_BLOCKING=0 にしていても
+//     デーモンには '1' が渡ること（MCP 検出完了前に最初のプロンプトが走る競合を防ぐ）
+//   - settings.json で許可されるのが Generated UI ツールとそのスキルだけで、シェル・編集・
+//     書き込み・サブエージェント等が deny されていること（モデルの勝手な副作用を防ぐ）
 describe('acceptance environment startup', () => {
   it.each(['replay', 'live'] as const)(
     'waits for MCP discovery before the first %s prompt',
@@ -150,6 +170,8 @@ describe('acceptance environment startup', () => {
   });
 });
 
+// 【補足】操作者のシェル環境（エージェントループのフラグや API キー）がデーモンに漏れないことを検証する。
+// PATH だけは INHERITED_ENV として引き継がれ、OPENAI_BASE_URL はバックエンドの URL で上書きされる。
 describe('acceptance daemon environment', () => {
   it('starts the daemon without the operator environment', async () => {
     vi.stubEnv('QWEN_CODE_ENABLE_UNIFIED_AGENT_LOOP', '1');
@@ -161,6 +183,7 @@ describe('acceptance daemon environment', () => {
       env = await startAcceptanceEnv(options);
       const daemonEnv = mocks.spawnDaemon.mock.calls[0]?.[0]?.env ?? {};
       // Blank values override what the daemon would inherit from the parent.
+      // 空文字の値が、デーモンが親プロセスから引き継ぐはずの値を上書きする。
       expect(daemonEnv['QWEN_CODE_ENABLE_UNIFIED_AGENT_LOOP']).toBe('');
       expect(daemonEnv['QWEN_GENERATED_UI_LIVE_API_KEY']).toBe('');
       expect(daemonEnv['OPENAI_BASE_URL']).toBe('http://127.0.0.1:12345');
@@ -175,6 +198,11 @@ describe('acceptance daemon environment', () => {
   });
 });
 
+// 【補足】起動の各段階で失敗させ、それまでに起動したものだけが片付けられることを検証する。
+// it.each の各行は [段階名, 失敗させるモック, デーモン dispose が呼ばれるか, ブラウザー close が呼ばれるか]。
+// （ブラウザー起動自体の失敗では browser 変数が未代入なので close は呼ばれない）
+// 2 つ目のテストは、後片付けの各 close が失敗しても元のセットアップエラーを保ったまま
+// 残りの後片付けを続けることを確認する。
 describe('acceptance environment setup cleanup', () => {
   it.each([
     ['daemon creation', mocks.spawnDaemon, false, false],
@@ -209,7 +237,9 @@ describe('acceptance environment setup cleanup', () => {
   });
 });
 
+// 【補足】live モードの記録用プロキシを、実際のローカル HTTP サーバーを上流として検証する。
 describe('live recording proxy', () => {
+  // 【補足】デーモンに渡された接続先・キー（= プロキシの URL と proxyKey）でプロキシにリクエストする。
   function proxyFetch(init?: RequestInit) {
     const env = mocks.spawnDaemon.mock.calls[0][0]?.env;
     const headers = new Headers(init?.headers);
@@ -220,6 +250,8 @@ describe('live recording proxy', () => {
     });
   }
 
+  // 【補足】正しい proxyKey が無いリクエストは 401 になり、記録も転送もされないこと、
+  // 正しいリクエストは上流に本物の API キー（test-key）付きで転送されることを確認する。
   it('authenticates clients before recording or forwarding', async () => {
     const authorizations: Array<string | undefined> = [];
     const upstream = createServer((request, response) => {
@@ -263,6 +295,9 @@ describe('live recording proxy', () => {
     }
   });
 
+  // 【補足】ストリーミング中にクライアントが切断した場合、またはプロキシ自体を閉じた場合に、
+  // 上流への接続も閉じられる（生成が無駄に続かない）ことを確認する。
+  // クライアント切断のケースでは、その後もプロキシが次のリクエストを処理できることも確認する。
   it.each(['client disconnect', 'proxy close'])(
     'cancels upstream generation after %s',
     async (cause) => {
@@ -309,6 +344,10 @@ describe('live recording proxy', () => {
     },
   );
 
+  // 【補足】上流が接続をリセットした場合の挙動:
+  //   - ヘッダー送信前なら 502 と JSON のエラーボディを返す
+  //   - ヘッダー送信後ならクライアントへの接続を破棄する（読み取りが失敗する）
+  // どちらの場合もプロキシは生き残り、次のリクエストに 200 で応答できること。
   it.each([false, true])(
     'handles an upstream reset with headersSent=%s',
     async (afterHeaders) => {
@@ -366,6 +405,8 @@ describe('live recording proxy', () => {
   );
 });
 
+// 【補足】view フレームの最初の要素が非表示でも、`body *:visible` で可視の内容を見つけて
+// カードを準備完了と判定できることを、Page / Frame の最小限のスタブで確認する。
 describe('card readiness', () => {
   it('finds visible content when the first element is hidden', async () => {
     const app = { name: () => 'app' } as Frame;

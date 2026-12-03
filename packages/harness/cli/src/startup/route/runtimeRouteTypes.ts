@@ -14,6 +14,12 @@ import type { SessionBrowserOpenOptions } from '../../ui/hooks/useSessionBrowser
 import type { RebuildInteractiveProject } from '../../interactiveProjectRuntime.js';
 import type { SessionUiBinding } from '../../ui/session/prepareSessionUi.js';
 
+// 【補足】このファイルの役割: 対話モードの起動経路（interactiveRouteRunner.ts の
+// runInteractiveRoute）に渡すオプションの型定義。rootCommandHandler.ts で組み立てられる。
+// session があれば「既存セッションに UI を結び付ける」形、無ければローカルセッションとして起動する。
+// resumedSessionData はセッション再開（--resume 等）時の復元データ、themeError はテーマ読み込み
+// エラー、worktreeStartupRequest は git worktree 起動要求、rebuildProject はプロジェクト切替時の
+// 再構築関数。
 export interface RuntimeRouteRunnerOptions {
   startupCoordinator: StartupCoordinator;
   themeError: string | null;

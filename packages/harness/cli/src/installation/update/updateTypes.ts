@@ -13,6 +13,15 @@
 // 更新処理の型定義。
 // Go の cmd/update/common.go の ManifestJSON、UpdateInfo、lockInfo に合わせる。
 
+// 【補足】このファイルの役割: 自己更新・インストール処理で共有する型と定数をまとめる。
+// - ManifestJSON/ManifestFile: 配信元の manifest.json の形。update/manifest.ts が取得し、
+//   qwen/releasePolicy.ts と nativeInstallationService.ts が使う。JSON のキー名に合わせて
+//   snake_case（published_at など）のプロパティ名になっている。
+// - LockInfo と LOCK_STALE_THRESHOLD_MS: update/updateLock.ts のファイルロックが使う。
+// - 各種タイムアウト・保持数の定数: manifest.ts、qwen/operations.ts、installation/plugin.ts などが使う。
+// - VersionHistory、VersionEntry、LOCK_TIMEOUT_MS はこのパッケージ内で参照が見当たらない
+//   （Go 版から移植した名残【推測】）。
+
 // ---------------------------------------------------------------------------
 // Manifest (CDN/OSS release metadata)
 // ---------------------------------------------------------------------------
@@ -34,7 +43,7 @@ export interface ManifestJSON {
   // 利用可能な最新版
   latest: string;
   /** Publish timestamp (ISO 8601) */
-  // 公開日時（ISO 8601）
+  // 公開された日時（ISO 8601）
   published_at: string;
   /** Per-platform binary files */
   // プラットフォーム別の実行ファイル
@@ -44,6 +53,8 @@ export interface ManifestJSON {
   rollback_versions?: string[];
 }
 
+// 【補足】実行ファイルの種類。'bun' は Bun でビルドした単体実行ファイル、'node-sea' は
+// Node.js の Single Executable Application（旧 Windows 向けのレガシー版）。
 export type BinaryRuntime = 'bun' | 'node-sea';
 
 /**
@@ -52,7 +63,7 @@ export type BinaryRuntime = 'bun' | 'node-sea';
 // マニフェストに含まれる、1 プラットフォーム分の実行ファイルの定義。
 export interface ManifestFile {
   /** Target OS: "darwin" | "linux" | "windows" */
-  // 対象 OS："darwin"、"linux"、"windows"。
+  // 対象とする OS。"darwin"、"linux"、"windows" のいずれか。
   os: string;
   /** Target arch: "arm64" | "x64" | "x64-musl" | "arm64-musl" */
   // 対象アーキテクチャ："arm64"、"x64"、"x64-musl"、"arm64-musl"。
@@ -167,7 +178,7 @@ export interface VersionHistoryEntry {
   // 変更先のバージョン。
   version: string;
   /** When the change occurred (ISO 8601) */
-  // 変更日時（ISO 8601）。
+  // 変更された日時（ISO 8601）。
   installedAt: string;
   /** Previous version before this change */
   // この変更前のバージョン。
@@ -189,7 +200,10 @@ export type UpdateType = 'manual' | 'auto' | 'rollback';
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
-// 定数
+// 定数の定義
+
+// 【補足】数値リテラルの `_` は桁区切り（60_000 = 60000）。Java の 60_000 と同じ書き方。
+// 単位は名前の末尾 _MS のとおりミリ秒。
 
 /** Lock file timeout: 1 minute (aligned with Go LOCK_TIMEOUT) */
 // ロックファイルのタイムアウトは 1 分（Go の LOCK_TIMEOUT に合わせる）。

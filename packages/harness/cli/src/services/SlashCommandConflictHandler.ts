@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: CommandService がコマンド名の衝突を解決（改名）したときに発行する
+// SlashCommandConflicts イベントを購読し、「/foo は /plugin.foo に改名された」といった情報メッセージを利用者に表示する。
+// 主な呼び出し元: src/qwen.tsx の main()（起動時に new して start()、終了時の後片付けで stop()）。
+// イベントの発行元: CommandService.ts の emitConflictEvents()（coreEvents.emitSlashCommandConflicts）。
+// coreEvents は core パッケージのプロセス全体で共有されるイベントバス（Node.js の EventEmitter 系）。
 import {
   coreEvents,
   CoreEvent,
@@ -23,10 +28,15 @@ import { CommandKind } from '../ui/commands/types.js';
 // 起動中や追加読み込みの際に表示が散らからないよう、
 // 同じコマンド名の複数の衝突を 1 つの通知にまとめる。
 export class SlashCommandConflictHandler {
+  // 【補足】notifiedConflicts: 通知済みの衝突キー（同じ衝突を 2 度通知しないため。プロセス終了まで保持）
+  // pendingConflicts: 次の flush で通知する衝突、flushTimeout: デバウンス用タイマー
+  // `ReturnType<typeof setTimeout>` は Node とブラウザーで型が異なる setTimeout の戻り値型を環境に合わせて取る書き方。
   private notifiedConflicts = new Set<string>();
   private pendingConflicts: SlashCommandConflict[] = [];
   private flushTimeout: ReturnType<typeof setTimeout> | null = null;
 
+  // 【補足】bind(this) で this を固定した関数に差し替える。メソッドをコールバックとして渡すと
+  // JavaScript では this が失われるため（Java のメソッド参照とは異なる挙動）。同じ関数参照を on/off に渡す必要もある。
   constructor() {
     this.handleConflicts = this.handleConflicts.bind(this);
   }
@@ -68,9 +78,12 @@ export class SlashCommandConflictHandler {
     }
     // Use a trailing debounce to capture staggered reloads during startup
     // 起動中に時間差で起きる再読み込みをまとめるため、最後のイベントから少し待って通知する。
+    // 【補足】デバウンス（debounce）: イベントが来るたびにタイマーを張り直し、500ms 間イベントが途絶えたら flush() する。
     this.flushTimeout = setTimeout(() => this.flush(), 500);
   }
 
+  // 【補足】溜まった衝突を元のコマンド名ごとにまとめ、1 件なら勝者（改名の原因）も含む詳しい文、
+  // 複数件なら箇条書きの一覧として通知する。omitFromTranscript: true で会話記録には残さない。
   private flush() {
     this.flushTimeout = null;
     const conflicts = [...this.pendingConflicts];

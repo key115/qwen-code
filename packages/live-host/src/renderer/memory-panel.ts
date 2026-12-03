@@ -1,3 +1,8 @@
+// 【補足】このファイルの役割: 設定パネル内の「メモリ」セクション（MemoryPanel）。Qwen Live の長期メモリ
+// （会話内容を記憶するライブラリ）について、有効化・映像メモリの有効化・ライブラリの選択/作成/改名・
+// メモリ用モデル名の設定を行う UI。src/renderer/settings-panel.ts の SettingsPanel が生成して update() を中継する。
+// 操作は api.memoryAction() → IPC 'live:memory-action' → メイン（src/main/index.ts）が parseMemoryAction で検証し
+// デーモンへ転送、更新後の MemoryState が戻り値として返る。テストは src/main/__tests__/memory-panel.test.ts。
 import type { HostPublicState, LiveHostApi } from '../shared/host-api.ts';
 import type { MemoryAction, MemoryState } from '../shared/protocol.ts';
 import { parseMemoryAction } from '../shared/protocol.ts';
@@ -8,6 +13,7 @@ import {
 } from '@qwen-code/qwen-live/i18n';
 import { uiText, uiLabel, localizeUi } from './ui-text.ts';
 
+// 【補足】control(): 多言語化済みラベルのボタンを作る。field(): ラベル文言＋入力要素を <label> で包んだ行を作る。
 function control(label: LiveMessageKey, action: () => void): HTMLButtonElement {
   const button = document.createElement('button');
   button.type = 'button';
@@ -25,6 +31,12 @@ function field(label: LiveMessageKey, input: HTMLElement): HTMLLabelElement {
   return row;
 }
 
+// 【補足】状態フィールド:
+// - state / memory: 最新のホスト状態と、メモリ状態（操作応答で先に更新されることもある）
+// - nameEdit: ライブラリ名の編集フォームの状態。ユニオン型で「新規作成」か「改名（対象 ID 付き）」か未編集かを表す
+// - modelDirty: モデル名欄をユーザーが編集中か（編集中は状態更新で入力値を上書きしない）
+// - busy / error: 操作実行中フラグと直近のエラー文言
+// - libraryOptions: ライブラリ一覧の JSON 文字列。変化したときだけ <option> を作り直すための比較キー
 export class MemoryPanel {
   readonly element = document.createElement('section');
   private readonly enabled = document.createElement('input');
@@ -62,6 +74,8 @@ export class MemoryPanel {
   private error = '';
   private libraryOptions = '';
 
+  // 【補足】DOM を組み立て、チェックボックス・選択・フォーム送信のイベントを runAction / submit* に結びつける。
+  // フォームの submit では preventDefault() でページ遷移（既定のフォーム送信）を止めている。
   constructor(private readonly api: Pick<LiveHostApi, 'memoryAction'>) {
     this.element.hidden = true;
     this.element.className = 'memory-settings';
@@ -156,6 +170,7 @@ export class MemoryPanel {
     this.element.append(header, body);
   }
 
+  // 【補足】SettingsPanel.update() から呼ばれる。メモリ情報が無い（デーモン未対応など）ときはセクションごと隠す。
   update(state: HostPublicState): void {
     this.state = state;
     if (state.memory) this.memory = state.memory;
@@ -163,6 +178,11 @@ export class MemoryPanel {
     this.render();
   }
 
+  // 【補足】現在の状態から各コントロールの値と有効/無効を計算し直す。主なルール:
+  // - 未接続・実行中は全操作不可。locked（変更不可状態）ではライブラリ切替・作成・モデル変更を禁止
+  // - 映像メモリはメモリ本体が有効なときだけ切替可能
+  // - 保存ボタンは parseMemoryAction（メインと同じ検証関数）が通る入力のときだけ有効にする
+  // - ステータス欄: 未接続ヒント > 保存中 > エラー の順で表示
   private render(): void {
     const memory = this.memory;
     if (!memory) return;
@@ -227,6 +247,7 @@ export class MemoryPanel {
     );
   }
 
+  // 【補足】名前編集フォームを開く。改名なら現在のライブラリ名を初期値に入れ、入力欄にフォーカスして全選択する。
   private editName(action: 'create' | 'rename'): void {
     if (!this.memory || this.busy) return;
     const current = this.memory.libraries.find(
@@ -249,6 +270,7 @@ export class MemoryPanel {
     this.render();
   }
 
+  // 【補足】nameEdit（{action:'create'} など）に入力名を合成して MemoryAction を作り、成功したらフォームを閉じる。
   private async submitName(): Promise<void> {
     const action = parseMemoryAction({
       ...this.nameEdit,
@@ -270,6 +292,8 @@ export class MemoryPanel {
     }
   }
 
+  // 【補足】メモリ操作の共通実行。接続済みかつ未実行時のみ送信し、応答の MemoryState で表示を更新する。
+  // 戻り値 true/false で成功を呼び出し元へ伝える（フォームを閉じるか判断するため）。
   private async runAction(action: MemoryAction): Promise<boolean> {
     if (this.busy || this.state?.connection !== 'ready') return false;
     this.busy = true;

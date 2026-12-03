@@ -14,6 +14,12 @@ import type { InstallationSettings } from '../../installation/settings.js';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
+// 【補足】このファイルの役割: npm パッケージとして入れた CLI 向けの更新確認。
+// 自分の package.json の name/version と、npm レジストリ上の最新版（latest-version パッケージ）を
+// 比べ、違えば UI 表示用の UpdateObject を返す。ネイティブ版の確認は qwen/operations.ts の check()。
+// - packages/harness/cli/installation.ts から checkForUpdates として外部へ公開されている。
+// - 失敗しても例外は投げず null を返す（更新確認で CLI を止めないため）。
+// ESM には CommonJS の __filename/__dirname が無いので、import.meta.url から自前で作る。
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -25,6 +31,8 @@ function normalizeVersionForCompare(version: string): string {
   return version.trim().replace(/^v(?=\d)/i, '');
 }
 
+// 【補足】先頭の "v"/"V"（直後が数字の場合）と前後の空白を除いて比較する。大小比較ではなく
+// 「違うかどうか」だけを見るので、最新版より新しい開発版でも「更新あり」と表示され得る。
 function versionsDiffer(currentVersion: string, latestUpdate: string): boolean {
   return (
     normalizeVersionForCompare(currentVersion) !==
@@ -57,6 +65,9 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   });
 }
 
+// 【補足】更新通知が無効（enableAutoUpdateNotification が false）または開発モードなら null。
+// latest-version は動的 import で必要時にだけ読み込み、2 秒（FETCH_TIMEOUT_MS）で打ち切る。
+// なお withTimeout は元の Promise を中断しない（結果を待たなくなるだけ）。
 export async function checkForUpdates(
   settings: InstallationSettings,
 ): Promise<UpdateObject | null> {

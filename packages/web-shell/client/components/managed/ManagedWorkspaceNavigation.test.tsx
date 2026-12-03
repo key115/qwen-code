@@ -10,6 +10,16 @@ import type {
   ManagedAgentSessionSummary,
 } from './managed-agent-provider';
 
+// 【補足】このファイルの役割: ManagedWorkspaceNavigation.tsx（サイドバーで Managed セッションを Workspace ごとに
+// グループ化して表示するナビゲーション。呼び出し元は ManagedSessionsPage.tsx）のテスト。主な検証内容:
+// 1. サーバーが返す Workspace ID でのグループ化（空・既定・一覧のページ外・未割り当ての各グループ）
+// 2. 実行中インジケーター、選択状態（aria-current）、行内アクションと行選択の独立性
+// 3. 検索による絞り込み、Workspace 一覧のページング（ID 重複排除）、一覧取得失敗時の扱い
+// 4. 成果物ライブラリ（artifact library）ボタンの表示条件、開閉状態の保存キーがプロバイダー単位であること
+// いずれもセッション一覧の再取得（provider.listSessions）は行わず、親から渡された sessions を使う。
+
+// 【補足】テスト用のセッション要約を作るヘルパー。workspaceId を省略すると Workspace 未割り当てになる。
+// `...(cond ? {...} : {})` は条件付きでプロパティを足すイディオム（cond が偽ならプロパティ自体を持たない）。
 function session(
   sessionId: string,
   workspaceId?: string,
@@ -28,6 +38,7 @@ function session(
   };
 }
 
+// 【補足】基準となる Workspace（ID 'a'、表示名 'Project'、新規セッション作成可）。
 const workspace = {
   workspaceId: 'a',
   displayName: 'Project',
@@ -44,6 +55,8 @@ describe('Managed workspace navigation', () => {
   const selectSession = vi.fn();
   const selectWorkspace = vi.fn();
 
+  // 【補足】ManagedAgentProvider の最小モックを組み立てる。Workspace 一覧取得（workspaceBinding.list）が主な入力。
+  // subscribeEvents は何も流さない非同期ジェネレーター（async *）。localStorage は開閉状態の保存先なので毎回クリアする。
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
@@ -89,6 +102,8 @@ describe('Managed workspace navigation', () => {
     container.remove();
   });
 
+  // 【補足】props の一部を上書きして（再）描画する。Partial<T> は T の全プロパティを省略可能にした型。
+  // 同じ root への再描画は props 更新として扱われるので、状態変化（実行中→完了など）を再現できる。
   async function render(overrides: Partial<typeof props> = {}) {
     props = { ...props, ...overrides };
     await act(async () =>
@@ -100,12 +115,17 @@ describe('Managed workspace navigation', () => {
     );
   }
 
+  // 【補足】data-managed-workspace 属性で Workspace グループ要素を取得する（'' は未割り当てグループ）。
   function group(id: string) {
     return container.querySelector<HTMLElement>(
       `[data-managed-workspace="${id}"]`,
     )!;
   }
 
+  // 【補足】Workspace 'a'（セッションあり）・'b'（空で「No sessions」）・既定 Workspace・一覧に無い
+  // Workspace 'unpaged'（セッションから推定したグループ）・未割り当て（''）の 5 グループが出ること、
+  // 'b' の新規作成ボタンで onSelectWorkspace('b') が呼ばれ、一覧外の 'unpaged' では作成ボタンが無効なこと、
+  // セッション選択時に Workspace ID も渡されることを検証。
   it('groups by server identity, including empty, default, unpaged and unbound workspaces', async () => {
     list.mockResolvedValue({
       data: [workspace, { ...workspace, workspaceId: 'b' }],
@@ -151,6 +171,8 @@ describe('Managed workspace navigation', () => {
     expect(selectSession).toHaveBeenCalledWith('outside', 'unpaged');
   });
 
+  // 【補足】ナビゲーションが非アクティブ（会話が裏に隠れている）ときは aria-current を付けないがクリックは可能、
+  // アクティブになったら選択中セッションに aria-current="page" が付くことを検証。
   it('keeps background navigation clickable without marking a hidden conversation current', async () => {
     await render({ active: false });
     expect(container.querySelector('[aria-current]')).toBeNull();
@@ -166,6 +188,9 @@ describe('Managed workspace navigation', () => {
     );
   });
 
+  // 【補足】セッションのフェーズ（phase）ごとに、daemon 版と同じ「実行中」インジケーター（データ属性と
+  // role="status" の両方）を出すかどうかを検証。created（受付前）と終了系（completed / failed / cancelled）は
+  // 実行中扱いしない。インジケーターがあっても行のクリックで選択できることも確認する。
   it.each([
     ['created', false],
     ['admitted', true],
@@ -197,6 +222,7 @@ describe('Managed workspace navigation', () => {
     },
   );
 
+  // 【補足】実行中から完了に変わったら 2 種類のインジケーターが両方消え、選択状態は維持されることを検証。
   it('removes both running indicators when a task settles without changing selection', async () => {
     await render({
       sessions: [{ ...session('one', 'a'), phase: 'agent_running' }],
@@ -216,6 +242,8 @@ describe('Managed workspace navigation', () => {
     );
   });
 
+  // 【補足】renderSessionActions で行内に差し込んだアクション（アーカイブ）ボタンのクリックは
+  // 行の選択（onSelectSession）を引き起こさず、行自体のクリックでは選択されることを検証。
   it('keeps lifecycle actions independent from selecting a running session', async () => {
     const archive = vi.fn();
     await render({
@@ -243,6 +271,8 @@ describe('Managed workspace navigation', () => {
     expect(selectSession).toHaveBeenCalledWith('one', 'a');
   });
 
+  // 【補足】検索語はセッション名（'two'）にも Workspace 名（'project'、大文字小文字無視）にも一致し、
+  // 一致しないグループは非表示になること、検索のたびに Workspace 一覧を再取得しない（list は 1 回）ことを検証。
   it('filters by common workspace or session search without reloading the catalog', async () => {
     list.mockResolvedValue({
       data: [
@@ -263,6 +293,8 @@ describe('Managed workspace navigation', () => {
     expect(list).toHaveBeenCalledOnce();
   });
 
+  // 【補足】Workspace 一覧は「さらに読み込む」を押したときだけ次カーソルで取得し、同じ ID（'a'）は
+  // 新しい情報（表示名 'Updated'）で上書きして重複させないこと、onWorkspacesChange に統合後の一覧が渡ることを検証。
   it('loads workspace pages explicitly and deduplicates IDs without fetching sessions again', async () => {
     const onWorkspacesChange = vi.fn();
     list
@@ -301,6 +333,9 @@ describe('Managed workspace navigation', () => {
     ]);
   });
 
+  // 【補足】一覧取得が成功（supported）なら既定 Workspace も含めて onWorkspacesChange に渡し、
+  // revision 変更による再取得が失敗したとき、または supported: false のときは空配列を渡して
+  // タスク作成先の選択肢を消すことを検証。
   it('projects the supported default catalog and removes task choices after discovery fails', async () => {
     const onWorkspacesChange = vi.fn();
     const defaultWorkspace = {
@@ -327,6 +362,8 @@ describe('Managed workspace navigation', () => {
     expect(onWorkspacesChange).toHaveBeenLastCalledWith([]);
   });
 
+  // 【補足】Workspace 一覧取得が失敗してもエラー（role="alert"）を出しつつ既存セッションの履歴は表示し続け、
+  // 新規作成ボタンは無効にすること、revision が増えた（作成後の更新）ら再取得してエラーが消えることを検証。
   it('retains reachable history when workspace discovery fails and refreshes after creation', async () => {
     list
       .mockRejectedValueOnce(new Error('Permission denied'))
@@ -349,6 +386,9 @@ describe('Managed workspace navigation', () => {
     expect(group('new')).not.toBeNull();
   });
 
+  // 【補足】サーバーが artifactLibrary を示し、プロバイダーが workspaceArtifacts と toolResults を持つ場合に
+  // 成果物ライブラリボタンが出て、押すと Workspace ID と表示名で onOpenArtifactLibrary が呼ばれ、
+  // Workspace 選択は起きないことを検証。`as never` は型チェックを通すための強制キャスト。
   it('opens the artifact library with the workspace identity and label', async () => {
     const openLibrary = vi.fn();
     list.mockResolvedValue({
@@ -375,6 +415,8 @@ describe('Managed workspace navigation', () => {
     expect(selectWorkspace).not.toHaveBeenCalled();
   });
 
+  // 【補足】成果物ライブラリボタンの表示に必要な 3 条件（サーバーの artifactLibrary、プロバイダーの
+  // workspaceArtifacts、toolResults）のどれか 1 つでも欠けるとボタンを出さないことを検証。
   it.each([
     ['the page omits the capability', false, true, true],
     ['the provider lacks the workspace reader', true, false, true],
@@ -407,6 +449,8 @@ describe('Managed workspace navigation', () => {
     },
   );
 
+  // 【補足】Workspace の開閉状態の保存はプロバイダー（storageKey）単位であることを検証。
+  // provider:a で閉じた Workspace 'a' も、provider:b に切り替えると既定の展開状態に戻る。
   it('scopes expansion preferences to the provider even for the same workspace ID', async () => {
     await render({ active: false });
     await act(async () =>

@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: serve/workspace-recovery-session.ts の verifyRecoverySession()（マネージド（ホスト型）
+// セッション 1 件のジャーナルと参照リソースを辿り、リカバリー可能な一貫した状態かを検証する関数）の単体テスト。
+// 一部のテストは serve/workspace-recovery-worker.ts の runRecoveryWorker() / createRecoveryRpc() 経由でも検証する。
+// 構成:
+// - fixture(): ジャーナル（トランザクション列）とリソースをメモリ上に組み立てる基本ヘルパー。
+// - hostedModelFixture(): 本物のマネージドセッション（openManagedSession）を動かしてモデル呼び出し 1 回分を記録する。
+// - diagnosticResourceFixture() / shellFixture() / detachedShellFixture() / retiredFixture(): 特定の記録
+//   （診断情報、Shell ツールの出力キャプチャ、バックグラウンド Shell、退役済みセッション）を含むジャーナルを作る。
+// 各テストは「正常なら検証が通る」ことと、「どこか 1 点を壊すと特定のエラーメッセージで拒否される」ことを確認する
+// （リカバリー時に不完全・改ざんされたセッションを復元しないための fail closed の保証）。
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -50,6 +60,8 @@ import {
   type RecoveryRpc,
 } from './workspace-recovery-bundle.js';
 
+// 【補足】テスト全体で使うセッション ID と、ジャーナル記録に埋め込まれるセッションキー（テナント・ワークスペース・セッション）。
+// KEY の workspaceId（private-workspace）は内部用 ID で、source.binding の公開 workspaceId とは別物である点に注意。
 const SESSION = '6d629e8b-ceb2-4c98-9fa2-2b1a34777517';
 const KEY = {
   tenantId: 'tenant',
@@ -59,6 +71,17 @@ const KEY = {
 const hash = (bytes: Buffer) =>
   createHash('sha256').update(bytes).digest('hex');
 
+// 【補足】基本フィクスチャ。マネージドセッション 1 件分の「元情報（source）」とジャーナル、リソース置き場、
+// 検証用 I/O（RecoverySessionIO）をメモリ上に用意する。
+// - resources: resourceId → バイト列（親が保管するリソースの代わり）。
+// - transactions: ジャーナルのトランザクション列。tx() で追加するたびに source.head（ジャーナル先頭情報）も更新する。
+// - resource()/publish(): JSON/バイト列をリソースとして登録し、参照（DurableRef: id・種別・サイズ・ダイジェスト）を返す。
+// - event()/append(): 次のシーケンス番号でイベントを作り、イベント記録＋コミット記録を 1 トランザクションとして追記する。
+// - record(): 読み手向けのトランスクリプト記録（system 型）を作る。
+// - io: enqueue/nextReference/completeReference で「参照の作業キュー」を模倣する（同じ ID で中身が違えば reference_conflict）。
+//   publicationReceipt / publicationObject は既定で例外（リモート公開を使うテストだけ shellFixture で差し替える）。
+// 初期状態として、実行エンジン宣言とセッションヘッダー（definition・ルートスナップショット参照）の 1 トランザクションを持つ。
+// definition 引数でセッション定義（ツールプロファイル等）を差し替えられる。
 function fixture(
   definition: Record<string, unknown> = {
     toolProfile: 'hosted-workspace-files/1',
@@ -288,6 +311,13 @@ function fixture(
   };
 }
 
+// 【補足】本物のマネージドセッション実装（core の openManagedSession / ManagedHookActivationController）を使い、
+// 入力 1 件 → メインのモデル呼び出し 1 回（トークン数 7）→（settled なら）turn_result 書き込み、という 1 ターンを実行して
+// ジャーナルを生成する。journalStore.appendTransaction を f.tx に繋いでいるので、生成された記録が fixture の
+// transactions に入り、そのまま verifyRecoverySession で検証できる。
+// - settled=false: ターンを完了させない（途中で止まった作業の検出テスト用）。
+// - turn: ターン内で追加の処理を行うコールバック / options.diagnostics: 診断情報の記録を有効化する。
+// 戻り値の attempts は model.attempt イベント群、routeRef / usageRef はそこに含まれるリソース参照。
 async function hostedModelFixture(
   settled = true,
   turn?: (session: ManagedSession) => Promise<void>,
@@ -399,6 +429,9 @@ async function hostedModelFixture(
   };
 }
 
+// 【補足】指定した種別（kind）の診断リソースを含むジャーナルを作る。
+// メインのモデル統計なら usageRef をそのまま使い、それ以外は診断機能で publish したリソースを
+// `/diagnostics` スラッシュコマンドの結果記録（outputHistoryItems）から参照させる。
 async function diagnosticResourceFixture(kind: string) {
   if (kind === MANAGED_MODEL_STATISTICS_KINDS.main) {
     const f = await hostedModelFixture(true, undefined, {
@@ -442,6 +475,17 @@ async function diagnosticResourceFixture(kind: string) {
   return { ...f, diagnosticRef: diagnosticRef! };
 }
 
+// 【補足】Shell ツール（run_shell_command）を 1 回実行し、その出力を完全にキャプチャしたセッションを作る。
+// 手順:
+// 1. LocalShellResultCapture で stdout にバイナリを書き込み、stdout/stderr を閉じて finalize し、
+//    出力マニフェスト（manifestRef）を得る。
+// 2. directStreams が 'stdout' / 'both' なら、出力本体をセグメント分割ではなく 1 つのリソース（body.ref）として
+//    直接参照する形にマニフェストを書き換える（2MiB+1 バイトの大きな出力で検証）。
+// 3. 入力受理 → 初期チェックポイント → tool.receipt（ツール結果の受領）→ ターン完了＋最終チェックポイント、
+//    の順でジャーナルに追記する。
+// 4. remote=true なら、結果がリモートで公開（publication）された形式とし、io.publicationReceipt / publicationObject
+//    のモックが公開受領証とストリームの封印（seals）・本体を返すようにする。
+// 戻り値の localSegmentId / emptySealId は、ストアが内部的に付けるセグメント/封印のリソース ID（改ざんテスト用）。
 async function shellFixture(
   remote = false,
   directStreams: 'none' | 'stdout' | 'both' = 'none',
@@ -707,6 +751,11 @@ async function shellFixture(
   return { ...f, localSegmentId, emptySealId, manifestRef, seals, binary };
 }
 
+// 【補足】バックグラウンドで起動した（出力キャプチャから切り離された＝detached）Shell ツールの結果を含むセッションを作る。
+// ツール結果の decision は 'blocked'。オプションで次の変種を作れる:
+// - partial: ストレージ失敗で出力が部分的（captureStatus: 'partial'、マニフェストあり）なエラー結果。
+// - recoveredCancellation: プロデューサー喪失（producer_lost）でキャプチャ不能となり、キャンセル扱いで回復された結果。
+// それ以外のジャーナル構成（入力受理・チェックポイント・ターン完了）は shellFixture と同じ。
 async function detachedShellFixture(
   options: { partial?: boolean; recoveredCancellation?: boolean } = {},
 ) {
@@ -882,6 +931,10 @@ async function detachedShellFixture(
   return { ...f, outcomeRef };
 }
 
+// 【補足】永続的に退役（retire＝削除）されたセッションを作る。タイトル（session_metadata）の記録と
+// チェックポイントを 1 つ残したうえで、head を DELETED・書き手なし・チェックポイントポインタ消去にし、
+// 公開セッションを DELETED、retirement（削除操作の証跡）を設定する。
+// turnId を渡すと、チェックポイントが「ターン実行中」の状態になる（未完了作業の検出テスト用）。
 function retiredFixture(turnId: string | null = null) {
   const f = fixture();
   f.append([
@@ -940,6 +993,7 @@ function retiredFixture(turnId: string | null = null) {
   return { ...f, checkpointRef };
 }
 
+// 【補足】ファイル履歴テスト用のプロンプト ID と、取り消し（undo）の受領記録の雛形。
 const HISTORY_PROMPT = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const HISTORY_RECEIPT = {
   requestId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
@@ -948,6 +1002,9 @@ const HISTORY_RECEIPT = {
   conflict: false,
 };
 
+// 【補足】ホスト型のファイル履歴（file_history ドメイン記録）を 1 件含むセッションを作る。
+// 追跡ファイル（filePath）はバックアップ無し（backupFileName: null ＝ 編集前は存在しなかったファイル）で、
+// undo 受領記録を 1 件持つ。fields で記録のフィールドを上書き・追加して、不正な記録のテストに使う。
 function hostedHistoryFixture(
   fields: Record<string, unknown> = {},
   filePath = 'absent.txt',
@@ -993,12 +1050,16 @@ function hostedHistoryFixture(
   return { ...f, historyRef };
 }
 
+// 【補足】リカバリーでサポートされるホスト型ツールプロファイル（ワークスペース内ファイル / 外部ファイル）。
 const HOSTED_PROFILES = [
   'hosted-workspace-files/1',
   'hosted-workspace-external-files/1',
 ];
 
+// 【補足】ワークスペース移行（purpose='migration'）時の追加制約のテスト。
 describe('migration profile evidence', () => {
+  // 【補足】移行時は、ファイル履歴に絶対パス（元の cwd を含むパス）があると拒否されること
+  // （移行先では cwd が変わるため、絶対パスの履歴は正しく復元できない）。
   it('refuses absolute Hosted history during migration', async () => {
     const f = hostedHistoryFixture({}, '/original/cwd/absent.txt');
     await expect(
@@ -1012,6 +1073,9 @@ describe('migration profile evidence', () => {
     { toolProfile: 'hosted-workspace-team-lead/1' },
     { toolProfile: 'hosted-workspace-files/1', hookCatalog: {} },
     { toolProfile: 'hosted-workspace-files/1', captureBytes: 1024 },
+    // 【補足】移行でサポートされないセッション定義（プロファイル無し、未知のバージョン、Shell / チームリード用プロファイル、
+    // フックカタログ付き、キャプチャサイズ指定付き）を unsupported migration profile で拒否すること。
+    // %j はパラメータを JSON で表示する vitest の書式指定。
   ])('rejects unsupported frozen definition %j', async (definition) => {
     const f = fixture(definition);
     await expect(
@@ -1021,6 +1085,11 @@ describe('migration profile evidence', () => {
 });
 
 describe('verifyRecoverySession', () => {
+  // 【補足】エージェント定義に固定（pin）された Skills カタログ参照（skillsRef）が、参照閉包（recovery closure）の
+  // 検証で読まれることのテスト。各行は [説明, 参照が宣言するバイト列, 実際に保存されているバイト列, 期待エラー]。
+  // stored が undefined なら宣言どおりのバイト列を保存、null なら保存しない（欠落）。
+  // 成功時は参照が完了済み（complete）になり、失敗時は完了扱いにならないことを確認する。
+  // 旧上限 48KiB 超でも可、新上限 2MiB ちょうどは可、2MiB+1 は拒否、不正 UTF-8・不正カタログ・改ざん・欠落は拒否。
   it.each([
     [
       'published catalog',
@@ -1110,6 +1179,8 @@ describe('verifyRecoverySession', () => {
     },
   );
 
+  // 【補足】エージェント定義に固定された指示文（instructionsRef。日本語以外のマルチバイト文字を含む生テキスト）が
+  // 検証され完了扱いになること。同じ長さでも中身の違うバイト列なら resource bytes conflict で拒否されること。
   it('captures raw pinned agent instructions and refuses changed bytes', async () => {
     const bytes = Buffer.from('Keep the agent instructions. 保留指令。');
     const instructionsRef: ManagedSessionDurableRef = {
@@ -1144,6 +1215,7 @@ describe('verifyRecoverySession', () => {
     ).rejects.toThrow('resource bytes conflict');
   });
 
+  // 【補足】ダイジェスト自体は整合していても、指示文が 64KiB の上限を超えていれば拒否すること。
   it('refuses agent instructions over the 64 KiB cap with a self-consistent digest', async () => {
     const bytes = Buffer.alloc(64 * 1024 + 1, 0x20);
     const instructionsRef: ManagedSessionDurableRef = {
@@ -1169,6 +1241,7 @@ describe('verifyRecoverySession', () => {
     );
   });
 
+  // 【補足】ダイジェストは整合していても、指示文が正しい UTF-8 でなければ（TextDecoder の fatal モードのエラーで）拒否すること。
   it('refuses agent instructions bytes that are not valid UTF-8 with a self-consistent digest', async () => {
     const bytes = Buffer.from([0xff, 0xfe, 0xfd]);
     const instructionsRef: ManagedSessionDurableRef = {
@@ -1208,6 +1281,9 @@ describe('verifyRecoverySession', () => {
         },
       ],
     },
+    // 【補足】正当なファイル履歴（既定、undoReceipts の無い旧形式、衝突ありの undo を含む複数受領）を受け入れ、
+    // fileHistory: 'captured' を返すこと。履歴リソースが読まれ、全参照が完了し、バックアップファイルが無いので
+    // verifyBackup は呼ばれないことも確認する。
   ])('preserves valid and legacy Hosted undo history (%j)', async (fields) => {
     const f = hostedHistoryFixture(fields);
     await expect(verifyRecoverySession(f.source, f.io)).resolves.toEqual({
@@ -1241,6 +1317,10 @@ describe('verifyRecoverySession', () => {
     { undoReceipts: [{ ...HISTORY_RECEIPT, extra: true }] },
     { pendingMessageId: 42 },
     { pendingMessageId: 'message-without-turn' },
+    // 【補足】実行時の読み手（live reader）が拒否するファイル履歴記録は、リカバリーでも拒否すること:
+    // undoReceipts が配列でない/null、不正な requestId、未知の promptId、重複受領、追跡外のファイル、
+    // 変更ファイルありなのに conflict: true、ファイル名の重複、余分なフィールド、不正な pendingMessageId。
+    // 拒否された履歴リソースは完了扱いにならない。
   ])('refuses Hosted records the live reader rejects (%j)', async (fields) => {
     const f = hostedHistoryFixture(fields);
     await expect(verifyRecoverySession(f.source, f.io)).rejects.toThrow(
@@ -1250,6 +1330,8 @@ describe('verifyRecoverySession', () => {
     expect(f.complete.has(f.historyRef.resourceId)).toBe(false);
   });
 
+  // 【補足】退役でチェックポイントポインタ（latestCheckpointResourceId）が消されても、ジャーナルに残る
+  // 落ち着いた（settled）チェックポイントのバイト列は読まれて検証されること。
   it('verifies retained settled checkpoint bytes after permanent retirement clears its pointer', async () => {
     const f = retiredFixture();
     await expect(verifyRecoverySession(f.source, f.io)).resolves.toEqual({
@@ -1259,6 +1341,9 @@ describe('verifyRecoverySession', () => {
     expect(f.complete.size).toBe(f.refs.size);
   });
 
+  // 【補足】ジャーナルまで完全に回収（collect）済みの退役セッション（head: null、retiredHead のみ。
+  // compactedThroughRevision ＝ journalRevision）は、JSON 往復後もそのまま移行検証を通ること。
+  // トランザクションが無いのでジャーナルの再生（replay）やリソース読み込み（read / enqueue）は一切行わない。
   it('roundtrips fully collected retirement counters without replay or activation', async () => {
     const f = retiredFixture();
     const source: RecoverySessionSource = {
@@ -1297,6 +1382,8 @@ describe('verifyRecoverySession', () => {
     { writerGeneration: Number.MAX_SAFE_INTEGER + 1 },
     { committedSequence: -1 },
     { activationEpoch: 0.5 },
+    // 【補足】回収済み退役セッションの retiredHead が壊れている場合（ACTIVE 状態、未回収のリビジョン、
+    // 別テナント/別セッション、書き手が残っている、不正なダイジェスト、安全な整数範囲外、負数、小数）を拒否すること。
   ])('rejects damaged collected retirement authority (%j)', async (damage) => {
     const f = retiredFixture();
     const source: RecoverySessionSource = {
@@ -1316,6 +1403,8 @@ describe('verifyRecoverySession', () => {
     ).rejects.toThrow('invalid collected retirement head');
   });
 
+  // 【補足】退役の証跡（retirement）が無いのにチェックポイントポインタが消えている head は、固定された
+  // private head として不整合なので拒否すること。
   it('requires retirement evidence before accepting a cleared checkpoint pointer', async () => {
     const f = retiredFixture();
     Object.assign(f.source, { retirement: null });
@@ -1331,6 +1420,8 @@ describe('verifyRecoverySession', () => {
     { generation: 2 },
     { retiredAt: 1.5 },
     { recoveryProtected: true },
+    // 【補足】退役の証跡が不正・未対応の場合（別テナント/別セッション、空の操作 ID、世代 2、小数の時刻、
+    // リカバリー保護付き）を invalid pinned retirement で拒否すること。
   ])('rejects unsupported retirement evidence (%j)', async (damage) => {
     const f = retiredFixture();
     Object.assign(f.source.retirement!, damage);

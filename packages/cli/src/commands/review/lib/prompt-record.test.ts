@@ -26,6 +26,14 @@
 // このスキルには、拒否を読んだモデルが「エージェントは明らかに仕事をした」と判断して先へ進んだ記録があり、このときはその判断が正しかった。
 // そこで、追記は許すが、削除・変更・並べ替えは許さないというスキルの規則そのものを検査する。
 
+// 【補足】このファイルの役割: prompt-record.ts の単体テスト。
+// - wasDeliveredVerbatim(launch, built): agent-prompt.ts が生成・記録したプロンプト（built）が、ハーネスに記録された
+//   実際の起動プロンプト（launch）に「追記はあっても削除・変更・並べ替えなし」で届いたかを判定する。
+//   本番では lib/coverage.ts がエージェントの実行記録と役割を対応付ける際に呼ぶ。
+// - findingsPointerOf(prompt): 起動プロンプト中の「既出指摘一覧ファイル（*.findings.md）」への read_file 参照を取り出す。
+// - writeFindingsFile(): 指摘一覧ファイルを書き出し、失敗時は stderr に報告して null を返す（呼び出し元 agent-prompt.ts は一覧を直接埋め込む）。
+// `type Mock` は import 文中で型だけを取り込む書き方（verbatimModuleSyntax 下で実行時 import を生まない）。
+
 import { describe, it, expect, vi, type Mock } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -37,6 +45,9 @@ import {
 } from './prompt-record.js';
 import { writeStderrLineSafe } from '../../../utils/stdioHelpers.js';
 
+// 【補足】stdioHelpers の出力関数をモックに差し替え、実際の端末出力を抑止しつつ呼び出し内容を検査できるようにする。
+// importOriginal で元のモジュールを読み込みスプレッドすることで、差し替えない関数は本物のまま残す（部分モック）。
+// vi.mock はファイル先頭へ巻き上げ（hoist）られ、import より先に適用される。
 vi.mock('../../../utils/stdioHelpers.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../utils/stdioHelpers.js')>()),
   writeStdoutLine: vi.fn(),
@@ -44,6 +55,7 @@ vi.mock('../../../utils/stdioHelpers.js', async (importOriginal) => ({
   writeStderrLineSafe: vi.fn(),
 }));
 
+// 【補足】agent-prompt が生成した「記録済みプロンプト」の見本。各テストはこれを加工して「届いたプロンプト」を作り、判定を確認する。
 const BUILT = [
   'You are review agent `chunk 1 of 5` — the territory agent for lines 1-389.',
   '',
@@ -58,10 +70,12 @@ const BUILT = [
 ].join('\n');
 
 describe('wasDeliveredVerbatim — you may add; you may not remove, alter or reorder', () => {
+  // 【補足】完全一致なら合格する基本ケース。
   it('accepts the prompt delivered exactly', () => {
     expect(wasDeliveredVerbatim(BUILT, BUILT)).toBe(true);
   });
 
+  // 【補足】スキルが指示する要約文の挿入（追記）は合格になることを確認。
   it('accepts the summary sentence the skill tells the caller to insert', () => {
     // Verbatim from a real Step 3B launch. The check used to fail this, and it is
     // the caller doing what it was asked.
@@ -75,6 +89,7 @@ describe('wasDeliveredVerbatim — you may add; you may not remove, alter or reo
     expect(wasDeliveredVerbatim(delivered, BUILT)).toBe(true);
   });
 
+  // 【補足】改行位置の違い（2 行を 1 行に連結）は編集とみなさず合格になることを確認。
   it('accepts a re-wrapped line — a wrap is not an edit', () => {
     // Also verbatim from that run: the hard-wrapped sentence arrived on one line.
     // これも同じ実行の記録どおり。
@@ -86,12 +101,14 @@ describe('wasDeliveredVerbatim — you may add; you may not remove, alter or reo
     expect(wasDeliveredVerbatim(delivered, BUILT)).toBe(true);
   });
 
+  // 【補足】前置き・後書きを付け足しても合格になることを確認。
   it('accepts a preamble and a postscript around it', () => {
     expect(
       wasDeliveredVerbatim(`Context: PR #6766.\n\n${BUILT}\n\nGo.`, BUILT),
     ).toBe(true);
   });
 
+  // 【補足】1 行の削除は不合格になることを確認。
   it('rejects a dropped line — the rule that gets dropped is the one that matters', () => {
     // What actually happened when the whole brief was in the prompt: the delivered
     // copy kept the read and dropped the sentence that stops a whiff.
@@ -104,11 +121,13 @@ describe('wasDeliveredVerbatim — you may add; you may not remove, alter or reo
     expect(wasDeliveredVerbatim(delivered, BUILT)).toBe(false);
   });
 
+  // 【補足】数字 1 つの変更でも不合格になることを確認。
   it('rejects an altered line, however small the alteration', () => {
     const delivered = BUILT.replace('lines 1-389', 'lines 1-400');
     expect(wasDeliveredVerbatim(delivered, BUILT)).toBe(false);
   });
 
+  // 【補足】ファイルパスを保ったままの言い換えは不合格になることを確認（旧来の「パスが含まれるか」検査の弱点への対策）。
   it('rejects a paraphrase that keeps the file paths', () => {
     // The failure mode a substring check on the diff path could never see: every
     // path survives, every rule does not.
@@ -123,6 +142,7 @@ describe('wasDeliveredVerbatim — you may add; you may not remove, alter or reo
     expect(wasDeliveredVerbatim(delivered, BUILT)).toBe(false);
   });
 
+  // 【補足】行の並べ替えは不合格になることを確認。
   it('rejects a reordering — the read must not follow the closing instruction', () => {
     const reordered = [
       'You are review agent `chunk 1 of 5` — the territory agent for lines 1-389.',
@@ -136,10 +156,13 @@ describe('wasDeliveredVerbatim — you may add; you may not remove, alter or reo
     expect(wasDeliveredVerbatim(reordered, BUILT)).toBe(false);
   });
 
+  // 【補足】起動プロンプトが空なら不合格。
   it('rejects an empty launch prompt', () => {
     expect(wasDeliveredVerbatim('', BUILT)).toBe(false);
   });
 
+  // 【補足】記録側（built）が空や空白のみの場合も不合格（fail-closed）になることを確認。
+  // 比較する行が 0 個だと「全行が含まれる」が自明に真になってしまうため、明示的に拒否する必要がある。
   it('fails closed on an EMPTY built prompt — the loop would be vacuously true', () => {
     // The one input that must not pass. `recordPrompt` swallows its write errors by
     // design, so a partial write leaves a zero-byte record — and `readRecordedPrompts`
@@ -156,6 +179,8 @@ describe('wasDeliveredVerbatim — you may add; you may not remove, alter or reo
 });
 
 describe('findingsPointerOf — the list file a recorded launch points at', () => {
+  // 【補足】独立した 1 行の read_file(file_path="...findings.md") から、指摘一覧ファイルのパスを取り出せることを確認。
+  // 指示書（.brief.md）の参照は対象外。
   it('extracts the pointer from a findings-role block', () => {
     const prompt = [
       'You are review agent `verify`.',
@@ -180,6 +205,7 @@ describe('findingsPointerOf — the list file a recorded launch points at', () =
     expect(findingsPointerOf(BUILT)).toBeNull();
   });
 
+  // 【補足】埋め込まれた指摘本文の中で字下げ・文中に引用された read_file 参照は、本来の参照として拾わないことを確認。
   it('ignores a pointer-shaped line quoted inside an inlined findings list', () => {
     // The write-failure fallback inlines the list where the pointer would sit.
     // A finding entry there can quote a read_file pointer of ITS own (a finding
@@ -207,10 +233,15 @@ describe('findingsPointerOf — the list file a recorded launch points at', () =
   });
 });
 
+// 【補足】書き込み失敗を黙って握りつぶさないこと（stderr 報告 + null 返却）を検証する。
+// beforeEach は import されていないが、vitest 設定の globals: true によりグローバルとして使える。
 describe('writeFindingsFile — a failed write must not be silent', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
+  // 【補足】ディレクトリが来るべき位置に通常ファイル（blocker）を置いて mkdir を失敗させ、
+  // 戻り値が null であること、writeStderrLineSafe に失敗理由と「一覧を埋め込む」旨が出力されたことを確認する。
+  // `as unknown as Mock` は TS の二段キャスト。モック化された関数として mock.calls（呼び出し引数の履歴）を参照するために使う。
   it('reports the failure on stderr and returns null so the caller inlines', () => {
     // The build must not die on an unwritable record dir — and it must not
     // point the round at a file that does not exist either: null is what

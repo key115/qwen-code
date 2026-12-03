@@ -5,6 +5,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 複数の読み込み元から集めたスラッシュコマンドの名前衝突を解決し、
+// すべてのコマンドが一意の名前で呼べるように改名する純粋なロジック（I/O なし）。
+// 主な呼び出し元: CommandService.ts の resolveCommands() / resolveFallbackCommands()（SlashCommandResolver.resolve()）。
+// 結果の衝突一覧（CommandConflict）は CommandService.emitConflictEvents() 経由で
+// SlashCommandConflictHandler.ts が利用者に通知する。
+// 具体例（ローダー順: 組み込み → スキル → プラグイン → ワークフロー）:
+//   - 組み込み /review とスキル review が衝突 → 組み込みが /review を保持し、スキルは接頭辞付き（例: myplugin:review）か元名のまま番号付き
+//   - ワークフロー deploy と動的コマンド deploy が衝突 → workflow.deploy と dynamic.deploy に改名
+//   - 改名先も埋まっていれば末尾に 1, 2, ... を付ける（例: workflow.deploy1）
 import { CommandKind, type SlashCommand } from '../ui/commands/types.js';
 import type { CommandConflict } from './types.js';
 
@@ -12,6 +21,10 @@ import type { CommandConflict } from './types.js';
  * Internal registry to track commands and conflicts during resolution.
  */
 // 名前解決の際にコマンドと競合を記録する内部レジストリ。
+// 【補足】commandMap: 最終名 → コマンド（解決結果そのもの）
+// conflictsMap: 衝突した元の名前 → 衝突記録（改名された側の一覧）
+// firstEncounters: 元の名前 → その名前を最初に名乗ったコマンド（衝突の「原因」として報告するため）
+// `get finalCommands()` はゲッター（プロパティのように registry.finalCommands で呼べるメソッド）。
 class CommandRegistry {
   readonly commandMap = new Map<string, SlashCommand>();
   readonly conflictsMap = new Map<string, CommandConflict>();
@@ -52,6 +65,10 @@ export class SlashCommandResolver {
    */
   // 命名規則に従って競合を解消し、すべてのコマンドに
   // 一意の名前を割り当てる。
+  // 【補足】入力配列の順に 1 件ずつ処理する。初出の名前ならそのまま登録し、既出なら handleConflict() で
+  // 改名後の名前を決める（null が返ったらそのコマンドは登録しない）。登録時は `{ ...cmd, name }` で
+  // 新しいオブジェクトを作るので、入力のコマンドオブジェクト自体は変更されない（イミュータブルな扱い）。
+  // 【注意: 実装との差異】JSDoc の "to ensures" は英語の誤記（to ensure）。
   static resolve(allCommands: SlashCommand[]): {
     finalCommands: SlashCommand[];
     conflicts: CommandConflict[];
@@ -107,6 +124,12 @@ export class SlashCommandResolver {
   // 引数：incoming：処理中の、名前が競合しているコマンド。
   // 引数：registry：名前解決処理の内部状態。
   // 戻り値：`incoming` コマンドに割り当てる最終的な名前。
+  // 【補足】戻り値が null のときは incoming を登録しない（同一プラグインのスキルがコマンドに負けた場合）。
+  // 判定の順序:
+  //   1. 同一プラグイン内のコマンドとスキルの重複 → コマンドを優先（resolveSamePluginCommandSkillConflict）
+  //   2. incoming が組み込み → incoming が名前を取り、既存の所有者を改名
+  //   3. それ以外 → incoming を接頭辞付きに改名し、既存の所有者も（組み込みや提供元付きでなければ）改名
+  // `firstEncounters.get(...)!` の `!` は非 null アサーション（既出と確認済みなので必ず存在する）。
   private static handleConflict(
     incoming: SlashCommand,
     registry: CommandRegistry,
@@ -236,6 +259,8 @@ export class SlashCommandResolver {
    * Generates a unique name using numeric suffixes if needed.
    */
   // 必要に応じて数値の接尾辞を付け、一意の名前を生成する。
+  // 【補足】区切り文字はスキルなら ':'（例: myplugin:review）、それ以外は '.'（例: workflow.deploy）。
+  // PLUGIN 種別も '.' になる点に注意（プラグインコマンドは通常読み込み時点で `plugin:` 付きのため、ここに来るのは例外的）。
   private static getRenamedName(
     name: string,
     prefix: string | undefined,
@@ -292,6 +317,9 @@ export class SlashCommandResolver {
   // 同じプラグインのコマンドとスキルが同名であることはプラグイン内部の構成上の事情で
   // あり、スラッシュコマンドの競合としては表示しない。コマンドファイルを
   // 同名のスキルより優先する。
+  // 【補足】戻り値は 3 状態: string（incoming を元の名前で登録＝既存スキルを上書き）、
+  // null（incoming のスキルを捨てる）、undefined（この規則の対象外。通常の衝突処理へ進む）。
+  // TypeScript では null と undefined が別の値として区別されるので、このような 3 値の戻り値を作れる。
   private static resolveSamePluginCommandSkillConflict(
     name: string,
     incoming: SlashCommand,
@@ -323,6 +351,7 @@ export class SlashCommandResolver {
     return undefined;
   }
 
+  // 【補足】スキル/プラグインコマンドで、名前が既に `プラグイン名:` で始まっているか（提供元付きの名前か）を判定する。
   private static isAlreadySourceQualified(cmd: SlashCommand): boolean {
     switch (cmd.kind) {
       case CommandKind.SKILL:
@@ -339,6 +368,8 @@ export class SlashCommandResolver {
    * Logs a conflict event.
    */
   // 競合が発生したことをログに記録する。
+  // 【注意: 実装との差異】実際にはログ出力はせず、conflictsMap に衝突記録を追加するだけ。
+  // 利用者への通知は CommandService.emitConflictEvents() → SlashCommandConflictHandler が行う。
   private static trackConflict(
     conflictsMap: Map<string, CommandConflict>,
     originalName: string,

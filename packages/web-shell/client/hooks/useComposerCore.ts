@@ -1,3 +1,15 @@
+// 【補足】このファイルの役割: Web Shell のチャット入力欄（コンポーザー）の中核ロジックを
+// まとめた React カスタムフック useComposerCore() と、その周辺ユーティリティを定義する。
+// - エディタ本体は CodeMirror 6（EditorView / EditorState）で構築し、スラッシュコマンド補完、
+//   @ メンション、インラインタグ（ファイル参照などのチップ）、入力履歴、フォローアップ提案
+//   （ゴーストテキスト）、画像・ファイル添付、大きな貼り付けの折りたたみ、下書き保存を扱う。
+// - 主な呼び出し元は packages/web-shell/client/components/ChatEditor.tsx（useComposerCore()）。
+//   EditorHandle / ComposerSubmitMetadata 型は components/managed/* でも参照される。
+// - 関連ファイル: ./composer-draft-session.ts（下書きセッション）、./composer-draft-attachments.ts
+//   （下書き添付）、../utils/composerTag.ts（タグのシリアライズ）、../completions/slashCompletion.ts
+//   （スラッシュ補完）、./useAtMentionMenu.ts（@ メニュー）、../utils/touchCaret.ts（タッチ端末のキャレット）。
+// 【補足】Java との違い: React フックは「関数コンポーネントの描画ごとに呼ばれる関数」で、
+// useState / useRef / useEffect により状態・可変参照・副作用を描画間で保持する。
 import {
   createElement,
   useContext,
@@ -117,6 +129,10 @@ import {
 // Re-exported for existing importers; the definitions moved to
 // utils/composerTag.ts so read-only consumers can reach them without pulling
 // CodeMirror in (#11031).
+//
+// 日本語
+// 既存の import 元のために再エクスポートしている。定義本体は utils/composerTag.ts に移動済みで、
+// 読み取り専用の利用側が CodeMirror を巻き込まずに参照できるようにしている（#11031）。
 export {
   getComposerTagDisplay,
   getComposerTagLabel,
@@ -171,6 +187,9 @@ const TOOLTIP_STYLE_ID = 'web-shell-tooltip-styles';
 
 const EMPTY_ATTACHMENTS: ComposerDraftAttachments = { images: [], files: [] };
 // Acceptance callbacks can outlive the composer instance that submitted them.
+// 送信受理（acceptance）のコールバックは、送信したコンポーザーのインスタンスより長生きすることがある。
+// 【補足】そのため下書きキーごとの「編集回数」をモジュールスコープ（全インスタンス共有）の Map で数え、
+// 送信後に追加編集があったかを判定する（markComposerDraftEdited / ComposerDraftAssignment.editsAtSubmit）。
 const composerDraftEdits = new Map<string, number>();
 
 interface ComposerDraftAssignment {
@@ -392,6 +411,9 @@ const TOOLTIP_STYLES = `
 }
 `;
 
+// 【補足】補完ポップアップ（CodeMirror のツールチップ）用 CSS を、ドキュメントまたは Shadow DOM の
+// ルートに一度だけ <style> として注入する。Web Shell は Shadow DOM 内に埋め込まれる場合があり、
+// ページ全体の CSS が届かないためルートごとに注入する必要がある。
 function ensureTooltipStyles(root: Document | ShadowRoot) {
   if (root.getElementById(TOOLTIP_STYLE_ID)) return;
   const ownerDocument = root instanceof Document ? root : root.ownerDocument;
@@ -415,6 +437,13 @@ function getTooltipStyleRoot(parent: HTMLElement): Document | ShadowRoot {
  * menu. History-recalled slash commands suppress the menu before this runs, so
  * arrow keys can keep walking input history in that path.
  * Returns null when there is nothing to select.
+ *
+ * 日本語
+ * コンポーザーが管理するスラッシュコマンドメニューが開いているとき、次に選択する
+ * インデックスを計算する。履歴から呼び戻したスラッシュコマンドではこの処理の前に
+ * メニューが抑止されるため、その経路では矢印キーで入力履歴をたどり続けられる。
+ * 選択対象が無いときは null を返す。
+ * 【補足】(x % n + n) % n は負数でも 0..n-1 に収める剰余計算で、先頭で「上」を押すと末尾に回り込む。
  */
 function nextSlashSelectionIndex(
   selectedIndex: number,
@@ -450,6 +479,9 @@ function clearCompletionHoverInfo(portal: Element) {
   });
 }
 
+// 【補足】スラッシュコマンド候補にマウスを乗せたとき、コマンド名と説明（detail）を
+// マウス位置の近くに固定配置のツールチップとして表示する。画面右端・下端をはみ出す場合は
+// 反対側に寄せる。非表示は scheduleClearCompletionHoverInfo() が 180ms 遅延で行う。
 function showCompletionHoverInfo(
   anchor: HTMLElement,
   completion: Completion,
@@ -520,6 +552,9 @@ function scheduleClearCompletionHoverInfo(portal: Element) {
   );
 }
 
+// 【補足】CodeMirror の補完項目の addToOptions 用レンダラー（【推測】useComposerCore 内の
+// autocompletion 設定から使われる）。目に見えないアンカー要素を返し、queueMicrotask で
+// DOM 挿入後に親 <li> を探してマウスイベントを一度だけ登録する（data 属性で二重登録防止）。
 function renderCompletionHoverInfo(completion: Completion): HTMLElement | null {
   if (!completion.detail || !hasCommandHoverInfo(completion)) return null;
   const anchor = document.createElement('span');
@@ -541,6 +576,9 @@ function renderCompletionHoverInfo(completion: Completion): HTMLElement | null {
 }
 
 // ---- Tag serialization (shared) ----
+// ---- タグのシリアライズ（共通処理） ----
+// 【補足】タグ（ファイル参照などのチップ）をプロンプト本文の文字列表現に変換する処理群。
+// 上部タグは本文の前に改行区切りで連結し、インラインタグは本文中の位置を置き換える。
 
 export function serializeComposerTag(tag: WebShellComposerTag): string {
   return getComposerTagSerialized(tag);
@@ -577,6 +615,9 @@ export function buildComposerPromptWithInlineTagPlacements(
   );
 }
 
+// 【補足】本文 text 中の [start, end) 範囲を各インラインタグのシリアライズ文字列で置き換える。
+// 範囲外・空範囲は除外し、開始位置順に並べ、前の置換と重なる範囲はスキップする。
+// 例: text="see X now", {start:4,end:5,tag} → "see <tagの文字列> now"
 export function replaceInlineTagPlacements(
   text: string,
   inlineTags: readonly InlineTagPlacement[],
@@ -605,6 +646,10 @@ export function replaceInlineTagPlacements(
 }
 
 // ---- Inline tag CodeMirror extension (shared) ----
+// ---- インラインタグ用の CodeMirror 拡張（共通処理） ----
+// 【補足】本文中のタグは「置換デコレーション（Decoration.replace）」で表現する。ドキュメント上は
+// プレースホルダー文字列の範囲 [from, to) があり、表示上はその範囲がチップ（ComposerTagWidget）に
+// 置き換わる。範囲は StateField（inlineComposerTagField）で管理し、StateEffect で追加・削除する。
 
 interface InlineTagRange {
   from: number;
@@ -616,6 +661,8 @@ interface InlineTagDecorationSpec {
   tag: InlineComposerTag;
 }
 
+// 【補足】公開タグ型に、表示専用の内部プロパティ（アイコン URL・カスタム描画・ツールチップ・クリック
+// ハンドラ）を交差型（&）で足した型。外部に返すときは toPublicComposerTag() でこれらを取り除く。
 type InlineComposerTag = WebShellComposerTag & {
   iconUrl?: string;
   renderContent?: ComposerTagRenderer;
@@ -634,6 +681,9 @@ function toPublicComposerTag(tag: InlineComposerTag): WebShellComposerTag {
   return publicTag;
 }
 
+// 【補足】StateEffect は CodeMirror のトランザクションに載せる「状態変更の指示」。
+// add: タグ範囲を追加 / remove: predicate に一致するタグを削除 / clear: 全タグ削除。
+// inlineComposerTagField の update() がこれらを解釈する。
 export const addInlineTagEffect = StateEffect.define<InlineTagRange>({
   map: (value) => value,
 });
@@ -642,6 +692,8 @@ export const removeInlineTagEffect = StateEffect.define<{
 }>();
 export const clearInlineTagsEffect = StateEffect.define<void>();
 
+// 【補足】タグ削除の変更を適用した後に残る本文が空白だけなら、ドキュメント全体を空にする変更へ
+// 差し替える（余分な空白・改行が残らないようにするため）。
 function normalizeInlineTagRemovalChanges(
   view: EditorView,
   changes: Array<{ from: number; to: number; insert: string }>,
@@ -660,6 +712,12 @@ let nextComposerTagTooltipId = 0;
 // Root.unmount() flushes pending sync work across ALL roots (#12826). Callers
 // pass the roots they captured before nulling the widget fields, so a fresh
 // root created by a later re-render is never unmounted here.
+//
+// 日本語
+// Root.unmount() は全ルートにまたがって保留中の同期処理をフラッシュしてしまう（#12826）。
+// 呼び出し側はウィジェットのフィールドを null にする前に取得したルートを渡すので、
+// 後の再描画で作られた新しいルートがここでアンマウントされることはない。
+// 【補足】queueMicrotask で現在の処理（CodeMirror の更新サイクル等）が終わってからアンマウントする。
 function deferComposerTagRootUnmount(
   contentRoot: Root | null,
   tooltipRoot: Root | null,
@@ -670,6 +728,11 @@ function deferComposerTagRootUnmount(
   });
 }
 
+// 【補足】インラインタグを「チップ」として描画する CodeMirror ウィジェット。
+// - eq(): 同一内容なら DOM を再生成せず再利用させる（CodeMirror が差分更新時に呼ぶ）。
+// - toDOM(): チップ要素を組み立てる。カスタム描画（renderContent）やツールチップは
+//   React の createRoot で個別にマウントし、destroy() で遅延アンマウントする。
+// - removable でなければ × ボタンを付けない。onClick があればキーボード操作可能なボタンにする。
 class ComposerTagWidget extends WidgetType {
   private contentRoot: Root | null = null;
   private tooltipRoot: Root | null = null;
@@ -831,6 +894,8 @@ class ComposerTagWidget extends WidgetType {
     // The trailing box owns the chip's right edge: the remove button when the
     // tag has one, otherwise the last piece of text, which would sit flush
     // against the border without an inset of its own (issue #11997).
+    // 末尾の要素がチップの右端を担う。タグに削除ボタンがあればそのボタン、無ければ最後のテキスト片で、
+    // テキストは自前の余白が無いと枠線にくっついてしまう（issue #11997）。
     const rightInset = this.tag.removable === false ? '7px' : '0';
 
     if (tagLabel) {
@@ -945,6 +1010,8 @@ class ComposerTagWidget extends WidgetType {
     if (!contentRoot && !tooltipRoot) return;
     // WidgetType.destroy() runs inside CodeMirror's update cycle, so the
     // unmount has to leave that cycle before React flushes sync work.
+    // WidgetType.destroy() は CodeMirror の更新サイクル内で実行されるため、React が同期処理を
+    // フラッシュする前に、アンマウントはそのサイクルの外へ出す必要がある。
     deferComposerTagRootUnmount(contentRoot, tooltipRoot);
   }
 
@@ -962,6 +1029,10 @@ function createInlineTagDecoration(range: InlineTagRange) {
   return Decoration.replace(spec).range(range.from, range.to);
 }
 
+// 【補足】インラインタグのデコレーション集合を保持する StateField。
+// update(): 文書変更に合わせて位置を map（追従）し、各 effect を適用する。
+// provide: デコレーションとして表示させ、atomicRanges でカーソルがチップ内部に入らず
+// 1 文字のように扱われる（Backspace で丸ごと消える）ようにする。
 const inlineComposerTagField = StateField.define<DecorationSet>({
   create() {
     return Decoration.none;
@@ -1032,6 +1103,9 @@ function getInlineComposerTagPlacements(
 }
 
 // ---- EditorHandle type (shared) ----
+// ---- EditorHandle 型（共通） ----
+// 【補足】親コンポーネント（ChatEditor など）が ref 経由でエディタを操作するための命令的 API。
+// 公開 API の WebShellComposerApi に、本文クリア・フォーカス・添付復元などを追加している。
 
 export interface EditorHandle extends WebShellComposerApi {
   clearText(): void;
@@ -1048,11 +1122,18 @@ export interface EditorHandle extends WebShellComposerApi {
 }
 
 // ---- Compartments (shared) ----
+// ---- コンパートメント（共通） ----
+// 【補足】Compartment は CodeMirror の拡張の一部を後から差し替えるための入れ物。
+// 編集可否・プレースホルダー・フォローアップのゴーストテキストを、エディタを作り直さずに
+// reconfigure で切り替えるために使う。
 
 export const editableCompartment = new Compartment();
 export const placeholderCompartment = new Compartment();
 export const followupGhostCompartment = new Compartment();
 
+// 【補足】フォローアップ提案（次に送りそうな文の候補）を、現在の入力の続きとして使えるか判定する。
+// 入力が空なら提案全体、入力が提案の先頭一致なら提案全体、それ以外は null。
+// getFollowupRemainder() は入力済み部分を除いた残り（ゴースト表示する部分）を返す。
 export function getFollowupCompletion(
   text: string,
   suggestion: string | null | undefined,
@@ -1079,6 +1160,13 @@ function getFollowupRemainder(
  * preferred grapheme column across a vertical run and clamping it to shorter
  * lines; leaving the first/last line clamps to the document start/end, matching
  * native textarea behavior.
+ *
+ * 日本語
+ * タッチ端末の編集行にある方向キー用の、行を意識したキャレット移動先を計算する。
+ * Right は書記素（grapheme）1 つ分進む（サロゲートペアの途中には止まらない）。Up/Down は
+ * 与えられた表示行（計測済みなら折り返し行も含む）の間を移動し、縦移動が続く間は希望する
+ * 書記素列（preferred column）を保ち、短い行ではその長さに丸める。先頭行より上・最終行より下へ
+ * 出ようとすると文書の先頭・末尾に移動し、ネイティブの textarea と同じ挙動になる。
  */
 export function computeCaretTarget(
   text: string,
@@ -1104,6 +1192,12 @@ export function computeCaretTarget(
   return offsetAtGraphemeColumn(text, targetStart, targetEnd, column);
 }
 
+// 【補足】入力注釈（DaemonInputAnnotation: 本文中の範囲に付いたメタ情報）を、本文が
+// previousText → nextText に変わった後の位置へ写し替える。
+// 1. 新本文が「何か + 改行 + 旧本文」なら、前に挿入された分だけ全体をずらす。
+// 2. それ以外は共通の先頭・末尾を求めて変更区間 [from, previousTo) を特定し、
+//    変更区間より後ろの注釈はずらし、変更区間と重なる注釈は捨てる。
+// 3. 写し替え後の範囲の文字列が注釈の text と一致しなければ捨てる（安全側に倒す）。
 export function mapRestoredInputAnnotationsAfterTextChange(
   annotations: readonly DaemonInputAnnotation[],
   previousText: string,
@@ -1153,6 +1247,10 @@ export function mapRestoredInputAnnotationsAfterTextChange(
   });
 }
 
+// 【補足】フォローアップ提案の残り部分を、カーソル位置の後ろに薄い文字（ゴーストテキスト）で
+// 表示するウィジェット。ignoreEvent() が true なのでクリック等はエディタ側に渡らない。
+// createFollowupGhostExtension() は、カーソルが末尾にあり選択が空のときだけ表示する
+// ViewPlugin を作る。followupGhostCompartment に入れて提案が変わるたびに差し替える。
 class FollowupGhostWidget extends WidgetType {
   constructor(private readonly text: string) {
     super();
@@ -1216,9 +1314,17 @@ function createFollowupGhostExtension(suggestion: string | null) {
 }
 
 // ---- Hook options ----
+// ---- フックのオプション ----
 
+// 【補足】送信が受理されたときに呼ぶ確定コールバック（下書きのクリアなどを行う）。
+// onSubmit の第 4 引数として渡され、送信側が実際に受理したタイミングで呼び出す。
 export type ComposerSubmitCommit = () => void;
 
+// 【補足】送信時に onSubmit へ渡す補助情報。
+// - retainDraftDuringSessionCreation: 新規セッション作成中も下書きを保持し、割り当てられた
+//   セッション ID に下書きを移行するためのラッパー。
+// - isCurrentDraft: 送信後に下書きが編集されていないか（＝まだ同じ下書きか）を確認する関数。
+// - inputAnnotations: 本文に付いた入力注釈。
 export interface ComposerSubmitMetadata {
   retainDraftDuringSessionCreation?: (
     operation: (
@@ -1229,6 +1335,8 @@ export interface ComposerSubmitMetadata {
   inputAnnotations?: DaemonInputAnnotation[];
 }
 
+// 【補足】useComposerCore() の引数。ChatEditor.tsx が props から組み立てて渡す。
+// onSubmit が false を返すと送信は拒否された扱いになり、入力は保持される【推測】。
 export interface UseComposerCoreOptions {
   onSubmit: (
     text: string,
@@ -1244,6 +1352,12 @@ export interface UseComposerCoreOptions {
    * it is absent. While it runs, further user submits are ignored and
    * `submitPreparing` is true; a session switch, unmount, or a rejecting
    * finalizer cancels the submit.
+   *
+   * 日本語
+   * ユーザー操作による送信（送信ボタンまたは Enter）が下書きを読み取る前に await される。
+   * ホストは保留中の入力を先に確定できる（例: 音声入力を止めて最終的な書き起こしを挿入する）。
+   * 指定が無ければ送信は同期のまま。実行中は追加のユーザー送信を無視し、`submitPreparing` が true になる。
+   * セッション切り替え、アンマウント、または finalizer の reject で送信は取り消される。
    */
   prepareSubmit?: () => Promise<void>;
   onInputTextChange?: (text: string) => void;
@@ -1251,19 +1365,24 @@ export interface UseComposerCoreOptions {
   cycleModeOnTab?: boolean;
   onToggleShortcuts?: () => void;
   disabled?: boolean;
-  /** Keep the editor editable while rejecting every submit path. */
+  /** Keep the editor editable while rejecting every submit path. （エディタは編集可能なまま、すべての送信経路を拒否する） */
   submitDisabled?: boolean;
   /**
    * Whether the composer may react to FILE drags at all (drag highlight and
    * drop ingestion on the inline image/text lane). `false` leaves paste
    * working but makes attachment drag-and-drop inert. Defaults to `true`.
+   *
+   * 日本語
+   * コンポーザーがファイルのドラッグに反応するかどうか（ドラッグ中のハイライトと、インラインの
+   * 画像・テキスト経路でのドロップ取り込み）。`false` だと貼り付けは動くが、添付のドラッグ＆ドロップは
+   * 無効になる。既定値は `true`。
    */
   fileDragEnabled?: boolean;
   placeholderText?: string;
   commands: CommandInfo[];
   skills?: SkillInfo[];
   allowEmptySlashMenu?: boolean;
-  /** Completes arguments the static subcommand trees cannot (`/send`). */
+  /** Completes arguments the static subcommand trees cannot (`/send`). （静的なサブコマンド木では補完できない引数を補完する。例: `/send`） */
   slashArgumentCompleter?: SlashArgumentCompleter;
   slashCommandCategoryOrder?: CommandDisplayCategoryOrder;
   autoSubmitSlashCommands?: boolean;
@@ -1303,18 +1422,30 @@ export interface UseComposerCoreOptions {
    * removed mention query when the picker closes without an upload. The
    * composer opens a file picker and uploads into that directory. When
    * absent, the upload item is hidden.
+   *
+   * 日本語
+   * @ パネルの「Upload file」項目が選ばれたときに呼ばれる。引数は現在閲覧中のディレクトリと、
+   * アップロードせずにピッカーが閉じられた場合に、取り除いたメンションのクエリを入力欄へ戻すコールバック。
+   * コンポーザーはファイルピッカーを開き、そのディレクトリへアップロードする。未指定ならこの項目は非表示。
    */
   onFileUploadRequest?: (targetDir: string, restoreQuery?: () => void) => void;
   /**
    * True while a workspace file upload is pending or in flight. Gates
    * submit exactly like the image lane's pending batches, so a prompt cannot
    * go out before the upload's `@file` reference has been inserted.
+   *
+   * 日本語
+   * ワークスペースへのファイルアップロードが保留中または実行中の間 true。画像経路の保留バッチと
+   * 同じように送信を止めるので、アップロードの `@file` 参照が挿入される前にプロンプトが送られることはない。
    */
   workspaceUploadBusy?: boolean;
-  /** CodeMirror theme extension for the editor view. Each variant provides its own. */
+  /** CodeMirror theme extension for the editor view. Each variant provides its own. （エディタビュー用の CodeMirror テーマ拡張。各バリアントが独自に渡す） */
   editorTheme: Parameters<typeof EditorView.theme>[0];
 }
 
+// 【補足】下書きの localStorage キー接頭辞。セッション確定済みならセッション ID 単位、
+// まだセッションが無い（新規タスク作成前）ならワークスペースのディレクトリ単位で保存する。
+// 保存は入力から 2 秒遅延（デバウンス）し、64KiB 超の本文ではカスタム参照の解析を後回しにする。
 const SESSION_DRAFT_STORAGE_PREFIX = 'qwen-web-shell-session-draft:';
 const PENDING_TASK_DRAFT_STORAGE_PREFIX = 'qwen-web-shell-pending-task-draft:';
 const COMPOSER_DRAFT_SAVE_DELAY_MS = 2000;
@@ -1350,8 +1481,12 @@ export interface PendingComposerDraftReferences {
   changes?: ChangeDesc;
 }
 
+// 【補足】タグ参照付き下書きを localStorage に保存するときの接頭辞（NUL 文字 + バージョン 1）。
+// この接頭辞があれば続きを JSON として読み、無ければ素のテキスト下書きとして扱う。
 const REFERENCE_DRAFT_PREFIX = '\0qwen-file-draft:1:';
 
+// 【補足】下書き中のインラインタグのうち、範囲が正しく、本文のその範囲がタグのシリアライズ文字列と
+// 一致するものだけを残す。allowFiles / allowCustom で file タグとカスタムタグの採否を切り替える。
 function validDraftReferences(
   draft: ComposerReferenceDraft,
   allowFiles = true,
@@ -1372,6 +1507,8 @@ function canRestoreCustomDraftReferences(
 ): boolean {
   const ranges = draft.customInlineRanges;
   // CodeMirror normalizes CR line endings before applying decorations.
+  // CodeMirror はデコレーションを適用する前に CR の改行を正規化する。
+  // 【補足】そのため \r を含む本文では保存時の位置がずれるので、カスタム参照を復元しない。
   return (
     draft.text.length > 0 &&
     (ranges === undefined || (Array.isArray(ranges) && ranges.length > 0)) &&
@@ -1379,6 +1516,9 @@ function canRestoreCustomDraftReferences(
   );
 }
 
+// 【補足】下書き本文をホスト提供のパーサー（parseUserMessageContent）で解析し、file 以外の
+// カスタムタグの位置を再構成する。保存済みの範囲（customInlineRanges）があればそれと一致する
+// ものだけ採用し、file 参照と重なるものは除外する。
 function getCustomDraftReferences(
   draft: StoredComposerReferenceDraft,
   parser: UserMessageContentParser,
@@ -1416,6 +1556,9 @@ function getCustomDraftReferences(
   return inlineTags;
 }
 
+// 【補足】保留中の下書き参照の範囲を、その後のエディタ変更（ChangeDesc）に合わせて写し替える。
+// ジェネリクス <T extends ...> は Java の境界付き型パラメータと同様。写し替え後の文字列が
+// 元と一致しない（参照部分が編集された）場合は空配列を返して破棄する。
 function mapPendingDraftRange<T extends DraftReferenceRange>(
   range: T,
   pending: PendingComposerDraftReferences,
@@ -1440,6 +1583,8 @@ function mapPendingDraftRange<T extends DraftReferenceRange>(
     : [];
 }
 
+// 【補足】インラインの file 参照を本文から取り除き、上部タグ（tags）へ移す（id で重複排除）。
+// インライン配置を扱えない表示モードで下書きを読み込むときに使う（moveInlineToTop）。
 function hoistInlineDraftReferences(
   draft: ComposerReferenceDraft,
 ): ComposerReferenceDraft {
@@ -1464,6 +1609,11 @@ function hoistInlineDraftReferences(
   };
 }
 
+// 【補足】下書きの読み込み。優先順位は
+// 1. 同じキーの共有下書きセッション（composer-draft-session.ts、メモリ上）
+// 2. localStorage（接頭辞付きなら JSON を検証して復元、file 以外のインラインタグは捨てる）
+// 3. 素のテキスト
+// localStorage が使えない環境（プライベートブラウズ等）での例外は null として扱う。
 function loadComposerDraftData(
   storageKey: string | undefined,
   moveInlineToTop = false,
@@ -1533,9 +1683,12 @@ function saveComposerDraft(
     }
   } catch {
     // Ignore storage failures in private browsing or restricted contexts.
+    // プライベートブラウズや制限された環境でのストレージ失敗は無視する。
   }
 }
 
+// 【補足】送信時点の編集回数を記録し、「その後に下書きが編集されておらず、保留中の添付バッチも
+// 無いか」を返す関数（ガード）を返す。クロージャで edits を捕捉している点に注意。
 export function captureComposerDraftGuard(storageKey: string | undefined) {
   const edits = storageKey ? composerDraftEdits.get(storageKey) : undefined;
   return () =>
@@ -1543,6 +1696,8 @@ export function captureComposerDraftGuard(storageKey: string | undefined) {
     !findComposerDraftSession(storageKey)?.pendingBatches;
 }
 
+// 【補足】保存済み下書きが text と一致する場合だけ、下書き本文・添付・共有セッション内容を消す。
+// 送信後にユーザーが新たに入力した下書きを誤って消さないための条件付きクリア。
 export function clearComposerDraftIfMatches(
   storageKey: string | undefined,
   text: string,

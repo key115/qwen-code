@@ -12,7 +12,15 @@ import {
 import { diagnosticStats } from './managed-diagnostics.test-fixtures';
 import { managedDiagnosticStatsToUsageSnapshot } from './managed-usage-stats';
 
+// 【補足】このファイルの役割: managed-usage-stats.ts の managedDiagnosticStatsToUsageSnapshot のテスト。
+// Managed セッションの診断統計（フィクスチャ diagnosticStats: managed-diagnostics.test-fixtures.ts）を
+// 共通スナップショット形式へ変換し、それを実際の集計関数 summarizeSessionUsage / outputSpeed
+// （artifacts/tokenUsageTotals.ts）に通して、入力欄の使用量表示に出る数値まで確認している。
+
 describe('managedDiagnosticStatsToUsageSnapshot', () => {
+  // 【補足】availability が 'available' と 'partial' のどちらでも合計値（total 110 / prompt 100 /
+  // cached 20 / output 10 / requests 1）が正しく射影され、promptCount は 0（Managed はユーザーターン数を
+  // 持たない）、出力速度は「出力トークン数 / 生成時間(ms) × 1000」で計算されることを検証する。
   it('projects available and partial ManagedDiagnosticStats totals onto the shared usage snapshot', () => {
     for (const availability of ['available', 'partial'] as const) {
       const snapshot = managedDiagnosticStatsToUsageSnapshot({
@@ -37,6 +45,8 @@ describe('managedDiagnosticStatsToUsageSnapshot', () => {
     }
   });
 
+  // 【補足】モデル別内訳が空・省略（modelBreakdownOmitted）でも、statistics.totals から合計を読むので
+  // 合計 110 が維持されることを検証する。内訳を足し合わせる実装だと 0 になってしまう。
   it('reads statistics.totals even when per-model breakdown is omitted or overflowed', () => {
     const snapshot = managedDiagnosticStatsToUsageSnapshot({
       ...diagnosticStats,
@@ -49,6 +59,9 @@ describe('managedDiagnosticStatsToUsageSnapshot', () => {
     expect(summarizeSessionUsage(snapshot).total).toBe(110);
   });
 
+  // 【補足】cached トークン数が 50 とあっても、usageKnown.cached が 0（どのリクエストも cached を報告して
+  // いない）なら値を信用せず cached=0・cacheHitUnknown=true にすることを検証する。
+  // 不明な値を「キャッシュヒット率」として誤表示しないための fail closed 動作。
   it('marks cacheHitUnknown and zeroes cached when no request reported cached usage', () => {
     const base = diagnosticStats.statistics!;
     const snapshot = managedDiagnosticStatsToUsageSnapshot({
@@ -68,6 +81,9 @@ describe('managedDiagnosticStatsToUsageSnapshot', () => {
     expect(totals.total).toBe(110);
   });
 
+  // 【補足】統計が使えない 5 パターン（非対応・未記録・statistics が null・リクエスト 0 件・
+  // 既知のトークン数なし）では、セッション ID だけを持つ空のスナップショット（models が空、合計 0）を
+  // 返すこと（fail closed）を検証する。`$label` はテスト名にケースの label を埋め込む vitest の書式。
   it.each([
     {
       label: 'unsupported availability',

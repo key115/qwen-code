@@ -1,3 +1,11 @@
+// 【補足】このファイルの役割: サブエージェント（Live のエージェントがバックグラウンドで起動した子タスク）の
+// 状況を表示する小窓の UI（SubagentsView）。src/renderer/subagents-main.ts が生成し、メイン
+// （src/main/subagents-windows.ts）から届く SubagentsWindowState を update() で描画する。表示モードは 3 段階:
+// - 'summary': オーブ横に出る小さなピーク表示（実行中・完了件数、要対応マーク）。クリックで展開
+// - 'list': 一覧（ページング付き）。各行から詳細表示や停止ができ、割り当て先不明の権限要求も表示
+// - 'detail': 1 タスクの詳細（依頼内容・アクティビティ履歴・出力・権限要求への許可/拒否ボタン）
+// 停止・権限応答・ページ切替は api.control()（'live:subagents:control'）でデーモンへ転送される。
+// 素の DOM 操作で、行要素は Map でキー管理して差分更新する（全再生成しないのでスクロール位置やフォーカスが保たれる）。
 import {
   displayLiveMessage,
   liveMessage,
@@ -19,6 +27,10 @@ import type {
 import { localizeUi, uiLabel, uiText } from './ui-text.ts';
 import { applyTheme } from './theme.ts';
 
+// 【補足】状態・イベント種別・通知状態 → 表示文言のメッセージキーの対応表。
+// `as const satisfies Record<SubagentStatus, LiveMessageKey>` は、値をリテラル型のまま保ちつつ
+// 「全ステータスのキーが揃っていて、値が有効なメッセージキーであること」をコンパイル時に検査する書き方
+// （satisfies は型を変えずに適合性だけ確認する TS 4.9+ の演算子。Java には直接の対応物がない）。
 const STATUS_KEYS = {
   queued: 'subagents.queued',
   starting: 'subagents.starting',
@@ -50,6 +62,8 @@ const NOTIFICATION_KEYS = {
   LiveMessageKey
 >;
 
+// 【補足】タグ名から正しい要素型を推論して生成するヘルパー（element('button', ...) の戻り値は HTMLButtonElement）。
+// HTMLElementTagNameMap は DOM 型定義にある「タグ名 → 要素型」の対応表で、ジェネリクス K でそれを引いている。
 function element<K extends keyof HTMLElementTagNameMap>(
   tag: K,
   className: string,
@@ -82,10 +96,12 @@ function botIcon(): SVGSVGElement {
   return svg;
 }
 
+// 【補足】スクロールが末尾付近（8px 以内）か。末尾にいるときだけ新着で自動スクロール（追従）させるために使う。
 function atBottom(node: HTMLElement): boolean {
   return node.scrollHeight - node.clientHeight - node.scrollTop <= 8;
 }
 
+// 【補足】エポックミリ秒を「月 日 時:分」形式に整形する。不正な値なら '—'。
 function time(language: LiveLanguage, at: number): string {
   const date = new Date(at);
   return Number.isNaN(date.getTime())
@@ -98,6 +114,7 @@ function time(language: LiveLanguage, at: number): string {
       });
 }
 
+// 【補足】一覧の 1 行分の DOM 要素一式（タスク ID をキーに rows Map で保持し、再描画時に再利用する）。
 type TaskRow = {
   element: HTMLLIElement;
   button: HTMLButtonElement;
@@ -107,6 +124,14 @@ type TaskRow = {
   stop: HTMLButtonElement;
 };
 
+// 【補足】主なフィールド:
+// - summary: 'summary' モードのピーク表示ボタン。panel: 'list' / 'detail' モードのパネル
+// - rows / permissionRows / eventRows: 一覧行・権限要求行・アクティビティ行の DOM キャッシュ（差分更新用）
+// - detailId: 現在詳細表示中のタスク ID（タスクが変わったらスクロールを先頭に戻す判定に使う）
+// - hovered / focused / keyboardMode: ホバー・フォーカス状態。メインへ伝えて窓の自動クローズを抑止する
+// - pending / actionGeneration: 操作実行中フラグと世代番号（古い操作結果を反映しない）
+// - errorMessage / feedbackKey / feedbackTaskId: エラー表示と操作結果フィードバック（停止中→停止済み等）
+// - previousOffsets: ページング用。「次へ」で進んだ offset → 直前の offset の対応を覚えて「前へ」で正確に戻る
 export class SubagentsView {
   private readonly summary = element('button', 'subagents-summary');
   private readonly panel = element('section', 'subagents-panel');
@@ -177,6 +202,7 @@ export class SubagentsView {
   private feedbackKey?: LiveMessageKey;
   private feedbackTaskId?: string;
   private readonly previousOffsets = new Map<number, number>();
+  // 【補足】Tab でキーボードモードに入り、Esc で窓を閉じる。ポインター操作や窓のフォーカス喪失でモード解除。
   private readonly keydown = (event: KeyboardEvent) => {
     if (event.key === 'Tab') {
       this.keyboardMode = true;
@@ -200,6 +226,8 @@ export class SubagentsView {
     private readonly app: HTMLElement,
     private readonly api: SubagentsWindowApi,
   ) {
+    // 【補足】コンストラクタでは全モード分の DOM を一度に組み立て、表示切替は update() の hidden 制御で行う。
+    // 件数表示は data-count 属性で印を付けておき、update() でまとめて値を書き込む。
     app.classList.add('subagents-app');
     this.summary.type = this.close.type = 'button';
     const summaryTitle = uiText(element('strong', ''), 'subagents.title');
@@ -316,6 +344,8 @@ export class SubagentsView {
     );
     this.summary.hidden = this.panel.hidden = true;
     app.append(this.summary, this.panel);
+    // 【補足】窓へのホバーやフォーカスの出入りを追跡し、syncHover() でメインへ伝える
+    // （ホバー中・キーボード操作中は窓を閉じないようにするため）。
     app.addEventListener('pointerenter', () => {
       this.hovered = true;
       this.syncHover();
@@ -339,6 +369,13 @@ export class SubagentsView {
     app.ownerDocument.defaultView?.addEventListener('blur', this.blur);
   }
 
+  // 【補足】メインから届いた状態を描画する。主な処理:
+  // 1. instanceId（デーモン/接続のインスタンス）が変わったら、操作状態と行キャッシュをすべて破棄する
+  // 2. 選択タスクやモードが変わったらフィードバック・エラーを消す。'summary' に戻ったらページ履歴を消す
+  // 3. offset が増えた（次ページへ進んだ）なら、戻り先として直前の offset を記録する
+  // 4. 停止操作のフィードバック（停止中）を、タスクの最新ステータスに応じて「停止済み」「既に終了」等に更新する
+  // 5. 言語・モード別の表示切替、件数（要対応には割り当て先不明の権限要求数も加算）、ページング、一覧/詳細の描画
+  // 6. summary → list へ展開した直後で summary にフォーカスがあった場合は、閉じるボタンへフォーカスを移す
   update(state: SubagentsWindowState): void {
     if (this.disposed) return;
     applyTheme(this.app.ownerDocument, state.resolvedTheme);
@@ -416,6 +453,7 @@ export class SubagentsView {
         (key === 'needsAttention'
           ? (state.snapshot?.pendingUnassignedPermissions ?? 0)
           : 0);
+      // 【補足】ピーク表示（compact）は幅が狭いので 1000 以上を '999+' に丸め、正確な値はツールチップに出す。
       const compact = this.summaryCounts.contains(node);
       text(node, compact && value >= 1_000 ? '999+' : String(value));
       node.title = compact
@@ -525,6 +563,7 @@ export class SubagentsView {
       this.close.focus();
   }
 
+  // 【補足】初期状態の取得に失敗したとき（subagents-main.ts から）に、未接続の一覧表示＋読み込み失敗エラーを出す。
   showLoadFailure(): void {
     if (this.disposed) return;
     this.update({ language: 'en', connected: false, mode: 'list' });
@@ -546,6 +585,8 @@ export class SubagentsView {
     this.app.ownerDocument.defaultView?.removeEventListener('blur', this.blur);
   }
 
+  // 【補足】一覧の差分描画: 現ページに無くなったタスクの行を削除し、新規タスクは行を作って追加、既存行は内容だけ更新する。
+  // 割り当て先不明（どのタスクにも紐づかない）権限要求がある場合は、専用の行を一覧の先頭に置く。
   private renderList(state: SubagentsWindowState): void {
     const tasks = (state.page?.snapshot ?? state.snapshot)?.tasks ?? [];
     const ids = new Set(tasks.map((task) => task.id));
@@ -606,6 +647,9 @@ export class SubagentsView {
     } else this.unassigned.remove();
   }
 
+  // 【補足】詳細表示。選択タスクはページの selected（詳細データ付き）を優先し、無ければ一覧のスナップショットから探す。
+  // スクロール制御: 表示タスクが変わったら先頭へ。同じタスクの更新なら、末尾を見ていた領域（本文・イベント・出力）
+  // だけ末尾へ追従させる（ユーザーが過去部分を読んでいる最中に勝手にスクロールしない）。
   private renderDetail(state: SubagentsWindowState): void {
     const selected = state.page?.selected;
     const task =
@@ -689,6 +733,9 @@ export class SubagentsView {
     if (followOutput) this.output.scrollTop = this.output.scrollHeight;
   }
 
+  // 【補足】停止ボタンの表示。操作機能が使えない、または停止不可（かつ停止中でもない）タスクでは隠す。
+  // onclick への代入（addEventListener ではなく）にしているのは、再描画のたびにハンドラーを上書きして
+  // 最新の task / state を捕捉させ、リスナーが重複登録されないようにするため。
   private renderStop(
     button: HTMLButtonElement,
     task: SubagentTask,
@@ -713,6 +760,10 @@ export class SubagentsView {
       this.control({ action: 'stop', taskId: task.id }, state.instanceId);
   }
 
+  // 【補足】権限要求（サブエージェントがツール実行などの許可を求めているもの）の描画。requestHandle をキーに行を管理し、
+  // 選択肢（許可/拒否 × 1 回のみ/常に）ごとにボタンを作る。押すと control({action:'permission', ...}) で応答を送る。
+  // 選択肢が無い、またはタイトルが切り詰められている（内容を全部確認できない）要求は、ボタンの代わりに説明文を出す。
+  // 表示しきれなかった件数（omitted）があれば「ほか N 件」を表示する。
   private renderPermissions(
     container: HTMLElement,
     permissions: SubagentPermission[],
@@ -827,6 +878,9 @@ export class SubagentsView {
     );
   }
 
+  // 【補足】ページ移動（-1: 前へ、1: 次へ、0: 再試行＝同じページを再取得）。前へは記録済みの直前 offset を使い、
+  // 記録が無ければ 32 件戻る（【推測】packages/qwen-live/src/subagents/types.ts の MAX_SUBAGENT_TASKS = 32、
+  // つまり 1 ページの最大件数に合わせた値）。要求は control({action:'list', offset}) で送る。
   private changePage(direction: -1 | 0 | 1): void {
     const page = this.state?.page;
     const offset =
@@ -839,6 +893,9 @@ export class SubagentsView {
     this.control({ action: 'list', offset }, this.state?.instanceId);
   }
 
+  // 【補足】デーモンへの制御要求の送信。結果がエラーならエラーコードに対応する文言を、outcome（停止中など）なら
+  // フィードバックを表示する。待っている間に破棄・別操作・インスタンス変更があれば結果は捨てる。
+  // `subagents.error.${result.code}` はテンプレートリテラル型として LiveMessageKey に適合する必要がある。
   private control(request: SubagentsControlRequest, instanceId?: string): void {
     if (!instanceId || !this.state?.controlsAvailable) return;
     void this.run(async () => {
@@ -859,6 +916,7 @@ export class SubagentsView {
     });
   }
 
+  // 【補足】監視型タスクのトリガー回数・未送信通知数・通知状態・残り時間を「 · 」区切りで 1 行に表示する。
   private renderNotifications(
     task: SubagentTask,
     language: LiveLanguage,
@@ -886,6 +944,8 @@ export class SubagentsView {
     this.notifications.hidden = parts.length === 0;
   }
 
+  // 【補足】アクティビティ履歴の差分描画。イベントに ID が無いため、内容の JSON 文字列をキーにし、
+  // 同一内容のイベントが複数あれば末尾に ':' を足して一意化する。既存行は再利用し、消えたイベントの行は削除する。
   private renderEvents(
     events: SubagentActivity[],
     language: LiveLanguage,
@@ -921,6 +981,7 @@ export class SubagentsView {
     }
   }
 
+  // 【補足】ホバー状態とキーボード保持状態をメイン（'live:subagents:hover' / 'live:subagents:keyboard'）へ送る。
   private syncHover(): void {
     if (!this.disposed) {
       this.api.setHover(this.hovered);
@@ -928,6 +989,7 @@ export class SubagentsView {
     }
   }
 
+  // 【補足】窓を閉じる（Esc・閉じるボタン）。進行中の操作を無効化し、ホバー解除を伝えてから close を送る。
   private dismiss(): void {
     this.actionGeneration++;
     this.pending = false;
@@ -938,6 +1000,8 @@ export class SubagentsView {
     this.api.close();
   }
 
+  // 【補足】UI 操作の共通ラッパー。多重実行を防ぎ（pending）、世代番号で古い結果を捨て、例外はエラー表示にする。
+  // requiresConnection=false は「戻る」のように未接続でも許可したい操作用。
   private async run(
     action: () => Promise<void>,
     requiresConnection = true,
@@ -976,6 +1040,7 @@ export class SubagentsView {
     }
   }
 
+  // 【補足】エラー表示。操作エラーを優先し、無ければページ取得エラーを表示する。ピーク表示ではエラー中は件数の代わりにエラーを出す。
   private renderError(): void {
     const error =
       this.errorMessage ||

@@ -1,5 +1,15 @@
 // @vitest-environment jsdom
 
+// 【補足】このファイルの役割: Managed（ホスト型エージェント）モードのセッション画面
+// ManagedSessionsPage.tsx のページ単位の結合テスト。App.tsx / ManagedAgentWebShell.tsx から
+// 描画されるページを jsdom 上にマウントし、ManagedAgentProvider（バックエンド API クライアント）を
+// vi.fn() でモックして、セッション一覧・トランスクリプト（transcript）復元・SSE イベント購読・
+// プロンプト送信・キャンセル・承認（approval）・質問・タスク・コンテキスト圧縮・ターミナル等の
+// UI 振る舞いと API 呼び出しの対応を検証する。
+// 【補足】MessageList / ChatEditor / xterm は重いため軽量なモックに差し替え、ページが渡す props
+// （messages など）を mocks 経由で観測する。各テストは beforeEach で作った provider を基準に、
+// mocks.client の各メソッドの戻り値をテストごとに上書きしてシナリオを組み立てる。
+
 import { act, useContext, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -37,6 +47,10 @@ import {
   type ToolDetailsLoader,
 } from '../messages/tools/ToolDetailsContext';
 
+// 【補足】vi.hoisted() は vi.mock() のファクトリより先に評価される（vi.mock はファイル先頭へ巻き上げ
+// られるため）。モック関数や観測用の変数をここで作り、モックファクトリとテスト本体の両方から参照する。
+// client は ManagedAgentProvider の各 API（一覧・取得・トランスクリプト・イベント購読・作成・送信・
+// キャンセル・キャンセル状態照会）を表すモック。
 const mocks = vi.hoisted(() => ({
   useWorkspace: vi.fn(),
   restoreEditorDraft: vi.fn<() => string>(),
@@ -67,10 +81,17 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@qwen-code/web-shell/daemon-react-sdk', () => ({
   useWorkspace: mocks.useWorkspace,
   // The shared approval card asks whether a tool is an agent launch.
+  // 共有の承認カード（approval card）が、ツールがエージェント起動かどうかを問い合わせるためのもの。
   isAgentTool: () => false,
 }));
 // The terminal surface renders xterm, which jsdom cannot host; mock it so the
 // panel can mount in the page-level terminal tests.
+//
+// 日本語
+// ターミナル表示は xterm を描画するが jsdom では動かせない。ページ単位のターミナルテストで
+// パネルをマウントできるよう、xterm をモックする。
+// 【補足】write はコールバックを即時呼び出し、parser.registerCsiHandler は dispose 可能な
+// オブジェクトを返すだけの最小実装。
 const terminalMock = {
   cols: 80,
   rows: 24,
@@ -96,6 +117,8 @@ vi.mock('@xterm/xterm', () => ({ Terminal: vi.fn(() => terminalMock) }));
 vi.mock('@xterm/addon-fit', () => ({
   FitAddon: vi.fn(() => ({ fit: vi.fn() })),
 }));
+// 【補足】ローカルファイル連携（ブラウザのローカルフォルダをエージェントへ公開する橋渡し）フックの
+// モック。status を書き換えることで接続状態を切り替えられる。
 const localFilesBridge = vi.hoisted(() => ({
   status: { phase: 'idle', blocker: null } as {
     phase: string;
@@ -109,6 +132,9 @@ const localFilesBridge = vi.hoisted(() => ({
 vi.mock('../../local-files/useManagedLocalFilesBridge', () => ({
   useManagedLocalFilesBridge: () => localFilesBridge,
 }));
+// 【補足】MessageList のモック。受け取った messages を JSON として <pre data-testid="messages"> に
+// 出力し、テストは文字列一致でページが組み立てたメッセージを検証する。retry 関連 props と
+// ToolDetailsContext のローダーも mocks に保存して後から観測できるようにする。
 vi.mock('../MessageList', () => ({
   MessageList: ({
     messages,
@@ -135,6 +161,8 @@ vi.mock('../MessageList', () => ({
   }) => {
     mocks.messageListProps = { messages, showRetryHint, onRetryClick };
     mocks.loadToolDetails = useContext(ToolDetailsContext);
+    // 【補足】下の JSX 内コメントの訳: 実際の MessageList はこの prop（pendingApproval）をもとに
+    // 折りたたみを決めるため、両者の結合を観測できるようモックでも公開する必要がある。
     return (
       <>
         {welcomeHeader}
@@ -158,6 +186,10 @@ vi.mock('../MessageList', () => ({
   },
 }));
 
+// 【補足】ChatEditor（入力欄）のモック。textarea と送信/停止ボタンだけの簡易フォームで、
+// 実エディタと同じ EditorHandle（setText/clear/getText/focus）を forwardRef + useImperativeHandle で
+// 公開する。onSubmit の戻り値が false（送信拒否）なら下書きを保持し、それ以外は入力を空にする。
+// 【補足】vi.mock のファクトリ内では外側の import を使えないため、react を動的 import している。
 vi.mock('../ChatEditor', async () => {
   const { forwardRef, useImperativeHandle, useRef, useState } = await import(
     'react'
@@ -197,6 +229,8 @@ vi.mock('../ChatEditor', async () => {
             event.preventDefault();
             // Matches the real editor: a submit-disabled composer keeps the
             // draft and never reaches the page's submit path.
+            // 日本語
+            // 実エディタと同じ挙動: 送信不可の入力欄は下書きを保持し、ページの送信処理には到達しない。
             if (props.submitDisabled) return;
             const accepted = props.onSubmit(value, undefined, undefined, () => {
               mocks.commitAccepted();
@@ -238,6 +272,8 @@ vi.mock('../ChatEditor', async () => {
   };
 });
 
+// 【補足】テスト対象とフィクスチャの import。ESM の import はファイル先頭へ巻き上げられるが、
+// vi.mock も巻き上げられるので、モック適用後のモジュールが読み込まれる。
 import { ManagedSessionsPage } from './ManagedSessionsPage';
 import { artifact, result } from './managed-tool-result.test-fixtures';
 import { task, taskOperation } from './managed-task.test-fixtures';
@@ -248,6 +284,8 @@ import {
   diagnosticTrace,
 } from './managed-diagnostics.test-fixtures';
 
+// 【補足】セッション一覧/詳細 API が返すセッション要約（ManagedAgentSessionSummary）を作るヘルパー。
+// 既定は「完了済み・ランタイム準備済み・送信可・キャンセル不可」。extra で部分的に上書きする。
 function summary(
   sessionId = 's1',
   extra: Partial<ManagedAgentSessionSummary> = {},
@@ -267,6 +305,7 @@ function summary(
   };
 }
 
+// 【補足】assistant_delta（アシスタント応答の差分テキスト）イベントを作るヘルパー。
 function event(id: number, text: string): ManagedAgentSessionEvent {
   return {
     id,
@@ -278,10 +317,12 @@ function event(id: number, text: string): ManagedAgentSessionEvent {
   };
 }
 
+// 【補足】マイクロタスクキューを数回回して、await チェーンの先にある state 更新を反映させる。
 async function flush() {
   for (let i = 0; i < 8; i++) await Promise.resolve();
 }
 
+// 【補足】ツール実行承認待ち（write_file の Allow/Deny）を表す保留アクションのフィクスチャ。
 const pendingAction = {
   actionId: 'tool_approval_1',
   sessionId: 's1',
@@ -303,6 +344,9 @@ describe('ManagedSessionsPage', () => {
   let onSelect: ReturnType<typeof vi.fn>;
   let provider: ManagedAgentProvider;
 
+  // 【補足】各テスト前に: モックをリセットし、Storage を空にし、既定のモック応答
+  // （セッション s1 は完了済み、トランスクリプトは 'Persisted answer'、イベント購読は abort まで待機）を
+  // 設定してから、React ルートを作り直す。
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.messageListProps = undefined;
@@ -327,6 +371,8 @@ describe('ManagedSessionsPage', () => {
       ],
       lastEventId: 2,
     });
+    // 【補足】async generator（非同期ジェネレーター）で SSE 購読を模す。中断シグナル（AbortSignal）が
+    // abort されるまで待ってから何も yield せず終了する＝「接続中だがイベントなし」の状態。
     mocks.client.subscribeEvents.mockImplementation(async function* (
       _id: string,
       opts: { signal: AbortSignal },
@@ -373,6 +419,8 @@ describe('ManagedSessionsPage', () => {
     vi.unstubAllGlobals();
   });
 
+  // 【補足】I18nProvider と WebShellCustomizationProvider で包んでページを描画するヘルパー。
+  // act() 内で flush まで行うので、初回ロード（一覧・トランスクリプト取得）の反映後に戻る。
   async function render(
     sessionId?: string,
     language: 'en' | 'zh-CN' | 'zh-TW' | 'ru' = 'en',
@@ -401,6 +449,8 @@ describe('ManagedSessionsPage', () => {
     });
   }
 
+  // 【補足】Managed 機能一覧（capability inventory）は静的データなので、開いても API 呼び出し回数が
+  // 増えないこと、35 個の surface が並ぶことを検証する（セッション未選択/選択の両方）。
   it.each([undefined, 's1'] as const)(
     'opens the static Managed capability inventory from session %s without new requests',
     async (sessionId) => {
@@ -422,6 +472,8 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】ナビゲーションを外部要素（navigationTarget）に描画するフルシェル配置でも同じ静的一覧が
+  // 追加リクエストなしで開けることを検証する。
   it.each([undefined, 's1'])(
     'opens the same static inventory in the full-shell home layout from session %s without new requests',
     async (sessionId) => {
@@ -449,6 +501,8 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】hostSessionOnly（ホストが指定した既存セッションのみ表示）でも、一覧取得や作成 API を
+  // 呼ばずに静的一覧を開けることを検証する。
   it('exposes the static inventory to an existing host-only Session without catalog or creation requests', async () => {
     await render('s1', 'en', provider, undefined, true, {
       hostSessionOnly: true,
@@ -471,6 +525,7 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.client.createSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】ロシア語のような長い訳語でも、ツールバーのボタン群が flex-wrap で折り返せることを検証する。
   it('keeps all toolbar actions wrappable when narrow layouts use long translations', async () => {
     await render('s1', 'ru');
     const newButton = [...container.querySelectorAll('button')].find(
@@ -486,6 +541,9 @@ describe('ManagedSessionsPage', () => {
     expect(actions!.parentElement!.className).toContain('flex-wrap');
   });
 
+  // 【補足】メインタスク実行中（canSend: false）でも、/btw と /recap はサイドクエリ（sideQueries.create）
+  // として扱われ、ユーザーメッセージキューや submitPrompt・cancel に流れないことを検証する。
+  // 冪等キー（idempotencyKey）付きで作成されることも確認する。
   it('intercepts BTW and recap before main-task busy and queue admission', async () => {
     const create = vi.fn().mockImplementation(async (_sessionId, request) => ({
       ...sideQuery,
@@ -556,6 +614,9 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.client.cancel).not.toHaveBeenCalled();
   });
 
+  // 【補足】読み取り専用（interactive=false）セッションでも各言語の診断ダイアログを開けること、
+  // 表示対象セッションが変わると診断取得の AbortSignal が abort されダイアログが閉じること、
+  // 元のセッションに戻っても勝手に再オープン・再取得しないことを検証する。
   it.each([
     { home: false, language: 'en', title: 'Session diagnostics' },
     { home: true, language: 'zh-CN', title: '会话诊断' },
@@ -602,6 +663,8 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】ターミナル入口ボタンは capabilities.terminal === true かつ provider.terminal がある
+  // 場合だけ表示されることを、真偽値・null・未定義・provider 無しの組み合わせで検証する。
   it.each([
     { terminal: true, withProvider: true, shown: true },
     { terminal: false, withProvider: true, shown: false },
@@ -639,6 +702,9 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】interactive の一時的な false 化や、サマリー再取得で terminal 権限が一時的に消えた場合でも、
+  // 稼働中のターミナルパネルをアンマウントしない（＝release フレームを送って PTY を終了させない）ことを
+  // 検証する。偽の WebSocket で送信フレームを記録し、resize は送られ release は送られないことを確認する。
   it('keeps the terminal mounted across transient interactive and summary dips', async () => {
     vi.useFakeTimers();
     const sent: unknown[] = [];
@@ -657,6 +723,11 @@ describe('ManagedSessionsPage', () => {
         // Open the socket so the cleanup's readyState === OPEN release-frame
         // guard is actually exercised; a never-open fake leaves `sent` empty
         // and makes the no-release assertion below vacuous.
+        //
+        // 日本語
+        // ソケットを OPEN にしておくことで、クリーンアップ時の「readyState === OPEN なら release
+        // フレームを送る」ガードが実際に通るようにする。一度も開かない偽物だと sent が空のままになり、
+        // 下の「release を送っていない」アサーションが無意味（vacuous）になる。
         queueMicrotask(() => {
           this.readyState = 1;
           this.onopen?.();
@@ -673,6 +744,10 @@ describe('ManagedSessionsPage', () => {
     // The panel only connects inside requestAnimationFrame; fake timers queue
     // that frame but never run it, so without this stub the socket is never
     // constructed and the no-release assertion below stays vacuous.
+    //
+    // 日本語
+    // パネルは requestAnimationFrame 内でしか接続しない。偽タイマーはそのフレームを積むだけで
+    // 実行しないため、このスタブが無いとソケットが生成されず、下のアサーションが無意味になる。
     vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
       cb(16);
       return 1;
@@ -690,6 +765,11 @@ describe('ManagedSessionsPage', () => {
     // Drive a REAL summary refetch: the hook refreshes the summary on a
     // context_changed event. Without emitting one, the dip mock below is never
     // applied to currentSummary and the survival assertion stays vacuous.
+    //
+    // 日本語
+    // 実際のサマリー再取得を駆動する: フックは context_changed イベントでサマリーを更新する。
+    // これを発行しないと、下の「権限が一時的に消える」モックが currentSummary に反映されず、
+    // 「生き残る」ことのアサーションが無意味になる。
     let emitContextChanged!: () => void;
     const contextChanged = new Promise<void>((resolve) => {
       emitContextChanged = resolve;
@@ -733,12 +813,22 @@ describe('ManagedSessionsPage', () => {
     expect(document.querySelector('[role="dialog"]')).not.toBeNull();
     // A side panel opens: interactive dips false, but the live terminal must
     // not unmount (that would send the release frame and SIGTERM the PTY).
+    //
+    // 日本語
+    // サイドパネルが開く: interactive が一時的に false になるが、稼働中のターミナルは
+    // アンマウントしてはならない（release フレームが送られ PTY に SIGTERM が届いてしまう）。
     await render('s1', 'en', provider, null, false);
     expect(document.querySelector('[role="dialog"]')).not.toBeNull();
     // A real summary refetch applies a capability dip (terminal absent). The
     // panel must stay mounted: unmounting would send the release frame and
     // SIGKILL the live PTY. Emitting context_changed drives refreshSummary so
     // the dip is actually applied to currentSummary, not just mocked.
+    //
+    // 日本語
+    // 実際のサマリー再取得で権限の一時的な欠落（terminal が無い）を適用する。パネルはマウントされた
+    // ままでなければならない: アンマウントすると release フレームが送られ、稼働中の PTY が SIGKILL
+    // される。context_changed を発行して refreshSummary を動かし、モックしただけでなく
+    // currentSummary に実際に反映させる。
     mocks.client.getSession.mockResolvedValue(summary('s1', {}));
     await act(async () => {
       emitContextChanged();
@@ -748,6 +838,10 @@ describe('ManagedSessionsPage', () => {
     // Positive witness that the socket was constructed and opened: the onopen
     // handler sends a resize control frame. Without it the no-release assertion
     // below could pass simply because no socket ever existed.
+    //
+    // 日本語
+    // ソケットが生成・オープンされたことの積極的な証拠: onopen ハンドラーは resize 制御フレームを送る。
+    // これが無いと、ソケットが存在しなかっただけで「release 無し」のアサーションが通ってしまう。
     expect(
       sent.some(
         (message) =>
@@ -760,6 +854,8 @@ describe('ManagedSessionsPage', () => {
     vi.useRealTimers();
   });
 
+  // 【補足】定期的なセッション再取得（約 3.5 秒後）が 404 になった＝閲覧権限を失った場合、
+  // 診断ダイアログと診断ボタンが消え、診断取得のリクエストも abort されることを検証する。
   it('clears diagnostic content when the Session read loses permission', async () => {
     vi.useFakeTimers();
     const getContextUsage = vi.fn().mockResolvedValue(diagnosticContext);
@@ -791,6 +887,8 @@ describe('ManagedSessionsPage', () => {
     expect(getContextUsage.mock.calls[0][1].signal.aborted).toBe(true);
   });
 
+  // 【補足】ローカルファイル入口ボタンは capabilities.clientFiles が有効なときだけ、ホーム配置/単独
+  // 配置の両方のヘッダーに表示されることを検証する。
   it.each(
     [true, false].flatMap((enabled) =>
       [true, false].map((home) => ({ enabled, home })),
@@ -819,6 +917,10 @@ describe('ManagedSessionsPage', () => {
       // The entry is inserted into two different headers (the home
       // ChatContextHeader and the standalone session header); render both so
       // neither insertion is unwitnessed.
+      //
+      // 日本語
+      // 入口は 2 つの異なるヘッダー（ホームの ChatContextHeader と単独セッションのヘッダー）に挿入される。
+      // どちらの挿入も検証されるよう、両方の配置で描画する。
       await render('s1', 'en', provider, home ? null : undefined);
       const button = container.querySelector(
         'button[aria-label="Local files"]',
@@ -827,6 +929,8 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】セッションタイトルが ID そのまま（プレースホルダー）の場合は、ローカルファイルパネルに
+  // セッション名を表示しないことを検証する。
   it.each([
     { title: 's1', named: false },
     { title: 'My task', named: true },
@@ -875,6 +979,10 @@ describe('ManagedSessionsPage', () => {
         expect(panel).not.toBeNull();
         // Positive control: the connected panel really rendered, so the
         // absence below is the suppression, not a missing panel.
+        //
+        // 日本語
+        // 陽性対照: 接続済みパネルが実際に描画されているので、下で文字列が無いのはパネルが無いからではなく
+        // 意図的に表示を抑制した結果である。
         expect(panel!.textContent).toContain('ai_coding');
         expect(panel!.textContent!.includes('Session')).toBe(named);
         if (named) expect(panel!.textContent).toContain('My task');
@@ -884,6 +992,8 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】hostSessionOnly では、一覧（catalog）・作成・キャンセル・デーモン（useWorkspace）を一切
+  // 呼ばずに、指定セッションの取得・トランスクリプト・イベント購読・追加送信だけを行うことを検証する。
   it('opens only the host Session without catalog, creation, cancellation or daemon calls', async () => {
     provider = { ...provider, canCancel: false };
     mocks.client.listSessions.mockRejectedValue(new Error('catalog forbidden'));
@@ -931,6 +1041,8 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.useWorkspace).not.toHaveBeenCalled();
   });
 
+  // 【補足】ホストモードでセッション ID が未指定の間は待機表示のみで API を呼ばず、ID が外されたら
+  // ストリームを abort して古い会話を画面から消すことを検証する。
   it('waits for an explicit host ID and clears the old conversation when it is removed', async () => {
     const host = { hostSessionOnly: true };
     await render(undefined, 'en', provider, undefined, true, host);
@@ -953,6 +1065,8 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.client.listSessions).not.toHaveBeenCalled();
   });
 
+  // 【補足】待機中はペインのサイズ計測（ResizeObserver.observe）をせず、ID が与えられて初めて
+  // 1 回だけ計測を開始することを検証する。
   it('measures the pane once the host supplies a session ID', async () => {
     const observed = vi.fn();
     vi.stubGlobal(
@@ -977,6 +1091,8 @@ describe('ManagedSessionsPage', () => {
     }
   });
 
+  // 【補足】provider（テナント/アクターのスコープ）だけが変わったとき、旧スコープの要求を abort し、
+  // 遅れて届いた旧トランスクリプトを表示しないこと、入力欄のスコープキーが新しくなることを検証する。
   it('tears down the old host scope and ignores its late transcript', async () => {
     let resolveOld!: (value: ManagedAgentSessionTranscript) => void;
     mocks.client.getTranscript.mockImplementationOnce(
@@ -993,6 +1109,11 @@ describe('ManagedSessionsPage', () => {
     // Only the provider changes: a session switch alone would abort the old
     // signal and filter the late transcript by id, so it could not pin the
     // provider teardown a short-lived token refresh depends on.
+    //
+    // 日本語
+    // provider だけを変える: セッション切替だけだと旧シグナルの abort と ID によるフィルタで遅延
+    // トランスクリプトが弾かれてしまい、短命トークンの更新が依存する provider の破棄処理を
+    // 固定（pin）するテストにならないため。
     const next = { ...provider, storageKey: 'tenant-b:actor-b' };
     await render('s1', 'en', next, undefined, true, { hostSessionOnly: true });
     expect(oldSignal.aborted).toBe(true);
@@ -1008,10 +1129,18 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.client.createSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】送信中にホストがセッションを切り替えると送信の AbortController が中断され、その送信は
+  // 自分で busy を解除できない。切替後の復元処理が送信ロック（latch）を解除し、入力欄が再び
+  // 有効になることを検証する。
   it('clears the send latch when a host session switch aborts an in-flight submit', async () => {
     // R7-7: the pending key embeds the session id in host mode, so switching
     // re-runs the restore effect and aborts the controller the in-flight send
     // captured; that send never reaches its own `setBusy(false)`.
+    //
+    // 日本語
+    // R7-7: ホストモードでは保留キーにセッション ID が埋め込まれるため、切り替えると復元 effect が
+    // 再実行され、送信中の処理が保持していたコントローラーが abort される。その送信は自身の
+    // `setBusy(false)` に到達しない。
     mocks.client.submitPrompt.mockReturnValue(new Promise(() => {}));
     await render('s1', 'en', provider, undefined, true, {
       hostSessionOnly: true,
@@ -1023,6 +1152,7 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.editorProps?.disabled).toBe(true);
 
     // A host switch hands the page a new session id (and so a new pending key).
+    // ホストの切替でページに新しいセッション ID（したがって新しい保留キー）が渡される。
     await render('s2', 'en', provider, undefined, true, {
       hostSessionOnly: true,
     });
@@ -1030,19 +1160,28 @@ describe('ManagedSessionsPage', () => {
       await flush();
     });
     // The aborted send can no longer clear its own latch, so the restore must.
+    // 中断された送信は自分のロックを解除できないので、復元処理が解除しなければならない。
     expect(mocks.editorProps?.disabled).toBe(false);
   });
 
+  // 【補足】実ページのラッパー要素に data-web-shell-focus-region と tabindex=-1 が付いていること
+  // （どこでもタイプすると入力欄へフォーカスが移る機能の前提）を検証する。
   it('marks the real page wrapper as the composer keydown focus region', async () => {
     await render('s1');
     // useComposerCore keys "type anywhere" off this attribute plus a
     // non-interactive tabIndex; the dOM tests build their own region, so only a
     // render of the real page pins the pair.
+    //
+    // 日本語
+    // useComposerCore は「どこでもタイプ」をこの属性と非インタラクティブな tabIndex の組で判定する。
+    // DOM テストは自前で領域を作るため、実ページを描画するこのテストだけがこの組を固定（pin）できる。
     const region = container.querySelector('[data-web-shell-focus-region]');
     expect(region).not.toBeNull();
     expect(region?.getAttribute('tabindex')).toBe('-1');
   });
 
+  // 【補足】待機状態の後に ID が渡されたら幅を再計測し、広い画面ではタスクパネルがモーダルではなく
+  // サイドパネル（data-managed-task-panel="side"）として開くことを検証する。
   it('measures the host page after waiting for an explicit Session ID', async () => {
     const width = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect');
     const host = { hostSessionOnly: true };
@@ -1056,6 +1195,10 @@ describe('ManagedSessionsPage', () => {
       // The waiting state renders no page wrapper, so the measurement must run
       // again once the host supplies an ID; otherwise wideTasks stays false and
       // the task panel opens as a blocking dialog on a wide host.
+      //
+      // 日本語
+      // 待機状態ではページのラッパーを描画しないため、ホストが ID を渡したら計測を再実行しなければならない。
+      // さもないと wideTasks が false のままになり、広いホスト画面でもタスクパネルが操作を塞ぐダイアログとして開く。
       expect(width).toHaveBeenCalled();
       provider = {
         ...provider,
@@ -1086,6 +1229,9 @@ describe('ManagedSessionsPage', () => {
     }
   });
 
+  // 【補足】provider.canCancel=false かつ canSend=false のホストセッションは読み取り専用となり、
+  // 入力無効・キャンセル不可・モデル選択非表示で、Escape や送信をしても API を呼ばないことを検証する。
+  // sessionStorage に古いキャンセル記録があっても cancel 照会をしないことも確認する。
   it('uses the host capability to keep a single-turn session read-only', async () => {
     sessionStorage.setItem(
       `qwen-managed-turn-cancel:${JSON.stringify([provider.storageKey, 's1'])}`,
@@ -1130,6 +1276,9 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.client.queryCancelOperation).not.toHaveBeenCalled();
   });
 
+  // 【補足】ワークツリー（git worktree）準備中の空セッションは定期的（約 3 秒）にサマリーを再取得して
+  // ready を待つこと、準備中は添付やファイル参照が使えないこと、ホーム配置ではブランチ詳細を
+  // 出さないことを検証する。トランスクリプトは 1 回しか取得しない。
   it.each([false, true])(
     'refreshes a preparing empty worktree session until ready (home: %s) and keeps attachments unavailable during preparation',
     async (home) => {
@@ -1201,6 +1350,8 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】ワークツリーが blocked/failed のときはホーム配置でも注意表示とエラーコードを出し、
+  // ブランチ名やベースコミットは出さず、入力欄を無効にすることを検証する。
   it.each(['blocked', 'failed'] as const)(
     'keeps %s worktree attention visible in Home without branch details',
     async (state) => {
@@ -1237,6 +1388,9 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】MCP 管理はセッションメニューに出さない（Plugins 画面の担当）こと、セッションが非対話に
+  // なると旧スコープの loadMcpStatus が 'MCP Session changed' で失敗し、戻ると新しいスコープで
+  // MCP カタログを再取得すること、その間入力欄の下書きが保たれることを検証する。
   it('leaves MCP management to Plugins and refreshes the selected composer catalog on return', async () => {
     const query = vi.fn();
     const list = vi.fn(async (id: string) => ({
@@ -1308,6 +1462,9 @@ describe('ManagedSessionsPage', () => {
     }
   });
 
+  // 【補足】選択中のアーカイブ解除済みセッションがアーカイブ一覧に混ざらないこと、listSessions が
+  // archiveState='unarchived' → 'archived' の順で呼ばれることを、ワークスペースバインディングの
+  // 有無（別スロットへのアーカイブ一覧表示/同一ナビ内の切替）で検証する。
   it.each([false, true])(
     'keeps the selected unarchived session out of archived navigation (workspaceBinding=%s)',
     async (withWorkspaceBinding) => {
@@ -1388,6 +1545,8 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】単独表示でアーカイブ一覧を見た後、ホーム（ナビゲーション別スロット）に戻ると
+  // アクティブなセッション一覧に戻ることを検証する。
   it('restores the active list when returning home from standalone archived history', async () => {
     provider = {
       ...provider,
@@ -1419,6 +1578,8 @@ describe('ManagedSessionsPage', () => {
     }
   });
 
+  // 【補足】closed/archived のセッションは、ネイティブ復旧（recovery）が ready でも読み取り専用のままで、
+  // 送信もセッション作成もしないことを検証する。
   it.each(['closed', 'archived'])(
     'keeps %s history read only when native recovery is ready',
     async (lifecycleStatus) => {
@@ -1451,6 +1612,8 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】レプリカで復旧証跡が 1 回だけ見つからない（未確認の miss）場合は、オペレーター対応パネルを
+  // 出さず、直前の ready 判定に従って入力欄を使える状態に保つことを検証する。
   it('keeps the composer usable while one replica miss is unconfirmed', async () => {
     const ready = {
       state: 'ready' as const,
@@ -1501,11 +1664,17 @@ describe('ManagedSessionsPage', () => {
     );
     // The single miss is not confirmed, so the panel stays hidden and the
     // composer follows the held ready verdict instead of the raw summary.
+    //
+    // 日本語
+    // 1 回きりの miss は確定していないので、パネルは隠したまま、入力欄は生のサマリーではなく
+    // 保持している ready 判定に従う。
     expect(container.textContent).not.toContain('needs operator attention');
     expect(container.querySelector('textarea')?.disabled).toBe(false);
     expect(container.textContent).not.toContain('Start a new task');
   });
 
+  // 【補足】終了済み（session_not_active）セッションは、キュー送信（userMessages）に対応していても
+  // 読み取り専用で、submitPrompt もキューコマンドも呼ばないことを検証する。
   it('keeps a terminated Session read-only even when queued messages are supported', async () => {
     mocks.client.getSession.mockResolvedValue(
       summary('s1', {
@@ -1544,6 +1713,7 @@ describe('ManagedSessionsPage', () => {
     expect(command).not.toHaveBeenCalled();
   });
 
+  // 【補足】初回の未確認 miss では、入力欄を開かずに状況説明を表示することを検証する。
   it('explains a first unconfirmed replica miss without opening the composer', async () => {
     mocks.client.getSession.mockResolvedValue(
       summary('s1', {
@@ -1572,6 +1742,10 @@ describe('ManagedSessionsPage', () => {
     expect(container.querySelector('textarea')?.disabled).toBe(true);
     // No verdict was ever published, so the disabled composer would otherwise
     // have nothing on the page explaining it.
+    //
+    // 日本語
+    // 判定（verdict）が一度も公開されていないため、これが無いと無効化された入力欄の理由を
+    // 説明するものがページ上に何もなくなる。
     expect(messageErrorTexts()).toContain(
       'The original Turn is being reconciled. New input will be available after its outcome is confirmed.',
     );
@@ -1582,6 +1756,8 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.client.submitPrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】復旧状態が awaiting_evidence（証跡待ち）のターンでは、「元のコマンドが実行された可能性が
+  // あり、確認しても再実行はしない」旨を表示し、入力欄を無効にすることを検証する。
   it('explains a blocked Turn that is still awaiting evidence', async () => {
     mocks.client.getSession.mockResolvedValue(
       summary('s1', {
@@ -1606,6 +1782,8 @@ describe('ManagedSessionsPage', () => {
     expect(container.querySelector('textarea')?.disabled).toBe(true);
   });
 
+  // 【補足】モデル API 由来の失敗コード（402/401/403/429/タイムアウト等）ごとに、各言語で HTTP ステータスと
+  // 対処ガイダンスを表示し、自動で再送信しないことを検証する。
   it.each([
     ['en', 'model_payment_required', 'HTTP 402', 'billing'],
     ['zh-CN', 'model_payment_required', 'HTTP 402', '余额'],
@@ -1636,6 +1814,8 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】未知の失敗コードでは翻訳キー（managed.failure.xxx）ではなくサーバーのメッセージを
+  // そのまま表示することを検証する。
   it('preserves an unknown failure message rather than showing a translation key', async () => {
     mocks.client.getSession.mockResolvedValue(
       summary('s1', {
@@ -1653,6 +1833,11 @@ describe('ManagedSessionsPage', () => {
     );
   });
 
+  // 【補足】共有の名前変更ダイアログで、前後の空白を除いた名前を冪等キー付きで送ること、確定前は
+  // 旧タイトルのまま、確定後はサーバーが確定した名前で一覧・ヘッダーを更新すること、遅れて届いた
+  // 古い一覧応答で上書きされないこと、入力欄から送信しないことを検証する。
+  // 【補足】React 管理下の input の値は、プロトタイプの value セッターを直接呼んでから input イベントを
+  // 発火させないと onChange に反映されないため、getOwnPropertyDescriptor を使っている。
   it('uses the shared rename dialog and synchronizes the confirmed title without submitting the composer', async () => {
     let resolve!: (value: { displayName: string }) => void;
     const renameSession = vi.fn().mockImplementation(
@@ -1725,6 +1910,9 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.client.submitPrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】サイドバーのメニューから非選択（バックグラウンド）セッションの名前を変更しても、選択を
+  // 切り替えず、入力欄の下書きを保ち、名前変更前に開始していた古いポーリング（getSession）を
+  // abort してその結果で上書きしないことを検証する。
   it('renames a background Session from its sidebar menu without selecting it or accepting an old poll', async () => {
     vi.useFakeTimers();
     const selected = summary('s1', {
@@ -1831,6 +2019,8 @@ describe('ManagedSessionsPage', () => {
     }
   });
 
+  // 【補足】名前変更には「canRename 権限」「provider.renameSession」「interactive」の 3 つが全て必要で、
+  // どれか欠けるとサイドバーメニューに Rename が出ないことを検証する。
   it.each(['permission', 'provider', 'interactivity'] as const)(
     'hides sidebar Rename without %s',
     async (missing) => {
@@ -1873,6 +2063,8 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】一覧（catalog）がまだ旧タイトルでも、詳細取得で確定したタイトルで検索がヒットすることを
+  // 検証する。
   it('searches the confirmed session title while the catalog still has its previous title', async () => {
     mocks.client.getSession.mockResolvedValue(
       summary('s1', { title: 'Confirmed name' }),
@@ -1888,6 +2080,9 @@ describe('ManagedSessionsPage', () => {
     );
   });
 
+  // 【補足】provider.titleSearch が有効なら、共有サイドバーの検索語を titleQuery としてサーバーに
+  // 問い合わせて全履歴から検索し、ページ側では検索入力や見出し・更新ボタンを重複表示しないこと、
+  // 検索語を空にすると通常一覧に戻ることを検証する。
   it('queries complete history from the shared sidebar search without duplicate controls', async () => {
     provider = { ...provider, titleSearch: true };
     mocks.client.listSessions.mockImplementation(
@@ -1927,6 +2122,7 @@ describe('ManagedSessionsPage', () => {
     }
   });
 
+  // 【補足】ヘッダーの Rename ボタンも、権限なし・非対話のどちらでも表示されないことを検証する。
   it('does not expose rename when permission or interactivity is missing', async () => {
     provider = { ...provider, renameSession: vi.fn() };
     await render('s1');
@@ -1948,6 +2144,8 @@ describe('ManagedSessionsPage', () => {
     ).toBe(false);
   });
 
+  // 【補足】既存の会話の上にワークスペース作成ダイアログを開き、閉じても会話・セッション選択が
+  // 維持され、ワークスペース作成 API が呼ばれないことを検証する。
   it('opens shared workspace creation above an existing conversation and keeps its session when canceled', async () => {
     provider.workspaceBinding = {
       agentId: 'agent-a',
@@ -1985,6 +2183,8 @@ describe('ManagedSessionsPage', () => {
     expect(provider.workspaceBinding.createWorkspace).not.toHaveBeenCalled();
   });
 
+  // 【補足】ワークスペース情報を持たない旧来（legacy）セッションを解決したら null（未バインド）を報告し、
+  // 取得失敗時や未選択時は報告しない（ワークスペース下書きを消さない）ことを検証する。
   it('reports a resolved legacy session as unbound without clearing a workspace draft', async () => {
     const reportWorkspace = vi.fn();
     await render(undefined, 'en', provider, undefined, true, {
@@ -2004,6 +2204,9 @@ describe('ManagedSessionsPage', () => {
     expect(reportWorkspace).not.toHaveBeenCalled();
   });
 
+  // 【補足】ToolDetailsContext のローダーが選択セッションに束縛され（セッションが変わると別関数になる）、
+  // 'p1:item-1' 形式の ID から item ID を取り出して toolDetails.get を呼ぶこと、記録済みの空出力（''）と
+  // 出力なし（null → undefined）を区別することを検証する。
   it('binds tool detail reads to the selected Session and distinguishes recorded empty output from missing output', async () => {
     const get = vi.fn().mockResolvedValue({
       input: { command: 'true' },
@@ -2038,6 +2241,8 @@ describe('ManagedSessionsPage', () => {
     });
   });
 
+  // 【補足】保存済みの構造化シェル結果（shellResult）があれば、旧形式のテキスト出力ではなくそれを
+  // rawOutput として共有デーモンレンダラーへ渡すことを検証する。
   it('passes saved structured Shell results to the shared daemon renderer', async () => {
     const shellResult = {
       type: 'shell_result',
@@ -2072,6 +2277,8 @@ describe('ManagedSessionsPage', () => {
     expect(isShellResultDisplay(detail.rawOutput)).toBe(true);
   });
 
+  // 【補足】スキル一覧はメニューを開いたときに初めて取得（遅延ロード）され、スラッシュコマンド補完に
+  // /review として現れること（自動送信はしない）、他のワークスペース機能は有効化しないことを検証する。
   it('connects the Session Skill catalog to the composer without enabling other Workspace features', async () => {
     const skills = [{ name: 'review', description: 'Pinned review.' }];
     const list = vi.fn().mockResolvedValue({ skills });
@@ -2098,6 +2305,8 @@ describe('ManagedSessionsPage', () => {
     expect(completion?.items[0]?.autoSubmit).not.toBe(true);
   });
 
+  // 【補足】MCP カタログ取得はファイル添付機能とは独立して接続され、loadMcpStatus 呼び出し時に
+  // 初めて mcp.list を呼ぶことを検証する。
   it('connects MCP independently of file attachments without enabling daemon features', async () => {
     const list = vi.fn().mockResolvedValue({
       object: 'agent.mcp_catalog',
@@ -2118,6 +2327,7 @@ describe('ManagedSessionsPage', () => {
     );
   });
 
+  // 【補足】選択セッションが変わると、入力欄側の MCP キャッシュのスコープキーが変わることを検証する。
   it('invalidates the composer MCP cache scope when the selected Session changes without file actions', async () => {
     const list = vi.fn(async (sessionId: string) => ({
       object: 'agent.mcp_catalog' as const,
@@ -2145,6 +2355,8 @@ describe('ManagedSessionsPage', () => {
     ]);
   });
 
+  // 【補足】ワークスペースにバインドされたセッションでは、ファイル参照（workspaceFiles.query）・MCP・
+  // 固定スキル一覧が同時に使え、ファイル参照が下書きに保存（persistFileReferences）されることを検証する。
   it('keeps Workspace file references available alongside MCP and the pinned Skill catalog', async () => {
     const skills = [{ name: 'review', description: 'Pinned review.' }];
     const list = vi.fn().mockResolvedValue({ skills });
@@ -2190,6 +2402,9 @@ describe('ManagedSessionsPage', () => {
     );
   });
 
+  // 【補足】ワークスペースへアップロード済みのファイル参照タグを含めて送信すると、ファイル本文を
+  // 読み込まずに「Uploaded Workspace files ...」というパス情報の input_text として永続的なターン入力に
+  // 載せることを検証する（非 ASCII ファイル名 '报告.bin' も扱う）。
   it('keeps prepared upload path context in the durable Turn input without a text attachment', async () => {
     provider = {
       ...provider,
@@ -2251,6 +2466,8 @@ describe('ManagedSessionsPage', () => {
     expect(provider.workspaceFiles!.read).not.toHaveBeenCalled();
   });
 
+  // 【補足】ワークスペース未バインドのセッションでも、インライン添付は有効だがワークスペースへの
+  // アップロード先（fileUploadTarget）は提供しないことを検証する。
   it('enables inline attachments on an unbound Session without Workspace upload', async () => {
     mocks.client.getSession.mockResolvedValue(
       summary('s1', {
@@ -2268,6 +2485,8 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.editorProps?.fileUploadTarget).toBeUndefined();
   });
 
+  // 【補足】承認モード変更に非対応のセッションでは、保存済みの承認ポリシーを固定表示（選択肢 1 つ・
+  // 操作無効）し、非対話時はツールバー項目自体を出さないことを検証する。
   it.each(['default', 'auto-edit', 'yolo'] as const)(
     'shows persisted policy as fixed even on an unbound Session (%s)',
     async (approvalMode) => {
@@ -2291,6 +2510,8 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】古いセッションのメタデータに approvalMode が無い場合、承認ポリシーを推測して表示しないことを
+  // 検証する。
   it('does not claim an approval policy when older Session metadata omits it', async () => {
     await render('s1');
     expect(mocks.editorProps?.currentMode).toBe('');
@@ -2301,6 +2522,8 @@ describe('ManagedSessionsPage', () => {
     );
   });
 
+  // 【補足】手動リフレッシュでサマリー取得中も添付可否を保持（入力欄を作り直さない）し、新しい
+  // サマリーで inputAttachments が無くなったら明示的な取り消しとして無効化することを検証する。
   it('retains attachment support while refreshing and applies an explicit revocation', async () => {
     mocks.client.getSession.mockResolvedValue(
       summary('s1', {
@@ -2333,6 +2556,7 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.editorProps?.attachmentsEnabled).toBe(false);
   });
 
+  // 【補足】別セッション/別 provider へ切り替えて読み込み中の間は、前の添付可否を引き継がないことを検証する。
   it.each(['session', 'provider'] as const)(
     'does not carry attachment support into a different %s while loading',
     async (change) => {
@@ -2359,6 +2583,8 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】モデル変更非対応のセッションでは、実際に観測されたモデル ID とトークン使用量
+  // （modelContext）を固定表示し、再マウント後も同じ値を表示することを検証する。
   it('shows the actual model and context in the fixed composer and retains them after refresh', async () => {
     const observation = {
       modelId: 'actual-old-revision',
@@ -2390,6 +2616,8 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.editorProps?.tokenCount).toBe(250);
   });
 
+  // 【補足】modelContext が無い古いセッションでは、現在のモデルプリセット名を当てはめず Agent ID を
+  // 表示し、コンテキスト使用量は不明扱いにすることを検証する。
   it('uses Agent identity without claiming the current preset label is an older Session model', async () => {
     provider.workspaceBinding = {
       agentId: 'agent-a',
@@ -2408,6 +2636,7 @@ describe('ManagedSessionsPage', () => {
     expect(container.textContent).not.toContain('today-new-model');
   });
 
+  // 【補足】モデル変更可能・ワークスペースバインド済みのセッション要約を作るヘルパー。
   function switchableSession(extra: Partial<ManagedAgentSessionSummary> = {}) {
     return summary('s1', {
       agentId: 'agent-a',
@@ -2432,6 +2661,8 @@ describe('ManagedSessionsPage', () => {
       ...extra,
     });
   }
+  // 【補足】provider.modelChange（モデル選択肢の照会と変更送信）をモックし、getSession が常に
+  // current() の最新状態を返すようにするヘルパー。submit は expectedRevision+1 を返す（楽観的排他制御の模擬）。
   function modelApi(current: () => ManagedAgentSessionSummary) {
     provider.modelChange = {
       queryOptions: vi.fn(async () => ({
@@ -2459,6 +2690,9 @@ describe('ManagedSessionsPage', () => {
     mocks.client.getSession.mockImplementation(async () => current());
   }
 
+  // 【補足】コンテキスト圧縮はターンを作らずに実行され、圧縮中は同じフレームで行われた送信・モデル変更・
+  // 承認モード変更・プラン切替をすべて無視（入力欄・設定を無効化）すること、完了後は下書きが残り、
+  // トークン使用量が不明（再観測待ち）になることを検証する。
   it('compresses without a Turn, preserves the draft, and excludes same-frame composer and settings changes', async () => {
     let session = switchableSession({
       compactionRevision: 0,
@@ -2543,6 +2777,7 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.editorProps?.disabled).toBe(false);
   });
 
+  // 【補足】同じフレームでモデル変更が始まっていたら、圧縮要求を送らない（競合させない）ことを検証する。
   it('does not race a model change that began in the same render frame', async () => {
     const session = switchableSession({
       capabilities: {
@@ -2568,6 +2803,8 @@ describe('ManagedSessionsPage', () => {
     expect(provider.contextCompression.submit).not.toHaveBeenCalled();
   });
 
+  // 【補足】別タブで開始された圧縮操作（contextCompressionOperationId）を検出したら、操作照会の
+  // 応答を待たずに送信をブロックすることを検証する。
   it('observes another tab compression and blocks sends before the first operation query returns', async () => {
     const session = switchableSession({
       compactionRevision: 0,
@@ -2598,6 +2835,8 @@ describe('ManagedSessionsPage', () => {
     expect(provider.contextCompression.submit).not.toHaveBeenCalled();
   });
 
+  // 【補足】権限ルールの再描画が何度起きても入力欄は 1 つのまま同じ DOM 要素で下書きを保持し、
+  // セッションが変わったときだけ作り直されることを検証する。
   it('keeps one composer and its draft when permission rules rerender', async () => {
     mocks.client.getSession.mockImplementation(async (id: string) =>
       summary(id, {
@@ -2640,6 +2879,8 @@ describe('ManagedSessionsPage', () => {
     expect(container.querySelector('textarea')).not.toBe(composer);
   });
 
+  // 【補足】承認モード変更は、送信→サーバー応答→再取得（readback）で確認されてから表示に反映され、
+  // 変更中は同じフレームでの送信・モデル変更を無視し、下書きを保持することを検証する。
   it.each(['qwen-code', `agent_${'a'.repeat(32)}`])(
     'switches approval for %s after readback while preserving the draft and excluding same-frame send and model changes',
     async (agentId) => {
@@ -2717,6 +2958,8 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】実行中ターンでも liveSupported なら承認モードは変更できるが、プランモードの切替は無効で、
+  // 下書きは保持され、プロンプト送信は起きないことを検証する。
   it('changes approval during a live Turn without enabling Plan or changing the draft', async () => {
     let session = switchableSession({
       approvalMode: 'default',
@@ -2773,6 +3016,8 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.client.submitPrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】liveSupported でないサーバーでは、実行中/キャンセル中のターンでは承認モード変更の
+  // コールバックを拒否し、submit を呼ばないことを検証する。
   it.each(['agent_running', 'cancelling'] as const)(
     'refuses approval callbacks during a %s Turn',
     async (phase) => {
@@ -2806,6 +3051,8 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】ホストモードの保留リクエスト（未確認の送信記録）は sessionStorage キーに `:host:<id>` が
+  // 付くため、別セッション s2 では表示されず、s1 に戻ると表示されることを検証する。
   it('keeps one host session pending request out of another session', async () => {
     const host = { hostSessionOnly: true };
     const clientId = getManagedClientId(provider.storageKey);
@@ -2821,6 +3068,10 @@ describe('ManagedSessionsPage', () => {
     await render('s2', 'en', provider, undefined, true, host);
     // s2 must not adopt s1's unconfirmed request: without the `:host:<id>`
     // key suffix it would surface here as a foreign pending banner.
+    //
+    // 日本語
+    // s2 は s1 の未確認リクエストを引き取ってはならない: キーに `:host:<id>` の接尾辞が無ければ、
+    // ここに他会話の保留バナーとして表示されてしまう。
     expect(container.textContent).not.toContain(
       'Another conversation has an unconfirmed request',
     );
@@ -2831,6 +3082,8 @@ describe('ManagedSessionsPage', () => {
     expect(container.textContent).toContain('was not confirmed as submitted');
   });
 
+  // 【補足】別会話（s2）に保留リクエストがある場合の「元の会話を開く」ボタンが、共有ナビゲーション経路で
+  // セッション ID とワークスペース ID の両方を渡して onSelectSession を呼ぶことを検証する。
   it('opens the pending owner with its workspace through the shared navigation path', async () => {
     const owner = summary('s2', {
       workspace: { workspaceId: 'ws-2', cwdRelative: '.' },
@@ -2858,12 +3111,22 @@ describe('ManagedSessionsPage', () => {
     });
     // Without the workspace id the host-side handler clears the managed
     // workspace selection the owner session belongs to.
+    //
+    // 日本語
+    // ワークスペース ID が無いと、ホスト側のハンドラーが所有セッションの属する managed ワークスペースの
+    // 選択を解除してしまう。
     expect(onSelect).toHaveBeenCalledWith('s2', 'ws-2');
   });
 
+  // 【補足】所有セッションが一覧ページに含まれない場合でも、保留記録に保存した workspaceId を使って
+  // 開けることを検証する。
   it('opens a pending owner that the served session page does not contain', async () => {
     // Filtered, paginated and host-only pages can all omit the owner, so the
     // workspace has to come from the request captured at submit time.
+    //
+    // 日本語
+    // フィルター済み・ページング済み・ホスト限定のページはどれも所有セッションを含まない可能性があるため、
+    // ワークスペースは送信時に記録したリクエストから取得する必要がある。
     mocks.client.listSessions.mockResolvedValue({ sessions: [summary()] });
     const key = `qwen-managed-pending:${provider.storageKey}:${getManagedClientId(provider.storageKey)}`;
     sessionStorage.setItem(
@@ -2887,10 +3150,15 @@ describe('ManagedSessionsPage', () => {
     expect(onSelect).toHaveBeenCalledWith('s2', 'ws-2');
   });
 
+  // 【補足】改ざん等で workspaceId が文字列でない保留記録は無視（保留なし扱い）することを検証する。
   it('ignores a pending record whose workspaceId is not a string', async () => {
     // Rejecting the tampered record means the page behaves as if nothing was
     // queued. Restoring it would hand the host a number where `workspaceId?:
     // string` is contracted and clear the wrong selection.
+    //
+    // 日本語
+    // 改ざんされた記録を拒否するので、ページは何もキューされていないかのように振る舞う。復元してしまうと、
+    // `workspaceId?: string` と約束された箇所でホストに数値を渡し、誤った選択を解除してしまう。
     mocks.client.listSessions.mockResolvedValue({ sessions: [summary()] });
     const key = `qwen-managed-pending:${provider.storageKey}:${getManagedClientId(provider.storageKey)}`;
     sessionStorage.setItem(
@@ -2911,9 +3179,14 @@ describe('ManagedSessionsPage', () => {
     expect(onSelect).not.toHaveBeenCalled();
   });
 
+  // 【補足】送信時に saveManagedPending へ渡す保留記録に、セッションの workspaceId が含まれることを検証する。
   it('persists the submitted workspace on the pending record', async () => {
     // The read side alone is not enough: a filtered, paginated or host-only
     // page only recovers the workspace from what was written here.
+    //
+    // 日本語
+    // 読み出し側だけでは不十分: フィルター済み・ページング済み・ホスト限定のページは、ここで書き込まれた
+    // 内容からしかワークスペースを復元できない。
     mocks.client.getSession.mockResolvedValue(
       summary('bound', {
         activeTurnId: undefined,
@@ -2935,6 +3208,9 @@ describe('ManagedSessionsPage', () => {
     expect(record).toMatchObject({ sessionId: 'bound', workspaceId: 'ws-a' });
   });
 
+  // 【補足】保留記録が復元できない（IndexedDB 側の実体が無い/JSON 破損）場合は「送信済みかもしれない」と
+  // 表示して送信をブロックし、ユーザーが明示的に破棄するまで送信できないこと、破棄の保存に失敗したら
+  // エラーを出して記録を残すことを検証する。
   it.each([
     JSON.stringify({ storage: 'indexeddb', pendingId: 'missing' }),
     '{',
@@ -3000,6 +3276,8 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】送信内容を保留記録として永続化している最中に 2 回目の送信をしても、保存は 1 回だけで、
+  // 保存完了後に最初の送信だけが submitPrompt に渡る（送信の直列化）ことを検証する。
   it('keeps submissions serialized while the frozen request is being persisted', async () => {
     await render('s1');
     let acknowledge!: (saved: boolean) => void;
@@ -3031,6 +3309,8 @@ describe('ManagedSessionsPage', () => {
     save.mockRestore();
   });
 
+  // 【補足】既存セッションではモデルピッカーの範囲に、UI で選択中のワークスペースではなく
+  // セッション自身のワークスペースを使うことを検証する。
   it('uses the current managed session workspace for model picker content', async () => {
     const session = switchableSession({
       workspace: { workspaceId: 'session-workspace', cwdRelative: 'src' },
@@ -3046,6 +3326,7 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.editorProps?.sessionId).toBeUndefined();
   });
 
+  // 【補足】セッション未作成（下書き）時は、選択中のワークスペースをモデルピッカーの範囲に使うことを検証する。
   it('uses the selected managed draft workspace for model picker content', async () => {
     await render(undefined, 'en', provider, undefined, true, {
       workspaceId: 'selected-workspace',
@@ -3056,6 +3337,9 @@ describe('ManagedSessionsPage', () => {
     });
   });
 
+  // 【補足】モデル変更は成功応答（受領）で表示を切り替え、再取得が古い値を返しても戻さないこと、
+  // 変更中の同フレーム送信はブロックし下書きを保持すること、変更後のコンテキスト使用量は不明扱いに
+  // なることを検証する。
   it('switches on the successful receipt despite stale readback, preserving the draft and blocking a same-frame send', async () => {
     const session = switchableSession();
     modelApi(() => session);
@@ -3102,6 +3386,7 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.editorProps?.modelControlsDisabled).toBe(false);
   });
 
+  // 【補足】ターン実行中でも「次ターン以降のモデル」は選択でき、expectedRevision 付きで送ることを検証する。
   it.each(['agent_running', 'tool_running'] as const)(
     'allows selecting a future model during a %s Turn',
     async (phase) => {
@@ -3129,6 +3414,7 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】プロンプトの受付（admission）待ちの間でも、モデル選択は受け付けることを検証する。
   it('accepts a future model selection while a prompt admission is in flight', async () => {
     const session = switchableSession();
     modelApi(() => session);
@@ -3158,6 +3444,7 @@ describe('ManagedSessionsPage', () => {
     });
   });
 
+  // 【補足】ツール承認待ちがあってもモデル選択はできることを検証する。
   it('allows a future model selection while an existing tool approval is pending', async () => {
     const session = switchableSession();
     modelApi(() => session);
@@ -3178,6 +3465,8 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.editorProps?.currentModel).toBe('B');
   });
 
+  // 【補足】モデル変更が失敗したらアラートを表示し、次の試行で応答が失われても再取得で書き込みが
+  // 反映済みと分かればアラートを消して新モデルを表示することを検証する。
   it('shows the failure message and retires it once a read proves the write landed', async () => {
     let session = switchableSession({
       modelSelection: { modelId: 'B', revision: 1 },
@@ -3199,6 +3488,10 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.editorProps?.currentModel).toBe('B');
     // The server commits A while the response is lost; the refresh proves it,
     // so the failure alert must not keep contradicting the switched model.
+    //
+    // 日本語
+    // サーバーは A を確定したが応答が失われた。再取得でそれが証明されるので、失敗アラートが
+    // 切り替わったモデルと矛盾し続けてはならない。
     vi.mocked(provider.modelChange!.submit).mockImplementationOnce(async () => {
       session = {
         ...session,
@@ -3218,6 +3511,7 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.editorProps?.disabled).toBe(false);
   });
 
+  // 【補足】Managed が非表示（interactive=false）の間は、モデル選択肢を取得せず、変更も送らないことを検証する。
   it('never exposes server model choices or mutates an existing Session while Managed is hidden', async () => {
     const session = switchableSession();
     modelApi(() => session);
@@ -3231,6 +3525,7 @@ describe('ManagedSessionsPage', () => {
     expect(provider.modelChange!.submit).not.toHaveBeenCalled();
   });
 
+  // 【補足】観測済みの 0 トークンと「不明」を区別し、別セッションへ観測値を持ち越さないことを検証する。
   it('keeps observed zero distinct from unknown and never carries an observation into another Session', async () => {
     mocks.client.getSession.mockImplementation(async (id: string) =>
       summary(id, {
@@ -3258,6 +3553,8 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.editorProps?.visibleToolbarActions).toEqual([]);
   });
 
+  // 【補足】セッション履歴ナビをシェル側のスロットへ移しても会話部分は再マウントされず、スロットが
+  // 消えて非対話になっても同じ textarea 要素と下書きが保たれることを検証する。
   it('moves history into the shell slot without remounting conversation or losing its draft when the slot disappears', async () => {
     const slot = document.createElement('aside');
     document.body.appendChild(slot);
@@ -3293,6 +3590,10 @@ describe('ManagedSessionsPage', () => {
     }
   });
 
+  // 【補足】Local（ローカルデーモン）側が表示中（navigationActive=false）でも共有ワークスペース履歴を
+  // 表示し、ワークスペース一覧とセッション一覧のページング（cursor）を別々に扱うこと、行クリックは
+  // onOpenSession(セッション ID, ワークスペース ID) を呼び onSelectSession は呼ばないこと、検索時に
+  // 該当ワークスペースだけを表示することを検証する。
   it('shows shared workspace history while Local is active and keeps workspace and session pagination separate', async () => {
     const first = summary('s1', {
       workspace: { workspaceId: 'ws-a', cwdRelative: '.' },
@@ -3400,6 +3701,9 @@ describe('ManagedSessionsPage', () => {
     }
   });
 
+  // 【補足】選択を切り替えても前のセッションの状態表示（ホバー詳細）を保持し、バックグラウンドの
+  // ポーリングで完了/失敗/キャンセルを検出したら実行中マークを外すこと、追加読み込みした行を失わないこと、
+  // 終了状態に達したらそれ以上ポーリングしないことを検証する。
   it.each([
     ['completed', 'Completed'],
     ['failed', 'Failed'],
@@ -3492,6 +3796,8 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】バックグラウンドで読み込み中のセッションが選択された時点で古い読み込みを abort し、
+  // 遅れて届いた古い結果（実行中）で新しい状態（完了）を上書きしないことを検証する。
   it('discards an old background read when that session becomes selected', async () => {
     vi.useFakeTimers();
     const active = summary('s1', { phase: 'agent_running' });
@@ -3532,6 +3838,8 @@ describe('ManagedSessionsPage', () => {
     expect(nav.textContent).not.toContain('Thinking / responding');
   });
 
+  // 【補足】ポーリングで確定した実行中フェーズは、タイムスタンプが同じか古い遅延一覧応答
+  // （phase: created）で上書きされないことを検証する。
   it.each([19, 20])(
     'keeps a confirmed background phase when a late catalog has timestamp %s',
     async (updatedAt) => {
@@ -3615,6 +3923,8 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】非表示のフラットナビゲーションでは現在行の強調（aria-current）をせず、行クリック時は
+  // onOpenSession があればそれを、無ければ onSelectSession を 1 回だけ呼ぶことを検証する。
   it.each([false, true])(
     'keeps hidden flat navigation separate from results with a dedicated open callback (%s)',
     async (dedicatedOpen) => {
@@ -3643,6 +3953,8 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】「New workspace」ダイアログで空のワークスペースを作ると、セッションを作らずにナビゲーションを
+  // 更新して新ワークスペースを表示し、onSessionWorkspaceChange で報告することを検証する。
   it('refreshes shared workspace navigation after an empty workspace is created without creating a session', async () => {
     const original = {
       workspaceId: 'ws-a',
@@ -3724,6 +4036,8 @@ describe('ManagedSessionsPage', () => {
     }
   });
 
+  // 【補足】送信後に画面が非表示になってから作成/送信が完了した場合、ユーザー操作としての
+  // onOpenSession は呼ばず、onSelectSession で結果を記録するだけであることを検証する。
   it.each(['create', 'submit', 'workspace-create'] as const)(
     'records a background %s result without issuing a user navigation callback',
     async (operation) => {
@@ -3788,6 +4102,8 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】入力欄の標準停止ボタンが Managed のキャンセル権限（canCancel）に従い、押すと冪等キー付きで
+  // cancel(sessionId, turnId) を呼ぶことを検証する。
   it.each(['agent_running', 'failed'] as const)(
     'uses the standard composer stop action with Managed cancel authority in phase %s',
     async (phase) => {
@@ -3815,6 +4131,7 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】送信処理中は停止ボタンを隠し、送信完了後に再表示することを検証する。
   it('hides the composer stop action while a submit is in flight so it matches canCancel authority', async () => {
     mocks.client.getSession.mockImplementation(async () =>
       summary('s1', {
@@ -3847,6 +4164,8 @@ describe('ManagedSessionsPage', () => {
     expect(findStop()).toBeDefined();
   });
 
+  // 【補足】Escape によるキャンセルは、IME 変換中（isComposing）や非表示時には発動せず、表示中の
+  // Managed 会話でのみ 1 回発動することを検証する。
   it('handles Escape only for the visible Managed conversation after composition and other controls', async () => {
     mocks.client.getSession.mockImplementation(async () =>
       summary('s1', {
@@ -3881,6 +4200,9 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.client.cancel).toHaveBeenCalledOnce();
   });
 
+  // 【補足】子エージェント（child agent）の承認要求は、タスクパネルを閉じたままでも includeChildren 付きで
+  // 取得・表示されること、子セッションを閲覧専用ダイアログで開いて戻っても親の入力欄（同じ DOM 要素）と
+  // 下書きが保持されることを、ライフサイクル機能の有無の両方で検証する。
   it.each([false, true])(
     'reads child approvals with the panel closed and preserves the parent draft with lifecycle support %s',
     async (lifecycleEnabled) => {
@@ -3985,6 +4307,9 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】タスクパネルを開閉・非表示化しても下書きと履歴（トランスクリプト再取得なし）を失わず、
+  // タスクのキャンセル応答が失われて結果不明でも、メイン会話への送信は可能なままであること、
+  // パネルを閉じたらフォーカスが「Session tasks」ボタンに戻ることを検証する。
   it('opens child tasks without losing drafts or history and leaves sending available during uncertain cancellation', async () => {
     mocks.client.getSession.mockImplementation(async () =>
       summary('s1', {
@@ -4052,6 +4377,8 @@ describe('ManagedSessionsPage', () => {
     expect(document.activeElement?.textContent).toBe('Session tasks');
   });
 
+  // 【補足】タスクのキャンセル確定（cancelled）を、遅いパネル更新より先に表示に反映し、遅れて届いた
+  // 古い一覧でキャンセルボタンが復活しないことを、一覧表示/詳細表示の両方で検証する。
   it.each([false, true])(
     'publishes cancellation settlement before delayed panel refreshes (detail=%s)',
     async (detail) => {
@@ -4117,6 +4444,7 @@ describe('ManagedSessionsPage', () => {
         'Cancellation request failed.',
       );
       // A delayed stale page must not restore the old action either.
+      // 遅れて届いた古いページも、古いアクション（キャンセルボタン）を復活させてはならない。
       await act(async () => {
         release({ data: [task], hasMore: false });
         await flush();
@@ -4131,6 +4459,7 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】サーバーが tasks 機能を公開していなければ、タスク一覧を取得せず入口も表示しないことを検証する。
   it('does not query tasks or show an entry when the server lacks its capability', async () => {
     provider = {
       ...provider,
@@ -4142,6 +4471,8 @@ describe('ManagedSessionsPage', () => {
     expect(provider.tasks!.list).not.toHaveBeenCalled();
   });
 
+  // 【補足】sessionStorage に記録済みのタスクキャンセル操作は、tasks 機能が無効になっていても
+  // 再送（submit）せず照会（query）で再開することを検証する。
   it('resumes known task cancellation even when the task capability is no longer true', async () => {
     sessionStorage.setItem(
       `qwen-managed-task-cancel:${JSON.stringify([provider.storageKey, 's1'])}`,
@@ -4173,6 +4504,8 @@ describe('ManagedSessionsPage', () => {
     expect(provider.tasks!.cancel!.submit).not.toHaveBeenCalled();
   });
 
+  // 【補足】未確定のキャンセル意図（intent）が残っている間だけ、パネルを閉じたままタスク一覧を
+  // ポーリングし、スナップショットで確定したら意図を sessionStorage から消すことを検証する。
   it('polls tasks with the panel closed only while a cancellation is unsettled', async () => {
     mocks.client.getSession.mockImplementation(async () =>
       summary('s1', {
@@ -4198,6 +4531,9 @@ describe('ManagedSessionsPage', () => {
           submit: vi.fn().mockResolvedValue(taskOperation),
           // The operation never reports settlement, so only a task snapshot
           // can retire the intent.
+          //
+          // 日本語
+          // この操作は確定を一切報告しないので、意図を取り下げられるのはタスクのスナップショットだけである。
           query: vi
             .fn()
             .mockResolvedValue({ ...taskOperation, status: 'running' }),
@@ -4207,6 +4543,7 @@ describe('ManagedSessionsPage', () => {
     const intentKey = `qwen-managed-task-cancel:${JSON.stringify([provider.storageKey, 's1'])}`;
     await render('s1');
     // Control: with no outstanding intent the closed panel reads nothing.
+    // 対照: 未処理の意図が無ければ、閉じたパネルは何も読み込まない。
     expect(list).not.toHaveBeenCalled();
     sessionStorage.setItem(
       intentKey,
@@ -4227,6 +4564,10 @@ describe('ManagedSessionsPage', () => {
     });
     // The chip renders with the panel closed and only a task snapshot can
     // retire the intent, so the list must be read without opening the panel.
+    //
+    // 日本語
+    // チップはパネルを閉じたまま表示され、意図を取り下げられるのはタスクのスナップショットだけなので、
+    // パネルを開かずに一覧を読み込まなければならない。
     expect(container.textContent).not.toContain('Back to tasks');
     await vi.waitFor(() => expect(list).toHaveBeenCalled());
     await vi.waitFor(() =>
@@ -4234,6 +4575,8 @@ describe('ManagedSessionsPage', () => {
     );
   });
 
+  // 【補足】古いバックエンドが cwdChange を公開していても、作業ディレクトリは読み取り専用表示で
+  // 「Change directory」操作を出さないことを検証する。
   it('keeps the Workspace directory read-only even when an older backend advertises cwd changes', async () => {
     const capabilities = {
       canSend: true,
@@ -4263,6 +4606,8 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.client.submitPrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】リロード中でセッション要約がまだ返っていない（権限が不明な）間は、表示中の承認カードを
+  // 残し、保留アクションの再取得もしないことを検証する。
   it('keeps the shown approval while a reload has not returned the Session yet', async () => {
     let hold = false;
     let release: (() => void) | undefined;
@@ -4292,6 +4637,9 @@ describe('ManagedSessionsPage', () => {
     });
     // The reload has not returned the Session summary, so the capability is
     // unknown: the card stays and nothing is read yet.
+    //
+    // 日本語
+    // リロードがまだセッション要約を返していないので権限は不明: カードは残り、まだ何も読み込まない。
     expect(
       container.querySelector('[data-testid="managed-approval"]'),
     ).not.toBeNull();
@@ -4304,6 +4652,10 @@ describe('ManagedSessionsPage', () => {
     });
   });
 
+  // 【補足】ホスト型の承認カードを表示し、選んだ選択肢で respond を呼ぶこと、1 回目の失敗時は
+  // 「同じ選択肢で再試行」を促し、再試行では同じ冪等キー（actionId:optionId）を使うこと、回答後は
+  // カード・警告・MessageList の pendingApproval が消えることを検証する。アクセシビリティ
+  // （aria-describedby による注意書きの関連付け）も確認する。
   it('shows a pending Hosted approval and answers it with the chosen option', async () => {
     mocks.client.getSession.mockImplementation(async (id: string) =>
       summary(id, {
@@ -4330,6 +4682,10 @@ describe('ManagedSessionsPage', () => {
     expect(card!.textContent).toContain('Tool arguments are unavailable');
     // The caveat sits beside the panel, so the panel has to be told about it:
     // the description a screen-reader user hears must reach it.
+    //
+    // 日本語
+    // 注意書きはパネルの横に置かれるので、パネルにそれを関連付ける必要がある: スクリーンリーダー利用者が
+    // 聞く説明がパネルに届かなければならない。
     const dialog = card!.querySelector('[role="alertdialog"]')!;
     const caveatId = card!
       .querySelector('p[role="status"]')!
@@ -4338,6 +4694,10 @@ describe('ManagedSessionsPage', () => {
     expect(dialog.getAttribute('aria-describedby')).toContain(caveatId);
     // The transcript row that carries the tool call keeps the approval card
     // reachable: MessageList folds turns by this prop.
+    //
+    // 日本語
+    // ツール呼び出しを含むトランスクリプト行が承認カードへ到達可能な状態を保つ: MessageList は
+    // この prop をもとにターンを折りたたむ。
     expect(
       container.querySelector('[data-testid="message-list-pending-approval"]')
         ?.textContent,
@@ -4374,6 +4734,7 @@ describe('ManagedSessionsPage', () => {
       container.querySelector('[data-testid="managed-approval"]'),
     ).toBeNull();
     // The answered Action left, so the warning that described it leaves too.
+    // 回答済みのアクションが消えたので、それを説明していた警告も消える。
     expect(container.querySelector('[role="alert"]')).toBeNull();
     expect(
       container.querySelector('[data-testid="message-list-pending-approval"]')
@@ -4381,6 +4742,8 @@ describe('ManagedSessionsPage', () => {
     ).toBe('null');
   });
 
+  // 【補足】別々の子セッションの承認要求が同じ actionId を持っていても、セッション単位で区別して
+  // 順番に両方へ回答できることを検証する。
   it('answers both child permissions when their Action IDs are identical', async () => {
     mocks.client.getSession.mockImplementation(async (id: string) =>
       summary(id, {
@@ -4446,6 +4809,8 @@ describe('ManagedSessionsPage', () => {
     ).toBeNull();
   });
 
+  // 【補足】期限切れ（expiresAt が過去）の承認カードは、マウント時・表示中の期限到来時のどちらでも
+  // ボタンを無効化して「Expired」を表示し、クリックしても respond を呼ばないことを検証する。
   it('disables an expired permission card with an expired status notice on mount and on live expiry', async () => {
     mocks.client.getSession.mockImplementation(async (id: string) =>
       summary(id, {
@@ -4485,6 +4850,7 @@ describe('ManagedSessionsPage', () => {
     expect(respond).not.toHaveBeenCalled();
 
     // Live expiry timer flips an open permission card to disabled + Expired status.
+    // 表示中の承認カードは、期限到来タイマーで無効化され Expired 状態に切り替わる。
     vi.useFakeTimers();
     try {
       currentPerm = {
@@ -4518,6 +4884,11 @@ describe('ManagedSessionsPage', () => {
     }
   });
 
+  // 【補足】質問（AskUserQuestion 型のアクション）は承認ボタンではなく質問パネルとして表示され、
+  // 回答送信が未確認（失敗）なら入力した回答を保持して「同じ回答で再試行」を促し、再試行では
+  // 同じ回答内容・同じ clientId/冪等キーを送ることを検証する。
+  // 【補足】crypto を Node の webcrypto に差し替えるのは、冪等キー生成（randomUUID 等）を jsdom 上で
+  // 動かすため【推測】。
   it('shows a question without approval buttons and retains its answers until confirmed', async () => {
     vi.stubGlobal('crypto', webcrypto);
     mocks.client.getSession.mockImplementation(async (id: string) =>
@@ -4621,6 +4992,9 @@ describe('ManagedSessionsPage', () => {
     ).toBeNull();
   });
 
+  // 【補足】自セッションと子セッションの保留リクエストを一覧（Pending requests）で切り替えられ、
+  // 切り替えても各リクエストの回答下書き（複数行を含む）が個別に保持されること、1 件回答すると
+  // 一覧から消えて残りの下書きが残ることを検証する。
   it('lists root and child requests and preserves each draft while answering any child', async () => {
     vi.stubGlobal('crypto', webcrypto);
     mocks.client.getSession.mockImplementation(async (id: string) =>
@@ -4740,6 +5114,14 @@ describe('ManagedSessionsPage', () => {
     expect(askOptions()[2]!.textContent).toBe('Keep child A\nline 2');
   });
 
+  // 【補足】共有 AskUserQuestion パネルの総合テスト。以下を順に検証する:
+  // 1. 32 KiB（UTF-8 バイト数）上限超過で送信ボタンを無効化しつつ入力は可能
+  // 2. 複数選択を逆順に押しても送信時は選択肢の定義順に正規化され、前後の空白・改行を含む自由入力を
+  //    トリムせずに送る
+  // 3. ストリーミング中の差分・期限延長・questions の複製（structuredClone）による再取得でも
+  //    現在の設問位置と下書きをリセットしない
+  // 4. 送信中の二重送信は 1 回に抑止（fencing）する
+  // 5. 期限切れの質問は表示時・タイマー到来時・送信時の時刻チェックのいずれでも送信できない
   it('preserves option order, untrimmed text, draft across cloned refreshes, 32 KiB guard, duplicate-submit fencing, and live expiry on shared AskUserQuestion', async () => {
     vi.stubGlobal('crypto', webcrypto);
     mocks.client.getSession.mockImplementation(async (id: string) =>
@@ -4827,6 +5209,7 @@ describe('ManagedSessionsPage', () => {
     };
 
     // 32 KiB UTF-8 byte cap disables Submit while keeping input editable.
+    // UTF-8 で 32 KiB のバイト数上限により送信ボタンは無効になるが、入力欄は編集可能なまま。
     await fillCustom('界'.repeat(8192));
     await act(async () => nextQuestion().click());
     await fillCustom('界'.repeat(8192));
@@ -4841,6 +5224,7 @@ describe('ManagedSessionsPage', () => {
     ).toBe(false);
 
     // Replace with valid multi-select (clicked in reverse order) + untrimmed multi-line text.
+    // 有効な複数選択（逆順にクリック）と、前後に空白を含む複数行テキストに置き換える。
     await act(async () => {
       askOptions()[1]!.click();
       askOptions()[0]!.click();
@@ -4861,6 +5245,10 @@ describe('ManagedSessionsPage', () => {
     }
     // Streaming message delta + sliding expiresAt + cloned questions refresh while on Q2
     // must NOT reset step or draft.
+    //
+    // 日本語
+    // Q2 を表示中に、ストリーミングのメッセージ差分・expiresAt の延長・複製された questions による
+    // 再取得が起きても、設問の位置や下書きをリセットしてはならない。
     const readsBefore = listPending.mock.calls.length;
     currentQuestion = {
       ...currentQuestion,
@@ -4887,11 +5275,13 @@ describe('ManagedSessionsPage', () => {
     ).toBe('  also: review\npublish  ');
     await act(async () => prevQuestion().click());
     // Selecting duplicate-label option 1 on Q1 clears custom text.
+    // Q1 で同じラベルを持つ選択肢 1 を選ぶと、自由入力テキストはクリアされる。
     await act(async () => askOptions()[1]!.click());
     expect(card().querySelector('[role="alert"]')).toBeNull();
     expect(submitButton().disabled).toBe(false);
 
     // Trigger duplicate submit while in flight: fenced to 1 call, canonicalized option order.
+    // 送信中に二重送信を発生させる: 呼び出しは 1 回に抑止され、選択肢の順序は正規化される。
     await act(async () => {
       submitButton().click();
       submitButton().click();
@@ -4916,6 +5306,7 @@ describe('ManagedSessionsPage', () => {
     });
 
     // Expired question shows role="status" expired notice and disables controls.
+    // 期限切れの質問は role="status" の期限切れ通知を表示し、操作を無効にする。
     currentQuestion = {
       ...pendingQuestion(),
       actionId: 'expired-q',
@@ -4939,6 +5330,10 @@ describe('ManagedSessionsPage', () => {
     // Live expiry timer flips an open question to expired without a reload;
     // submit-time clock check also blocks submission if wall clock passes expiresAt
     // before the timer fires.
+    //
+    // 日本語
+    // 表示中の質問は、期限到来タイマーによりリロードなしで期限切れに切り替わる。また、タイマーが
+    // 発火する前に壁時計が expiresAt を過ぎた場合も、送信時の時刻チェックが送信をブロックする。
     vi.useFakeTimers();
     try {
       const baseNow = Date.now();
@@ -4993,6 +5388,9 @@ describe('ManagedSessionsPage', () => {
     }
   });
 
+  // 【補足】トランスクリプトの tool_requested イベントにツール引数（write_file/edit）があれば承認カード内に
+  // 表示し、「引数が利用できない」注意書きを出さないこと、aria-describedby が存在しない ID を
+  // 参照しないことを検証する。
   it.each([
     ['write_file', { file_path: 'notes.md', content: 'approval-write-body' }],
     [
@@ -5040,6 +5438,9 @@ describe('ManagedSessionsPage', () => {
       expect(card.textContent).not.toContain('Tool arguments are unavailable');
       // Without the caveat there is no extra description to point at, and no
       // ARIA IDREF is left dangling.
+      //
+      // 日本語
+      // 注意書きが無ければ参照すべき追加の説明も無く、宙に浮いた（参照先の無い）ARIA IDREF も残らない。
       const describedBy =
         card
           .querySelector('[role="alertdialog"]')!
@@ -5052,6 +5453,8 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】アクションの inputPreview（入力プレビュー）をトリムやHTML解釈をせずにそのまま表示し、
+  // バイト数・切り詰め有無をアクセシブルな通知として各言語で表示することを検証する。
   it.each([
     ['en', false, 'Input preview: 9000 bytes.'],
     ['en', true, 'Input preview truncated. Full input: 9000 bytes.'],
@@ -5061,6 +5464,7 @@ describe('ManagedSessionsPage', () => {
     'shows a literal Action preview and accessible notice (%s, truncated=%s)',
     async (language, truncated, notice) => {
       // Leading space: the card must not trim the preview it renders.
+      // 先頭の空白: カードは表示するプレビューをトリムしてはならない。
       const text = ' {"toolName":"run_shell_command","input":{"command":"<b>😀';
       mocks.client.getSession.mockResolvedValue(
         summary('s1', {
@@ -5098,6 +5502,8 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】保留アクション一覧の取得が 503 で失敗したらアラートと「再読み込み」ボタンを出し、
+  // 押すと再取得して承認カードを表示し、アラートが消えることを検証する。
   it('offers a direct retry when pending approvals could not be loaded', async () => {
     mocks.client.getSession.mockResolvedValue(
       summary('s1', {
@@ -5135,6 +5541,8 @@ describe('ManagedSessionsPage', () => {
     expect(respond).not.toHaveBeenCalled();
   });
 
+  // 【補足】一度読み込めた後のバックグラウンド再取得（action_updated イベント起因）が失敗した場合は、
+  // 「読み込めなかった」ではなく「更新できなかった」と表示し、表示中のカードは残すことを検証する。
   it('names a failed background re-read as a refresh while the loaded card stays', async () => {
     mocks.client.getSession.mockResolvedValue(
       summary('s1', {
@@ -5148,6 +5556,10 @@ describe('ManagedSessionsPage', () => {
     // The transcript reports an approval change, which re-reads the list. The
     // report is held back until the first read has landed, so the re-read is
     // what is being observed rather than the initial load.
+    //
+    // 日本語
+    // トランスクリプトが承認の変化を報告すると一覧を再取得する。最初の読み込みが完了するまで
+    // 報告を保留するので、観測対象は初回ロードではなく再取得になる。
     let report: (() => void) | undefined;
     mocks.client.subscribeEvents.mockImplementationOnce(async function* () {
       await new Promise<void>((resolve) => (report = resolve));
@@ -5161,6 +5573,7 @@ describe('ManagedSessionsPage', () => {
       .fn()
       .mockResolvedValueOnce([pendingAction])
       // A Session deleted while the tab is open: the re-read can never succeed.
+      // タブを開いている間にセッションが削除された: 再取得は決して成功しない。
       .mockRejectedValue(
         new JavaManagedAgentHttpError(404, 'session_not_found', 'Not found'),
       );
@@ -5180,6 +5593,7 @@ describe('ManagedSessionsPage', () => {
     });
     await vi.waitFor(() => expect(listPending).toHaveBeenCalledTimes(2));
     // The approvals were loaded and one is on screen; only the refresh failed.
+    // 承認は読み込み済みで 1 件が画面に出ている。失敗したのは更新だけである。
     expect(
       container.querySelector('[data-testid="managed-approval"]'),
     ).not.toBeNull();
@@ -5188,6 +5602,8 @@ describe('ManagedSessionsPage', () => {
     expect(alert).not.toContain('could not be loaded');
   });
 
+  // 【補足】閲覧者が役割ベースの承認に回答して 403（action_forbidden）を受けたら、所有者/オペレーター
+  // のみ回答可能と説明し、以後のクリックで 403 を繰り返し送らないようボタンを無効化することを検証する。
   it('explains that a reader cannot answer a role-based approval', async () => {
     mocks.client.getSession.mockResolvedValue(
       summary('s1', {
@@ -5220,6 +5636,10 @@ describe('ManagedSessionsPage', () => {
     );
     // The refusal is final for this viewer, so the card stops offering the
     // answer instead of sending one 403 per click.
+    //
+    // 日本語
+    // この拒否はこの閲覧者にとって確定的なので、クリックのたびに 403 を送る代わりに、カードは回答の
+    // 提示をやめる。
     expect(allow().disabled).toBe(true);
     await act(async () => {
       allow().click();
@@ -5228,6 +5648,8 @@ describe('ManagedSessionsPage', () => {
     expect(respond).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】役割ベースの拒否で無効化された後も「再読み込み」操作で再確認でき、ページ表示中に
+  // 権限が付与されれば再び回答できることを検証する。
   it('re-probes a role-based refusal through the check-again affordance', async () => {
     mocks.client.getSession.mockResolvedValue(
       summary('s1', {
@@ -5262,6 +5684,10 @@ describe('ManagedSessionsPage', () => {
     );
     // The latched refusal got its own re-probe affordance, rendered with no
     // `loadError` in play, so a grant raised while the page is open can stick.
+    //
+    // 日本語
+    // 保持（latch）された拒否には専用の再確認操作があり、loadError が無い状態でも表示される。
+    // そのため、ページを開いている間に付与された権限が反映される。
     const again = Array.from(container.querySelectorAll('button')).find(
       (button) => button.textContent?.includes('Retry loading requests'),
     ) as HTMLButtonElement;
@@ -5278,6 +5704,8 @@ describe('ManagedSessionsPage', () => {
     expect(respond).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】役割ベースの拒否は「閲覧者とセッション」についての事実なので、同じセッションの次の承認も
+  // 回答不可のままにし、理由を role="status" と aria-describedby で伝え続けることを検証する。
   it('keeps the next approval of the same Session unanswerable after a role-based refusal', async () => {
     mocks.client.getSession.mockResolvedValue(
       summary('s1', {
@@ -5291,6 +5719,10 @@ describe('ManagedSessionsPage', () => {
     };
     // A transcript report of an approval change is what re-reads the list;
     // hold it back until the first read has landed.
+    //
+    // 日本語
+    // 承認の変化を知らせるトランスクリプトの報告が一覧の再取得を引き起こす。最初の読み込みが完了するまで
+    // それを保留する。
     let report: (() => void) | undefined;
     mocks.client.subscribeEvents.mockImplementationOnce(async function* () {
       await new Promise<void>((resolve) => (report = resolve));
@@ -5332,6 +5764,10 @@ describe('ManagedSessionsPage', () => {
     // The refused Action left and the next one arrived: the refusal is a fact
     // about the viewer and the Session, so the new card is just as dead
     // instead of offering one more guaranteed 403.
+    //
+    // 日本語
+    // 拒否されたアクションが消え、次のアクションが届いた: 拒否は閲覧者とセッションについての事実なので、
+    // 確実に 403 になる回答をもう一度提示するのではなく、新しいカードも同様に操作不能にする。
     await act(async () => {
       report?.();
       await flush();
@@ -5352,6 +5788,12 @@ describe('ManagedSessionsPage', () => {
     // disabled options also drop out of sequential focus navigation — so the
     // latch keeps the reason on screen. It is a status line, not a second
     // alert, because it restates what the viewer was already told.
+    //
+    // 日本語
+    // アクション単位のアラートは説明対象のアクションと一緒に消えたが、理由の無い操作不能カードは
+    // 固まったカードと見分けがつかない（しかも無効化された選択肢は順次フォーカス移動からも外れる）。
+    // そのため latch が理由を画面に残す。閲覧者が既に伝えられた内容の再掲なので、2 つ目のアラートでは
+    // なく status 行にする。
     expect(container.querySelector('[role="alert"]')).toBeNull();
     expect(
       Array.from(container.querySelectorAll('[role="status"]')).map(
@@ -5364,6 +5806,12 @@ describe('ManagedSessionsPage', () => {
     // polite region that mounts with its text already in place announces
     // nothing, so the dialog's own description is what carries the cause to a
     // screen-reader user. Widening it must not drop the arguments caveat.
+    //
+    // 日本語
+    // 画面に出ているだけでは不十分: 理由はダイアログの兄弟要素であり、テキストが最初から入った状態で
+    // マウントされた polite 領域は何も読み上げない。したがって原因をスクリーンリーダー利用者に
+    // 届けるのはダイアログ自身の説明（aria-describedby）である。これを広げても引数に関する注意書きを
+    // 落としてはならない。
     const card = container.querySelector('[data-testid="managed-approval"]')!;
     const described = (
       card
@@ -5380,6 +5828,7 @@ describe('ManagedSessionsPage', () => {
     expect(described).toContain('Tool arguments are unavailable');
   });
 
+  // 【補足】拒否されたアクションが解決され、残りの承認が無くなったら、拒否理由の説明も消すことを検証する。
   it('stops explaining a role-based refusal once the Session has no approval left', async () => {
     mocks.client.getSession.mockResolvedValue(
       summary('s1', {
@@ -5388,6 +5837,10 @@ describe('ManagedSessionsPage', () => {
     );
     // A transcript report of an approval change is what re-reads the list;
     // hold it back until the first read has landed.
+    //
+    // 日本語
+    // 承認の変化を知らせるトランスクリプトの報告が一覧の再取得を引き起こす。最初の読み込みが完了するまで
+    // それを保留する。
     let report: (() => void) | undefined;
     mocks.client.subscribeEvents.mockImplementationOnce(async function* () {
       await new Promise<void>((resolve) => (report = resolve));
@@ -5427,6 +5880,10 @@ describe('ManagedSessionsPage', () => {
     // The refused Action leaves and nothing replaces it. The latch outlives it,
     // but the reason describes a card, so it leaves with the last one instead
     // of explaining an approval that is not on screen.
+    //
+    // 日本語
+    // 拒否されたアクションが消え、代わりのものは来ない。latch 自体は残るが、理由はカードについての説明なので、
+    // 画面に無い承認を説明し続けるのではなく、最後のカードと一緒に消える。
     await act(async () => {
       report?.();
       await flush();
@@ -5438,6 +5895,8 @@ describe('ManagedSessionsPage', () => {
     expect(container.textContent).not.toContain(refusal);
   });
 
+  // 【補足】エラーコード付きでも再試行可能な失敗（503）は確定的な拒否とみなさず、回答ボタンを
+  // 有効なまま再試行できることを検証する。
   it('keeps a coded but retryable answer failure answerable', async () => {
     mocks.client.getSession.mockResolvedValue(
       summary('s1', {
@@ -5447,6 +5906,10 @@ describe('ManagedSessionsPage', () => {
     // Every HTTP failure the Managed client builds carries a string code, so
     // carrying a code is not what marks a refusal final: only the
     // role-based refusal is.
+    //
+    // 日本語
+    // Managed クライアントが生成する HTTP 失敗はすべて文字列のコードを持つので、コードの有無で拒否が
+    // 確定的かどうかは決まらない: 確定的なのは役割ベースの拒否だけである。
     const respond = vi
       .fn()
       .mockRejectedValueOnce(
@@ -5482,6 +5945,7 @@ describe('ManagedSessionsPage', () => {
     expect(respond).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】セッションに actions 機能が無ければ、保留アクションを取得しないことを検証する。
   it('does not read approvals for a Session without the actions capability', async () => {
     const listPending = vi.fn().mockResolvedValue([]);
     provider = {
@@ -5497,6 +5961,9 @@ describe('ManagedSessionsPage', () => {
     ).toBeNull();
   });
 
+  // 【補足】成果物（Outputs）ボタンは capabilities.artifacts が有効な場合のみ表示され、押したときに
+  // 初めて成果物一覧を取得する（成果物イベントが無くても発見できる）こと、内容の範囲読み込みは
+  // しないことを検証する。
   it('gates result transport on the server capability and can discover output without its event', async () => {
     const listArtifacts = vi.fn().mockResolvedValue({
       data: [{ artifact, access: { can_read_content: false } }],
@@ -5545,6 +6012,8 @@ describe('ManagedSessionsPage', () => {
     expect(provider.toolResults!.readRange).not.toHaveBeenCalled();
   });
 
+  // 【補足】ワークスペースグループの見出しから成果物ライブラリを開くと、そのワークスペースの成果物一覧を
+  // 取得してダイアログを表示し、Close で閉じられることを検証する。
   it('opens the workspace artifact library from the workspace group header', async () => {
     const listWorkspaceArtifacts = vi.fn().mockResolvedValue({
       data: [{ artifact, access: { can_read_content: false } }],
@@ -5618,6 +6087,8 @@ describe('ManagedSessionsPage', () => {
     );
   });
 
+  // 【補足】非対話時は成果物ライブラリの入口を隠して取得もせず、対話に戻ると入口が現れる
+  // （自動では開かない）ことを検証する。
   it('hides the artifact library entry while the page is not interactive', async () => {
     const listWorkspaceArtifacts = vi.fn().mockResolvedValue({
       data: [{ artifact, access: { can_read_content: false } }],
@@ -5683,6 +6154,8 @@ describe('ManagedSessionsPage', () => {
     expect(document.body.textContent).toContain('Artifact library · Project');
   });
 
+  // 【補足】成果物ライブラリを開いたままナビゲーションで別セッションを選んでも、ダイアログは閉じず
+  // 再取得もしないこと（ライブラリはワークスペース単位でセッションに依存しない）を検証する。
   it('keeps the workspace library open across session selection', async () => {
     const listWorkspaceArtifacts = vi.fn().mockResolvedValue({
       data: [{ artifact, access: { can_read_content: false } }],
@@ -5753,6 +6226,11 @@ describe('ManagedSessionsPage', () => {
     // Feed the selection back into the page: the content is keyed by
     // provider identity alone, so this re-render changes sessionId without
     // remounting — only a sessionId-sensitive clear would close the dialog.
+    //
+    // 日本語
+    // 選択結果をページへ戻す: 内容は provider の同一性だけをキーにしているので、この再描画は
+    // 再マウントせずに sessionId だけを変える。ダイアログが閉じるとすれば sessionId に反応するクリア
+    // 処理だけである。
     mocks.client.getSession.mockImplementation(async (id: string) =>
       id === 's2' ? bound('s2') : bound('s1'),
     );
@@ -5761,6 +6239,8 @@ describe('ManagedSessionsPage', () => {
     expect(listWorkspaceArtifacts).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】provider オブジェクトが差し替わったら（storageKey が同じでも）成果物ライブラリを閉じる
+  // ことを検証する。
   it('clears the workspace library when the provider identity changes', async () => {
     const listWorkspaceArtifacts = vi.fn().mockResolvedValue({
       data: [{ artifact, access: { can_read_content: false } }],
@@ -5817,6 +6297,10 @@ describe('ManagedSessionsPage', () => {
     expect(document.body.textContent).toContain('Artifact library · Project');
     // A fresh provider object with the SAME storageKey: the content key does
     // not remount, so only the [provider] effect can clear the dialog.
+    //
+    // 日本語
+    // storageKey が同じ新しい provider オブジェクト: コンテンツのキーは変わらず再マウントされないので、
+    // ダイアログを閉じられるのは [provider] を依存に持つ effect だけである。
     const otherProvider = { ...provider };
     await render('s1', 'en', otherProvider, slot);
     expect(document.body.textContent).not.toContain(
@@ -5824,6 +6308,8 @@ describe('ManagedSessionsPage', () => {
     );
   });
 
+  // 【補足】成果物ライブラリの行タイトルを、アクティブ一覧に無いセッションでもアーカイブ一覧から
+  // 解決して表示（短縮 ID にフォールバックしない）することを検証する。
   it('resolves library row titles beyond the loaded session list', async () => {
     const listWorkspaceArtifacts = vi.fn().mockResolvedValue({
       data: [{ artifact, access: { can_read_content: false } }],
@@ -5833,6 +6319,10 @@ describe('ManagedSessionsPage', () => {
     // The artifact fixture belongs to session-1, which only the archived
     // list knows: the active list is empty and no session is open, so the
     // page list alone would fall back to the shortened id.
+    //
+    // 日本語
+    // 成果物フィクスチャは session-1 に属し、それを知っているのはアーカイブ一覧だけである: アクティブ一覧は
+    // 空で開いているセッションも無いので、ページの一覧だけでは短縮 ID にフォールバックしてしまう。
     const archived = summary('session-1', {
       lifecycleStatus: 'archived',
       workspace: { workspaceId: 'ws-a', cwdRelative: '.' },
@@ -5896,6 +6386,8 @@ describe('ManagedSessionsPage', () => {
     expect(row?.textContent).not.toContain('Session session-');
   });
 
+  // 【補足】明示的に渡された Java 版 provider だけで動作し、ローカルデーモン（useWorkspace）や
+  // workspaceCwd 指定を使わないことを検証する。
   it('uses an explicit Java provider without daemon Managed capabilities', async () => {
     const listSessions = vi.fn().mockResolvedValue({
       sessions: [summary('java-session')],
@@ -5923,6 +6415,8 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.client.listSessions).not.toHaveBeenCalled();
   });
 
+  // 【補足】送信権限の無い空のバインド済みセッションは、ワークスペース情報と「送信できない」旨を
+  // 表示し、進捗表示や入力欄は出さないことを検証する。
   it('shows an existing empty bound Session without execution controls', async () => {
     const bound = summary('bound', {
       activeTurnId: undefined,
@@ -5952,6 +6446,7 @@ describe('ManagedSessionsPage', () => {
     expect(container.textContent).not.toContain('Preparing environment');
   });
 
+  // 【補足】ホーム配置ではワークスペースのメタデータ行を表示しないことを検証する。
   it('omits the bound Workspace metadata row in the home layout', async () => {
     mocks.client.getSession.mockResolvedValue(
       summary('bound', {
@@ -5970,6 +6465,7 @@ describe('ManagedSessionsPage', () => {
     }
   });
 
+  // 【補足】単独配置ではラベル付きのワークスペース行（折りたたみなし）を表示することを検証する。
   it('keeps the labeled Workspace lines in the standalone layout', async () => {
     mocks.client.getSession.mockResolvedValue(
       summary('bound', {
@@ -5985,6 +6481,7 @@ describe('ManagedSessionsPage', () => {
     expect(binding?.querySelector('summary')).toBeNull();
   });
 
+  // 【補足】作成者は workspaceTurns 権限でバインド済みセッションに後続ターンを送れることを検証する。
   it('lets the creator send a later Turn to a bound Session', async () => {
     mocks.client.getSession.mockResolvedValue(
       summary('bound', {
@@ -6016,6 +6513,7 @@ describe('ManagedSessionsPage', () => {
     );
   });
 
+  // 【補足】workspaceTurns の有無にかかわらず、実行中ターンを「Cancel turn」でキャンセルできることを検証する。
   it.each([true, false])(
     'lets the creator cancel a running bound Turn when workspaceTurns is %s',
     async (workspaceTurns) => {
@@ -6033,6 +6531,7 @@ describe('ManagedSessionsPage', () => {
       await render('bound');
 
       // Without workspaceTurns the composer stays hidden, but Cancel does not.
+      // workspaceTurns が無ければ入力欄は隠れたままだが、キャンセルボタンは隠れない。
       expect(container.querySelector('textarea') !== null).toBe(workspaceTurns);
       await click('Cancel turn');
 
@@ -6044,6 +6543,10 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】以下はテスト用ヘルパー群。messageErrors/messageErrorTexts は MessageList モックが受け取った
+  // メッセージからエラー種別のシステムメッセージを抽出する。Extract<Message, {...}> は
+  // ユニオン型から条件に合う型だけを取り出す TypeScript のユーティリティ型で、戻り値の
+  // `message is ...` は型ガード（Java の instanceof による絞り込みに近い）。
   function messageErrors() {
     expect(mocks.messageListProps).toBeDefined();
     return mocks.messageListProps!.messages.filter(
@@ -6056,6 +6559,7 @@ describe('ManagedSessionsPage', () => {
     return messageErrors().map((message) => message.content);
   }
 
+  // 【補足】再試行可能なエラーが表示されていることを確認してから、MessageList の再試行クリックを模擬する。
   async function retryMessage() {
     expect(mocks.messageListProps?.showRetryHint).toBe(true);
     expect(messageErrors().some((message) => message.retryable)).toBe(true);
@@ -6066,6 +6570,8 @@ describe('ManagedSessionsPage', () => {
     });
   }
 
+  // 【補足】表示テキストが一致するボタンを探してクリックする。関数宣言は巻き上げ（hoisting）されるため、
+  // これより前に書かれたテストからも呼べる。
   async function click(label: string) {
     const button = [...container.querySelectorAll('button')].find(
       (item) => item.textContent === label,
@@ -6077,6 +6583,7 @@ describe('ManagedSessionsPage', () => {
     });
   }
 
+  // 【補足】入力欄（textarea）に React が検知できる形で値を設定する。
   async function input(text: string) {
     const textarea = container.querySelector('textarea')!;
     await act(async () => {
@@ -6088,6 +6595,8 @@ describe('ManagedSessionsPage', () => {
     });
   }
 
+  // 【補足】セッションを開くと永続化済みトランスクリプト（最大 100 件）を表示し、その最終イベント ID
+  // （watermark）以降から SSE を購読すること、ランタイムの作成・復元や送信はしないことを検証する。
   it('opens durable history without creating or restoring a Runtime and subscribes after its watermark', async () => {
     await render('s1');
     expect(container.textContent).toContain('Persisted answer');
@@ -6103,6 +6612,7 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.client.submitPrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】会話が空のときだけ標準のウェルカム表示を出すことを検証する。
   it.each([true, false])(
     'shows the standard welcome only for an empty conversation (empty=%s)',
     async (empty) => {
@@ -6116,6 +6626,8 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】カスタマイズ alignManagedChatWithHost が有効なら、入力欄のプレースホルダーを通常会話と
+  // 同じ文言にし、Managed 固有の能力説明文（モデル固定・承認ポリシー変更不可）を表示しないことを検証する。
   it('aligns managed composer copy with the host when asked', async () => {
     const observation = {
       modelId: 'actual-model',
@@ -6137,6 +6649,10 @@ describe('ManagedSessionsPage', () => {
     });
     // Baseline: without the flag the hints render, so the suppression below is
     // what removes them — not an empty fixture.
+    //
+    // 日本語
+    // 基準: フラグが無ければ説明文が表示される。したがって下で消えるのは抑制のためであり、
+    // フィクスチャが空だからではない。
     await render('s1', 'en', provider, null, true, {}, {});
     const label = container
       .querySelector('textarea')
@@ -6164,24 +6680,32 @@ describe('ManagedSessionsPage', () => {
       },
     );
     // 与普通会话同一个 placeholder（idle 态默认），不再是 managed 专属文案
+    // （中国語コメントの訳）通常会話と同じプレースホルダー（idle 状態の既定値）で、Managed 専用の文言ではなくなる。
     const alignedLabel = container
       .querySelector('textarea')
       ?.getAttribute('aria-label');
     expect(alignedLabel).not.toContain('Message the managed agent');
     expect(alignedLabel).toContain('Type a message');
     // 能力解释文案按宿主口径不渲染（控件仍由 capabilities 静默禁用）
+    // （中国語コメントの訳）能力の説明文はホスト側の方針に合わせて描画しない（操作は capabilities によって黙って無効化される）。
     expect(container.textContent).not.toContain('model is fixed');
     expect(container.textContent).not.toContain(
       'does not support changing its approval policy',
     );
   });
 
+  // 【補足】実行中のプレースホルダーもホスト基準に揃え、ホストが composerPlaceholders で上書きした
+  // 文言を優先することを検証する。
   it('aligns the running-state placeholder and honors host overrides', async () => {
     mocks.client.getSession.mockResolvedValue(
       summary('s1', { phase: 'running' }),
     );
     // Queue support decides whether a running turn can promise the
     // "processing" copy; without it the page resolves the idle copy instead.
+    //
+    // 日本語
+    // キュー対応の有無で、実行中ターンが「処理中」の文言を約束できるかが決まる。対応が無ければ、
+    // ページは代わりに idle の文言を採用する。
     provider.userMessages = {
       query: vi.fn(async () => ({ paused: false, messages: [] })),
       command: vi.fn(),
@@ -6202,6 +6726,7 @@ describe('ManagedSessionsPage', () => {
       },
     );
     // 宿主 override 优先于默认对齐文案；运行态也走同一解析，不停留在队列提示。
+    // （中国語コメントの訳）ホストの上書きは既定の揃えた文言より優先される。実行中も同じ解決処理を通り、キューの案内文に留まらない。
     expect(
       container.querySelector('textarea')?.getAttribute('aria-label'),
     ).toBe('Working on it…');
@@ -6221,17 +6746,23 @@ describe('ManagedSessionsPage', () => {
       { alignManagedChatWithHost: true },
     );
     // 无 override 的运行态：与普通会话同一个 processing 文案，而不是托管队列提示。
+    // （中国語コメントの訳）上書きが無い実行中状態: 通常会話と同じ processing の文言であり、Managed のキュー案内文ではない。
     expect(
       container.querySelector('textarea')?.getAttribute('aria-label'),
     ).toContain('Processing. New messages will be queued.');
   });
 
+  // 【補足】キュー API が無くても、実行中ターンではホストの processing 上書き文言を使うことを検証する。
   it('resolves the host override as processing for a running turn without the queue API', async () => {
     mocks.client.getSession.mockResolvedValue(
       summary('s1', { phase: 'running' }),
     );
     // No userMessages provider: supported stays false while the turn runs.
     // The override must classify the state exactly like the fallback does.
+    //
+    // 日本語
+    // userMessages provider が無い: ターン実行中も supported は false のまま。上書きは、フォールバックと
+    // 全く同じように状態を分類しなければならない。
     provider.userMessages = undefined as never;
     await render(
       's1',
@@ -6253,12 +6784,17 @@ describe('ManagedSessionsPage', () => {
     ).toBe('Working on it…');
   });
 
+  // 【補足】キュー API も上書きも無い場合は、キューに入るという文言を出さないことを検証する。
   it('does not promise queueing without the queue API when no override is set', async () => {
     mocks.client.getSession.mockResolvedValue(
       summary('s1', { phase: 'running' }),
     );
     // Without the user-messages API submit() sends a fresh prompt, so the
     // aligned default must not render the queueing copy.
+    //
+    // 日本語
+    // user-messages API が無いと submit() は新しいプロンプトとして送るので、揃えた既定値は
+    // キューイングの文言を描画してはならない。
     provider.userMessages = undefined as never;
     await render(
       's1',
@@ -6274,12 +6810,16 @@ describe('ManagedSessionsPage', () => {
     ).toBe('Message the managed agent');
   });
 
+  // 【補足】customization.showManagedSessionHeader=false のとき、ヘッダー自体は残しつつ、セッションの
+  // 識別情報（タイトル・ワークスペースアイコン・フェーズバッジ）を表示しないことを検証する。
   it('hides the managed session header when the host already shows identity', async () => {
     const target = document.createElement('div');
     // Default: the header row carries the session identity.
+    // 既定: ヘッダー行にセッションの識別情報が表示される。
     await render('s1', 'en', provider, target);
     expect(container.textContent).toContain('Task s1');
     // Host-provided identity: no second header row.
+    // ホストが識別情報を表示する場合: 2 つ目のヘッダー行は出さない。
     await render(
       's1',
       'en',
@@ -6294,18 +6834,28 @@ describe('ManagedSessionsPage', () => {
     expect(container.textContent).not.toContain('Task s1');
     // Hiding the identity must not unmount the header itself: its action
     // cluster and panel toggles are the only surfaces that carry them.
+    //
+    // 日本語
+    // 識別情報を隠しても、ヘッダー自体をアンマウントしてはならない: アクション群とパネル切替ボタンを
+    // 載せているのはヘッダーだけだからである。
     const header = container.querySelector(
       '[data-testid="chat-context-header"]',
     );
     expect(header).not.toBeNull();
     // The option hides all three identity surfaces, not only the title:
     // the workspace icon and the phase badge go with it.
+    //
+    // 日本語
+    // このオプションはタイトルだけでなく 3 つの識別表示すべてを隠す: ワークスペースアイコンと
+    // フェーズバッジも一緒に消える。
     expect(
       header?.querySelector('[data-testid="chat-header-workspace"]'),
     ).toBeNull();
     expect(header?.textContent).not.toContain('Completed');
   });
 
+  // 【補足】カスタマイズ無しの既定では Managed 固有のプレースホルダー文言を使い続ける（単独ページの
+  // 見た目を変えない）ことを検証する。
   it('keeps managed copy by default so the standalone page is unchanged', async () => {
     mocks.client.getTranscript.mockResolvedValue({
       events: [],
@@ -6313,11 +6863,14 @@ describe('ManagedSessionsPage', () => {
     });
     await render('s1', 'en', provider, null, true, {}, {});
     // placeholder 落在 textarea 的 aria-label（ChatEditor 的可访问性口径）
+    // （中国語コメントの訳）プレースホルダーは textarea の aria-label に反映される（ChatEditor のアクセシビリティ上の扱い）。
     expect(
       container.querySelector('textarea')?.getAttribute('aria-label'),
     ).toContain('Message the managed agent');
   });
 
+  // 【補足】customization の renderWelcomeHeader/renderWelcomeFooter が与えられたら、実際のセッション値
+  // （cwd・承認モード）を渡して呼び出し、組み込みのウェルカム文言を出さないことを検証する。
   it('renders the host welcome header when customization provides one', async () => {
     mocks.client.getTranscript.mockResolvedValue({
       events: [],
@@ -6350,6 +6903,7 @@ describe('ManagedSessionsPage', () => {
     );
     expect(renderWelcomeHeader).toHaveBeenCalled();
     // Host renderers get real session values, not literal placeholders.
+    // ホストのレンダラーには、文字通りのプレースホルダーではなく実際のセッションの値が渡される。
     expect(renderWelcomeHeader).toHaveBeenCalledWith(
       expect.objectContaining({
         cwd: 'services/api',
@@ -6358,14 +6912,18 @@ describe('ManagedSessionsPage', () => {
     );
     expect(container.textContent).toContain('HOST-WELCOME');
     // The footer slot pairs with the header on the empty state, like App.
+    // フッタースロットは App と同様、空状態でヘッダーと対になって表示される。
     expect(renderWelcomeFooter).toHaveBeenCalledWith(
       expect.objectContaining({ cwd: 'services/api' }),
     );
     expect(container.textContent).toContain('HOST-WELCOME-FOOTER');
     // 宿主接管后不再叠加内置欢迎文案。
+    // （中国語コメントの訳）ホストが引き継いだ後は、組み込みのウェルカム文言を重ねて表示しない。
     expect(container.textContent).not.toContain('Welcome to');
   });
 
+  // 【補足】ワークスペースバインドのセッション作成画面にもホストのカスタマイズ（ウェルカムヘッダー・
+  // 文言の揃え）が伝わることを検証する。
   it('passes host customization through to the workspace-binding creation screen', async () => {
     provider.workspaceBinding = {
       agentId: 'agent-a',
@@ -6393,6 +6951,10 @@ describe('ManagedSessionsPage', () => {
     expect(container.textContent).not.toContain('Welcome to');
     // The aligned composer copy reaches the creation screen too: with no host
     // override it falls back to the ordinary placeholder, same as App.
+    //
+    // 日本語
+    // 揃えた入力欄の文言は作成画面にも届く: ホストの上書きが無ければ、App と同じく通常の
+    // プレースホルダーにフォールバックする。
     expect(
       container.querySelector('textarea')?.getAttribute('aria-label'),
     ).toContain('Type a message');
@@ -6401,6 +6963,8 @@ describe('ManagedSessionsPage', () => {
     ).not.toContain('Message the managed agent');
   });
 
+  // 【補足】作成画面でもホストのウェルカムフッターがヘッダーと対で表示され、現在のモデル等が渡されることを
+  // 検証する。
   it('pairs the host welcome footer with the header on the creation screen', async () => {
     provider.workspaceBinding = {
       agentId: 'agent-a',
@@ -6434,6 +6998,7 @@ describe('ManagedSessionsPage', () => {
     expect(container.textContent).toContain('HOST-CREATION-WELCOME-FOOTER');
   });
 
+  // 【補足】作成画面でもホストの composerPlaceholders 上書きを使うことを検証する。
   it('uses the host composerPlaceholders override on the creation screen', async () => {
     provider.workspaceBinding = {
       agentId: 'agent-a',
@@ -6456,11 +7021,13 @@ describe('ManagedSessionsPage', () => {
       },
     );
     // 创建屏同样走宿主 override，而不是退回内置默认。
+    // （中国語コメントの訳）作成画面も同様にホストの上書きを使い、組み込みの既定値には戻らない。
     expect(
       container.querySelector('textarea')?.getAttribute('aria-label'),
     ).toBe('Ask about this repo');
   });
 
+  // 【補足】揃えた作成画面で上書きが無ければ、通常会話のプレースホルダーを使うことを検証する。
   it('falls back to the ordinary composer placeholder on the aligned creation screen', async () => {
     provider.workspaceBinding = {
       agentId: 'agent-a',
@@ -6483,11 +7050,16 @@ describe('ManagedSessionsPage', () => {
     );
     // No host override: the aligned creation composer resolves the ordinary
     // placeholder, not the managed-only copy.
+    //
+    // 日本語
+    // ホストの上書きが無い: 揃えた作成画面の入力欄は、Managed 専用の文言ではなく通常のプレースホルダーになる。
     expect(
       container.querySelector('textarea')?.getAttribute('aria-label'),
     ).toBe('Type a message or @ file path');
   });
 
+  // 【補足】保留記録の復元に失敗しても「処理中」表示のままにせず、ただし送信は破棄されるので入力欄は
+  // 無効化して見せることを検証する。
   it('clears the restore busy flag when a pending record cannot be restored', async () => {
     const key = `qwen-managed-pending:${provider.storageKey}:${getManagedClientId(provider.storageKey)}`;
     sessionStorage.setItem(key, '{');
@@ -6504,14 +7076,21 @@ describe('ManagedSessionsPage', () => {
     );
     expect(container.textContent).toContain('may already have been submitted');
     // The failed restore must not hold the composer in the processing state.
+    // 復元に失敗しても、入力欄を処理中の状態に留めてはならない。
     expect(mocks.editorProps?.placeholderText).toBe(
       'Type a message or @ file path',
     );
     // submit() drops every send in this state, so the composer must read
     // disabled instead of silently discarding input.
+    //
+    // 日本語
+    // この状態では submit() があらゆる送信を捨てるので、入力を黙って破棄するのではなく、入力欄を
+    // 無効として見せなければならない。
     expect(mocks.editorProps?.disabled).toBe(true);
   });
 
+  // 【補足】ホストの renderComposerFooter があれば、Managed の「モデル固定/承認ポリシー固定」の
+  // 説明文の代わりにそれを表示することを検証する。
   it('renders the host composer footer instead of managed fixed-model hints', async () => {
     const observation = {
       modelId: 'actual-model',
@@ -6540,12 +7119,14 @@ describe('ManagedSessionsPage', () => {
     expect(CustomFooter).toHaveBeenCalled();
     expect(container.textContent).toContain('HOST-FOOTER');
     // 宿主接管该区域后，托管默认「模型已固定 / 审批策略固定」提示不再叠加。
+    // （中国語コメントの訳）ホストがこの領域を引き継いだ後は、Managed 既定の「モデル固定／承認ポリシー固定」の案内を重ねて表示しない。
     expect(container.textContent).not.toContain('model is fixed');
     expect(container.textContent).not.toContain(
       'does not support changing its approval policy',
     );
   });
 
+  // 【補足】ホストのカスタマイズが無ければ組み込みのウェルカム表示を使うことを検証する。
   it('falls back to the built-in welcome header without host customization', async () => {
     mocks.client.getTranscript.mockResolvedValue({
       events: [],
@@ -6555,6 +7136,8 @@ describe('ManagedSessionsPage', () => {
     expect(container.textContent).toContain('Welcome to');
   });
 
+  // 【補足】空で失敗したセッションでは、ウェルカム表示の代わりに失敗をシステムエラーメッセージとして
+  // メッセージ一覧に出す（別のアラートは出さない）ことを検証する。
   it('replaces the welcome with a system error for an empty failed Session', async () => {
     mocks.client.getTranscript.mockResolvedValue({
       events: [],
@@ -6571,6 +7154,7 @@ describe('ManagedSessionsPage', () => {
     expect(container.textContent).not.toContain('Welcome to');
   });
 
+  // 【補足】トランスクリプト読み込み中は空状態マーカー（data-managed-empty）を付けないことを検証する。
   it('does not mark a selected Session empty while its transcript is loading', async () => {
     let resolveTranscript!: (value: ManagedAgentSessionTranscript) => void;
     mocks.client.getTranscript.mockImplementationOnce(
@@ -6585,6 +7169,10 @@ describe('ManagedSessionsPage', () => {
       await render('s1', 'en', provider, navigationTarget);
       // The transcript is still in flight: centering here would snap back to a
       // full-height top-aligned list once the history lands.
+      //
+      // 日本語
+      // トランスクリプトはまだ取得中: ここで中央寄せにすると、履歴が届いた時点で全高・上揃えの一覧へ
+      // 跳ね戻ってしまう。
       expect(
         container
           .querySelector('[data-managed-home]')
@@ -6600,6 +7188,8 @@ describe('ManagedSessionsPage', () => {
     }
   });
 
+  // 【補足】ホストモードでは保留記録をセッションごとに分離し、切り替え時に前セッションの通知を消す
+  // （記録自体は消さない）ことを検証する。
   it('isolates host pending records per Session and clears notices on a switch', async () => {
     const host = { hostSessionOnly: true };
     const base = `qwen-managed-pending:${provider.storageKey}:${getManagedClientId(provider.storageKey)}`;
@@ -6628,6 +7218,10 @@ describe('ManagedSessionsPage', () => {
     await render('s2', 'en', provider, undefined, true, host);
     // A per-Session key keeps session A's pending send out of session B
     // entirely; a shared key would disable B behind a foreign-request banner.
+    //
+    // 日本語
+    // セッション単位のキーにより、セッション A の保留送信はセッション B から完全に切り離される。
+    // 共有キーだと、B が他会話のリクエストのバナーで無効化されてしまう。
     expect(container.textContent).not.toContain('not confirmed as submitted');
     expect(container.textContent).not.toContain(
       'Another conversation has an unconfirmed request',
@@ -6635,6 +7229,7 @@ describe('ManagedSessionsPage', () => {
     expect(sessionStorage.getItem(`${base}:host:s1`)).not.toBeNull();
   });
 
+  // 【補足】復元した保留記録の workspaceId が文字列でなければ、検証失敗として記録を採用しないことを検証する。
   it('rejects a restored pending record whose workspaceId is not a string', async () => {
     const host = { hostSessionOnly: true };
     const base = `qwen-managed-pending:${provider.storageKey}:${getManagedClientId(provider.storageKey)}`;
@@ -6659,9 +7254,16 @@ describe('ManagedSessionsPage', () => {
     // A non-string workspaceId must fail validation like its sibling fields:
     // accepting it would hand a number to the host's workspace selection
     // instead of falling back to the session's own workspace.
+    //
+    // 日本語
+    // 文字列でない workspaceId は、兄弟フィールドと同様に検証で弾かなければならない: 受け入れると、
+    // セッション自身のワークスペースにフォールバックする代わりに、ホストのワークスペース選択へ数値を
+    // 渡してしまう。
     expect(container.textContent).not.toContain('not confirmed as submitted');
   });
 
+  // 【補足】破棄失敗のエラー通知はセッション A についてのものなので、ホストが別セッションへ
+  // 切り替えたら消えることを検証する。
   it('drops a host notice when the host switches to another Session', async () => {
     const host = { hostSessionOnly: true };
     const base = `qwen-managed-pending:${provider.storageKey}:${getManagedClientId(provider.storageKey)}`;
@@ -6678,11 +7280,17 @@ describe('ManagedSessionsPage', () => {
     await render('s2', 'en', provider, undefined, true, host);
     // `error` describes session A and no list/detail read depends on sessionId
     // here, so only the switch effect can retire it.
+    //
+    // 日本語
+    // `error` はセッション A についての説明で、ここでは sessionId に依存する一覧/詳細の読み込みも無いため、
+    // それを消せるのは切り替え時の effect だけである。
     expect(container.textContent).not.toContain(
       'Could not discard this request.',
     );
   });
 
+  // 【補足】ホーム配置で、メッセージも失敗も無いときだけ空状態マーカーとウェルカムヘッダーを付け、
+  // 失敗があればメッセージ一覧にエラーを出してマーカーを外すことを検証する。
   it('marks the managed home conversation as empty only without messages or failure', async () => {
     mocks.client.getTranscript.mockResolvedValue({
       events: [],
@@ -6722,11 +7330,13 @@ describe('ManagedSessionsPage', () => {
         ?.getAttribute('data-managed-empty'),
     ).toBeNull();
     // 失败已进入消息流，不再叠加欢迎内容。
+    // （中国語コメントの訳）失敗は既にメッセージの流れに入っているので、ウェルカム内容を重ねて表示しない。
     expect(container.querySelector('[data-welcome-header]')).toBeNull();
     expect(messageErrorTexts()).toContain('Runtime lost');
     failureTarget.remove();
   });
 
+  // 【補足】保留記録の復元失敗バナーが出ていても、空のホームとしての空状態マーカーは維持することを検証する。
   it('keeps the empty-state marker when a pending record cannot be restored', async () => {
     sessionStorage.setItem(
       `qwen-managed-pending:${provider.storageKey}:${getManagedClientId(provider.storageKey)}:host:s1`,
@@ -6743,6 +7353,10 @@ describe('ManagedSessionsPage', () => {
     // The failed restore keeps the composer blocked until Discard, but the
     // pane is still an empty home — the marker (and the centring/overflow
     // rule it drives) must not disappear while the banner is up.
+    //
+    // 日本語
+    // 復元に失敗すると Discard されるまで入力欄はブロックされるが、ペインはまだ空のホームである。
+    // バナー表示中にマーカー（とそれが制御する中央寄せ/オーバーフローのルール）を消してはならない。
     expect(
       container
         .querySelector('[data-managed-home]')
@@ -6750,6 +7364,7 @@ describe('ManagedSessionsPage', () => {
     ).toBe('true');
   });
 
+  // 【補足】保留記録の復元（readManagedPending）が完了するまでは空状態マーカーを付けないことを検証する。
   it('holds the empty-state marker back until the pending restore settles', async () => {
     mocks.client.getTranscript.mockResolvedValue({
       events: [],
@@ -6770,6 +7385,9 @@ describe('ManagedSessionsPage', () => {
       });
       // The restore window is not an empty home yet: a pending record may
       // still land and fill the pane.
+      //
+      // 日本語
+      // 復元処理の間はまだ空のホームではない: 保留記録が届いてペインを埋める可能性がある。
       expect(
         container
           .querySelector('[data-managed-home]')
@@ -6789,6 +7407,8 @@ describe('ManagedSessionsPage', () => {
     }
   });
 
+  // 【補足】zh-CN では Managed のラベル・状態が中国語で表示され、英語のフォールバックで上書きされない
+  // ことを検証する。
   it('renders Chinese Managed labels and states without English fallback overriding them', async () => {
     await render('s1', 'zh-CN');
     expect(container.querySelector('nav')?.getAttribute('aria-label')).toBe(
@@ -6803,6 +7423,9 @@ describe('ManagedSessionsPage', () => {
     expect(container.textContent).not.toContain('Completed');
   });
 
+  // 【補足】セッション作成がネットワークエラーで結果不明になった場合、再試行はメッセージ内の操作から
+  // 行い、同じ内容・同じ冪等キー（idempotencyKey）・同じ clientId で再送することを検証する
+  // （サーバー側で二重作成を防ぐため）。
   it('keeps creation payload, correlation and idempotency key on an uncertain retry', async () => {
     mocks.client.createSession.mockRejectedValueOnce(
       new TypeError('Network failed'),
@@ -6813,6 +7436,10 @@ describe('ManagedSessionsPage', () => {
     expect(messageErrorTexts()).toContain('Network failed');
     // Retry lives in the message, not in a box beside the composer; Discard
     // stays reachable because a permanent failure cannot be retried away.
+    //
+    // 日本語
+    // 再試行は入力欄横のボックスではなくメッセージ内にある。恒久的な失敗は再試行では解消できないので、
+    // Discard は引き続き操作できる。
     expect(
       [...container.querySelectorAll('button')].filter(
         (button) => button.textContent === 'Retry the same request',
@@ -6835,6 +7462,9 @@ describe('ManagedSessionsPage', () => {
     expect(onSelect).toHaveBeenLastCalledWith('created');
   });
 
+  // 【補足】結果不明の作成リクエストは元のページ（新規作成画面）に紐付いたままで、別セッションを
+  // 見ている間は「別の会話に未確認リクエストあり」と表示して送信だけをブロックし、元に戻れば
+  // 同じ内容で再試行できることを検証する。
   it('keeps an uncertain create with its original page when viewing another session', async () => {
     mocks.client.createSession.mockRejectedValueOnce(
       new TypeError('Network failed'),
@@ -6853,6 +7483,10 @@ describe('ManagedSessionsPage', () => {
     expect(container.querySelector('textarea')?.disabled).toBe(false);
     // A foreign pending blocks submission only: the draft stays editable and
     // the send control is inert until the record is resolved.
+    //
+    // 日本語
+    // 他会話の保留がブロックするのは送信だけ: 下書きは編集可能なままで、記録が解決されるまで
+    // 送信操作は効かない。
     await input('Draft while blocked');
     expect(container.querySelector('textarea')?.value).toBe(
       'Draft while blocked',
@@ -6873,6 +7507,8 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.client.submitPrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】他セッション（s1）の保留プロンプトを、別セッション（s2）からリセット操作した場合も、
+  // まず所有セッションへ移動してから記録を処理することを検証する。
   it('resolves a foreign pending prompt through its owning session', async () => {
     mocks.client.listSessions.mockResolvedValue({
       sessions: [summary('s1'), summary('s2')],
@@ -6891,6 +7527,10 @@ describe('ManagedSessionsPage', () => {
     // The pending belongs to s1: the foreign session keeps its composer
     // editable but offers the same Reset escapes, which redirect to the owner
     // before acting on the record.
+    //
+    // 日本語
+    // 保留は s1 のもの: 別セッション側は入力欄を編集可能に保つが、同じリセットの逃げ道を提示し、
+    // 記録を処理する前に所有セッションへリダイレクトする。
     expect(container.textContent).toContain(
       'Another conversation has an unconfirmed request',
     );
@@ -6913,6 +7553,9 @@ describe('ManagedSessionsPage', () => {
 
     // Discarding from the foreign banner navigates first, then lets the owning
     // session restore its own draft.
+    //
+    // 日本語
+    // 他会話のバナーから破棄すると、まず所有セッションへ移動し、そのセッションが自分の下書きを復元する。
     await click('Discard this request');
     expect(onSelect).toHaveBeenLastCalledWith('s1');
     await render('s1');
@@ -6925,6 +7568,8 @@ describe('ManagedSessionsPage', () => {
     );
   });
 
+  // 【補足】別セッションから「同じリクエストを再試行」すると所有セッションへ移動し、そこで元と
+  // 全く同じ引数で submitPrompt を再送することを検証する。
   it('retries a foreign pending prompt from its owner with the same request', async () => {
     mocks.client.listSessions.mockResolvedValue({
       sessions: [summary('s1'), summary('s2')],
@@ -6955,6 +7600,8 @@ describe('ManagedSessionsPage', () => {
     expect(messageErrorTexts()).toEqual([]);
   });
 
+  // 【補足】sessionStorage に保留記録（未確認の送信）を直接仕込むヘルパー。キーは
+  // qwen-managed-pending:<storageKey>:<clientId> 形式。
   function seedPending(record: {
     idempotencyKey: string;
     text: string;
@@ -6968,6 +7615,8 @@ describe('ManagedSessionsPage', () => {
     );
   }
 
+  // 【補足】「Discard this request」ボタンにフォーカスしてからクリックするヘルパー。ボタンが
+  // アンマウントされた後のフォーカス移動先を検証するために使う。
   async function focusAndClickDiscard() {
     const discard = [...container.querySelectorAll('button')].find(
       (item) => item.textContent === 'Discard this request',
@@ -6980,6 +7629,9 @@ describe('ManagedSessionsPage', () => {
     });
   }
 
+  // 【補足】恒久的に失敗する保留プロンプトを破棄すると、エラーが消え、入力欄が有効化されて下書きが
+  // 戻り、フォーカスが入力欄へ移ること、サーバー側で作成済みかもしれないので一覧を再取得すること、
+  // 永続化記録も消えて再マウントで復活しないことを検証する。
   it('discards a permanently failing pending prompt and restores the draft', async () => {
     mocks.client.createSession.mockRejectedValue(
       new TypeError('Network failed'),
@@ -6993,6 +7645,10 @@ describe('ManagedSessionsPage', () => {
 
     // Retry alone cannot resolve a permanent failure: without this escape the
     // composer stays wedged and the only copy of the draft is unreachable.
+    //
+    // 日本語
+    // 再試行だけでは恒久的な失敗を解消できない: この逃げ道が無いと入力欄は固まったままになり、
+    // 下書きの唯一の写しに到達できなくなる。
     await focusAndClickDiscard();
     expect(messageErrorTexts()).toEqual([]);
     expect(textarea()?.disabled).toBe(false);
@@ -7000,16 +7656,22 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.client.createSession).toHaveBeenCalledTimes(1);
     // A create that committed server-side before the unconfirmed failure
     // re-surfaces in the session list.
+    //
+    // 日本語
+    // 未確認の失敗の前にサーバー側で確定していた作成は、セッション一覧に再び現れる。
     expect(mocks.client.listSessions).toHaveBeenCalledTimes(2);
     expect(document.activeElement).toBe(textarea());
 
     // The persisted record is gone too: a real remount does not return it.
+    // 永続化された記録も消えている: 実際に再マウントしても戻ってこない。
     await act(async () => root.unmount());
     root = createRoot(container);
     await render();
     expect(messageErrorTexts()).toEqual([]);
   });
 
+  // 【補足】破棄後に編集して送り直した下書きは、新しい冪等キーで送られる（古いリクエストの再試行と
+  // みなされない）ことを検証する。
   it('sends the edited draft under a fresh idempotency key after a discard', async () => {
     mocks.client.createSession.mockRejectedValueOnce(
       new TypeError('Network failed'),
@@ -7033,6 +7695,8 @@ describe('ManagedSessionsPage', () => {
     ).not.toBe(originalKey);
   });
 
+  // 【補足】再マウント後（メモリ上の状態が消えた後）でも、永続化された保留記録から下書きを復元し、
+  // 破棄後も入力欄に残ることを検証する。
   it('restores the draft from storage when a remounted pending prompt is discarded', async () => {
     mocks.client.createSession.mockRejectedValueOnce(
       new TypeError('Network failed'),
@@ -7043,6 +7707,9 @@ describe('ManagedSessionsPage', () => {
 
     // A real remount empties the text state: the composer is fed from the
     // persisted pending record alone.
+    //
+    // 日本語
+    // 実際の再マウントでテキスト状態は空になる: 入力欄は永続化された保留記録だけから供給される。
     await act(async () => root.unmount());
     root = createRoot(container);
     await render();
@@ -7054,6 +7721,8 @@ describe('ManagedSessionsPage', () => {
     expect(messageErrorTexts()).toEqual([]);
   });
 
+  // 【補足】破棄後も入力欄が無効（送信不可）なら、フォーカスを body に落とさずセッション一覧の nav へ
+  // 移すことを検証する。
   it('moves focus to the session list when a discard leaves the composer disabled', async () => {
     mocks.client.getSession.mockImplementation(async (id: string) =>
       summary(id, { capabilities: { canSend: false, canCancel: false } }),
@@ -7072,6 +7741,8 @@ describe('ManagedSessionsPage', () => {
     expect(document.activeElement).toBe(container.querySelector('nav'));
   });
 
+  // 【補足】破棄時に読み込み中で入力欄が無効なら一旦 nav にフォーカスし、読み込みが終わって入力欄が
+  // 有効になったら入力欄へフォーカスを移す（latch による遅延フォーカス）ことを検証する。
   it('moves focus to the composer once a discard’s loading window ends', async () => {
     let releaseSummary!: (value: ManagedAgentSessionSummary) => void;
     mocks.client.getSession.mockImplementationOnce(
@@ -7099,6 +7770,8 @@ describe('ManagedSessionsPage', () => {
     expect(document.activeElement).toBe(container.querySelector('textarea'));
   });
 
+  // 【補足】入力欄にフォーカスできない場合でも、常設の視覚的に隠れた status 領域で破棄結果を
+  // 読み上げることを検証する。
   it('announces the discard where the composer cannot take focus', async () => {
     mocks.client.getSession.mockImplementation(async (id: string) =>
       summary(id, { capabilities: { canSend: false, canCancel: false } }),
@@ -7114,6 +7787,10 @@ describe('ManagedSessionsPage', () => {
 
     // The action unmounted with the click; the persistent visually hidden
     // status region still announces the outcome.
+    //
+    // 日本語
+    // アクションはクリックと同時にアンマウントされたが、常設の視覚的に隠れた status 領域が
+    // 結果を読み上げる。
     expect(
       Array.from(
         container.querySelectorAll('[role="status"], [aria-live]'),
@@ -7121,6 +7798,8 @@ describe('ManagedSessionsPage', () => {
     ).toContain('Request discarded. The draft is back in the composer.');
   });
 
+  // 【補足】ホストモード（セッション一覧 nav が無い）で入力欄にもフォーカスできない場合、ページの
+  // ラッパー要素内にフォーカスを留めることを検証する。
   it('keeps focus inside the host page when a discard has no composer to focus', async () => {
     provider = { ...provider, canCancel: false };
     const key = `qwen-managed-pending:${provider.storageKey}:${getManagedClientId(provider.storageKey)}:host:s1`;
@@ -7144,10 +7823,16 @@ describe('ManagedSessionsPage', () => {
     await focusAndClickDiscard();
     // Host mode renders no session-list nav, so the focus fallback must land on
     // the page wrapper rather than dropping to <body>.
+    //
+    // 日本語
+    // ホストモードではセッション一覧の nav を描画しないので、フォーカスのフォールバック先は <body> ではなく
+    // ページのラッパーでなければならない。
     expect(document.activeElement).not.toBe(document.body);
     expect(container.contains(document.activeElement)).toBe(true);
   });
 
+  // 【補足】s1 での破棄で仕掛けたフォーカスの latch が、ユーザーが移動した別セッション s2 の入力欄に
+  // フォーカスを奪わないことを検証する。
   it('does not steal another session’s composer when a discard’s loading window ends', async () => {
     mocks.client.listSessions.mockResolvedValue({
       sessions: [summary('s1'), summary('s2')],
@@ -7162,6 +7847,7 @@ describe('ManagedSessionsPage', () => {
     });
     await render('s1');
     // s1's summary never lands: the discard can only park focus on the list.
+    // s1 のサマリーは届かない: 破棄はフォーカスを一覧に一時退避させることしかできない。
     await focusAndClickDiscard();
     expect(document.activeElement).toBe(container.querySelector('nav'));
 
@@ -7172,12 +7858,18 @@ describe('ManagedSessionsPage', () => {
     await render('s2');
     // The latch was armed by s1's discard: s2's composer becoming focusable
     // must not pull focus into a session the user navigated to.
+    //
+    // 日本語
+    // latch は s1 の破棄で仕掛けられた: s2 の入力欄がフォーカス可能になっても、ユーザーが移動した先の
+    // セッションへフォーカスを引き込んではならない。
     expect(container.querySelector('textarea')?.value).toBe('');
     expect(document.activeElement).not.toBe(
       container.querySelector('textarea'),
     );
   });
 
+  // 【補足】Shadow DOM 内に描画され、ナビゲーションはホスト側スロットにある構成でも、破棄後に
+  // 下書きが戻った入力欄へフォーカスを移すことを検証する。
   it('moves focus to the composer after a discard inside a shadow root with a host nav slot', async () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
@@ -7222,6 +7914,12 @@ describe('ManagedSessionsPage', () => {
       // not drop the latch. jsdom keeps the detached button as the shadow
       // root's activeElement, so assert only the outcome, not the browser's
       // exact blur state.
+      //
+      // 日本語
+      // Chromium では破棄ボタンのアンマウント後、document.activeElement は body、shadow.activeElement は
+      // null になる。latch はこれを「未取得」とみなし、latch を捨てずに下書きが戻った入力欄へ
+      // フォーカスを移さなければならない。jsdom は切り離されたボタンを shadow root の activeElement として
+      // 保持し続けるので、ブラウザの正確な blur 状態ではなく結果だけを検証する。
       expect(shadow.activeElement).toBe(
         shadowContainer.querySelector('textarea'),
       );
@@ -7235,6 +7933,8 @@ describe('ManagedSessionsPage', () => {
     }
   });
 
+  // 【補足】読み込み中にユーザーが自分で別のコントロールへフォーカスを移したら latch は解除され、
+  // 読み込み完了後もフォーカスを奪い返さないことを検証する。
   it('leaves focus alone when the user moved on during a discard’s loading window', async () => {
     let releaseSummary!: (value: ManagedAgentSessionSummary) => void;
     mocks.client.getSession.mockImplementationOnce(
@@ -7254,6 +7954,7 @@ describe('ManagedSessionsPage', () => {
 
     // The user moves on to another control while the summary is still
     // loading.
+    // サマリーの読み込み中に、ユーザーが別のコントロールへ移動する。
     const refresh = [...container.querySelectorAll('button')].find(
       (item) => item.textContent === 'Refresh',
     );
@@ -7269,10 +7970,15 @@ describe('ManagedSessionsPage', () => {
     });
     // The composer is focusable again, but the latch died with the user's
     // own focus move: it must not be stolen back.
+    //
+    // 日本語
+    // 入力欄は再びフォーカス可能になったが、latch はユーザー自身のフォーカス移動で消えた: 奪い返してはならない。
     expect(container.querySelector('textarea')?.disabled).toBe(false);
     expect(document.activeElement).toBe(refresh);
   });
 
+  // 【補足】Shadow DOM 構成で、ユーザーが shadow root の外（ホストページ）のボタンへ移動した場合も、
+  // フォーカスを奪い返さないことを検証する。
   it('leaves focus alone when the user moved on to a host-page control during a discard in a shadow root', async () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
@@ -7324,6 +8030,9 @@ describe('ManagedSessionsPage', () => {
 
       // The user moves on to a control in the host page — outside the shadow
       // root — while the summary is still loading.
+      //
+      // 日本語
+      // サマリーの読み込み中に、ユーザーがホストページ（shadow root の外）のコントロールへ移動する。
       await act(async () => {
         hostButton.focus();
         await flush();
@@ -7336,6 +8045,11 @@ describe('ManagedSessionsPage', () => {
       // ShadowRoot.activeElement is null both for "nothing focused inside"
       // and "focus outside the root"; the composer must not steal focus from
       // a host-page element the user demonstrably moved to.
+      //
+      // 日本語
+      // ShadowRoot.activeElement は「内部で何もフォーカスされていない」場合も「root の外にフォーカスがある」
+      // 場合も null になる。ユーザーが明らかに移動したホストページの要素から、入力欄がフォーカスを
+      // 奪ってはならない。
       expect(shadowContainer.querySelector('textarea')?.disabled).toBe(false);
       expect(shadow.activeElement).not.toBe(
         shadowContainer.querySelector('textarea'),
@@ -7349,6 +8063,8 @@ describe('ManagedSessionsPage', () => {
     }
   });
 
+  // 【補足】破棄時は送信不可で nav にフォーカスしたが、後続のサマリー（ストリームの正常終了時の再取得）
+  // で送信可能になったら入力欄へフォーカスを移すことを検証する。
   it('moves focus to the composer when a later summary lifts the send gate', async () => {
     let releaseStream!: () => void;
     mocks.client.getSession.mockImplementationOnce(async (id: string) =>
@@ -7369,10 +8085,15 @@ describe('ManagedSessionsPage', () => {
     // The summary says the session cannot send: the discard parks focus on
     // the session list, with the latch armed for as long as the gate can
     // still lift.
+    //
+    // 日本語
+    // サマリーはこのセッションが送信不可だと言っている: 破棄はフォーカスをセッション一覧に一時退避させ、
+    // 送信可否のゲートが解除されうる間は latch を仕掛けたままにする。
     await focusAndClickDiscard();
     expect(document.activeElement).toBe(container.querySelector('nav'));
 
     // The stream's clean pass delivers the summary that lifts the gate.
+    // ストリームの正常な一巡が、ゲートを解除するサマリーを届ける。
     await act(async () => {
       releaseStream();
       await flush();
@@ -7381,6 +8102,8 @@ describe('ManagedSessionsPage', () => {
     expect(document.activeElement).toBe(container.querySelector('textarea'));
   });
 
+  // 【補足】保留リクエストの再試行ショートカット Ctrl+Y は、検索欄ではやり直し（redo）として扱い
+  // 再送しないこと、入力欄では再試行として働くことを検証する。
   it('leaves Ctrl+Y to the session search box instead of resubmitting', async () => {
     provider = { ...provider, titleSearch: true };
     seedPending({
@@ -7407,10 +8130,15 @@ describe('ManagedSessionsPage', () => {
     });
     // Ctrl+Y is redo in this field: firing the pending request from it would
     // silently mutate the conversation while the user edits their search.
+    //
+    // 日本語
+    // このフィールドでは Ctrl+Y はやり直し（redo）: ここから保留リクエストを発火させると、ユーザーが
+    // 検索語を編集している間に会話を黙って変更してしまう。
     expect(mocks.client.submitPrompt).not.toHaveBeenCalled();
     expect(mocks.client.createSession).not.toHaveBeenCalled();
 
     // The composer itself still retries with the same chord.
+    // 入力欄自体では、同じキー操作で引き続き再試行できる。
     const composer = container.querySelector('textarea')!;
     composer.focus();
     await act(async () => {
@@ -7427,6 +8155,8 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.client.submitPrompt).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】復旧状態の照会に失敗したら、古い判定を現在のものとして表示せず「確認できなかった」と
+  // 表示し、それを再試行可能なエラーとして扱わないことを検証する。
   it('says the recovery state could not be confirmed instead of showing a stale verdict as current', async () => {
     mocks.client.getSession.mockResolvedValue(
       summary('s1', {
@@ -7456,9 +8186,12 @@ describe('ManagedSessionsPage', () => {
       'The latest recovery state could not be confirmed. Existing restrictions remain in effect.',
     );
     // A recovery read failure is not a request the user can retry away.
+    // 復旧状態の読み込み失敗は、ユーザーが再試行で解消できるリクエストではない。
     expect(messageErrors().some((message) => message.retryable)).toBe(false);
   });
 
+  // 【補足】復旧判定が無く単にサーバーが送信を拒否しているだけなら、「照合後に使える」等の
+  // 説明を出さないことを検証する。
   it('does not claim reconciliation for a Session the server simply refuses to send to', async () => {
     mocks.client.getSession.mockResolvedValue(
       summary('s1', {
@@ -7469,9 +8202,15 @@ describe('ManagedSessionsPage', () => {
     expect(container.querySelector('textarea')?.disabled).toBe(true);
     // No recovery verdict exists at all: this restriction is the server's own
     // send policy, so promising an outcome after reconciliation is a lie.
+    //
+    // 日本語
+    // 復旧判定はそもそも存在しない: この制限はサーバー自身の送信ポリシーなので、照合（reconciliation）後の
+    // 結果を約束するのは誤りである。
     expect(messageErrorTexts()).toEqual([]);
   });
 
+  // 【補足】トランスクリプトも入力欄も無いワークスペースバインド作成画面でも保留記録を破棄でき、
+  // フォーカスが nav に移ることを検証する。
   it('offers discard on the binding creation page that renders no transcript', async () => {
     const bindingProvider = {
       ...provider,
@@ -7485,6 +8224,7 @@ describe('ManagedSessionsPage', () => {
     seedPending({ idempotencyKey: 'key-1', text: 'Bind this draft' });
     await render(undefined, 'en', bindingProvider);
     // The workspace-binding creator replaces the composer form entirely.
+    // ワークスペースバインド作成画面は入力欄のフォームを丸ごと置き換える。
     expect(container.querySelector('textarea')).toBeNull();
 
     await focusAndClickDiscard();
@@ -7493,6 +8233,8 @@ describe('ManagedSessionsPage', () => {
     expect(document.activeElement).toBe(container.querySelector('nav'));
   });
 
+  // 【補足】バインド作成画面でセッション作成が結果不明になった場合、画面のアクションの横に説明を出し、
+  // 下書きを保持することを検証する。
   it('explains the unconfirmed prompt beside the binding page actions and keeps the draft', async () => {
     const workspace = {
       workspaceId: 'ws-a',
@@ -7520,6 +8262,9 @@ describe('ManagedSessionsPage', () => {
     expect(notice).not.toBeNull();
     // A bare button would leave the user guessing what is unconfirmed and
     // that retry exists at all.
+    //
+    // 日本語
+    // ボタンだけだと、何が未確認なのか、そもそも再試行できるのかをユーザーが推測するしかなくなる。
     expect(notice!.textContent).toContain(
       'The previous message was not confirmed as submitted',
     );
@@ -7532,6 +8277,10 @@ describe('ManagedSessionsPage', () => {
     expect(container.querySelector('[data-managed-unconfirmed]')).toBeNull();
     // The creator's editor is the only one mounted here: the draft has to
     // land in it, not in a page composer that does not exist.
+    //
+    // 日本語
+    // ここでマウントされているエディターは作成画面のものだけ: 下書きは、存在しないページの入力欄ではなく
+    // そこに戻らなければならない。
     expect(mocks.editorProps?.composerScopeKey).toBe(
       'managed:http://managed-test:new',
     );
@@ -7540,6 +8289,8 @@ describe('ManagedSessionsPage', () => {
     expect(createSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】バインド作成画面からの再試行はページ自身の送信経路が担い、保存済みの冪等キーを再利用して
+  // createSession を呼ぶ（作成画面側で 2 回目の作成を始めない）ことを検証する。
   it('retries the unconfirmed prompt from the binding page under the same idempotency key', async () => {
     const workspace = {
       workspaceId: 'ws-a',
@@ -7573,6 +8324,10 @@ describe('ManagedSessionsPage', () => {
     });
     // The page's own submit path owns the retry: it must reuse the persisted
     // key rather than let the creator start a second creation.
+    //
+    // 日本語
+    // 再試行はページ自身の送信経路が担う: 作成画面に 2 回目の作成を始めさせるのではなく、
+    // 永続化されたキーを再利用しなければならない。
     expect(mocks.client.createSession).toHaveBeenCalledTimes(1);
     expect(mocks.client.createSession.mock.calls[0]?.[0]).toEqual({
       text: 'Bind this draft',
@@ -7583,6 +8338,8 @@ describe('ManagedSessionsPage', () => {
     expect(createSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】Storage への書き込み/削除が例外（容量超過）で失敗した場合、メモリ上の記録だけ消して
+  // 唯一の永続コピーを失うことがないよう、記録を残してエラーを表示することを検証する。
   it('keeps the durable pending record when its discard cannot be persisted', async () => {
     const key = `qwen-managed-pending:${provider.storageKey}:${getManagedClientId(provider.storageKey)}`;
     seedPending({
@@ -7606,6 +8363,9 @@ describe('ManagedSessionsPage', () => {
       await focusAndClickDiscard();
       // Clearing the in-memory record alone would destroy the only durable
       // copy while telling the user the draft is back.
+      //
+      // 日本語
+      // メモリ上の記録だけを消すと、下書きが戻ったとユーザーに伝えながら、唯一の永続コピーを破壊してしまう。
       expect(sessionStorage.getItem(key)).toBe(stored);
       expect(container.querySelector('textarea')?.disabled).toBe(true);
       expect(container.querySelector('[role="alert"]')?.textContent).toContain(
@@ -7617,6 +8377,8 @@ describe('ManagedSessionsPage', () => {
     }
   });
 
+  // 【補足】サイドバーから別セッションのエクスポートに失敗した場合、ページのアラートとして表示し、
+  // 現在表示中のセッションのトランスクリプトに失敗として混ぜないことを検証する。
   it('reports an export failure for another Session without blaming this conversation', async () => {
     mocks.client.listSessions.mockResolvedValue({
       sessions: [summary('s1'), summary('s2')],
@@ -7653,6 +8415,10 @@ describe('ManagedSessionsPage', () => {
       });
       // The sidebar can export any Session: the refusal must be visible while
       // viewing s1, and must not read as a failed turn in s1's transcript.
+      //
+      // 日本語
+      // サイドバーはどのセッションでもエクスポートできる: 拒否は s1 を表示中でも見えなければならず、
+      // かつ s1 のトランスクリプトの失敗ターンのように読めてはならない。
       expect(container.querySelector('[role="alert"]')?.textContent).toContain(
         'no longer available',
       );
@@ -7662,6 +8428,8 @@ describe('ManagedSessionsPage', () => {
     }
   });
 
+  // 【補足】非対話時（サイドパネル表示中）でも、別セッションのエクスポート失敗をアラートで
+  // 表示することを検証する。
   it('reports another Session’s export failure while the page is not interactive', async () => {
     mocks.client.listSessions.mockResolvedValue({
       sessions: [summary('s1'), summary('s2')],
@@ -7678,6 +8446,10 @@ describe('ManagedSessionsPage', () => {
       // A side panel keeps the sidebar mounted with interactive=false; neither
       // the owner-filtered list channel nor an interactive-gated alert would
       // show this refusal.
+      //
+      // 日本語
+      // サイドパネルは interactive=false のままサイドバーをマウントし続ける。所有者で絞り込んだ一覧経路も、
+      // interactive に依存するアラートも、この拒否を表示しない。
       await render('s1', 'en', provider, slot, false);
       const triggers = slot.querySelectorAll<HTMLButtonElement>(
         'button[aria-haspopup="menu"]',
@@ -7706,6 +8478,8 @@ describe('ManagedSessionsPage', () => {
     }
   });
 
+  // 【補足】復元した保留プロンプトの所有セッションを開く操作は移動だけで、再送せず、
+  // 現在のセッションの下書きも保持することを検証する。
   it('preserves another session draft when opening the owner of a restored pending prompt', async () => {
     mocks.client.listSessions.mockResolvedValue({
       sessions: [
@@ -7728,6 +8502,10 @@ describe('ManagedSessionsPage', () => {
     await click('Open the original conversation');
     // Redirecting only navigates to the owning session; it does not resubmit
     // from the foreign session, and the foreign draft stays intact.
+    //
+    // 日本語
+    // リダイレクトは所有セッションへ移動するだけ: 他のセッションから再送はせず、そちらの下書きも
+    // そのまま残る。
     expect(mocks.client.submitPrompt).not.toHaveBeenCalled();
     expect(container.querySelector('textarea')?.value).toBe(
       'Saved draft for session B',
@@ -7735,6 +8513,8 @@ describe('ManagedSessionsPage', () => {
     expect(onSelect).toHaveBeenLastCalledWith('s1', 'workspace-a');
   });
 
+  // 【補足】送信中に結果不明となった保留記録にワークスペース ID が保存され、別セッションから元の会話を
+  // 開くとそのワークスペース付きで移動し、戻ると元の下書きと未確認エラーが表示されることを検証する。
   it('preserves a live pending owner workspace and the foreign draft after switching away', async () => {
     const pendingKey = `qwen-managed-pending:${provider.storageKey}:${getManagedClientId(provider.storageKey)}`;
     mocks.client.getSession.mockImplementation(async (id: string) =>
@@ -7775,6 +8555,8 @@ describe('ManagedSessionsPage', () => {
     expect(container.querySelector('textarea')?.value).toBe('For workspace A');
   });
 
+  // 【補足】他セッションから所有セッションを開いても、両方の下書き（localStorage）を変更しないことを
+  // 検証する。所有側の下書きの照合は、そこで再試行したときにだけ行われる。
   it.each(['  For session A  ', 'A newer different draft'])(
     'leaves both drafts untouched when opening the pending owner from a foreign session: %s',
     async (storedDraft) => {
@@ -7801,6 +8583,10 @@ describe('ManagedSessionsPage', () => {
 
       // A redirect is not a retry: nothing is submitted and neither draft is
       // cleared; the owner's draft is only reconciled when it retries there.
+      //
+      // 日本語
+      // リダイレクトは再試行ではない: 何も送信せず、どちらの下書きも消さない。所有側の下書きは、
+      // そこで再試行したときにだけ照合される。
       expect(localStorage.getItem(ownerKey)).toBe(storedDraft);
       expect(localStorage.getItem(foreignKey)).toBe(
         'Saved draft for session B',
@@ -7813,6 +8599,8 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】送信失敗のシステムエラーは発生元の会話のものなので、ホストが別セッションへ切り替えたら
+  // 引き継がないことを検証する。
   it('drops a foreign system error when the host switches sessions', async () => {
     mocks.client.listSessions.mockResolvedValue({
       sessions: [summary('s1'), summary('s2')],
@@ -7827,10 +8615,15 @@ describe('ManagedSessionsPage', () => {
     expect(messageErrorTexts()).toContain('Submit exploded');
     // The notice describes the conversation it came from; session B must not
     // inherit it.
+    //
+    // 日本語
+    // この通知は発生元の会話についての説明である: セッション B がそれを引き継いではならない。
     await render('s2', 'en', provider, undefined, true, host);
     expect(messageErrorTexts()).toEqual([]);
   });
 
+  // 【補足】結果不明の送信の後でエディターが再マウントされても、再試行が受理されたら新しいエディターの
+  // 入力をクリアすること（clear は 1 回だけ）を検証する。
   it('clears accepted input after the owning editor remounts during an uncertain retry', async () => {
     mocks.client.listSessions.mockResolvedValue({
       sessions: [summary('s1'), summary('s2')],
@@ -7863,6 +8656,8 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.clearEditor).toHaveBeenCalledOnce();
   });
 
+  // 【補足】保留中のコミットを持つ所有セッションを開いても、再試行はせず、表示中の他セッションの
+  // 下書きを保持することを検証する。
   it('preserves the visible foreign draft when opening the owner of a live retained commit', async () => {
     mocks.client.submitPrompt.mockRejectedValueOnce(
       new TypeError('Lost response'),
@@ -7877,6 +8672,9 @@ describe('ManagedSessionsPage', () => {
 
     // Only the original send was submitted; the redirect does not retry, and
     // the foreign draft stays visible.
+    //
+    // 日本語
+    // 送信されたのは元の送信だけ: リダイレクトは再試行せず、他セッションの下書きも表示されたまま。
     expect(mocks.client.submitPrompt).toHaveBeenCalledTimes(1);
     expect(container.querySelector('textarea')?.value).toBe(
       'Saved draft for session B',
@@ -7885,6 +8683,7 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.commitAccepted).not.toHaveBeenCalled();
   });
 
+  // 【補足】復元した保留プロンプトの再試行が受理されたら、所有セッションの入力欄をクリアすることを検証する。
   it('clears the owning editor after a restored pending prompt is accepted', async () => {
     seedPending({
       idempotencyKey: 'restored-a',
@@ -7898,6 +8697,8 @@ describe('ManagedSessionsPage', () => {
     expect(onSelect).toHaveBeenLastCalledWith('s1');
   });
 
+  // 【補足】ツール実行中は送信を無効化し、キャンセルは取得済みのターン ID（p1）に対して送ること、
+  // キャンセル要求の受理だけでは終了（Cancelled）扱いにしないことを検証する。
   it('gates sending and cancels the captured Prompt without treating acceptance as terminal', async () => {
     mocks.client.getSession.mockResolvedValue(
       summary('s1', {
@@ -7917,6 +8718,8 @@ describe('ManagedSessionsPage', () => {
     expect(container.textContent).not.toContain('Cancelled');
   });
 
+  // 【補足】最初のモデルイベントが届く前でも、送信中（Submitting…）→読み込み中（Loading…）→
+  // 受理・実行中、と進捗表示が切り替わり、作成は 1 回だけであることを検証する。
   it('shows submission and loading feedback before the first model event', async () => {
     let accept!: (value: { sessionId: string; turnId: string }) => void;
     mocks.client.createSession.mockImplementationOnce(
@@ -7972,6 +8775,8 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.client.createSession).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】イベントが無い沈黙期間でも経過時間の表示を進め続け、ターンが完了/失敗/キャンセルに
+  // なったら進捗表示を消して入力欄を有効化することを検証する。
   it.each(['completed', 'failed', 'cancelled'] as const)(
     'keeps elapsed progress during silent intervals and removes it on %s',
     async (phase) => {
@@ -8016,6 +8821,8 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】結果不明の作成要求は再マウント後も残り、再試行で同じ冪等キーを使うこと、確定的な拒否
+  // （400）を受けたら下書きを入力欄に戻して編集可能にすることを検証する。
   it('preserves an uncertain attempt across a remount and restores its text after a definitive rejection', async () => {
     mocks.client.createSession.mockRejectedValueOnce(
       new TypeError('Network failed'),
@@ -8040,6 +8847,7 @@ describe('ManagedSessionsPage', () => {
     expect(container.querySelector('textarea')?.disabled).toBe(false);
   });
 
+  // 【補足】provider が無ければ「利用不可」表示を出し、一切の取得を行わないことを検証する。
   it('renders the unavailable fallback and no fetching when no provider is supplied', async () => {
     await render('s1', 'en', null);
     expect(container.textContent).toContain('unavailable');
@@ -8048,6 +8856,8 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.client.listSessions).not.toHaveBeenCalled();
   });
 
+  // 【補足】古いセッションでの送信結果（受理/拒否）が、選択を切り替えた後の新しいセッションの表示に
+  // 反映されないことを検証する。
   it.each(['accepted', 'rejected'] as const)(
     'does not apply an old submission to the new selection when it is %s',
     async (outcome) => {
@@ -8092,6 +8902,8 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】ターン完了後にランタイム準備が失敗した場合、詳細のポーリングで検出して環境状態を更新し、
+  // 会話内容は保持することを検証する。
   it('updates late Runtime failure after a completed turn through detail polling', async () => {
     vi.useFakeTimers();
     mocks.client.getSession.mockResolvedValue(
@@ -8115,6 +8927,8 @@ describe('ManagedSessionsPage', () => {
     expect(container.textContent).toContain('Persisted answer');
   });
 
+  // 【補足】「Older history」で古いトランスクリプトのページを before カーソル付きで取得し、現在の
+  // メッセージの前に連結する（差分テキストも結合される）ことを検証する。
   it('prepends older transcript pages without losing current messages', async () => {
     mocks.client.getTranscript
       .mockResolvedValueOnce({
@@ -8143,6 +8957,7 @@ describe('ManagedSessionsPage', () => {
     );
   });
 
+  // 【補足】選択切替後に遅れて届いた前セッションのトランスクリプト応答を無視することを検証する。
   it('ignores delayed snapshot responses after selection switches', async () => {
     let resolveFirst!: (value: ManagedAgentSessionTranscript) => void;
     mocks.client.getTranscript.mockImplementationOnce(
@@ -8168,6 +8983,8 @@ describe('ManagedSessionsPage', () => {
     expect(container.textContent).not.toContain('Stale first answer');
   });
 
+  // 【補足】初回のトランスクリプト取得が一時的に失敗したら約 3 秒後に再試行し、成功してから SSE を
+  // 購読すること、その間プロンプトを再送しないことを検証する（履歴が無いまま購読すると欠落が生じるため）。
   it('retries a transient initial history failure before subscribing without resubmitting a prompt', async () => {
     vi.useFakeTimers();
     mocks.client.getTranscript.mockRejectedValueOnce(
@@ -8191,6 +9008,8 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.client.submitPrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】初回スナップショットの再試行待ち中に選択が変わったら、その再試行を中止し、新しいセッション
+  // だけを購読することを検証する。
   it('aborts a waiting initial snapshot retry when the selection changes', async () => {
     vi.useFakeTimers();
     mocks.client.getTranscript.mockRejectedValueOnce(
@@ -8213,6 +9032,8 @@ describe('ManagedSessionsPage', () => {
     );
   });
 
+  // 【補足】SSE が stream_gap（イベントの欠落）を通知した際の復旧用トランスクリプト取得が失敗したら、
+  // 同じ範囲を連打せず約 3 秒バックオフしてから再取得・再購読することを検証する。
   it('backs off when gap recovery fails instead of repeatedly requesting the same missing range', async () => {
     vi.useFakeTimers();
     mocks.client.getTranscript
@@ -8247,9 +9068,16 @@ describe('ManagedSessionsPage', () => {
     expect(mocks.client.getTranscript).toHaveBeenCalledTimes(3);
   });
 
+  // 【補足】終了理由（セッション 404）は、後から起きた一時的なストリームエラー（502）より優先して表示し、
+  // 一時的エラーが解消した後も残り続けることを検証する。
   it('prefers the terminal stop reason over a later transient error and keeps it after the transient clears', async () => {
     // Pin the poller's first-rung failure delay to its maximum so the
     // recovering read lands after both positional alert checks.
+    //
+    // 日本語
+    // ポーラーの最初の段の失敗時遅延を最大値に固定し、回復する読み込みが両方の位置でのアラート確認の
+    // 後に届くようにする。
+    // 【補足】Math.random を固定するのは、バックオフのジッター（ランダムなゆらぎ）を決定的にするため。
     const random = vi.spyOn(Math, 'random').mockReturnValue(0.999999);
     vi.useFakeTimers();
     try {
@@ -8301,6 +9129,8 @@ describe('ManagedSessionsPage', () => {
     }
   });
 
+  // 【補足】セッション一覧の取得失敗は、対話/非対話にかかわらずナビ内のアラート 1 つだけで知らせ、
+  // 生のエラーメッセージは表示しないことを検証する。
   it.each([false, true])(
     'announces a list failure once when interactive is %s',
     async (interactive) => {
@@ -8311,6 +9141,10 @@ describe('ManagedSessionsPage', () => {
       // The alert wraps both the sentence and its retry button, so its
       // textContent carries the button label too; assert the sentence and the
       // single-alert property separately rather than the concatenation.
+      //
+      // 日本語
+      // アラートは文と再試行ボタンの両方を包むので、textContent にはボタンのラベルも含まれる。連結結果ではなく、
+      // 文の内容とアラートが 1 つであることを別々に検証する。
       const alerts = [...container.querySelectorAll('[role="alert"]')];
       expect(alerts).toHaveLength(1);
       expect(alerts[0]!.textContent).toContain(
@@ -8322,6 +9156,8 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】HTTP エラーによる一覧取得失敗を「タスクがまだ無い」と誤表示せず、HTTP ステータス・
+  // エラーコード・リクエスト ID を出して再試行可能にすることを検証する。
   it('keeps an HTTP list failure retryable and does not present it as an empty list', async () => {
     mocks.client.listSessions
       .mockRejectedValueOnce(
@@ -8354,6 +9190,8 @@ describe('ManagedSessionsPage', () => {
     expect(container.textContent).toContain('No managed tasks yet.');
   });
 
+  // 【補足】非対話時のナビのアラートとは別に、詳細取得のエラーはメッセージ一覧のエラーとして
+  // 表示されることを（同じ文言でも重複統合しないことを含めて）検証する。
   it.each(['History unavailable', 'Not found'])(
     'keeps distinct detail errors alongside an inactive navigation alert: %s',
     async (detailError) => {
@@ -8366,6 +9204,9 @@ describe('ManagedSessionsPage', () => {
       await render('s1', 'en', provider, undefined, false);
       // The list-failure alert also wraps its retry button, so match the
       // sentences it must carry instead of the concatenated textContent.
+      //
+      // 日本語
+      // 一覧失敗のアラートも再試行ボタンを包んでいるので、連結された textContent ではなく、含むべき文で照合する。
       const alertTexts = [...container.querySelectorAll('[role="alert"]')].map(
         (element) => element.textContent ?? '',
       );
@@ -8377,6 +9218,8 @@ describe('ManagedSessionsPage', () => {
     },
   );
 
+  // 【補足】確定した終了理由（Not found）と、新たな操作エラー（409 Turn already active）を並べて表示し、
+  // 読み込みが回復して終了理由が消えても操作エラーのメッセージ ID が安定していることを検証する。
   it('shows a fresh action error alongside a sticky terminal stop', async () => {
     vi.useFakeTimers();
     mocks.client.getSession
@@ -8405,6 +9248,7 @@ describe('ManagedSessionsPage', () => {
       (message) => message.content === 'Turn already active',
     )!.id;
     // 读取恢复后移除停止原因，但仍存在的操作错误保留稳定消息 ID。
+    // （中国語コメントの訳）読み込みが回復したら停止理由は消えるが、残っている操作エラーは安定したメッセージ ID を保つ。
     await act(async () => {
       await vi.advanceTimersByTimeAsync(6_000);
       await flush();
@@ -8413,6 +9257,7 @@ describe('ManagedSessionsPage', () => {
     expect(messageErrors()[0].id).toBe(actionId);
   });
 
+  // 【補足】古い履歴ページの取得失敗も、確定した終了理由と並べて表示することを検証する。
   it('shows a failed older-page fetch alongside a sticky terminal stop', async () => {
     vi.useFakeTimers();
     mocks.client.getSession
@@ -8442,6 +9287,8 @@ describe('ManagedSessionsPage', () => {
     expect(alerts).toContain('History unavailable');
   });
 
+  // 【補足】操作エラーが既存の判定と同じ内容なら 1 つのシステムエラーにまとめ、回復後も同じ
+  // メッセージ ID を保つ（重複追加しない）ことを検証する。
   it('renders one system error when the action error repeats the standing verdict', async () => {
     vi.useFakeTimers();
     mocks.client.getSession
@@ -8458,6 +9305,9 @@ describe('ManagedSessionsPage', () => {
     expect(messageErrorTexts()).toContain('Not found');
     // The same server condition fails the page action: the message must
     // not be announced twice.
+    //
+    // 日本語
+    // 同じサーバー側の状態がページの操作も失敗させる: メッセージを 2 回知らせてはならない。
     mocks.client.submitPrompt.mockRejectedValueOnce(
       new JavaManagedAgentHttpError(404, 'session_not_found', 'Not found'),
     );
@@ -8466,6 +9316,7 @@ describe('ManagedSessionsPage', () => {
     const alerts = messageErrorTexts();
     expect(alerts).toEqual(['Not found']);
     // 后续读取恢复时，同一错误保留消息 ID，避免重复追加消息。
+    // （中国語コメントの訳）後続の読み込みが回復したときも同じエラーはメッセージ ID を保ち、メッセージの重複追加を避ける。
     const standingId = messageErrors()[0].id;
     await act(async () => {
       await vi.advanceTimersByTimeAsync(6_000);
@@ -8476,6 +9327,7 @@ describe('ManagedSessionsPage', () => {
     expect(messageErrors()[0].id).toBe(standingId);
   });
 
+  // 【補足】古いページ取得の失敗が既存の判定と同じ内容なら、1 つのエラーにまとめることを検証する。
   it('renders one system error when the failed older-page fetch repeats the standing verdict', async () => {
     vi.useFakeTimers();
     mocks.client.getSession
@@ -8501,11 +9353,15 @@ describe('ManagedSessionsPage', () => {
     expect(messageErrorTexts()).toContain('Not found');
     // The failed page fetch carries the same message the verdict already
     // shows: it must not be announced twice.
+    //
+    // 日本語
+    // 失敗したページ取得は、判定が既に表示しているのと同じメッセージを持つ: 2 回知らせてはならない。
     await click('Older history');
     const alerts = messageErrorTexts();
     expect(alerts).toEqual(['Not found']);
   });
 
+  // 【補足】送信エラーがストリーム側で既に表示中の失敗と同じ内容なら、1 つのエラーにまとめることを検証する。
   it('renders one system error when the action error repeats the standing stream failure', async () => {
     vi.useFakeTimers();
     mocks.client.subscribeEvents.mockImplementationOnce(async function* () {
@@ -8519,6 +9375,9 @@ describe('ManagedSessionsPage', () => {
     expect(messageErrorTexts()).toContain('Bad gateway');
     // The user's Send fails with the same message the stream leg already
     // shows: it must not be announced twice.
+    //
+    // 日本語
+    // ユーザーの送信は、ストリーム側が既に表示しているのと同じメッセージで失敗する: 2 回知らせてはならない。
     mocks.client.submitPrompt.mockRejectedValueOnce(
       new JavaManagedAgentHttpError(502, 'bad_gateway', 'Bad gateway'),
     );
@@ -8528,6 +9387,8 @@ describe('ManagedSessionsPage', () => {
     expect(alerts).toEqual(['Bad gateway']);
   });
 
+  // 【補足】stream_gap からの再同期でスナップショットを取り直しても、既に読み込んだ古いページを
+  // 捨てずにマージし、「Older history」も引き続き使えることを検証する。
   it('merges a gapped stream with a durable snapshot and keeps paged history', async () => {
     vi.useFakeTimers();
     let deliverGap!: () => void;
@@ -8554,6 +9415,10 @@ describe('ManagedSessionsPage', () => {
       })
       // The gap resync's snapshot window sits right above the paged page,
       // and older events still exist below it.
+      //
+      // 日本語
+      // ギャップ再同期のスナップショットの範囲はページングで読み込んだページのすぐ上にあり、その下には
+      // まだ古いイベントが存在する。
       .mockResolvedValue({
         events: [event(3, 'Recent'), event(4, ' New')],
         olderCursor: '3',
@@ -8573,6 +9438,9 @@ describe('ManagedSessionsPage', () => {
     });
     // The paged page survives the gap resync; wholesale replacement would
     // drop it.
+    //
+    // 日本語
+    // ページングで読み込んだページはギャップ再同期後も残る。丸ごと置き換えるとそれが失われてしまう。
     expect(container.textContent).toContain('Original question');
     expect(container.textContent).toContain('Earlier');
     expect(container.textContent).toContain('Recent New');
@@ -8583,6 +9451,8 @@ describe('ManagedSessionsPage', () => {
     ).toBe(true);
   });
 
+  // 【補足】SSE が既知のイベントを再送（replay）しても重複表示せず、ギャップ後はスナップショットで
+  // 置き換え（追記ではなく）、最終イベント ID 3 から再購読することを検証する。
   it('deduplicates replay and merges a gapped stream with a durable snapshot', async () => {
     vi.useFakeTimers();
     mocks.client.getTranscript
@@ -8607,6 +9477,10 @@ describe('ManagedSessionsPage', () => {
     // Count/sensitive: an append-instead-of-replace snapshot yields
     // `First secondFirst second restored` and still satisfies a plain
     // toContain — so does a replayed prefix with the gap guard removed.
+    //
+    // 日本語
+    // 個数に敏感な検証: スナップショットを置き換えではなく追記すると `First secondFirst second restored` に
+    // なり、単純な toContain は通ってしまう。ギャップ対策を外して先頭部分が再送された場合も同様である。
     expect(rendered.split('First second').length - 1).toBe(1);
     expect(container.textContent).not.toContain('FirstFirst');
     expect(mocks.client.getTranscript).toHaveBeenCalledTimes(2);
@@ -8619,6 +9493,8 @@ describe('ManagedSessionsPage', () => {
     );
     expect(mocks.client.submitPrompt).not.toHaveBeenCalled();
   });
+  // 【補足】成果物パネルを開いたままリフレッシュしても、サマリー取得中はパネルを維持して再取得もしないこと、
+  // 新しいサマリーで artifacts 権限が無くなったら閉じ、以後は勝手に再オープンしないことを検証する。
   it('keeps an open output panel mounted while refreshing the session', async () => {
     const ready = summary('s1', {
       capabilities: { canSend: true, canCancel: false, artifacts: true },
@@ -8691,6 +9567,7 @@ describe('ManagedSessionsPage', () => {
     });
     expect(document.body.querySelector('[role="dialog"]')).toBeNull();
   });
+  // 【補足】メッセージ内のツール出力を開く操作が、該当アイテム ID（item-1）で getResult を呼ぶことを検証する。
   it('forwards a message tool-result selection to its exact item', async () => {
     mocks.client.getSession.mockResolvedValue(
       summary('s1', {
@@ -8726,8 +9603,12 @@ describe('ManagedSessionsPage', () => {
     );
   });
 
+  // 【補足】診断機能（capabilities.diagnostics）の有無でトークン使用量バーとコンテキスト使用量の
+  // 入口を出し分け、それぞれ対応するタブ（Statistics/Context）で診断ダイアログを開くこと、
+  // セッション切替で進行中の統計取得を abort することを検証する。
   it('gates ComposerUsageStats and onOpenContextUsage on diagnostics capability, opens the matching tab, and aborts in-flight reads on session switch', async () => {
     // 1) Without capabilities.diagnostics: neither usage bar nor context opener mounts.
+    // 1) capabilities.diagnostics が無い場合: 使用量バーもコンテキストを開く入口もマウントされない。
     const getContextUsage = vi.fn().mockResolvedValue(diagnosticContext);
     const getStatistics = vi.fn().mockResolvedValue(diagnosticStats);
     provider = {
@@ -8753,6 +9634,10 @@ describe('ManagedSessionsPage', () => {
 
     // 2) With capabilities.diagnostics=true: ComposerUsageStats renders real
     // usage and opens Statistics tab; onOpenContextUsage opens Context tab.
+    //
+    // 日本語
+    // 2) capabilities.diagnostics=true の場合: ComposerUsageStats は実際の使用量を表示し Statistics タブを開く。
+    // onOpenContextUsage は Context タブを開く。
     mocks.client.getSession.mockResolvedValue(
       summary('s1', {
         capabilities: { canSend: true, canCancel: false, diagnostics: true },
@@ -8783,6 +9668,7 @@ describe('ManagedSessionsPage', () => {
     expect(getContextUsage).not.toHaveBeenCalled();
 
     // Close dialog via Escape, then open via onOpenContextUsage -> Context tab.
+    // Escape でダイアログを閉じ、onOpenContextUsage で開き直す → Context タブ。
     await act(async () => {
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
       await flush();
@@ -8799,6 +9685,10 @@ describe('ManagedSessionsPage', () => {
 
     // 3) Switching sessions aborts an in-flight getStatistics request and hides
     // the usage bar when the target session does not advertise diagnostics.
+    //
+    // 日本語
+    // 3) セッションを切り替えると進行中の getStatistics 要求が abort され、切替先のセッションが
+    // 診断機能を公開していなければ使用量バーも隠れる。
     let capturedSignal: AbortSignal | undefined;
     getStatistics.mockImplementationOnce((_id, options) => {
       capturedSignal = options.signal;

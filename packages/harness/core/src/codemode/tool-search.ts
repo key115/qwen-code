@@ -5,16 +5,24 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/** Tool discovery shared by CodeMode searchTools and mcp_list: Okapi BM25 over tool and server text. */
+/** Tool discovery shared by CodeMode searchTools and mcp_list: Okapi BM25 over tool and server text. （CodeMode の searchTools と mcp_list が共有するツール探索: ツールとサーバーのテキストに対する Okapi BM25） */
+// 【補足】このファイルの役割: ツール名・説明・入力スキーマ・MCP サーバー情報から全文検索インデックスを作り、
+// クエリに対して関連度順にツールを返す。
+// - スコアリングは Okapi BM25（情報検索で定番の、単語頻度 TF と逆文書頻度 IDF に文書長の補正を
+//   加えた関連度計算）。K1=1.2, B=0.75 は一般的な既定値。
+// - 主な呼び出し元: host.ts の searchIndex()（CodeMode の searchTools）、
+//   tools/mcp-lazy/mcp-list-tool.ts（mcp_list）、mcp/sessionMcpManager/sessionMcpManager.ts。
 
 import { isRecord } from '../utils/markdownUtils.js';
 import { MCP_TOOL_PREFIX, parseMcpToolName } from '../mcp/tools/mcp-names.js';
 
+// 【補足】インデックス対象の最小限の形。ScriptToolDescription などがこれを満たす（構造的型付け:
+// Java と違い implements を書かなくても、形が合えば代入できる）。
 export interface SearchableTool {
   name: string;
   description?: string;
   definition?: { description?: string; inputSchema: unknown };
-  /** Owning MCP server. */
+  /** Owning MCP server. （所属する MCP サーバー） */
   namespace?: string;
 }
 
@@ -24,6 +32,8 @@ export interface SearchableNamespace {
   instructions?: string;
 }
 
+// 【補足】browseOnEmptyTerms: 検索語が空（またはストップワードのみ）のとき一覧を返すか。
+// limit: 最大件数。namespace: MCP サーバーで絞り込む。
 export interface ToolSearchOptions {
   browseOnEmptyTerms?: boolean;
   limit?: number;
@@ -31,18 +41,21 @@ export interface ToolSearchOptions {
 }
 
 export const DEFAULT_SEARCH_LIMIT = 8;
+// 【補足】K1: 単語頻度の飽和の度合い、B: 文書長による正規化の強さ（いずれも BM25 のパラメータ）。
+// INSTRUCTION_CHARS / SCHEMA_TEXT_CHARS / SCHEMA_DEPTH: インデックス化するテキスト量の上限。
 const K1 = 1.2;
 const B = 0.75;
 const INSTRUCTION_CHARS = 2000;
 const SCHEMA_TEXT_CHARS = 4000;
 const SCHEMA_DEPTH = 6;
 
+// 【補足】検索で無視する英語の頻出語（ストップワード）。
 const STOP_WORDS = new Set([
   'a', 'an', 'and', 'are', 'as', 'at', 'be', 'by', 'for', 'from', 'in', 'is',
   'it', 'of', 'on', 'or', 'that', 'the', 'this', 'to', 'with',
 ]);
 
-/** Server names may be written as "docs", "mcp__docs" or with - and _ swapped. */
+/** Server names may be written as "docs", "mcp__docs" or with - and _ swapped. （サーバー名は "docs"、"mcp__docs"、あるいは - と _ を入れ替えた形で書かれることがある（それらを同一視する正規化キー）） */
 export function namespaceKey(name: string): string {
   return withoutMcpPrefix(name).toLowerCase().replace(/-/g, '_');
 }
@@ -53,7 +66,7 @@ function withoutMcpPrefix(name: string): string {
     : name;
 }
 
-/** Prefer the configured spelling. A shorthand is usable only if it identifies one server. */
+/** Prefer the configured spelling. A shorthand is usable only if it identifies one server. （設定どおりの表記を優先する。省略形は、それが 1 つのサーバーに特定できる場合だけ使える） */
 export function resolveNamespaceName(
   names: Pick<ReadonlySet<string>, 'has' | 'keys'>,
   requested: string,
@@ -71,6 +84,8 @@ export function resolveNamespaceName(
   return match;
 }
 
+// 【補足】簡易的な英語の語幹化（ステミング）。複数形の語尾を取り除く（例: queries → query,
+// matches → match, files → file）。
 function stem(term: string): string {
   if (term.length > 4 && term.endsWith('ies')) return term.slice(0, -3) + 'y';
   if (term.length > 4 && /(ches|shes|sses|xes|zes)$/.test(term))
@@ -80,11 +95,13 @@ function stem(term: string): string {
   return term;
 }
 
+// 【補足】CJK（漢字・ひらがな・カタカナ・ハングル）の文字クラス。日本語などは空白で単語が
+// 区切られないため、連続する CJK 文字列を 2 文字ずつ（バイグラム）に分けて索引化する。
 const CJK = String.raw`\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}`;
 const CJK_RUN = new RegExp(`^[${CJK}]`, 'u');
 const SEGMENTS = new RegExp(`[${CJK}]+|(?:(?![${CJK}])[\\p{L}\\p{N}])+`, 'gu');
 
-/** Words split at camelCase and punctuation; CJK runs become character bigrams. */
+/** Words split at camelCase and punctuation; CJK runs become character bigrams. （camelCase と句読点で単語に分割する。CJK の連続部分は文字バイグラムになる（例: 「ファイル」→「ファ」「ァイ」「イル」）） */
 export function tokenize(value: string): string[] {
   const terms: string[] = [];
   const spaced = value
@@ -103,12 +120,13 @@ export function tokenize(value: string): string[] {
   return terms;
 }
 
+// 【補足】スキーマ要素の description（文字列なら）を返す。
 function descriptionOf(value: unknown): string {
   const description = isRecord(value) ? value['description'] : undefined;
   return typeof description === 'string' ? description : '';
 }
 
-/** Property names and descriptions of an input schema, nested objects included. */
+/** Property names and descriptions of an input schema, nested objects included. （入力スキーマのプロパティ名と説明を集めたテキスト（ネストしたオブジェクトも含む）） */
 export function schemaSearchText(schema: unknown): string {
   const parts: string[] = [];
   let length = 0;
@@ -131,6 +149,8 @@ export function schemaSearchText(schema: unknown): string {
   return parts.join(' ').slice(0, SCHEMA_TEXT_CHARS);
 }
 
+// 【補足】インデックス内の 1 文書（ツール）。counts=単語 → 重み付き出現数、serverTerms=所属サーバーの
+// 単語集合、length=総単語数（BM25 の文書長）。
 interface IndexedTool<T> {
   tool: T;
   counts: Map<string, number>;
@@ -141,6 +161,9 @@ interface IndexedTool<T> {
 
 type DocumentFrequency = Map<string, number>;
 
+// 【補足】BM25 検索インデックス。ジェネリクス `<T extends SearchableTool>` で、検索結果を元の型 T の
+// まま返せる（Java の `<T extends SearchableTool>` と同じ意味の上限境界）。
+// frequency: 単語ごとの文書頻度（全体）、frequencyByNamespace: サーバー別の文書頻度。
 export class ToolSearchIndex<T extends SearchableTool> {
   private readonly documents: Array<IndexedTool<T>>;
   private readonly averageLength: number;
@@ -175,6 +198,9 @@ export class ToolSearchIndex<T extends SearchableTool> {
       };
       // Weighted term frequency: the tool's action and purpose distinguish
       // siblings that share parameters and every word in the server description.
+      // 重み付きの単語頻度: パラメータやサーバー説明の単語を共有する兄弟ツール同士は、ツールの
+      // 動作（名前）と目的（説明）で区別する。
+      // 【補足】重みはツール名 5、説明 2、スキーマのテキスト 1。
       indexField(parsed.toolName ?? tool.name, 5);
       indexField(tool.definition?.description ?? tool.description ?? '', 2);
       indexField(schemaSearchText(tool.definition?.inputSchema), 1);
@@ -199,7 +225,7 @@ export class ToolSearchIndex<T extends SearchableTool> {
     }
   }
 
-  /** Exact callable name first, then relevance; ties preserve catalog order. */
+  /** Exact callable name first, then relevance; ties preserve catalog order. （呼び出し名の完全一致を最優先し、次に関連度順。同点ならカタログの順序を保つ） */
   search(query: string, options: ToolSearchOptions = {}): T[] {
     const limit = options.limit ?? DEFAULT_SEARCH_LIMIT;
     const wanted =
@@ -220,6 +246,10 @@ export class ToolSearchIndex<T extends SearchableTool> {
         ? []
         : documents.slice(0, limit).map(({ tool }) => tool);
     }
+    // 【補足】BM25 の計算:
+    // idf(t) = log(1 + (N - df + 0.5) / (df + 0.5))  … N=文書数, df=単語 t を含む文書数
+    // score += idf(t) * (tf * (K1 + 1)) / (tf + K1 * (1 - B + B * 文書長 / 平均文書長))
+    // ツール自身に無くサーバー情報にだけ含まれる単語は、idf の 0.15 倍だけ加点する。
     const frequencies =
       wanted === undefined
         ? this.frequency

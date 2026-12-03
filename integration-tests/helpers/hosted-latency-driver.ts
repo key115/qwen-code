@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Hosted Harness のレイテンシ（遅延）を計測し、ベースラインと比較するドライバースクリプト。
+// - Java 側の統合テスト packages/managed-agent-server/verification/.../HostedWorkspaceToolTurnIT.java の
+//   runDriver(..., "latency") から `node <このファイル> <config.json>` として子プロセスで起動される。
+// - 構成: CLI（Hosted Harness デーモン）→ 本ファイル内の計測用プロキシ → {偽 OpenAI サーバー / Session Store / Runtime Broker}。
+//   プロキシを経由させることで、モデル応答・ストア要求・ランタイム準備などの各時刻をここで記録する。
+// - no-tool / tool の 2 シナリオを新規ワークスペースで 1 回ずつ実行し、hosted-latency-baseline.ts の
+//   validateHostedLatency() で検証したうえで、レポートを verification/target/hosted-latency-baseline.json に書き出す。
+// - 環境変数 QWEN_HOSTED_UPDATE_BASELINE=1 のときは integration-tests/baselines/hosted-latency.json（ベースライン）を更新する。
+// - ファイル全体がトップレベル await を使う ESM スクリプトで、関数ではなく上から順に実行される。
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -23,6 +32,9 @@ import {
 } from './hosted-latency-baseline.js';
 import { relayUpstream } from './hosted-relay-headers.js';
 
+// 【補足】Java 側（HostedWorkspaceToolTurnIT）が書き出した設定 JSON を第 1 引数から読む。
+// sessions[].fault はシナリオ名（'no-tool' / 'tool'）として流用されている。
+// `as { ... }` は型アサーションで、実行時の検証はしない（Java のキャストと違い失敗しても例外にならない）。
 const config = JSON.parse(await readFile(process.argv[2], 'utf8')) as {
   tenantId: string;
   storeUrl: string;
@@ -47,6 +59,8 @@ const baselinePath = path.resolve(
 const reportPath = path.resolve(
   'packages/managed-agent-server/verification/target/hosted-latency-baseline.json',
 );
+// 【補足】計測状態。sample は「現在実行中のシナリオ」の計測値で、プロキシと偽モデルの両方から更新される。
+// started は prompt 送信時刻（performance.now() の単調時計）で、elapsed() はそこからの経過ミリ秒を返す。
 const samples: HostedLatencySample[] = [];
 let sample: HostedLatencySample;
 let started = 0;
@@ -55,6 +69,13 @@ let initialMessages: unknown[] = [];
 let toolCallId = '';
 let contextVerified = false;
 const modelFailures: unknown[] = [];
+// 【補足】偽の OpenAI 互換サーバー。リクエストごとに呼ばれるハンドラーで、送られてきた内容を検証して応答を決める。
+// - 共通: モデル名・stream 指定・公開ツール一覧（hosted-workspace-files/1 プロファイルのツール群）が想定どおりか。
+// - no-tool: 'TEXT_DONE' を返すだけ。
+// - tool の 1 回目: write_file のツール呼び出しを返す（ファイル proof.txt を作らせる）。
+// - tool の 2 回目（継続）: 1 回目のメッセージ履歴が保たれ、assistant のツール呼び出しと tool 結果の
+//   2 件だけが追加されていること（＝同じ会話コンテキストで継続したこと）を確認し、contextVerified を立てる。
+// 検証失敗は modelFailures に記録してから再 throw する（後で原因を出力するため）。
 const model = await startFakeOpenAIServer(({ body, requestIndex }) => {
   try {
     assert.equal(body['model'], 'hosted-fixture');
@@ -128,6 +149,13 @@ const model = await startFakeOpenAIServer(({ body, requestIndex }) => {
   }
 });
 
+// 【補足】計測用の HTTP プロキシ。CLI からの全リクエストを受け、経路で振り分けて転送しつつ時刻を記録する。
+// 1. /model/... → 偽 OpenAI サーバー（SSE ストリームを中継しながら最初のテキスト時刻と終了時刻を記録）。
+// 2. /store/... → Session Store（リクエスト数をカウント）。
+// 3. それ以外 → Runtime Broker。`/runtimes:warm`（ランタイム事前起動）、`/tool-sessions:acquire`（ランタイム取得）、
+//    `:start`（ツール実行開始）の時刻を記録し、取得・実行がランタイム準備完了後であることを assert する。
+// warm の応答を返した時刻をランタイム準備完了（runtimeReadyMs）とみなす。
+// 例外は proxyFailures に貯め、接続を破棄する（最後に空であることを確認する）。
 const proxyFailures: unknown[] = [];
 const proxy = createServer(async (req, res) => {
   try {
@@ -185,6 +213,9 @@ const proxy = createServer(async (req, res) => {
       upstream.ok,
       `${route}: ${upstream.status} ${upstream.ok ? '' : await upstream.text()}`,
     );
+    // 【補足】モデル応答は SSE（Server-Sent Events）。空行 `\n\n` 区切りのフレームを自前で分解し、
+    // `data: ` 行の JSON から delta.content（テキスト断片）と finish_reason を見て時刻を記録する。
+    // 受け取ったバイト列はそのまま CLI へ書き戻す（計測のために内容を変えない）。
     if (isModel) {
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       const reader = upstream.body!.getReader();
@@ -232,6 +263,8 @@ const proxy = createServer(async (req, res) => {
     res.destroy(cause instanceof Error ? cause : undefined);
   }
 });
+// 【補足】Hosted Harness の CLI プロセス（hosted-harness-process.ts）。json() はその HTTP API へ JSON を POST し、
+// 期待ステータスを assert してから JSON 応答を返す小さなヘルパー。clientId はセッション作成時に払い出される識別子。
 const cli = new HostedHarnessProcess();
 let clientId = '';
 async function json(route: string, body: unknown, expected = 200) {
@@ -249,6 +282,7 @@ try {
   const address = proxy.address();
   assert(address && typeof address !== 'string');
   const proxyUrl = `http://127.0.0.1:${address.port}`;
+  // 【補足】モデル API と Runtime Broker の URL をどちらもプロキシに向けて CLI を起動する。
   await cli.start(`${proxyUrl}/model/v1`, {
     extraArgs: [
       '--managed-runtime-broker-url',
@@ -257,6 +291,12 @@ try {
       'hosted-tools-broker-token',
     ],
   });
+  // 【補足】シナリオ（セッション）ごとの計測ループ。手順:
+  // 1. 計測値を初期化（-1 は「未記録」、null は「そのシナリオでは該当なし」の意味）。
+  // 2. 管理対象 Session Store を指定してセッションを作成し、イベント SSE を購読する。
+  // 3. prompt を送信（202 Accepted）し、SSE で最初の可視テキストと turn_complete の時刻を記録する。
+  // 4. ランタイム準備完了を待ち、tool シナリオではツール待ち時間・同一コンテキスト・作成ファイルを検証する。
+  // 5. プロンプトが非アクティブになるのを待ってから detach する。
   for (const session of config.sessions) {
     sample = {
       scenario: session.fault as HostedLatencySample['scenario'],
@@ -284,6 +324,7 @@ try {
       toolProfile: 'hosted-workspace-files/1',
     });
     clientId = created.clientId;
+    // 【補足】セッション作成時のストア要求は計測対象外なので、ここでカウンタをリセットする。
     sample.storeRequests = 0;
     const streamAbort = new AbortController();
     const stream = await cli.request(`/session/${session.sessionId}/events`, {
@@ -307,6 +348,8 @@ try {
         {
           promptId,
           prompt,
+          // 【補足】payloadDigest は prompt 内容の SHA-256。サーバー（packages/cli/src/serve/hosted-harness-session/turn.ts）は
+          // prompt と一致するかを検証し、同じ promptId の再送が同一内容かの判定（冪等性）にも使う。
           payloadDigest: `sha256:${createHash('sha256').update(JSON.stringify(prompt)).digest('hex')}`,
         },
         202,
@@ -341,6 +384,8 @@ try {
       clearTimeout(timer);
       streamAbort.abort();
     }
+    // 【補足】ターン完了時点のストア要求数を退避しておく（この後の待機中にも SSE 読み取り等で増えるため、
+    // 「prompt 送信から完了観測まで」の回数として固定する）。
     const turnStoreRequests = sample.storeRequests;
     await waitUntil(() => sample.runtimeReadyMs >= 0, 45_000);
     if (sample.scenario === 'tool') {
@@ -376,6 +421,8 @@ try {
     samples,
   };
   validateHostedLatency(measurement);
+  // 【補足】レポートの再現性のため、計測に関わるソースファイルの SHA-256 と git の状態・実行環境を記録する。
+  // （値は記述用で、どこからも照合されない。）
   const sources = [
     'integration-tests/helpers/hosted-latency-driver.ts',
     'integration-tests/helpers/hosted-latency-baseline.ts',
@@ -422,6 +469,8 @@ try {
       'Checked-in numbers are descriptive; comparison enforces scenario coverage and ordering, never absolute millisecond thresholds.',
     ],
   };
+  // 【補足】capture=true ならベースラインを今回の値で上書きする（比較はしない）。
+  // それ以外は保存済みベースラインとの差分を compareHostedLatency() で計算してレポートに含める。
   const capture = process.env['QWEN_HOSTED_UPDATE_BASELINE'] === '1';
   const comparison = capture
     ? []
@@ -436,6 +485,7 @@ try {
   );
   if (capture)
     await writeFile(baselinePath, JSON.stringify(report, null, 2) + '\n');
+  // 【補足】Java 側（HostedWorkspaceToolTurnIT.runDriver）はこの標準出力のマーカー行で成功を判定する。
   console.log('HOSTED_LATENCY_OK', JSON.stringify({ samples, comparison }));
 } catch (cause) {
   console.error(cli.output, proxyFailures, modelFailures);

@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 自動メモリのインデックス MEMORY.md を生成する ./indexer.ts を検証する。
+// MEMORY.md は各トピックファイルへのリンク一覧（"- [タイトル](パス) — 説明 (also: 他のパス)"）で、
+// システムプロンプトに読み込まれ、チーム用はリポジトリにコミットされて共同作業者全員に配られる。
+// 主な観点:
+// 1. ファイルシステムの安全性: シンボリックリンク経由で外部へ書かない、存在しないルートを作らない、
+//    走査失敗時に既存インデックスを壊さない・部分的なインデックスを保存しない
+// 2. 取り込み（imported）メモリよりネイティブのメモリを優先して予算を割り当てる
+// 3. タイトル・説明・パス経由のインジェクション対策（改行、制御文字、不可視文字、偽リンク、コード記法）
+// 4. リンク先（パス）は決して切らず、パーセントエンコードで元のファイルに戻せること
+// 5. 行（150 文字）・全体（25,000 文字）の予算処理とチーム用の重複グループ（"(also: …)"）
+// 6. 文字列切り詰め時のサロゲートペア（絵文字など）・CJK 文字列の扱い
+// 呼び出し元の例: ./extract.ts、./forget.ts、config/config.ts（再構築）、./prompt.ts（読み込み）。
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -29,10 +41,16 @@ import * as trustedMemoryFilesystem from './trusted-memory-filesystem.js';
 import { arePermissionBitsEnforced } from '../test-utils/permission-bits.js';
 import { formatIndexEntry, parseIndexEntry } from './index-budget.js';
 
+// 【補足】{ spy: true } はモジュールの全エクスポートを「本物の実装を呼ぶスパイ」に置き換える指定。
+// 普段は本物として動き、特定のテストだけ mockRejectedValueOnce などで振る舞いを差し替えられる。
 vi.mock('./trusted-memory-filesystem.js', { spy: true });
 
 // Extract the Markdown link target from a `- [title](target) — desc` line. The
 // encoder leaves no raw ')' in the target, so the first ')' is the link close.
+//
+// 日本語
+// `- [title](target) — desc` 形式の行から Markdown のリンク先を取り出す。エンコーダーはリンク先に生の ')' を
+// 残さないので、最初の ')' がリンクの閉じ括弧になる。
 function linkTarget(line: string): string {
   const m = line.match(/\]\(([^)]*)\)/);
   if (!m) throw new Error(`no link target in: ${JSON.stringify(line)}`);
@@ -41,6 +59,10 @@ function linkTarget(line: string): string {
 
 // Extract the comma-joined paths from a "(also: p1, p2)" suffix. Encoded paths
 // contain no raw ", " so the join separator is unambiguous.
+//
+// 日本語
+// "(also: p1, p2)" の接尾部分から、カンマ区切りのパスを取り出す。エンコード済みのパスは生の ", " を含まないので、
+// 区切り文字はあいまいにならない。
 function alsoTargets(line: string): string[] {
   const m = line.match(/\(also: ([^)]*)\)/);
   if (!m) throw new Error(`no (also: …) suffix in: ${JSON.stringify(line)}`);
@@ -51,6 +73,7 @@ describe('managed auto-memory indexer', () => {
   let tempDir: string;
   let projectRoot: string;
 
+  // 【補足】各テスト前に一時ディレクトリにプロジェクトを作り、メモリのスキャフォールド（初期ファイル群）を固定日時で用意する。
   beforeEach(async () => {
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'auto-memory-indexer-'));
     projectRoot = path.join(tempDir, 'project');
@@ -70,6 +93,10 @@ describe('managed auto-memory indexer', () => {
     });
   });
 
+  // 【補足】書き手（buildTeamAutoMemoryIndex）が作る行を、読み手（parseIndexEntry）が同じ部品に分解できることを確認する。
+  // タイトル自体に区切り文字 " — " を含み、主パスが長く説明の余地が小さい（15 文字）という意地悪な条件で、
+  // 短い説明 'hook' は丸ごと残り、120 文字の説明は（24 文字未満まで切る必要があるので）省略される。
+  // どちらでも解析結果を formatIndexEntry で戻すと元の行と一致する（ラウンドトリップ）。
   it.each(['hook', 'h'.repeat(120)])(
     'keeps the writer and reader grammar aligned for grouped description %j',
     (description) => {
@@ -99,6 +126,8 @@ describe('managed auto-memory indexer', () => {
     },
   );
 
+  // 【補足】存在しないルートを rebuildAutoMemoryIndexAtRoot で再構築しても、空文字を返すだけでディレクトリを作らないことを確認する
+  // （読み取り・再構築の副作用で不要なディレクトリを生やさない）。
   it('does not create a missing compatibility root while rebuilding', async () => {
     const missingRoot = path.join(tempDir, 'missing-memory-root');
 
@@ -110,6 +139,8 @@ describe('managed auto-memory indexer', () => {
     });
   });
 
+  // 【補足】メモリルート自体がシンボリックリンク（Windows ではジャンクション）で外部ディレクトリを指している場合、
+  // 'symlinked memory root' エラーで拒否し、リンク先の MEMORY.md（SENTINEL）を書き換えないことを確認する。
   it('does not rebuild an index through a symlinked root', async () => {
     const outsideRoot = path.join(tempDir, 'outside');
     const linkedRoot = path.join(tempDir, 'linked-memory');
@@ -130,6 +161,8 @@ describe('managed auto-memory indexer', () => {
     );
   });
 
+  // 【補足】プロジェクトの MEMORY.md 自体が外部ファイルへのシンボリックリンクの場合、リンク先を書き換えず、
+  // リンクを通常ファイルで置き換えることを確認する（atomicWriteFile の noFollow 指定の効果）。
   it('replaces a linked project index without overwriting its target', async () => {
     const index = getAutoMemoryIndexPath(projectRoot);
     const outside = path.join(tempDir, 'outside-project-index.md');
@@ -143,6 +176,8 @@ describe('managed auto-memory indexer', () => {
     expect((await fs.lstat(index)).isSymbolicLink()).toBe(false);
   });
 
+  // 【補足】ルートの列挙が権限エラー（EACCES）で失敗した場合、その例外をそのまま投げ、既存の MEMORY.md を
+  // 空のインデックスで上書きしないことを確認する。Object.assign で code プロパティ付きの Error を作っている。
   it('preserves an existing index when the root cannot be read', async () => {
     const root = path.join(tempDir, 'compat-memory');
     const index = path.join(root, 'MEMORY.md');
@@ -163,12 +198,24 @@ describe('managed auto-memory indexer', () => {
   // where a directory chmod only toggles FILE_ATTRIBUTE_READONLY and so
   // cannot make a directory unreadable — the rebuild would resolve and the
   // rejects assertion red.
+  //
+  // 日本語
+  // chmod 000 は、DAC ケーパビリティを持つ root ユーザーも Windows も妨げない。Windows ではディレクトリへの chmod は
+  // FILE_ATTRIBUTE_READONLY を切り替えるだけなので、ディレクトリを読めなくすることはできず、再構築が成功して
+  // rejects のアサーションが失敗してしまう。
+  // 【補足】そのため権限ビットが効く環境でだけ実行する（it.skipIf(条件) は条件が真ならテストをスキップする）。
+  // 内容: サブディレクトリが読めないときはプロジェクトの再構築を 'memory scan' エラーで失敗させ、
+  // 直前の完全なインデックスを保持することを確認する。finally で権限を戻して一時ディレクトリを削除できるようにする。
   it.skipIf(!arePermissionBitsEnforced())(
     'refuses to persist a partial index when a subdirectory cannot be read',
     async () => {
       // A partially walked root must fail the rebuild loudly: the index is the
       // persisted, authoritative artifact, so committing it from a scan that
       // silently skipped a directory would drop those entries with no warning.
+      //
+      // 日本語
+      // 一部しか走査できなかったルートでは、再構築をはっきり失敗させなければならない。インデックスは永続化される
+      // 正式な成果物なので、ディレクトリを黙って飛ばした走査から確定させると、それらのエントリが警告なしに消えてしまう。
       const memoryRoot = getAutoMemoryRoot(projectRoot);
       const indexPath = getAutoMemoryIndexPath(projectRoot);
       const doc = (name: string) =>
@@ -199,6 +246,8 @@ describe('managed auto-memory indexer', () => {
     },
   );
 
+  // 【補足】ユーザーレベルのメモリルートが無い場合、rebuildUserAutoMemoryIndex は '' を返し、ルートを作らないことを確認する。
+  // QWEN_CODE_MEMORY_BASE_DIR で保存先を一時ディレクトリへ向け、finally で環境変数とキャッシュを元に戻す。
   it('does not create a missing user root while rebuilding', async () => {
     const previousBaseDir = process.env['QWEN_CODE_MEMORY_BASE_DIR'];
     process.env['QWEN_CODE_MEMORY_BASE_DIR'] = path.join(tempDir, 'runtime');
@@ -220,6 +269,7 @@ describe('managed auto-memory indexer', () => {
     }
   });
 
+  // 【補足】ユーザーの MEMORY.md がシンボリックリンクでも、リンク先を書き換えず通常ファイルで置き換えることを確認する（プロジェクト版と同じ）。
   it('replaces a linked user index without overwriting its target', async () => {
     const previousBaseDir = process.env['QWEN_CODE_MEMORY_BASE_DIR'];
     process.env['QWEN_CODE_MEMORY_BASE_DIR'] = path.join(tempDir, 'runtime');
@@ -246,6 +296,13 @@ describe('managed auto-memory indexer', () => {
     }
   });
 
+  // 【補足】ユーザーメモリで、取り込み（imported/ 配下）文書がネイティブ文書を押し出さないことを 3 パターンで確認する。
+  // - ネイティブ 1 件 + 取り込み 201 件（取り込みだけで走査上限 200 を超える）
+  // - ネイティブ 200 件 + 取り込み 1 件（行数上限ちょうど）
+  // - 説明 120 文字のネイティブ 166 件 + 長いパスのネイティブ 1 件 + 取り込み 20 件（文字数予算を圧迫）
+  // ネイティブは古い mtime、取り込みは新しい mtime にしてあり、単純な新しい順だと取り込みが勝ってしまう状況。
+  // 取り込み前のインデックスにあった全エントリが、両方の再構築関数の結果に残り、走査結果（200 件以下）にも
+  // ネイティブ文書が全件含まれることを確認する。`$nativeCount` などはテスト名へのプロパティ埋め込み。
   it.each([
     { nativeCount: 1, importedCount: 201, long: false },
     { nativeCount: 200, importedCount: 1, long: false },
@@ -315,6 +372,8 @@ describe('managed auto-memory indexer', () => {
     },
   );
 
+  // 【補足】プロジェクトメモリでも、新しい取り込み文書 210 件があっても、古いネイティブ文書 1 件がインデックスに残ることを確認する。
+  // 戻り値の型 `Parameters<typeof f>[0][number]` は「f の第 1 引数（配列）の要素型」を取り出す型演算。
   it('keeps native project memory ahead of imported project memory in the index', () => {
     const doc = (
       relativePath: string,
@@ -346,6 +405,7 @@ describe('managed auto-memory indexer', () => {
     expect(index).toContain('native.md');
   });
 
+  // 【補足】最も単純な 1 文書のインデックスが "- [タイトル](相対パス) — 説明" の 1 行になることを確認する（本文は載せない）。
   it('formats a compact file-based MEMORY.md index view', () => {
     const content = buildManagedAutoMemoryIndex([
       {
@@ -367,6 +427,7 @@ describe('managed auto-memory indexer', () => {
     expect(content).toBe('- [User Memory](user/terse.md) — User profile');
   });
 
+  // 【補足】実ファイルのトピック（frontmatter の name / description）から MEMORY.md が書き直されることを結合的に確認する。
   it('rewrites MEMORY.md from topic file contents', async () => {
     const projectFile = getAutoMemoryFilePath(
       projectRoot,
@@ -397,6 +458,7 @@ describe('managed auto-memory indexer', () => {
     expect(index).toContain('The repo uses pnpm workspaces.');
   });
 
+  // 【補足】ピン留めディレクトリ（ユーザーが手で管理する文書の置き場）の正しい形式の文書も、インデックスに載ることを確認する。
   it('keeps a valid pinned document in the generated index', async () => {
     const pinnedFile = getAutoMemoryFilePath(
       projectRoot,
@@ -423,9 +485,15 @@ describe('managed auto-memory indexer', () => {
     expect(index).toContain('The hand-curated architecture reference.');
   });
 
+  // 【補足】タイトル・説明のサニタイズの検証。改行・制御文字・ゼロ幅文字の除去、バッククォートの無害化、
+  // "](" を "] (" に崩して偽リンクを作れなくすることを確認する。
   it('sanitizes attacker-controlled title/description before embedding', () => {
     // Team frontmatter is attacker-controlled and lands in every collaborator's
     // system prompt via the committed MEMORY.md — it must not inject structure.
+    //
+    // 日本語
+    // チームの frontmatter は攻撃者が制御できる内容であり、コミットされた MEMORY.md を通じて共同作業者全員の
+    // システムプロンプトに入る。したがって構造（見出し・リンク等）を注入できてはならない。
     const content = buildManagedAutoMemoryIndex([
       {
         scope: 'project',
@@ -446,17 +514,22 @@ describe('managed auto-memory indexer', () => {
 
     // Collapsed to a single physical line — injected newlines can't open a new
     // markdown block.
+    // 日本語: 物理的に 1 行にまとめられる。注入された改行で新しい Markdown ブロックを始めることはできない。
     expect(content.split('\n')).toHaveLength(1);
     // Control + zero-width chars stripped.
+    // 日本語: 制御文字とゼロ幅文字は取り除かれる。
     // eslint-disable-next-line no-control-regex
     expect(content).not.toMatch(/[\u0000-\u001f\u200b]/);
     // Backticks defanged so no code span/fence is forged.
+    // 日本語: バッククォートを無害化し、コードスパンやコードフェンスを偽造できないようにする。
     expect(content).not.toContain('`');
     // The markdown link-close is broken so no clickable link is forged.
+    // 日本語: Markdown のリンクの閉じ（"]("）を崩し、クリック可能なリンクを偽造できないようにする。
     expect(content).not.toContain('](http://evil)');
     expect(content).toContain('] (http://evil)');
   });
 
+  // 【補足】500 文字のタイトルは "…" 付きで切り詰められ行全体が 150 文字以内に収まるが、リンク先のパスは切られないことを確認する。
   it('truncates an over-long frontmatter field', () => {
     const content = buildManagedAutoMemoryIndex([
       {
@@ -477,12 +550,16 @@ describe('managed auto-memory indexer', () => {
     expect(content).toContain('…');
     expect(content.length).toBeLessThanOrEqual(150);
     // The title yields to the cap; the link target never does.
+    // 日本語: 上限に合わせて譲るのはタイトルで、リンク先は決して譲らない。
     expect(decodeURIComponent(linkTarget(content))).toBe('feedback/long.md');
   });
 
+  // 【補足】リンク部分（タイトル + パス）だけで 150 文字を超える場合、行を 150 文字で切るのではなく、
+  // 説明（フック）を省いてリンクを丸ごと残す（行は 150 文字を超えてよい）ことを確認する。
   it('keeps the link target intact when a long title pushes the entry past 150 chars', () => {
     // Regression: slicing the assembled line at a fixed 150 columns landed
     // inside `](path)`, leaving a target that did not resolve.
+    // 日本語: 回帰テスト。組み立てた行を固定の 150 桁で切ると `](path)` の途中で切れ、解決できないリンク先が残っていた。
     const relativePath = 'reference/markdownlint-fix-config.md';
     const content = buildManagedAutoMemoryIndex([
       {

@@ -5,11 +5,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: リクエスト本文が再試行時に再送できるかを判定する deriveBodyReplayable() を提供する。
+// 呼び出し元: pipeline/valve/resilienceValve.ts の settleResilience()（結果は bodyReplayable として RetryValve が参照）。
+
 /**
  * Whether a request `body` can be re-serialized on a retry: self-contained
  * payloads (strings, params, blobs, form data, byte buffers) are replayable;
  * only a stream — single-read by nature — refuses replay. GET/HEAD carry no
  * meaningful body and are always replayable.
+ *
+ * 日本語
+ * リクエスト本文 `body` を再試行時に再シリアライズ（再送）できるか。自己完結したペイロード
+ * （文字列・URLSearchParams・Blob・FormData・バイトバッファ）は再送可能で、本質的に 1 回しか読めない
+ * ストリーム（ReadableStream）だけが再送不可。GET/HEAD は意味のある本文を持たないので常に再送可能。
+ * 【補足】`typeof Blob !== 'undefined'` の確認は、Blob/FormData がグローバルに無い実行環境でも
+ * instanceof が ReferenceError にならないようにするため。
  */
 export function deriveBodyReplayable(
   method: string,

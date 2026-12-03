@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 有効なプラグインが提供するコマンド（Markdown のコマンド定義）を
+// スラッシュコマンドに変換するローダー。実行すると、変数・引数を展開したコマンド本文を
+// ユーザープロンプトとしてモデルに送る（submit_prompt）。
+// 主な呼び出し元: CommandService.create() に渡すローダーとして、src/ui/hooks/slashCommandProcessor.ts と
+// src/nonInteractiveCliCommands.ts で生成される。
+// 関連: core 側の loadAllPluginCommands()（定義の読み込み）、PluginCommandLifecycle（実行の記録・Hook 通知）、
+// SkillCommandLoader.ts（fork 型のプラグインコマンドはこちらが扱う）。
 import {
   type Config,
   loadAllPluginCommands,
@@ -45,6 +52,11 @@ import { type ICommandLoader } from './types.js';
 export class PluginCommandLoader implements ICommandLoader {
   constructor(private config: Config | null) {}
 
+  // 【補足】除外条件（filter の連鎖）:
+  //   1. context が 'fork'（別セッション実行）のもの → SkillCommandLoader が扱う
+  //   2. 同名のスキルがワークフロー型スキルのもの → WorkflowCommandLoader が扱う【推測】
+  //   3. user-invocable: false のもの → 利用者が直接呼ぶコマンドではない
+  // toSlashCommand() はマーケットプレイスのメタデータ読み込みで非同期なので、Promise.all でまとめて待つ。
   async loadCommands(_signal: AbortSignal): Promise<SlashCommand[]> {
     const commands: SlashCommand[] = [];
 
@@ -80,6 +92,9 @@ export class PluginCommandLoader implements ICommandLoader {
     return commands;
   }
 
+  // 【補足】コマンド定義 1 件を SlashCommand に変換する。plugin はマーケットプレイス由来のメタデータで、
+  // 実行記録（PluginCommandLifecycle）にプラグインの出自を残すために使う。
+  // action 内の `this.config!` は非 null アサーション。loadCommands は config がある場合だけこのメソッドを呼ぶので安全。
   private async toSlashCommand(
     def: PluginCommandDefinition,
   ): Promise<SlashCommand> {
@@ -99,6 +114,7 @@ export class PluginCommandLoader implements ICommandLoader {
           def.name,
           plugin,
           // 本地插件可能没有商城元数据，仍需传入加载时已确定的插件名称。
+          // ローカルのプラグインにはマーケットプレイスのメタデータが無いこともあるので、読み込み時に確定したプラグイン名も渡す。
           def.pluginName,
         );
 
@@ -117,6 +133,8 @@ export class PluginCommandLoader implements ICommandLoader {
           );
 
           // 这里只记录命令展开结果，后续模型执行的结果不计入本次插件激活。
+          // ここで記録するのはコマンド本文の展開結果だけ。その後のモデル実行の結果は、今回のプラグイン起動には含めない。
+          // 【補足】展開に失敗した場合は catch で lifecycle.fail() を記録してから例外を投げ直す。
           await lifecycle.succeed(content);
 
           return {
@@ -166,6 +184,10 @@ export class PluginCommandLoader implements ICommandLoader {
   // 1. プラグインのパスとデータの変数（${CLAUDE_SESSION_ID} を含む）。
   // 2. 引数の置換（$ARGUMENTS、$0、名前付き引数）。
   // 3. ブランド別のセッション変数。
+  // 【補足】例: 本文 "Review ${CLAUDE_PLUGIN_ROOT}/rules.md for $ARGUMENTS" に引数 "src/" を渡すと、
+  // プラグインのパスと引数が埋め込まれた文字列になる（変数名の正確な一覧は core の substitutePluginVariables を参照）。
+  // 3 段目の ENV_SKILL_SESSION_ID はブランド接頭辞付きの SESSION_ID 変数名（core/src/config/brand.ts）。
+  // replaceAll の第 2 引数を関数にしているのは、sessionId 中の '$' が置換パターン（$& など）として解釈されないようにするため。
   private resolveContentWithArgs(
     def: PluginCommandDefinition,
     args: string,

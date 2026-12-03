@@ -4,8 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: platform/registry.ts の detectPlatformKind()（レビュー対象が Aone Code か
+// GitHub かを判定する）と、判定に使われる platform/aone.ts の parseRemoteUrl()（Git リモート URL を
+// host / owner / repo / groupPath に分解する）の単体テスト。detectPlatformKind は cleanup.ts、presubmit.ts、
+// comment-status.ts などから呼ばれ、誤判定すると別プラットフォームで認証して無関係な MR/PR を読み書きしてしまう。
+// 判定の優先順位（明示 --host > 明示 remoteUrl > cwd の origin > GitHub）と、正規ホスト（canonical）と
+// `*.alibaba-inc.com` ドメイン系列（family）の使い分けが主な検証ポイント。
+
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+// 【補足】vi.hoisted() は vi.mock() のファクトリより先に評価される変数を作る仕組み。vi.mock は
+// ファイル先頭へ巻き上げ（hoist）られるため、普通の const ではファクトリ内から参照できない。
 const { execFileSyncMock } = vi.hoisted(() => ({
   execFileSyncMock: vi.fn(),
 }));
@@ -26,10 +35,13 @@ import { detectPlatformKind } from './registry.js';
 import { parseRemoteUrl } from './aone.js';
 
 describe('detectPlatformKind', () => {
+  // 【補足】mockReset() で戻り値・実装・呼び出し履歴を毎回消し、前のテストで設定した origin が残らないようにする。
   beforeEach(() => {
     execFileSyncMock.mockReset();
   });
 
+  // 【補足】正規の Aone ホスト 2 つ（gitlab./code.alibaba-inc.com）は、前後空白・ポート付き・大文字混じりでも
+  // Aone と判定されることを確認する。
   it('detects Aone from a CANONICAL Aone --host (trimmed, port-bearing, cased)', () => {
     expect(detectPlatformKind({ host: 'gitlab.alibaba-inc.com' })).toBe('aone');
     expect(detectPlatformKind({ host: 'code.alibaba-inc.com' })).toBe('aone');
@@ -98,6 +110,7 @@ describe('detectPlatformKind', () => {
     ).toBe('aone');
   });
 
+  // 【補足】正規ホストの scp 形式リモート URL から Aone と判定されることを確認する基本ケース。
   it('detects Aone from an Aone remote URL', () => {
     expect(
       detectPlatformKind({
@@ -119,6 +132,7 @@ describe('detectPlatformKind', () => {
     ).toBe('github');
   });
 
+  // 【補足】ヒントが空のときは cwd の origin（モックした `git remote get-url origin` の戻り値）で判定することを確認する。
   it('falls back to the cwd origin when there is no explicit signal', () => {
     execFileSyncMock.mockReturnValue(
       'git@gitlab.alibaba-inc.com:maxcompute/odps_src.git',
@@ -128,6 +142,8 @@ describe('detectPlatformKind', () => {
     expect(detectPlatformKind({})).toBe('github');
   });
 
+  // 【補足】git が失敗（リポジトリ外など）しても例外を投げず GitHub に倒すことを確認する
+  // （判定は読み取り専用で例外を投げない、という registry.ts の設計）。
   it('an unreadable origin falls back to github without throwing', () => {
     execFileSyncMock.mockImplementation(() => {
       throw new Error('not a git repository');
@@ -195,7 +211,11 @@ describe('detectPlatformKind', () => {
   });
 });
 
+// 【補足】parseRemoteUrl() の基本的な URL 形式の解析を検証する。戻り値は { host（小文字化済み）, owner, repo,
+// groupPath（入れ子グループを含む完全パス）}、解析できなければ null。より攻撃的な入力（認証情報入りなど）は
+// aone.test.ts の 'parseRemoteUrl hardening' で検証している。
 describe('parseRemoteUrl', () => {
+  // 【補足】`git@host:group/repo.git` 形式（scp 風の ssh 表記）。
   it('parses the scp-like ssh form', () => {
     expect(
       parseRemoteUrl('git@gitlab.alibaba-inc.com:maxcompute/odps_src.git'),
@@ -207,6 +227,7 @@ describe('parseRemoteUrl', () => {
     });
   });
 
+  // 【補足】ユーザー名の無い scp 形式（ssh の設定や git の insteadOf 書き換えで生じる）も解析できることを確認する。
   it('parses a USER-LESS scp-like remote (ssh-config / insteadOf)', () => {
     expect(
       parseRemoteUrl('gitlab.alibaba-inc.com:maxcompute/odps_src.git'),
@@ -250,6 +271,8 @@ describe('parseRemoteUrl', () => {
     });
   });
 
+  // 【補足】RFC 3986 ではスキーム（`HTTPS://`）の大文字小文字は区別しない。registry.ts 内部の hostOfRemoteUrl と
+  // 同じ扱いになることを確認する。
   it('scheme case is irrelevant (RFC 3986), matching hostOfRemoteUrl', () => {
     expect(
       parseRemoteUrl('HTTPS://GitLab.Alibaba-Inc.com/maxcompute/odps_src.git'),
@@ -261,6 +284,7 @@ describe('parseRemoteUrl', () => {
     });
   });
 
+  // 【補足】入れ子グループ（sub/maxcompute/odps_src）では owner/repo は末尾 2 要素、groupPath は全体になることを確認する。
   it('lowercases the host and keeps the last two path segments (nested groups)', () => {
     expect(
       parseRemoteUrl('https://GitLab.Alibaba-Inc.com/sub/maxcompute/odps_src'),
@@ -291,6 +315,7 @@ describe('parseRemoteUrl', () => {
     });
   });
 
+  // 【補足】URL でない文字列や、パス要素が 1 つしかない URL は null（解析失敗）になることを確認する。
   it('returns null for unparseable URLs', () => {
     expect(parseRemoteUrl('not-a-url')).toBeNull();
     expect(parseRemoteUrl('https://host/onlyone')).toBeNull();

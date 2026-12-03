@@ -14,6 +14,12 @@ import type {
   SessionRestoreState,
 } from './sessionPort.js';
 
+// 【補足】このファイルの役割: SessionPort.observe() の仕組みを同一プロセス内で実装する
+// 「メッセージチャネル」を作る。実行（LLM 呼び出し）側から届く SessionEvent を applyEvent() で
+// 受け取り、表示用のメッセージ状態（SessionMessageState: ストリーミング途中のテキスト、
+// 送信中フラグ、アクティビティ状態など）を更新して、購読者へ順番どおりに配信する。
+// 呼び出し元: packages/harness/cli/src/ui/session/localTuiSessionAdapter.ts（LocalTuiSessionAdapter の messages フィールド）。
+
 /** In-process message facts and ordered observations; no transport or execution. */
 // 同一プロセス内のメッセージ状態と順序付きの観測結果。通信や実行は行わない。
 export interface SessionMessageChannel {
@@ -22,6 +28,9 @@ export interface SessionMessageChannel {
   observe: SessionPort['observe'];
 }
 
+// 【補足】クロージャ（関数内の変数 state・listeners を内側の関数が保持する仕組み）で
+// 状態を隠蔽したオブジェクトを返すファクトリ関数。Java ならフィールドを private にした
+// クラスに相当する。
 export function createSessionMessageChannel(
   initialState: SessionRestoreState,
 ): SessionMessageChannel {
@@ -39,6 +48,10 @@ export function createSessionMessageChannel(
   }> = [];
   let publishing = false;
 
+  // 【補足】配信は再入（リスナーの中から applyEvent が呼ばれる）しても順序が崩れないよう、
+  // キューに積んでから publishing フラグで 1 つのループだけが取り出して配る。
+  // 受信者は積んだ時点のリスナー一覧に固定し、その後に解除されたリスナーには送らない。
+  // `notifications.shift()!` の `!` は「null/undefined ではない」と型チェッカーに伝える非 null アサーション。
   const broadcast = (change: SessionChange) => {
     notifications.push({ change, recipients: [...listeners] });
     if (publishing) return;
@@ -55,6 +68,13 @@ export function createSessionMessageChannel(
     }
   };
 
+  // 【補足】イベントの種類ごとに状態を更新してから配信する。状態はイミュータブルに扱い
+  // （`{ ...state, ... }` で新オブジェクトを作る）、既存の状態オブジェクトを書き換えない。
+  //   - send_started: 送信中にして思考テキストをクリア
+  //   - assistant_stream: 差分（delta）をストリーミング中のテキスト／思考テキストに追記
+  //   - assistant_message / status(idle) / interrupted / error: 途中テキストをクリア
+  // default の checkExhaustive() は、SessionEvent に新しい type が追加されたのに
+  // ここで処理し忘れるとコンパイルエラーにする網羅性チェック（exhaustive check）。
   const applyEvent = (change: SessionEvent) => {
     switch (change.type) {
       case 'input_prepared':
@@ -143,6 +163,9 @@ export function createSessionMessageChannel(
       state = { ...state, ...restored, pendingThinkingText: '' };
       broadcast({ type: 'snapshot', state, reason: 'restore' });
     },
+    // 【補足】購読開始。まず現在状態の 'snapshot' を同期的に渡し、その最中に届いた変更は
+    // pending に溜めて後から順に渡すことで、取りこぼしも順序の逆転も起きないようにする。
+    // 戻り値は購読解除関数。初回配信中にリスナーが例外を投げたら登録を取り消して再スローする。
     observe: (listener) => {
       let initializing = true;
       let active = true;

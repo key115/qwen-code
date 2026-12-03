@@ -2,6 +2,16 @@
  * Standalone Playwright script to capture session content-search screenshots
  * for PR #10261. Usage: npx tsx client/e2e/capture-session-search-screenshots.ts
  * Requires: Vite dev server running on port 5174
+ *
+ * 日本語
+ * セッション内容検索のスクリーンショットを PR #10261 用に撮る単体の Playwright スクリプト。
+ * 使い方: npx tsx client/e2e/capture-session-search-screenshots.ts
+ * 前提: Vite 開発サーバーがポート 5174 で起動していること。
+ *
+ * 【補足】サイドバーのセッション検索で、タイトルには含まれずメッセージ本文にだけ含まれる
+ * キーワード（qdrant）がヒットし、スニペット付きで表示される様子を撮影する。
+ * デーモンは utils/mockDaemon.ts でモックし、検索 API だけ page.route で上書きする。
+ * 末尾の `await main()` はトップレベル await（ESM でのみ可能）。
  */
 import { mkdirSync } from 'node:fs';
 import { chromium } from '@playwright/test';
@@ -66,6 +76,9 @@ async function main() {
     // override it (Playwright matches the most recently registered route
     // first) so the demo keyword hits a session whose title doesn't contain
     // it — the #10261 case.
+    // シナリオのモックは既定で内容検索にヒット無しを返す。これを上書きし（Playwright は最後に
+    // 登録したルートから照合する）、デモ用キーワードがタイトルに含まない（#10261 のケース）
+    // セッションにヒットするようにする。
     await page.route('**/sessions/search?*', async (route) => {
       await route.fulfill({
         status: 200,
@@ -95,6 +108,8 @@ async function main() {
     await page.waitForTimeout(2000);
 
     // Open the sidebar session search.
+    // サイドバーのセッション検索を開く。
+    // 【補足】UI 言語が英語/中国語のどちらでも見つかるよう、両方の aria-label を指定している。
     const searchToggle = page.locator(
       '[aria-label="Search sessions"], [aria-label="搜索会话"]',
     );
@@ -108,8 +123,10 @@ async function main() {
     await searchInput.waitFor({ state: 'visible', timeout: 5_000 });
 
     // Type a keyword that only exists inside a session's messages.
+    // セッションのメッセージ内にだけ存在するキーワードを入力する。
     await searchInput.fill('qdrant');
     // Wait past the 300ms debounce + server round-trip.
+    // 300ms のデバウンスとサーバー往復が終わるまで待つ。
     await page.waitForTimeout(1200);
 
     await page.screenshot({

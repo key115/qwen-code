@@ -16,6 +16,14 @@ import type {
 import type { SessionHandle } from './session.js';
 import type { SessionArtifactRuntime } from './artifacts/sessionArtifactRuntime.js';
 
+// 【補足】このファイルの役割: ローカル TUI（ターミナル UI）で動いているセッションを、
+// 外部の製品コード（リモート操作・別 UI など）が「借りて」観測・操作するための
+// インターフェース群（型定義のみ）を定義する。
+// 実装: packages/harness/cli/src/ui/session/localTuiSessionAdapter.ts の LocalTuiSessionAdapter。
+// 受け取り側: packages/harness/cli/src/framework/tuiAppFramework.ts の bindLocalSession()
+// （製品側がオーバーライドして使うフック）。
+// 設計方針: 既存の TUI の実行機構（ランナー）を再利用し、2 つ目のランナーを作らない。
+
 /** Current local execution facts, independent of any remote connection. */
 // リモート接続の有無にかかわらず、現在ローカルで観測できる実行状態。
 export interface SessionExecutionState {
@@ -30,6 +38,8 @@ export interface SessionExecutionState {
   readonly pendingToolCalls: readonly ToolCall[];
 }
 
+// 【補足】observeExecution() のリスナーに届く更新。最初に 'snapshot'（現状）が 1 回届き、
+// その後クエリの各イベント（'query_event'）とターン完了（'turn_complete'）が順に届く。
 export type SessionExecutionUpdate =
   | { type: 'snapshot'; state: SessionExecutionState }
   | { type: 'query_event'; event: QueryEvent }
@@ -46,6 +56,8 @@ export interface LocalSessionSettings {
   outputStyle: string;
   outputStyles: readonly string[];
 }
+// 【補足】成果物ランタイムのうち、外部に公開するメソッド（一覧取得・購読・提示）だけを
+// Pick で切り出した型。それ以外の内部操作は見せない。
 export type LocalSessionArtifacts = Pick<
   SessionArtifactRuntime,
   'snapshot' | 'subscribe' | 'present'

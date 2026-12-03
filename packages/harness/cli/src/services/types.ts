@@ -7,6 +7,12 @@
 
 import type { SlashCommand } from '../ui/commands/types.js';
 
+// 【補足】このファイルの役割: スラッシュコマンド（/help など）を供給する「ローダー」の共通
+// インターフェースと、コマンド名衝突の記録型を定義する。
+// 実装クラス: BuiltinCommandLoader / SkillCommandLoader / PluginCommandLoader /
+// McpPromptLoader / WorkflowCommandLoader（いずれも同じ services ディレクトリ）。
+// 利用側: CommandService.ts（ローダー群をまとめて読み込む）、SlashCommandResolver.ts（衝突解決）。
+
 /**
  * Defines the contract for any class that can load and provide slash commands.
  * This allows the CommandService to be extended with new command sources
@@ -32,6 +38,9 @@ export interface ICommandLoader {
   loadCommands(signal: AbortSignal): Promise<SlashCommand[]>;
 }
 
+// 【補足】同名コマンドが複数のローダーから来たときの解決結果。name が衝突した名前、
+// losers が元の名前を譲って改名された側のコマンドと、改名後の名前（renamedTo）・
+// 改名の原因になった相手側のコマンド（reason）。SlashCommandResolver.trackConflict() が記録する。
 export interface CommandConflict {
   name: string;
   losers: Array<{

@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./workspace-recovery-bundle.ts の LocalRecoveryBundle（ワークスペースリカバリー用の
+// ローカルバンドルの作成・検証層）を、実際の一時ディレクトリ上で検証するユニットテスト。
+// 親プロセス（Java 側）の asset ストアは fixture() 内のインメモリ Map と簡易 RPC で代用する。
+// 検証の観点:
+//   - compareTree: 元ツリーとバンドル内コピーの一致確認（差分・変化・危険なエントリの拒否）
+//   - blob / publish: 内容アドレス保存と一時ファイル（.partial-<operationId>）のクラッシュ安全な扱い
+//   - census: バンドル全体の棚卸し（宣言外エントリの拒否）
+//   - verifyMigrationTree: ワークスペース移行時の移行元／移行先ツリーの検証
+// 実運用での呼び出し元は ./workspace-recovery-worker.ts の runRecoveryWorker()。
+
 import {
   chmod,
   cp,
@@ -26,12 +36,22 @@ import {
   type RecoveryRpc,
 } from './workspace-recovery-bundle.js';
 
+// 【補足】各テストで作成した一時ディレクトリのルート。afterEach で splice(0)（配列を空にしつつ中身を取り出す）して削除する。
 const temporary: string[] = [];
 afterEach(async () => {
   for (const root of temporary.splice(0))
     await rm(root, { recursive: true, force: true });
 });
 
+// 【補足】テスト用の共通環境を作る:
+//   1. 一時ディレクトリ配下に source（元ワークスペース）/ history（ファイル履歴）/ candidate（バンドル）を作成。
+//      tmpdir を realpath するのは、macOS の /var → /private/var のようなシンボリックリンクがあると
+//      initialize() の「実パスであること」チェックに失敗するため。
+//   2. 親プロセスの asset ストアを Map で模倣した RPC を用意する。
+//      - asset: 同じキーに異なるメタデータを記録しようとすると asset_conflict（本物の一意制約の模倣）
+//      - assetLookup: キーで 1 件取得（無ければ null）
+//      - assetPage: キー順に 32 件ずつページング（afterKey より後のキーを返し、続きがあれば nextKey）
+//   3. capture モードの LocalRecoveryBundle を生成し initialize() まで済ませて返す。
 async function fixture() {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'w1b-bundle-'));
   temporary.push(root);
@@ -80,7 +100,12 @@ async function fixture() {
   return { root, source, history, candidate, assets, rpc, bundle };
 }
 
+// 【補足】ローカル（オフライン）リカバリーバンドルの作成（capture）と検証（verify）の基本動作を検証する。
 describe('local offline recovery bundle', () => {
+  // 【補足】改行や非 ASCII（中国語）を含むファイル名、5 MiB 超のファイル、ツリー内を指す相対シンボリックリンクを
+  // 含むツリーを正しく比較・記録できることを確認する。census() の 7 件は
+  // file-history / authority / authority/objects / workspace / workspace/nested / ファイル / リンク の合計。
+  // 2 回目の compareTree（再試行相当）でも件数が変わらない＝冪等であることも確認する。
   it('streams the complete copied tree with unusual names and internal relative links', async () => {
     const f = await fixture();
     await mkdir(join(f.source, 'nested'));
@@ -99,6 +124,10 @@ describe('local offline recovery bundle', () => {
     expect(await f.bundle.census()).toBe(count);
   });
 
+  // 【補足】コピー（candidate）側に余分なファイル・欠落・内容違い・パーミッション違いがあれば
+  // snapshot_source_mismatch で拒否し、元ファイルには一切手を触れないことを確認する。
+  // その後コピーを作り直せば比較・棚卸しが成功する＝失敗後に再試行可能であることも確認している。
+  // （it.each は JUnit の @ParameterizedTest に相当し、%s に各値が入る）
   it.each(['extra', 'missing', 'bytes', 'mode'])(
     'refuses a %s candidate difference',
     async (difference) => {
@@ -124,6 +153,8 @@ describe('local offline recovery bundle', () => {
     },
   );
 
+  // 【補足】一度ツリー全体を記録（pin）した後で元側のファイルが削除・追加された場合、
+  // 再比較は source_drift（作業中に元が変化した）として拒否されることを確認する。
   it.each(['removed', 'added'])(
     'refuses a %s source entry after the complete tree was pinned',
     async (change) => {
@@ -139,6 +170,8 @@ describe('local offline recovery bundle', () => {
     },
   );
 
+  // 【補足】競合状態の検証: RPC をラップし、workspace/file の asset を記録した直後（順方向走査の後、
+  // 逆方向走査の前）に元ファイルを削除する。記録済みの元が途中で消えたことを source_drift として検出できるか確認する。
   it('refuses a pinned original removed between forward and reverse inventory', async () => {
     const f = await fixture();
     await writeFile(join(f.source, 'file'), 'original');
@@ -160,6 +193,9 @@ describe('local offline recovery bundle', () => {
     );
   });
 
+  // 【補足】セキュリティ上危険／復元不能なエントリを封印前に拒否する（unsupported_source_entry）ことを確認する:
+  //   absolute = 絶対パスのリンク、escape = ツリー外（../history）を指すリンク、loop = 自分自身を指すリンク、
+  //   dangling = 存在しない先を指すリンク、not-directory = ファイルを親として辿るリンク、hardlink = ハードリンク。
   it.each([
     'absolute',
     'escape',
@@ -194,6 +230,8 @@ describe('local offline recovery bundle', () => {
     );
   });
 
+  // 【補足】history() でセッションのファイル履歴を記録し、backup() で参照されたバックアップが存在することを確認。
+  // その後バンドル内のバックアップを消すと backup() が失敗する＝参照されたバックアップの欠落を破損として扱うことを確認する。
   it('pins every retained history backup and treats a missing referenced backup as corruption', async () => {
     const f = await fixture();
     await mkdir(join(f.history, 'session'));
@@ -209,6 +247,9 @@ describe('local offline recovery bundle', () => {
     await expect(f.bundle.backup('session', 'old.bak')).rejects.toThrow();
   });
 
+  // 【補足】blob()（内容アドレス保存）の検証:
+  //   1. 中断された書き込みの一時ファイル（.partial-<operationId>）が残っていても、同じ内容なら同じ名前で再利用できる。
+  //   2. 本ファイルが別内容に壊れていれば bundle_object_conflict で拒否し、既存ファイルを上書きしない（証拠を保全する）。
   it('atomically reuses matching exports and refuses conflicting bytes without overwriting them', async () => {
     const f = await fixture();
     const bytes = Buffer.from('authority bytes');
@@ -227,6 +268,8 @@ describe('local offline recovery bundle', () => {
     );
   });
 
+  // 【補足】メタデータファイルの公開（publish）途中でクラッシュした場合の再開を検証する。
+  // 自分の operationId の一時ファイルは initialize() で削除され（ENOENT になる）、census() が成功することを確認する。
   it.each(['sessions.ndjson', 'assets.ndjson', 'manifest.json'])(
     'resumes capture after an interrupted %s publication',
     async (name) => {
@@ -244,6 +287,8 @@ describe('local offline recovery bundle', () => {
     },
   );
 
+  // 【補足】別の操作 ID の一時ファイル、または未知のファイル名の一時ファイルは自分のものではないので削除せず保全し、
+  // census() が undeclared_bundle_entry で拒否することを確認する（他の操作の痕跡を勝手に消さない）。
   it.each(['foreign-operation', 'unknown-name'])(
     'preserves and refuses a %s metadata temporary',
     async (kind) => {
@@ -265,6 +310,9 @@ describe('local offline recovery bundle', () => {
     },
   );
 
+  // 【補足】自分の操作 ID の一時ファイルでも、通常ファイル以外（シンボリックリンク・ハードリンク・ディレクトリ）なら
+  // invalid_temporary_file で拒否し、unlink しないことを確認する。リンク先（元ワークスペースのファイル）を
+  // 誤って消したり書き換えたりする攻撃・事故を防ぐため。
   it.each(['symlink', 'hardlink', 'directory'])(
     'refuses an owned %s temporary without touching its target',
     async (kind) => {
@@ -286,6 +334,8 @@ describe('local offline recovery bundle', () => {
     },
   );
 
+  // 【補足】verify モードは読み取り専用であるべきなので、自分の操作 ID の一時ファイルであっても削除せず、
+  // census() で undeclared_bundle_entry として報告するだけであることを確認する。
   it('does not remove metadata temporaries during verification', async () => {
     const f = await fixture();
     await f.bundle.compareTree(f.source, 'workspace');
@@ -306,6 +356,8 @@ describe('local offline recovery bundle', () => {
     expect(await readFile(partial, 'utf8')).toBe('interrupted');
   });
 
+  // 【補足】元ワークスペースが失われた後でも、封印済みバンドルを verify モードで検証できる（オフライン復旧の前提）こと、
+  // そして authority/ に宣言外のファイルが置かれると census() が missing_bundle_asset で拒否することを確認する。
   it('verifies sealed files after source loss and rejects any undeclared artifact', async () => {
     const f = await fixture();
     await writeFile(join(f.source, 'file'), 'x');
@@ -325,7 +377,11 @@ describe('local offline recovery bundle', () => {
   });
 });
 
+// 【補足】ワークスペース移行時の verifyMigrationTree() を検証する。移行元（source）の変化と、
+// 移行先（target）の不一致をエラーコードで区別できることが重要。
 describe('migration target evidence', () => {
+  // 【補足】移行元と移行先の両方に同じ改変を加え、移行元の検証は source_drift（元が変わった＝致命的）、
+  // 移行先の検証（marker 指定あり）は migration_tree_mismatch（移行先のやり直しで回復可能）になることを確認する。
   it.each(['bytes', 'extra', 'missing', 'hardlink'])(
     'distinguishes source drift from a retryable target %s mismatch',
     async (mutation) => {
@@ -355,6 +411,9 @@ describe('migration target evidence', () => {
     },
   );
 
+  // 【補足】移行先では .qwen-managed-storage.json（管理ストレージのマーカー）だけが marker 指定の内容に置き換わってよい。
+  //   1. 置換前（元と同一）でも置換後（marker どおり）でも検証が通る。
+  //   2. 他のファイル（.qwen-extra）の改ざん、宣言外ファイルの追加、ファイルの削除はすべて migration_tree_mismatch。
   it('allows only the pinned root marker replacement and checks every other entry', async () => {
     const f = await fixture();
     await writeFile(
@@ -387,6 +446,8 @@ describe('migration target evidence', () => {
     ).rejects.toThrow('migration_tree_mismatch');
   });
 
+  // 【補足】マーカーが marker 指定とも元とも異なる内容なら拒否し、バンドル内の封印済みコピーは変更されず、
+  // 元ツリーの再確認（recheckTree）も引き続き成功することを確認する。
   it('rejects arbitrary marker bytes and leaves sealed evidence unchanged', async () => {
     const f = await fixture();
     await writeFile(join(f.source, '.qwen-managed-storage.json'), 'source');

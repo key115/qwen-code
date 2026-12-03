@@ -15,6 +15,8 @@ import { WebShellWithProviders } from '../index';
 // テーマは onThemeChange で state を更新し、サイドバーのテーマ切り替え操作が反映されるようにする。
 
 const params = new URLSearchParams(location.search);
+// 【補足】ホスト側コンテナ（data-testid="host-shell"）の中に Web Shell を置き、埋め込み時の
+// 幅制約の下でサイドバーがどう折りたたまれるかを確認できるようにしている。
 function Harness() {
   const custom = params.has('custom');
   const [theme, setTheme] = useState<'dark' | 'light'>(

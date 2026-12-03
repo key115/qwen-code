@@ -517,7 +517,7 @@ export interface DaemonScheduledTask {
    *
    * 日本語
    * 最近の発火の履歴。件数に上限があり、新しいものが末尾。まだ発火していないタスクでは空
-   * （一回限りのタスクは発火時に削除されるので、その性質上つねに空 */
+   * （一回限りのタスクは発火時に削除されるので、その性質上つねに空）。 */
   runs: DaemonScheduledTaskRun[];
   /** The registered workspace this task belongs to, when the aggregated
    * multi-workspace view tagged it client-side. Absent (single-workspace) means
@@ -754,6 +754,7 @@ export interface DaemonWorkspacePathSuggestions {
   truncated: boolean;
 }
 
+// 【補足】ディレクトリ選択ダイアログ（デーモンホスト側で開く【推測】）の結果。selected で選択/キャンセルを判別する。
 export type DaemonWorkspaceDirectoryPickerResult =
   | {
       kind: 'workspace-directory-picker';
@@ -765,6 +766,11 @@ export type DaemonWorkspaceDirectoryPickerResult =
       selected: false;
     };
 
+// 【補足】DaemonWorkspaceProvider（DaemonWorkspaceProvider.tsx の workspaceActions）が提供する、
+// デーモン REST API の操作一覧。各フック（hooks/useDaemonXxx.ts）や画面コンポーネントは
+// useDaemonWorkspaceActions() でこれを取得して呼ぶ。メソッドの大半は「プライマリ（Provider の）ワークスペース」
+// を対象とし、別ワークスペースを扱う場合は client.workspaceByCwd() のクライアントを使うか workspaceId 引数で指定する。
+// `extends Pick<DaemonClient, ...>` は、サブスクリプション（ログイン）関連のメソッドを DaemonClient の型からそのまま取り込む。
 export interface DaemonWorkspaceActions
   extends Pick<
     DaemonClient,
@@ -787,6 +793,7 @@ export interface DaemonWorkspaceActions
     workspaceCwd?: string,
   ): Promise<SetUserLanguageResult>;
   // Sessions
+  // セッション
   listSessions(
     options?: DaemonSessionListPageOptions,
   ): Promise<DaemonSessionSummary[]>;
@@ -821,12 +828,17 @@ export interface DaemonWorkspaceActions
    * Move a session to the archived directory. Idempotent: an
    * already-archived session resolves `true`. Rejects if the daemon
    * reports a per-session error (e.g. an archive/unarchive conflict).
+   *
+   * 日本語
+   * セッションをアーカイブ用ディレクトリへ移動する。冪等（idempotent）: すでにアーカイブ済みのセッションでも
+   * `true` で解決する。デーモンがセッション単位のエラー（例: アーカイブ/解除の競合）を報告した場合は reject する。
    */
   archiveSession(sessionId: string): Promise<boolean>;
-  /** Restore an archived session to the active directory. Idempotent. */
+  /** Restore an archived session to the active directory. Idempotent. （アーカイブ済みのセッションを active ディレクトリに戻す。冪等） */
   unarchiveSession(sessionId: string): Promise<boolean>;
 
   // Channels
+  // Channel（外部チャット連携）
   loadChannels(): Promise<DaemonChannelsResource>;
   listChannelObservedContacts(
     workspaceId?: string,
@@ -850,6 +862,7 @@ export interface DaemonWorkspaceActions
   channelQrLogin: DaemonChannelQrLoginActions;
 
   // MCP
+  // MCP（Model Context Protocol）サーバー
   ensureRuntime(): Promise<DaemonWorkspaceRuntimeStatus>;
   loadMcpConfig(): Promise<DaemonWorkspaceMcpConfigStatus>;
   loadMcpStatus(): Promise<DaemonWorkspaceMcpStatus>;
@@ -884,17 +897,20 @@ export interface DaemonWorkspaceActions
   ): Promise<DaemonMcpConfigMutationResult>;
 
   // Daemon status (read-only)
+  // デーモンの状態（読み取り専用）
   loadDaemonStatus(
     detail?: DaemonStatusReportDetail,
   ): Promise<DaemonStatusReport>;
 
   // Token-usage dashboard (read-only)
+  // トークン使用量ダッシュボード（読み取り専用）
   loadUsageDashboard(opts?: {
     range?: DaemonUsageRange;
     heatmapDays?: number;
   }): Promise<DaemonUsageDashboard>;
 
   // Skills
+  // スキル（Skills）
   loadSkillsStatus(): Promise<DaemonWorkspaceSkillsStatus>;
   setWorkspaceSkillEnabled(
     skillName: string,
@@ -909,16 +925,19 @@ export interface DaemonWorkspaceActions
   ): Promise<DaemonSkillMutationResult>;
 
   // Extensions
+  // 拡張機能（extensions）の操作
   loadExtensionsStatus(): Promise<DaemonWorkspaceExtensionsStatus>;
   loadExtensionSummaries(): Promise<DaemonWorkspaceExtensionSummaries>;
   loadExtensionDetails(name: string): Promise<DaemonExtensionEntry>;
 
   // Tools
+  // ツール
   preheatAcp(timeoutMs?: number): Promise<DaemonWorkspaceAcpPreheatResult>;
   loadToolsStatus(): Promise<DaemonWorkspaceToolsStatus>;
   setWorkspaceToolEnabled(toolName: string, enabled: boolean): Promise<unknown>;
 
   // Settings
+  // 設定の読み書き
   loadSettingsStatus(): Promise<DaemonWorkspaceSettingsStatus>;
   setWorkspaceSetting(
     scope: 'workspace' | 'user',
@@ -930,6 +949,7 @@ export interface DaemonWorkspaceActions
   ): Promise<DaemonSettingUpdateResult>;
 
   // Memory
+  // メモリ（QWEN.md などの永続的な指示ファイル）
   loadMemoryStatus(options?: {
     includeContent?: boolean;
   }): Promise<DaemonWorkspaceMemoryStatus>;
@@ -937,6 +957,10 @@ export interface DaemonWorkspaceActions
    * `opts.maxBytes` is how a caller accepts partial content: without a window
    * argument the daemon refuses any file above its own read cap instead of
    * silently handing back a truncated file.
+   *
+   * 日本語
+   * `opts.maxBytes` は呼び出し側が部分的な内容を受け入れることを示す手段である: 読み込み範囲の指定が無い場合、
+   * デーモンは自身の読み込み上限を超えるファイルを、黙って切り詰めて返すのではなく拒否する。
    */
   readWorkspaceFile(
     filePath: string,
@@ -944,12 +968,15 @@ export interface DaemonWorkspaceActions
   ): Promise<DaemonWorkspaceFile>;
   writeMemory(req: DaemonWriteMemoryRequest): Promise<DaemonWriteMemoryResult>;
 
+  // 【補足】プロンプトから内容を生成する（エージェント定義の自動生成などに使う【推測】）。
+  // AsyncGenerator を返すので `for await (const ev of generateContent(...))` でストリーミングのイベントを順に受け取る。
   generateContent(
     prompt: string,
     opts?: { signal?: AbortSignal },
   ): AsyncGenerator<DaemonWorkspaceGenerationEvent>;
 
   // Agents (CRUD)
+  // エージェント（作成・取得・更新・削除）
   listAgents(): Promise<DaemonWorkspaceAgentsStatus>;
   getAgent(
     agentType: string,
@@ -962,6 +989,7 @@ export interface DaemonWorkspaceActions
   deleteAgent(agentType: string, scope?: 'workspace' | 'global'): Promise<void>;
 
   // Files
+  // ファイル
   globWorkspace(
     pattern: string,
     opts?: DaemonGlobOptions,
@@ -985,18 +1013,31 @@ export interface DaemonWorkspaceActions
   // surface. The aggregated Web Shell view fans `listScheduledTasks` out over
   // every trusted workspace and threads each task's `workspaceId` back into the
   // mutations.
+  //
+  // 日本語
+  // スケジュールタスク（永続化される cron）。任意の `workspaceId` を指定すると、ワークスペース修飾付きルート経由で
+  // 登録済みの非プライマリワークスペース自身の cron ファイルを対象にする。省略する（またはプライマリの ID を渡す）と
+  // プライマリの `/scheduled-tasks` を対象にする。Web Shell の集約ビューは `listScheduledTasks` を
+  // 信頼済みの全ワークスペースに並行して呼び（fan-out）、各タスクの `workspaceId` を更新系操作に引き回す。
   listScheduledTasks(workspaceId?: string): Promise<DaemonScheduledTask[]>;
   createScheduledTask(
     req: DaemonCreateScheduledTaskRequest,
     workspaceId?: string,
   ): Promise<DaemonScheduledTask>;
   /** Reject before executing a prompt or recording a run when this daemon
-   * cannot safely select the exact expected owner. */
+   * cannot safely select the exact expected owner.
+   *
+   * 日本語
+   * このデーモンが期待どおりの所有者（セッション）を正確に選べない場合、プロンプトの実行や実行記録の前に reject する。 */
   assertScheduledTaskOwnerSelection(
     expectedSessionId?: string | null,
   ): Promise<void>;
   /** The optional expected owner disambiguates same-id records; null means
-   * unbound, while omitting it retains compatibility for unique ids. */
+   * unbound, while omitting it retains compatibility for unique ids.
+   *
+   * 日本語
+   * 任意の「期待する所有者」は同じ ID のレコード同士を区別する。null は未紐付けを意味し、
+   * 省略した場合は ID が一意であるという従来の前提との互換性を保つ。 */
   updateScheduledTask(
     id: string,
     patch: DaemonUpdateScheduledTaskRequest,
@@ -1004,7 +1045,11 @@ export interface DaemonWorkspaceActions
     expectedSessionId?: string | null,
   ): Promise<DaemonScheduledTask>;
   /** Run now. Persistent tasks are only recorded here and are executed by the
-   * caller; per-run tasks are dispatched into a fresh daemon session. */
+   * caller; per-run tasks are dispatched into a fresh daemon session.
+   *
+   * 日本語
+   * 今すぐ実行する。persistent タスクはここでは記録されるだけで、実行は呼び出し側が行う。
+   * per_run タスクはデーモン上の新しいセッションに送られて実行される。 */
   runScheduledTask(
     id: string,
     workspaceId?: string,
@@ -1017,10 +1062,14 @@ export interface DaemonWorkspaceActions
   ): Promise<void>;
 
   /** The `/autofix-pr` watches of a workspace's clone; `workspaceId` as for
-   * `listScheduledTasks`. Only to a daemon advertising `autofix_pr_watches`. */
+   * `listScheduledTasks`. Only to a daemon advertising `autofix_pr_watches`.
+   *
+   * 日本語
+   * ワークスペースのクローンに対する `/autofix-pr` の監視一覧。`workspaceId` の意味は `listScheduledTasks` と同じ。
+   * `autofix_pr_watches` を公開しているデーモンに対してのみ呼ぶ。 */
   listAutofixPrWatches(workspaceId?: string): Promise<DaemonAutofixPrWatchList>;
 
-  /** Workspace-scoped prompt/shell input history (`workspace_input_history`). */
+  /** Workspace-scoped prompt/shell input history (`workspace_input_history`). （ワークスペース単位のプロンプト/シェル入力履歴（capability 名 `workspace_input_history`）） */
   loadInputHistory(opts: {
     kind: DaemonInputHistoryKind;
     limit?: number;
@@ -1034,7 +1083,11 @@ export interface DaemonWorkspaceActions
   }): Promise<void>;
 
   /** The provider workspace's Channel event journal, newest last. A scoped
-   * workspace reads its own through its client. */
+   * workspace reads its own through its client.
+   *
+   * 日本語
+   * Provider のワークスペースの Channel イベント journal（新しいものが末尾）。別のワークスペースは
+   * そのワークスペース用クライアント経由で自身のものを読む（useDaemonChannelEvents.ts 参照）。 */
   listChannelEvents(
     query?: DaemonChannelEventsQuery,
   ): Promise<DaemonChannelEventList>;
@@ -1042,23 +1095,31 @@ export interface DaemonWorkspaceActions
   // Goals (session-scoped runtimes, listed workspace-wide). `workspaceId` as
   // for `listScheduledTasks`: the aggregated Web Shell view fans `listGoals`
   // out over every operable workspace; undefined targets the primary surface.
+  //
+  // 日本語
+  // Goal（セッション単位のランタイムだが、一覧はワークスペース全体で取得する）。`workspaceId` の意味は
+  // `listScheduledTasks` と同じ: Web Shell の集約ビューは `listGoals` を操作可能な全ワークスペースに並行して呼び、
+  // undefined ならプライマリを対象にする。
   listGoals(workspaceId?: string): Promise<DaemonGoalList>;
   controlGoal(
     sessionId: string,
     request: GoalControlRequest,
   ): Promise<GoalStateResponse>;
-  /** Drop a session's goal hook. No-op when that session has no active goal. */
+  /** Drop a session's goal hook. No-op when that session has no active goal. （セッションのゴール用フックを外す。そのセッションに有効なゴールが無ければ何もしない） */
   clearGoal(sessionId: string): Promise<{ cleared: boolean }>;
 
   // Providers / env (read-only diagnostics)
+  // プロバイダー / 環境（読み取り専用の診断情報）
   loadProviders(workspaceCwd?: string): Promise<DaemonWorkspaceProvidersStatus>;
   loadEnv(): Promise<DaemonWorkspaceEnvStatus>;
   loadPreflight(): Promise<DaemonWorkspacePreflightStatus>;
 
   // Workspace init
+  // ワークスペースの初期化
   initWorkspace(opts?: { force?: boolean }): Promise<DaemonInitWorkspaceResult>;
 
   // Agent update
+  // エージェントの更新
   updateAgent(
     agentType: string,
     req: DaemonUpdateAgentRequest,
@@ -1066,6 +1127,7 @@ export interface DaemonWorkspaceActions
   ): Promise<DaemonAgentMutationResult>;
 
   // Extensions
+  // 拡張機能（extensions）の操作
   installExtension(
     params: ExtensionInstallRequest,
     clientId?: string,
@@ -1108,6 +1170,7 @@ export interface DaemonWorkspaceActions
   ): Promise<ExtensionMutationResponse>;
 
   // Auth device-flow
+  // 認証のデバイスフロー（device flow）
   startDeviceFlow(
     providerId: DaemonAuthProviderId,
   ): Promise<DaemonDeviceFlowStartResult>;
@@ -1126,6 +1189,7 @@ export interface DaemonWorkspaceActions
   ): Promise<DaemonModelDeleteResult>;
 
   // Workspace management
+  // ワークスペース管理
   addWorkspace(
     cwd: string,
     options?: { persist?: boolean; displayName?: string },
@@ -1162,6 +1226,7 @@ export interface DaemonWorkspaceActions
   ): Promise<DaemonWorkspaceRemovalResult>;
 
   // Workspace artifact library
+  // ワークスペースの成果物（artifact）ライブラリ
   artifactLibrary(
     workspaceSelector: string,
     options?: { signal?: AbortSignal },
@@ -1172,6 +1237,7 @@ export interface DaemonWorkspaceActions
   ): AsyncGenerator<DaemonWorkspaceArtifactLibraryStreamEvent>;
 }
 
+// 【補足】SDK の型を、このモジュール経由でも import できるよう再エクスポートする（./index.ts から公開される）。
 export type {
   DaemonArtifactLibraryMemberError,
   DaemonArtifactLibrarySessionEnvelope,

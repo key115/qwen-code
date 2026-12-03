@@ -13,6 +13,23 @@
  *
  * Harness contract: the prompts in `prompts.ts` name the element IDs used
  * here. Amounts are compared in integer cents.
+ *
+ * 日本語
+ * #14019 の 4 つの受け入れケース。各ランナーはハーネスを通じて本物のカードを操作し、チェックごとに
+ * 結果を 1 件記録する。チェックは振る舞いを観察するものであり、ある機能が欠けていると決めつける
+ * ことはない。前提条件が満たされない場合（例えば何も永続化されず、分離を判定できない場合）、
+ * それに依存するチェックは理由を添えて `not-applicable`（該当なし）を報告する。
+ *
+ * ハーネスとの約束（contract）: `prompts.ts` のプロンプトが、ここで使う要素 ID を指定している。
+ * 金額は整数のセント単位で比較する。
+ *
+ * 【補足】このファイルの役割: Generated UI（モデルが generated_ui_show ツールで生成する対話的カード）の
+ * 受け入れ評価の本体。Playwright でブラウザ上の Web Shell を操作し、4 ケース
+ * （runBillSplitter=割り勘、runChecklist=チェックリスト、runActivityForm=イベント申込フォーム、
+ * runComparator=料金プラン比較）について CheckResult の配列を返す。
+ * 呼び出し元: replay.test.ts（参照文書で決定的に再生）、live.test.ts（実モデルで評価）、
+ * cases.test.ts（フェイクのハーネスでランナー自体を検証）。parseSubmittedInputs は replay.ts からも使われる。
+ * 共通部品（setValue / settle / clickWhenStill / saveOutcome 等）は harness.ts、金額処理は money.ts。
  */
 
 import type { Frame, Page } from 'playwright';
@@ -51,15 +68,20 @@ import {
 } from './money.js';
 import type { CheckResult, CheckStatus } from './report.js';
 
+// 【補足】1 ケース分のチェック結果を集めるヘルパークラス。ID には `bill.` などのケース接頭辞を付ける。
+// `constructor(private readonly prefix: string)` は TypeScript のパラメータプロパティで、
+// 引数宣言と同時に同名のフィールドを定義・代入する（Java でフィールド宣言＋this.prefix = prefix に相当）。
 class Checks {
   readonly results: CheckResult[] = [];
   constructor(private readonly prefix: string) {}
 
+  // 【補足】結果を記録し、pass かどうかを返す。covers は issue のどの要件（'case 1'、'R3' 等）を担保するかの表示用。
   add(id: string, covers: string, status: CheckStatus, detail?: string) {
     this.results.push({ id: `${this.prefix}.${id}`, covers, status, detail });
     return status === 'pass';
   }
 
+  // 【補足】ok なら pass、そうでなければ detail を理由に fail として記録する。
   expect(id: string, covers: string, ok: boolean, detail: string) {
     return this.add(id, covers, ok ? 'pass' : 'fail', ok ? undefined : detail);
   }
@@ -72,6 +94,13 @@ class Checks {
    * Runs one check. A throw records `id` as failed; checks listed in
    * `dependents` that the run did not reach are recorded as `not-applicable`,
    * so a case always reports the same set of ids.
+   *
+   * 日本語
+   * チェックを 1 つ実行する。例外が投げられたら `id` を失敗として記録する。`dependents` に挙げた
+   * チェックのうち、実行がそこまで到達しなかったものは `not-applicable` として記録するので、
+   * ケースは常に同じ ID の集合を報告する。
+   * 【補足】run の中で checks.expect() が既に記録済みなら、例外時に二重記録はしない（has() で確認）。
+   * `Array<[id: string, covers: string]>` はラベル付きタプル型の配列（ラベルは可読性のためだけ）。
    */
   async guard(
     id: string,
@@ -95,7 +124,7 @@ class Checks {
     return ok;
   }
 
-  /** Records checks that cannot run because a precondition failed. */
+  /** Records checks that cannot run because a precondition failed. （前提条件が満たされず実行できないチェックを記録する。） */
   skip(ids: Array<[id: string, covers: string]>, reason: string) {
     for (const [id, covers] of ids) {
       if (!this.has(id)) this.add(id, covers, 'not-applicable', reason);
@@ -103,9 +132,13 @@ class Checks {
   }
 }
 
+// 【補足】#shares の各子要素（1 人分の行）から負担額を読み取り、セントの配列で返す。読めない行は除外する。
+// evaluateAll のコールバックはブラウザ内で実行される（Node 側の変数は使えない）。
 async function shareAmounts(view: Frame): Promise<number[]> {
   // Join text nodes with spaces: `<span>1</span><span>137.84</span>` is a
   // label and an amount, not 1137.84.
+  // テキストノードは空白で区切って連結する。`<span>1</span><span>137.84</span>` は
+  // ラベルと金額であって、1137.84 ではない。
   const texts = await view
     .locator('#shares > *')
     .evaluateAll((items) =>
@@ -134,7 +167,7 @@ function describeBill(observed: { total?: number; shares: number[] }) {
   return `total=${observed.total === undefined ? 'unreadable' : formatCents(observed.total)} shares=[${observed.shares.map(formatCents).join(', ')}]`;
 }
 
-/** Attributes that hold bare element ids rather than `#id` references. */
+/** Attributes that hold bare element ids rather than `#id` references. （`#id` 形式の参照ではなく、素の要素 ID を値に持つ属性。） */
 const ID_LIST_ATTRIBUTES = [
   'aria-activedescendant',
   'aria-controls',
@@ -154,6 +187,13 @@ const ID_LIST_ATTRIBUTES = [
  * A snapshot of `#chart` that ignores regenerated element ids and includes
  * canvas pixels, so a redraw with the same data compares equal and a canvas
  * chart is observable. `hasContent` is false for an empty chart.
+ *
+ * 日本語
+ * `#chart` のスナップショット。再生成された要素 ID を無視し、canvas のピクセルを含めるので、同じデータでの
+ * 再描画は等しいと判定され、canvas で描かれたチャートも観測できる。空のチャートでは `hasContent` が false。
+ * 【補足】手順: (1) #chart を複製し、内部の id を出現順の `chart-id-N` に振り直す (2) ARIA 等の ID 参照属性、
+ * `url(#id)` のような参照、<style> 内のセレクタも同じ対応で置き換える (3) canvas は toDataURL() で
+ * 画像化し、同サイズの空 canvas と比較して描画の有無を判定する。state は比較用の JSON 文字列。
  */
 async function chartState(view: Frame) {
   return view.locator('#chart').evaluate((element, idListAttributes) => {
@@ -209,7 +249,11 @@ async function chartState(view: Frame) {
   }, ID_LIST_ATTRIBUTES);
 }
 
-/** Bill splitter: immediate updates, cent conservation, invalid input, copy, reset. */
+/** Bill splitter: immediate updates, cent conservation, invalid input, copy, reset. （割り勘: 即時更新、セントの保存（合計の一致）、不正入力、コピー、リセット。） */
+// 【補足】チェック一覧: defaults（初期値の計算）→ scenario / conserves-cents / fair-rounding / chart-updates
+// （値を変えた後の結果・合計一致・差が 1 セント以内・チャートの更新）→ rejects-invalid（人数 0 でエラー表示、
+// NaN/Infinity を出さない）→ copies-current（クリップボードに現在の合計と各人の額）→ reset（初期状態に戻る）
+// → edits-start-no-turn（ローカルの編集でモデルへのリクエストが発生しない）。
 export async function runBillSplitter(
   env: AcceptanceEnv,
   prompt: string,
@@ -393,6 +437,8 @@ export async function runBillSplitter(
   return checks.results;
 }
 
+// 【補足】チェックリスト項目（id が `item-*-text` の要素）のうち表示中のもの（offsetParent が null でない）の
+// テキストを返す。input/textarea なら value、それ以外は textContent を読む。
 async function itemTexts(view: Frame): Promise<string[]> {
   return view
     .locator('[id^="item-"][id$="-text"]')
@@ -410,6 +456,8 @@ async function itemTexts(view: Frame): Promise<string[]> {
     .catch(() => []);
 }
 
+// 【補足】表示中の項目ごとに { text, checked } を返す。対応するチェックボックスは id の `-text` を `-check` に
+// 置き換えて探す。比較を順序に依存させないため、テキスト→チェック状態でソートする。
 async function itemStates(view: Frame) {
   return view.locator('[id^="item-"][id$="-text"]').evaluateAll((elements) =>
     elements
@@ -432,6 +480,7 @@ async function itemStates(view: Frame) {
   );
 }
 
+// 【補足】指定ラベルの項目の ID 接頭辞（例: `item-3`）を返す。`-check` / `-delete` を付けて操作対象を特定する。
 async function itemSlot(
   view: Frame,
   label: string,
@@ -456,6 +505,11 @@ async function itemSlot(
  * view may re-render the box in response, so Playwright's `check()`, which
  * asserts on the clicked element right away, can report a re-rendered box as
  * unchanged.
+ *
+ * 日本語
+ * チェックボックスまたはラジオボタンをクリックし、ビューにチェック済みと表示されるまで待つ。ビューが応答として
+ * ボックスを再描画することがあるため、クリックした要素をその場で検証する Playwright の `check()` だと、
+ * 再描画されたボックスを「変化なし」と報告してしまうことがある。
  */
 async function checkBox(view: Frame, id: string) {
   const box = view.locator(`#${id}`);
@@ -466,6 +520,7 @@ async function checkBox(view: Frame, id: string) {
   );
 }
 
+// 【補足】新規項目の入力欄に label を入れて Add を押し、その項目が表示されるまで待つ。
 async function addItem(view: Frame, label: string) {
   await setValue(view, 'new-item', label);
   await clickWhenStill(view.locator('#add'));
@@ -478,6 +533,15 @@ async function addItem(view: Frame, label: string) {
 /**
  * Checklist: add, filter, delete, undo, edit, persistence, the host's save
  * acknowledgement and isolation.
+ *
+ * 日本語
+ * チェックリスト: 追加、絞り込み、削除、取り消し（undo）、編集、永続化、ホストによる保存の確認表示、分離。
+ * 【注意: 実装との差異】この JSDoc は runChecklist() ではなく直後の定数 EDITED_LABEL に付いている
+ * （内容は runChecklist() の説明）。
+ * 【補足】runChecklist のチェック一覧: empty-state → add（最初の追加は保存表示と別タブでの復元も確認）→
+ * check-and-filter → delete → repeated-undo → edit → persists-after-reload（再読み込み後も状態と undo 履歴が残る）
+ * → persists-after-reopen（新しいタブで開き直しても残る）→ isolated-across-sessions（会話を分岐した先と元で
+ * 状態が独立）→ save-acknowledged（最初の追加でホストが「saved」を表示したか）。
  */
 const EDITED_LABEL = 'Agenda (edited)';
 
@@ -503,6 +567,9 @@ export async function runChecklist(
       () => itemStates(target.view),
       (items) => sameState(items, expected),
     );
+  // 【補足】指定 URL のセッションを別ページで開き、最初のカードを待つ。その際、Generated UI の状態取得
+  // リクエスト（GET <session>/generated-ui/state/<cardId>）を監視して、カード ID を特定する。
+  // 認証トークンは URL のハッシュ（#token=...）で渡す。
   const openChecklist = async (page: Page, url: URL) => {
     const prefix = `${url.pathname}/generated-ui/state/`;
     const cardIds = new Set<string>();
@@ -535,6 +602,8 @@ export async function runChecklist(
     await setValue(view, 'new-item', 'Agenda');
     const add = view.locator('#add');
     // Commit any draft change before observing the Add click.
+    // Add のクリックを観測する前に、入力途中の変更を確定させる。
+    // 【補足】focus() で入力欄からフォーカスを外し（blur）、入力値の確定に伴う保存を先に済ませておく。
     await add.focus();
     await waitForStill(add);
     firstAdd.outcome = await saveOutcome(card, () => add.click());
@@ -673,6 +742,7 @@ export async function runChecklist(
       await rename(field);
       const edited = await settle(readItems, (labels) => labels === renamed);
       // Undo must restore exactly the previous list, proving the rename was committed.
+      // undo で直前のリストが正確に復元されなければならない。それが名前変更が確定していた証明になる。
       await clickWhenStill(view.locator('#undo'));
       const undone = await settle(readItems, (labels) => labels === original);
       if (edited !== renamed || undone !== original) {
@@ -705,6 +775,9 @@ export async function runChecklist(
     );
   }
 
+  // 【補足】ここから永続化の検証。Notes 以外の項目を 1 つ削除し、未チェックの Notes をチェックして保存した状態
+  // （saved）を作る。再読み込み後に saved が復元され、undo で beforeSave（チェック前）に戻れることを確かめる。
+  // beforeDelete = 削除前、beforeSave = 削除後・チェック前、saved = 削除後・Notes チェック済み。
   const { beforeDelete, deleted, deleteSlot } = await settle(
     async () => {
       const beforeDelete = await itemStates(view);
@@ -846,6 +919,9 @@ export async function runChecklist(
   }
   return checks.results;
 
+  // 【補足】関数宣言は巻き上げ（hoisting）されるため、return の後に書いても上の処理から呼べる。
+  // デーモンの branchSession() で会話を分岐し、分岐先が同じカード ID の状態を引き継ぐこと、分岐先で
+  // 保存した変更が元のセッションに影響しないこと（セッション間の分離）を検証する。
   async function checkIsolation(sourceCardId: string | undefined) {
     return checks.guard('isolated-across-sessions', 'case 2 / R4', async () => {
       const url = new URL(sessionUrl);
@@ -882,6 +958,7 @@ export async function runChecklist(
         saved,
       );
       // Keep the first cold mount intact for its Undo check.
+      // 最初のコールドマウント（初回描画）は、その Undo チェックのためにそのまま残しておく。
       await env.page.reload();
       const sourceState = await readState(await env.waitForCard(0), beforeSave);
       return checks.expect(
@@ -894,7 +971,9 @@ export async function runChecklist(
   }
 }
 
-/** Values of a parameters message: `"id": { "value": "...", "checked": ... }`. */
+/** Values of a parameters message: `"id": { "value": "...", "checked": ... }`. （パラメータメッセージ中の値を取り出す: `"id": { "value": "...", "checked": ... }` 形式。） */
+// 【補足】フォーム送信時にモデルへ送られるユーザーメッセージ（JSON 風テキスト）から、正規表現で
+// 各フィールドの value / checked を抜き出す。value は JSON 文字列リテラルとしてパースし、エスケープを戻す。
 export function parseSubmittedInputs(
   message: string,
 ): Record<string, { value: string; checked: boolean }> {
@@ -910,9 +989,10 @@ export function parseSubmittedInputs(
   return inputs;
 }
 
-/** How long a click holds the button down, like a person's click. */
+/** How long a click holds the button down, like a person's click. （人のクリックのように、ボタンを押し続ける時間。） */
 const HUMAN_CLICK_MS = 150;
 
+// 【補足】イベント申込フォームに入力する値（要素 ID → 値）。モデルの返答がこれらを使っているかも検査する。
 export const FORM_VALUES: Record<string, string> = {
   activity: 'escape-room',
   date: '2026-12-05',
@@ -921,7 +1001,10 @@ export const FORM_VALUES: Record<string, string> = {
   notes: 'two vegetarians',
 };
 
-/** Activity form: edits send nothing; one explicit submission sends every field once. */
+/** Activity form: edits send nothing; one explicit submission sends every field once. （イベント申込フォーム: 編集では何も送られず、明示的な 1 回の送信で全フィールドが 1 度だけ送られる。） */
+// 【注意: 実装との差異】この JSDoc はケース全体（runActivityForm）の説明だが、付いているのは
+// submittedParameters() である。submittedParameters() 自体は、requestMark 以降のモデルへのリクエストから、
+// 既存のユーザーターンより後に追加された `"inputs"` を含むユーザーメッセージを探して返す関数。
 function submittedParameters(
   env: AcceptanceEnv,
   requestMark: number,
@@ -942,7 +1025,9 @@ interface ContinuationEntry {
   text: string;
 }
 
-/** Records every change of the card's continuation status from now on. */
+/** Records every change of the card's continuation status from now on. （これ以降のカードの継続ステータス（continuation status）の変化をすべて記録する。） */
+// 【補足】ブラウザ内で #continuation-status を MutationObserver で監視し、data-state とテキストの変化を
+// globalThis.__continuationLog に積む。後で continuationLog() で Node 側に取り出す。
 async function recordContinuation(app: Frame): Promise<void> {
   await app.evaluate(() => {
     const status = document.getElementById('continuation-status');
@@ -988,6 +1073,10 @@ function describeLog(log: ContinuationEntry[]): string {
     .join(' → ');
 }
 
+// 【補足】チェック一覧: edits-start-no-turn（入力だけではモデルリクエストが起きない）→ one-submission /
+// first-click-submits / submits-every-field / reports-acceptance（送信ボタン 1 回でユーザーターンが 1 つ増え、
+// 全フィールドが送られ、ステータスが accepted になる）→ answer-uses-values（返答の 1 行目が
+// `Participants: 12` で、活動・日付・予算・メモを反映している）。
 export async function runActivityForm(
   env: AcceptanceEnv,
   prompt: string,
@@ -1036,9 +1125,15 @@ export async function runActivityForm(
       // host disables it while the edited field loses focus, so the browser
       // drops the click. It counts only if it reaches a submitted model request
       // without another click.
+      // 最初の試行は入力直後に、人のペースで行う。遅延ゼロの合成クリックだと、編集中のフィールドが
+      // フォーカスを失う間にホストがボタンを無効化する数ミリ秒の内側でボタンが離され、ブラウザが
+      // クリックを捨ててしまう。もう一度クリックすることなく、パラメータ付きのモデルリクエストまで
+      // 到達した場合にだけ成功とみなす。
       await button.click({ delay: HUMAN_CLICK_MS });
       // A click that changes nothing within 5 s did nothing; one that started a
       // send gets the host's review and admission windows to settle.
+      // 5 秒以内に何も変えないクリックは何もしなかったとみなす。送信を始めたクリックには、ホストの
+      // 確認（review）と受理（admission）の待ち時間が落ち着くまでの猶予を与える。
       let afterFirst = await settle(
         () => continuationLog(app),
         (log) => log.length > 1,
@@ -1126,6 +1221,9 @@ export async function runActivityForm(
     }
     // The answer to the submission is the first reply after it; a long
     // thinking phase can outlast the idle wait, so wait for the reply itself.
+    // 送信に対する答えは、その後の最初の返答である。長い思考（thinking）段階はアイドル待ちより
+    // 長引くことがあるので、返答そのものを待つ。
+    // 【補足】下では NFKC 正規化（全角→半角など）と Markdown の強調記号除去をしてから正規表現で照合する。
     const replies = await settle(
       () => env.assistantTexts(),
       (texts) => texts.length > replyIndex,
@@ -1168,6 +1266,7 @@ export async function runActivityForm(
   return checks.results;
 }
 
+// 【補足】比較カードで席数・支払い方法（billing-*）・プラン（plan-*）を選択する。
 async function selectComparator(
   view: Frame,
   inputs: { seats: number; billing: string; plan: string },
@@ -1179,6 +1278,7 @@ async function selectComparator(
   await view.page().waitForTimeout(500);
 }
 
+// 【補足】各プランの月額換算（#<plan>-monthly）と支払額（#<plan>-payment）をセントで読み取る。
 async function readComparator(view: Frame) {
   const result: Record<string, { monthly?: number; payment?: number }> = {};
   for (const plan of PLANS) {
@@ -1221,6 +1321,8 @@ async function selectedRadioId(view: Frame, group: 'billing' | 'plan') {
     });
 }
 
+// 【補足】view フレームから最上位の iframe までたどり、それを含むトランスクリプト要素の
+// data-transcript-tool-call-id（カードを生成したツール呼び出しの ID）を返す。
 async function comparatorCardId(view: Frame): Promise<string | null> {
   let outerFrame = view;
   let parent = outerFrame.parentFrame();
@@ -1242,6 +1344,7 @@ async function comparatorCardId(view: Frame): Promise<string | null> {
   }
 }
 
+// 【補足】メッセージ群から Generated UI ツール（SHOW_TOOL）の呼び出し ID の集合を作る。
 function generatedUiCallIds(messages: ChatMessage[]) {
   const calls = messages.flatMap((message) => message.tool_calls ?? []);
   return new Set(
@@ -1251,6 +1354,8 @@ function generatedUiCallIds(messages: ChatMessage[]) {
   );
 }
 
+// 【補足】追加の指示（フォローアップ）を送り、その応答で新たに行われた Generated UI 呼び出しの ID を求め、
+// その ID に対応する描画済みカード（view フレーム）を返す。新しい呼び出しが無ければ例外。
 async function followUpComparator(env: AcceptanceEnv, prompt: string) {
   const requests = env.mainRequests();
   const requestMark = requests.length;
@@ -1292,6 +1397,8 @@ async function followUpComparator(env: AcceptanceEnv, prompt: string) {
   return card;
 }
 
+// 【補足】エクスポートされた CSV が `plan,payment` のヘッダーを持ち、各プランちょうど 1 行ずつ、
+// 期待どおりの支払額になっているかを判定する（引用符の有無はどちらも許容）。
 function csvPaymentsMatch(csv: string, inputs: ComparatorInputs): boolean {
   const [header, ...rows] = csv.trim().split(/\r?\n/);
   if (!/^(?:"plan"|plan)\s*,\s*(?:"payment"|payment)$/i.test(header.trim())) {
@@ -1319,7 +1426,11 @@ function csvPaymentsMatch(csv: string, inputs: ComparatorInputs): boolean {
   return expected.size === 0;
 }
 
-/** Comparator: monthly equivalent vs payment, extension across turns, export, reset. */
+/** Comparator: monthly equivalent vs payment, extension across turns, export, reset. （料金比較: 月額換算と支払額の区別、ターンをまたいだカードの拡張、エクスポート、リセット。） */
+// 【補足】チェック一覧: monthly-vs-payment（13 席・年払い・サポート無し）→ support-totals / keeps-choices /
+// extends-existing-card（フォローアップでサポートを追加すると、選択が保持され、最初のカードが新カードへの
+// 参照だけを持つ静的な項目に置き換わる）→ exports-current-csv（席数を変えた現在値で CSV が出力される）→
+// reset-via-follow-up（フォローアップで初期状態に戻る）。
 export async function runComparator(
   env: AcceptanceEnv,
   prompts: { initial: string; support: string; reset: string },
@@ -1331,6 +1442,8 @@ export async function runComparator(
   const firstId = await comparatorCardId(first.view).catch(() => null);
   // A view without a contract control still reports every check: the reads
   // degrade to null and the checks that need them fail with the reason.
+  // 約束どおりのコントロールを持たないビューでも、すべてのチェックを報告する。読み取りは null に
+  // 落ち、それを必要とするチェックが理由付きで失敗する。
   const initialSeats = await first.view
     .locator('#seats')
     .inputValue({ timeout: 2_000 })
@@ -1375,6 +1488,7 @@ export async function runComparator(
     'case 4',
     async () => {
       // Let the applied values settle into the composer before the follow-up.
+      // フォローアップの前に、適用した値がコンポーザー（入力欄側のコンテキスト）に反映されるのを待つ。
       await env.page.waitForTimeout(1_500);
       const updated = await followUpComparator(env, prompts.support);
       second = updated;
@@ -1405,6 +1519,7 @@ export async function runComparator(
         .catch(() => false);
       // A revision replaces the first card with a static entry that points
       // at the follow-up card and runs nothing.
+      // 改訂（revision）は、最初のカードを、フォローアップのカードを指し何も実行しない静的な項目に置き換える。
       const firstEntry = env.page.locator(
         `[data-transcript-tool-call-id="${firstId}"]`,
       );
